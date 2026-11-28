@@ -25,7 +25,10 @@ INKTROPE (`https://inktrope.com`), tarayıcı üzerinden kurulumsuz, reklamsız 
 ## Links
 
 - Studio: https://inktrope.com/
+- About Inktrope: https://inktrope.com/about
+- Quick Start Guide: https://inktrope.com/guide
 - Official GitHub Showcase & Docs: https://github.com/djoguzhan1/inktrope
+- Source Repository: https://github.com/djoguzhan1/kagit-studio
 - Privacy Policy (TR / EN): https://inktrope.com/privacy
 - Terms of Service (TR / EN): https://inktrope.com/terms
 - Sitemap: https://inktrope.com/sitemap.xml
