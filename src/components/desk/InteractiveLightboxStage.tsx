@@ -1,27 +1,55 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Clapperboard, Eraser, MoveHorizontal, Sparkles, SunDim } from 'lucide-react';
 import type { MeshFrameOffsets, MeshPin, StudioProject, StudioTheme } from '../../types/studio';
 import { BlobImage, KeycapButton } from '../ui/KeycapButton';
 import { BrassRotaryDial } from '../ui/Studio3DControls';
 import { MotionPlayIcon, SketchNibIcon } from '../ui/AnimatedStudioIcons';
 import { soundEngine } from '../../engine/soundEngine';
-import { createAnatomyMeshPins } from '../../engine/meshWarpEngine';
-import {
-  evaluateCartoonRainWalkPose,
-  renderMultiLayerRiggedCharacter,
-  type ArticulatedCartoonPose,
-} from '../../engine/cartoonMotionEngine';
-import { getOrBuildCachedRigPack } from '../../engine/characterIntakeEngine';
+import type { ArticulatedCartoonPose } from '../../engine/cartoonMotionEngine';
 import {
   getCachedSampleHeroCanvas,
   preloadSampleHeroCanvas,
 } from '../../engine/sampleHeroAsset';
 import { localizePinOrPartLabel, localizeProjectName, localizeSceneOrNote, useT } from '../../i18n/translations';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
-import { InstantAliveStage } from './InstantAliveStage';
 import type { UniverseHoverTarget } from './AnimatedUniverseCanvas';
-import { PocketFlipbook3DPreview } from '../ui/PocketFlipbook3DPreview';
 import { useStudioStore } from '../../store/useStudioStore';
+import { useManagedRafLoop } from '../../hooks/useManagedRafLoop';
+
+import { InstantAliveStage } from './InstantAliveStage';
+const PocketFlipbook3DPreview = lazy(() =>
+  import('../ui/PocketFlipbook3DPreview').then((m) => ({ default: m.PocketFlipbook3DPreview }))
+);
+
+type ShowcaseRigDeps = {
+  createAnatomyMeshPins: typeof import('../../engine/meshWarpEngine').createAnatomyMeshPins;
+  evaluateCartoonRainWalkPose: typeof import('../../engine/cartoonMotionEngine').evaluateCartoonRainWalkPose;
+  renderMultiLayerRiggedCharacter: typeof import('../../engine/cartoonMotionEngine').renderMultiLayerRiggedCharacter;
+  getOrBuildCachedRigPack: typeof import('../../engine/characterIntakeEngine').getOrBuildCachedRigPack;
+};
+
+let showcaseRigDepsCache: ShowcaseRigDeps | null = null;
+let showcaseRigDepsPromise: Promise<ShowcaseRigDeps> | null = null;
+
+function ensureShowcaseRigDeps(): Promise<ShowcaseRigDeps> {
+  if (showcaseRigDepsCache) return Promise.resolve(showcaseRigDepsCache);
+  if (!showcaseRigDepsPromise) {
+    showcaseRigDepsPromise = Promise.all([
+      import('../../engine/meshWarpEngine'),
+      import('../../engine/cartoonMotionEngine'),
+      import('../../engine/characterIntakeEngine'),
+    ]).then(([mw, cm, ci]) => {
+      showcaseRigDepsCache = {
+        createAnatomyMeshPins: mw.createAnatomyMeshPins,
+        evaluateCartoonRainWalkPose: cm.evaluateCartoonRainWalkPose,
+        renderMultiLayerRiggedCharacter: cm.renderMultiLayerRiggedCharacter,
+        getOrBuildCachedRigPack: ci.getOrBuildCachedRigPack,
+      };
+      return showcaseRigDepsCache;
+    });
+  }
+  return showcaseRigDepsPromise;
+}
 
 export type DeskPreviewMode = 'draw' | 'paper' | 'puppet' | 'film';
 
@@ -527,15 +555,36 @@ export function InteractiveLightboxStage({
   const puppetOffsetsRef = useRef<MeshFrameOffsets>({});
   const puppetDragRef = useRef<{ pinId: string; startX: number; startY: number } | null>(null);
   const [draggingPinLabel, setDraggingPinLabel] = useState<string | null>(null);
+  const [showcaseRigReady, setShowcaseRigReady] = useState(() => showcaseRigDepsCache !== null);
+  const reducedMotionPref =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
   useEffect(() => {
-    if (stageView !== 'showcase' || previewMode !== 'puppet') return;
+    if (stageView !== 'showcase' || (previewMode !== 'puppet' && previewMode !== 'film')) return;
+    if (showcaseRigDepsCache) {
+      setShowcaseRigReady(true);
+      return;
+    }
+    let active = true;
+    void ensureShowcaseRigDeps().then(() => {
+      if (active) setShowcaseRigReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [stageView, previewMode]);
+
+  useEffect(() => {
+    if (stageView !== 'showcase' || previewMode !== 'puppet' || !showcaseRigReady) return;
+    const deps = showcaseRigDepsCache;
+    if (!deps) return;
     let cancelled = false;
     const syncHeroSource = (hero: HTMLCanvasElement) => {
       if (cancelled) return;
       puppetSourceRef.current = hero;
-      const pack = getOrBuildCachedRigPack(hero);
-      puppetPinsRef.current = createAnatomyMeshPins(pack.anatomy, 'humanoid');
+      const pack = deps.getOrBuildCachedRigPack(hero);
+      puppetPinsRef.current = deps.createAnatomyMeshPins(pack.anatomy, 'humanoid');
       puppetOffsetsRef.current = {};
     };
     const cachedHero = getCachedSampleHeroCanvas();
@@ -549,23 +598,21 @@ export function InteractiveLightboxStage({
         if (hero) syncHeroSource(hero);
       });
     }
+    return () => {
+      cancelled = true;
+    };
+  }, [stageView, previewMode, showcaseRigReady]);
 
-    let raf = 0;
-    const startMs = performance.now();
-    let prevMs = startMs;
-    const reducedMotion = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-
-    const loop = (now = performance.now()) => {
-      const dtSec = Math.min(0.05, Math.max(0.004, (now - prevMs) / 1000));
-      prevMs = now;
-      const decay = Math.pow(0.84, dtSec * 60);
+  useManagedRafLoop(
+    ({ dtSec, elapsedSec: elapsed }) => {
+      const deps = showcaseRigDepsCache;
       const c = puppetCanvasRef.current;
       const src = puppetSourceRef.current;
-      if (!c || !src) return;
+      if (!deps || !c || !src) return;
+      const decay = Math.pow(0.84, dtSec * 60);
       const ctx = c.getContext('2d')!;
       const W = c.width;
       const H = c.height;
-      const elapsed = (now - startMs) / 1000;
 
       const pins = puppetPinsRef.current;
       const curOffsets = puppetOffsetsRef.current;
@@ -607,7 +654,7 @@ export function InteractiveLightboxStage({
       const drawX = (W - drawW) / 2;
       const drawY = (H - drawH) / 2;
 
-      const pack = getOrBuildCachedRigPack(src);
+      const pack = deps.getOrBuildCachedRigPack(src);
       const rootPin = pins.find((p) => p.role === 'root') ?? pins[0];
       const headPin = pins.find((p) => p.role === 'head');
       const handLPin = pins.find((p) => p.role === 'hand-l');
@@ -650,7 +697,7 @@ export function InteractiveLightboxStage({
         blink: (elapsed % 3.5) < 0.12 ? 1 : 0,
         facing: 1,
       };
-      const anc = renderMultiLayerRiggedCharacter(
+      const anc = deps.renderMultiLayerRiggedCharacter(
         ctx,
         pack,
         demoPose,
@@ -716,20 +763,17 @@ export function InteractiveLightboxStage({
       }
       ctx.restore();
 
-      if (!cancelled && !paused && !reducedMotion) {
-        raf = requestAnimationFrame(loop);
-      }
-    };
-
-    loop(performance.now());
-    if (!paused && !reducedMotion) {
-      raf = requestAnimationFrame(loop);
+    },
+    {
+      enabled:
+        stageView === 'showcase' &&
+        previewMode === 'puppet' &&
+        showcaseRigReady &&
+        !paused &&
+        !reducedMotionPref,
+      renderInitialFrame: true,
     }
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(raf);
-    };
-  }, [paused, stageView, previewMode, project?.paperColor]);
+  );
 
   const onPuppetPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const c = puppetCanvasRef.current;
@@ -791,23 +835,15 @@ export function InteractiveLightboxStage({
   };
 
   // ---- MODE 4: 6-Layer 2.5D Parallax Rain-Lantern Live Mini-Cinema ----
-  useEffect(() => {
-    if (stageView !== 'showcase' || previewMode !== 'film') return;
-    let raf = 0;
-    const t0 = performance.now();
-    let prevNow = t0;
-    const reducedMotion = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-
-    const loop = (now = performance.now()) => {
+  useManagedRafLoop(
+    ({ dtSec, elapsedSec: sec }) => {
       const c = filmCanvasRef.current;
       if (!c) return;
-      const dtSec = Math.min(0.05, Math.max(0.004, (now - prevNow) / 1000));
-      prevNow = now;
       const lookAlpha = 1 - Math.pow(1 - 0.1, dtSec * 60);
       const ctx = c.getContext('2d')!;
       const W = c.width;
       const H = c.height;
-      const sec = (now - t0) / 1000;
+      const deps = showcaseRigDepsCache;
 
       const lk = filmLookRef.current;
       lk.x += (lk.tx - lk.x) * lookAlpha;
@@ -929,12 +965,12 @@ export function InteractiveLightboxStage({
 
       // Render Şapkalı Baron via flagship WebGL2 Conforming Skinned Mesh!
       const filmHero = getCachedSampleHeroCanvas();
-      if (filmHero) {
-        const fPack = getOrBuildCachedRigPack(filmHero);
+      if (filmHero && deps) {
+        const fPack = deps.getOrBuildCachedRigPack(filmHero);
         const fH = H * 0.42;
         const fW = fH * (filmHero.width / Math.max(1, filmHero.height));
-        const fPose = evaluateCartoonRainWalkPose(sec, fPack.anatomy, 24, 'natural', 0);
-        renderMultiLayerRiggedCharacter(
+        const fPose = deps.evaluateCartoonRainWalkPose(sec, fPack.anatomy, 24, 'natural', 0);
+        deps.renderMultiLayerRiggedCharacter(
           ctx,
           fPack,
           fPose,
@@ -991,17 +1027,16 @@ export function InteractiveLightboxStage({
       ctx.fillRect(0, H - 30, W, 30);
       ctx.restore();
 
-      if (!paused && !reducedMotion) {
-        raf = requestAnimationFrame(loop);
-      }
-    };
-
-    loop(performance.now());
-    if (!paused && !reducedMotion) {
-      raf = requestAnimationFrame(loop);
+    },
+    {
+      enabled:
+        stageView === 'showcase' &&
+        previewMode === 'film' &&
+        !paused &&
+        !reducedMotionPref,
+      renderInitialFrame: true,
     }
-    return () => cancelAnimationFrame(raf);
-  }, [paused, stageView, previewMode]);
+  );
 
   const glowIntensity = theme === 'night' ? 0.08 + lightboxDim * 0.16 : 0.14;
 
@@ -1085,13 +1120,15 @@ export function InteractiveLightboxStage({
         />
       ) : show3DFlip && project ? (
         <div className="space-y-3">
-          <PocketFlipbook3DPreview
-            frames={project.frames}
-            fps={project.fps}
-            paperColor={project.paperColor}
-            projectName={localizeProjectName(project.name, locale)}
-            onClose={() => setShow3DFlip(false)}
-          />
+          <Suspense fallback={null}>
+            <PocketFlipbook3DPreview
+              frames={project.frames}
+              fps={project.fps}
+              paperColor={project.paperColor}
+              projectName={localizeProjectName(project.name, locale)}
+              onClose={() => setShow3DFlip(false)}
+            />
+          </Suspense>
         </div>
       ) : (
         <>

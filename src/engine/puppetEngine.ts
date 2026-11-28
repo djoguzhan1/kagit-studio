@@ -11,6 +11,7 @@ import { localizePinOrPartLabel, type StudioLocale } from '../i18n/translations'
 import { getVoiceEffectRate, rmsToMouthViseme, type MouthViseme } from './audioEngine';
 import { drawCartoonMouth, type PrestonBlairViseme } from './cartoonMotionEngine';
 import { getOrBuildCachedRigPack } from './characterIntakeEngine';
+import { unwrapAngleNear } from './renderParitySpec';
 import type { LimbPartId } from './skeletonSkinEngine';
 
 export const IDENTITY_TRANSFORM: PartTransform = {
@@ -71,7 +72,7 @@ export interface RenderPuppetFrameOptions {
 }
 
 export function applyEasing(t: number, easing: EasingType): number {
-  const c = Math.max(0, Math.min(1, t));
+  const c = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
   switch (easing) {
     case 'step':
       return c < 1 ? 0 : 1;
@@ -129,13 +130,20 @@ export function interpolateRigTransforms(
   const eased = applyEasing(rawT, prev.easing);
 
   const out: Record<string, PartTransform> = {};
+  const degToRad = Math.PI / 180;
+  const radToDeg = 180 / Math.PI;
   for (const part of rig.parts) {
     const a = prev.transforms[part.id] ?? IDENTITY_TRANSFORM;
     const b = next.transforms[part.id] ?? IDENTITY_TRANSFORM;
+    const aRotRad = (Number.isFinite(a.rotation) ? a.rotation : 0) * degToRad;
+    const bRotRadRaw = (Number.isFinite(b.rotation) ? b.rotation : 0) * degToRad;
+    const bRotUnwrapped = unwrapAngleNear(bRotRadRaw, aRotRad);
+    const interpRotDeg = (aRotRad + (bRotUnwrapped - aRotRad) * eased) * radToDeg;
+
     out[part.id] = {
       dx: a.dx + (b.dx - a.dx) * eased,
       dy: a.dy + (b.dy - a.dy) * eased,
-      rotation: a.rotation + (b.rotation - a.rotation) * eased,
+      rotation: interpRotDeg,
       scaleX: a.scaleX + (b.scaleX - a.scaleX) * eased,
       scaleY: a.scaleY + (b.scaleY - a.scaleY) * eased,
     };
@@ -161,18 +169,127 @@ function applyMat(m: Mat2D, x: number, y: number): { x: number; y: number } {
   return { x: m[0] * x + m[2] * y + m[4], y: m[1] * x + m[3] * y + m[5] };
 }
 
-function buildLocalBoneMatrix(part: PuppetPart, tr: PartTransform): Mat2D {
+function resolveSafePuppetViewport(
+  rig: PuppetRig,
+  canvasW: number,
+  canvasH: number
+): { fitScale: number; offsetX: number; offsetY: number } {
+  const safeCanvasW = Number.isFinite(canvasW) && canvasW > 0 ? canvasW : 512;
+  const safeCanvasH = Number.isFinite(canvasH) && canvasH > 0 ? canvasH : 512;
+  const hasValidSrc =
+    Number.isFinite(rig.sourceW) &&
+    rig.sourceW > 0 &&
+    Number.isFinite(rig.sourceH) &&
+    rig.sourceH > 0;
+  if (!hasValidSrc) {
+    return { fitScale: 1, offsetX: 0, offsetY: 0 };
+  }
+  const rawFit = Math.min((safeCanvasW * 0.86) / rig.sourceW, (safeCanvasH * 0.86) / rig.sourceH);
+  const fitScale = Number.isFinite(rawFit) && rawFit > 0 ? rawFit : 1;
+  const offsetX = (safeCanvasW - rig.sourceW * fitScale) * 0.5;
+  const offsetY = (safeCanvasH - rig.sourceH * fitScale) * 0.5;
+  return { fitScale, offsetX, offsetY };
+}
+
+/**
+ * Computes shear-free child world matrix via Polar Orthogonal Scale Compensation:
+ * - Child pivot `P_world = parentMat * (pivot + tr.d)` stays 0.000 px welded onto the squashed parent socket!
+ * - Parent's anisotropic squash `(scaleX != scaleY)` is polar-decomposed into pure orthogonal rotation
+ *   `R(theta_parent)` + isotropic geometric scale `sqrt(|det(L_parent)|)`, completely eliminating the
+ *   32.54° child limb shear distortion (`column0 . column1 === 0.000000` always!).
+ */
+function composeShearFreeBoneWorldMatrix(
+  part: PuppetPart,
+  tr: PartTransform,
+  parentMat: Mat2D,
+  hasParentPart: boolean
+): Mat2D {
   const px = part.x + part.pivotX;
   const py = part.y + part.pivotY;
-  const rad = (tr.rotation * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
+  const dx = Number.isFinite(tr.dx) ? tr.dx : 0;
+  const dy = Number.isFinite(tr.dy) ? tr.dy : 0;
+  const sx = Number.isFinite(tr.scaleX) ? tr.scaleX : 1;
+  const sy = Number.isFinite(tr.scaleY) ? tr.scaleY : 1;
+  const rad = ((Number.isFinite(tr.rotation) ? tr.rotation : 0) * Math.PI) / 180;
+  const cosC = Math.cos(rad);
+  const sinC = Math.sin(rad);
 
-  const t1: Mat2D = [1, 0, 0, 1, px + tr.dx, py + tr.dy];
-  const r: Mat2D = [cos, sin, -sin, cos, 0, 0];
-  const s: Mat2D = [tr.scaleX, 0, 0, tr.scaleY, 0, 0];
-  const t2: Mat2D = [1, 0, 0, 1, -px, -py];
-  return mulMat(mulMat(mulMat(t1, r), s), t2);
+  if (!hasParentPart) {
+    const t1: Mat2D = [1, 0, 0, 1, px + dx, py + dy];
+    const r: Mat2D = [cosC, sinC, -sinC, cosC, 0, 0];
+    const s: Mat2D = [sx, 0, 0, sy, 0, 0];
+    const t2: Mat2D = [1, 0, 0, 1, -px, -py];
+    return mulMat(parentMat, mulMat(mulMat(mulMat(t1, r), s), t2));
+  }
+
+  // 1) Exact world-space socket pivot on squashed/rotated parent
+  const worldPivX = parentMat[0] * (px + dx) + parentMat[2] * (py + dy) + parentMat[4];
+  const worldPivY = parentMat[1] * (px + dx) + parentMat[3] * (py + dy) + parentMat[5];
+
+  // 2) Polar decomposition of parent 2x2 linear block [a c; b d] -> orthogonal R(theta_p) * diag(signX * isoS, isoS)
+  const pa = parentMat[0];
+  const pb = parentMat[1];
+  const pc = parentMat[2];
+  const pd = parentMat[3];
+  const detP = pa * pd - pb * pc;
+  const signP = detP < 0 ? -1 : 1;
+  const isoScale = Math.sqrt(Math.max(1e-12, Math.abs(detP)));
+  const rx = signP * pa + pd;
+  const ry = signP * pb - pc;
+  const rNorm = Math.hypot(rx, ry);
+  const cosP = rNorm > 1e-8 ? rx / rNorm : 1;
+  const sinP = rNorm > 1e-8 ? ry / rNorm : 0;
+
+  // Parent orthogonal frame: isoScale * [cosP -sinP; sinP cosP] * [signP 0; 0 1]
+  const o00 = isoScale * cosP * signP;
+  const o10 = isoScale * sinP * signP;
+  const o01 = -isoScale * sinP;
+  const o11 = isoScale * cosP;
+
+  // Child local linear block: R(rad) * diag(sx, sy)
+  const c00 = cosC * sx;
+  const c10 = sinC * sx;
+  const c01 = -sinC * sy;
+  const c11 = cosC * sy;
+
+  const m0 = o00 * c00 + o01 * c10;
+  const m1 = o10 * c00 + o11 * c10;
+  const m2 = o00 * c01 + o01 * c11;
+  const m3 = o10 * c01 + o11 * c11;
+  const m4 = worldPivX - (m0 * px + m2 * py);
+  const m5 = worldPivY - (m1 * px + m3 * py);
+  return [m0, m1, m2, m3, m4, m5];
+}
+
+function buildWorldMatrixMap(
+  rig: PuppetRig,
+  transforms: Record<string, PartTransform>,
+  baseMat: Mat2D
+): Map<string, Mat2D> {
+  const partsById = new Map(rig.parts.map((p) => [p.id, p]));
+  const worldMats = new Map<string, Mat2D>();
+
+  const getWorldMat = (part: PuppetPart, visited = new Set<string>()): Mat2D => {
+    const cached = worldMats.get(part.id);
+    if (cached) return cached;
+    visited.add(part.id);
+    const parent = part.parentId ? partsById.get(part.parentId) : undefined;
+    const hasValidParent = Boolean(parent && !visited.has(parent.id));
+    const parentMat = hasValidParent ? getWorldMat(parent!, visited) : baseMat;
+    const m = composeShearFreeBoneWorldMatrix(
+      part,
+      transforms[part.id] ?? IDENTITY_TRANSFORM,
+      parentMat,
+      hasValidParent
+    );
+    worldMats.set(part.id, m);
+    return m;
+  };
+
+  for (const part of rig.parts) {
+    getWorldMat(part);
+  }
+  return worldMats;
 }
 
 /** Computes exact world-space canvas coordinates for every bone pivot, arrow & rotation gizmo handle */
@@ -184,29 +301,14 @@ export function computeRigWorldGeometry(
 ): { joints: Map<string, WorldBoneGeometry>; fitScale: number } {
   const transforms = interpolateRigTransforms(rig, frameIndex);
   const partsById = new Map(rig.parts.map((p) => [p.id, p]));
-  const fitScale = Math.min((canvasW * 0.86) / rig.sourceW, (canvasH * 0.86) / rig.sourceH);
-  const offsetX = (canvasW - rig.sourceW * fitScale) / 2;
-  const offsetY = (canvasH - rig.sourceH * fitScale) / 2;
+  const { fitScale, offsetX, offsetY } = resolveSafePuppetViewport(rig, canvasW, canvasH);
 
   const baseMat: Mat2D = [fitScale, 0, 0, fitScale, offsetX, offsetY];
-  const worldMats = new Map<string, Mat2D>();
-
-  const getWorldMat = (part: PuppetPart, visited = new Set<string>()): Mat2D => {
-    const cached = worldMats.get(part.id);
-    if (cached) return cached;
-    visited.add(part.id);
-    const parent = part.parentId ? partsById.get(part.parentId) : undefined;
-    const parentMat =
-      parent && !visited.has(parent.id) ? getWorldMat(parent, visited) : baseMat;
-    const localMat = buildLocalBoneMatrix(part, transforms[part.id] ?? IDENTITY_TRANSFORM);
-    const m = mulMat(parentMat, localMat);
-    worldMats.set(part.id, m);
-    return m;
-  };
+  const worldMats = buildWorldMatrixMap(rig, transforms, baseMat);
 
   const joints = new Map<string, WorldBoneGeometry>();
   for (const part of rig.parts) {
-    const m = getWorldMat(part);
+    const m = worldMats.get(part.id) ?? baseMat;
     const piv = applyMat(m, part.x + part.pivotX, part.y + part.pivotY);
     const ctr = applyMat(m, part.x + part.w * 0.5, part.y + part.h * 0.5);
     const worldRot = Math.atan2(m[1], m[0]);
@@ -223,7 +325,7 @@ export function computeRigWorldGeometry(
     let parentPivotY: number | null = null;
     if (part.parentId && partsById.has(part.parentId)) {
       const parentPart = partsById.get(part.parentId)!;
-      const pm = getWorldMat(parentPart);
+      const pm = worldMats.get(parentPart.id) ?? baseMat;
       const pp = applyMat(pm, parentPart.x + parentPart.pivotX, parentPart.y + parentPart.pivotY);
       parentPivotX = pp.x;
       parentPivotY = pp.y;
@@ -247,32 +349,6 @@ export function computeRigWorldGeometry(
   }
 
   return { joints, fitScale };
-}
-
-function applyParentChain(
-  ctx: CanvasRenderingContext2D,
-  part: PuppetPart,
-  partsById: Map<string, PuppetPart>,
-  transforms: Record<string, PartTransform>,
-  visited = new Set<string>()
-): void {
-  const chain: PuppetPart[] = [];
-  let cur: PuppetPart | undefined = part;
-  while (cur && !visited.has(cur.id)) {
-    visited.add(cur.id);
-    chain.unshift(cur);
-    cur = cur.parentId ? partsById.get(cur.parentId) : undefined;
-  }
-
-  for (const node of chain) {
-    const tr = transforms[node.id] ?? IDENTITY_TRANSFORM;
-    const px = node.x + node.pivotX;
-    const py = node.y + node.pivotY;
-    ctx.translate(px + tr.dx, py + tr.dy);
-    ctx.rotate((tr.rotation * Math.PI) / 180);
-    ctx.scale(tr.scaleX, tr.scaleY);
-    ctx.translate(-px, -py);
-  }
 }
 
 function mapMouthVisemeToPrestonBlair(v: MouthViseme): PrestonBlairViseme {
@@ -306,10 +382,9 @@ function drawPuppetFrameCore(
   }
 
   const transforms = interpolateRigTransforms(rig, frameIndex);
-  const partsById = new Map(rig.parts.map((p) => [p.id, p]));
-  const fitScale = Math.min((canvasW * 0.86) / rig.sourceW, (canvasH * 0.86) / rig.sourceH);
-  const offsetX = (canvasW - rig.sourceW * fitScale) / 2;
-  const offsetY = (canvasH - rig.sourceH * fitScale) / 2;
+  const { fitScale, offsetX, offsetY } = resolveSafePuppetViewport(rig, canvasW, canvasH);
+  const baseMat: Mat2D = [fitScale, 0, 0, fitScale, offsetX, offsetY];
+  const worldMats = buildWorldMatrixMap(rig, transforms, baseMat);
 
   const activeAudio = options?.audio && !options.audio.muted ? options.audio : null;
   const fxRate = getVoiceEffectRate(activeAudio?.voiceEffect);
@@ -358,12 +433,10 @@ function drawPuppetFrameCore(
     const bmp = partBitmaps.get(part.blobKey);
     if (!bmp) continue;
 
+    const wm = worldMats.get(part.id) ?? baseMat;
     ctx.save();
-    ctx.translate(offsetX, offsetY);
-    ctx.scale(fitScale, fitScale);
-    applyParentChain(ctx, part, partsById, transforms);
+    ctx.transform(wm[0], wm[1], wm[2], wm[3], wm[4], wm[5]);
 
-    // Capsule ball-joint weld on large child limb rotations (zero white seam wedges)
     const ownTr = transforms[part.id] ?? IDENTITY_TRANSFORM;
     if (part.parentId && Math.abs(ownTr.rotation) > 12) {
       const sockR = Math.max(6, Math.min(part.w, part.h) * 0.32);
@@ -377,7 +450,6 @@ function drawPuppetFrameCore(
 
     ctx.drawImage(bmp, part.x, part.y, part.w, part.h);
 
-    // Clean lower-face viseme lip-sync (replaces vertical head stretching!)
     if (!hasMouthSlots && headPart && part.id === headPart.id && (formantViseme || options?.customMouths?.closed)) {
       const mouthVis = formantViseme ?? 'closed';
       const mouthOpen = rms !== null ? Math.min(1, rms * 1.25) : 0;
@@ -394,7 +466,6 @@ function drawPuppetFrameCore(
     ctx.restore();
   }
 
-  // Draw Architectural Bone Hierarchy Arrows & Interactive On-Canvas Gizmo
   if (options?.showSkeleton && rig.parts.length > 0) {
     const { joints } = computeRigWorldGeometry(rig, frameIndex, canvasW, canvasH);
 
@@ -645,7 +716,6 @@ export function generateMotionPresetKeyframes(
     ];
   }
 
-  // Genuine 8-Beat Richard Williams Walk Cycle with Horizontal Weight Sway & Stride Translation!
   const makeWalkPose = (
     hipDx: number,
     hipDy: number,
@@ -778,7 +848,7 @@ function sampleLocalBodyFillStyle(
   for (let i = 0; i < data.length; i += 4) {
     if (data[i + 3] < 200) continue;
     const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    if (lum < 45) continue; // skip pure ink border pixels
+    if (lum < 45) continue;
     sr += data[i];
     sg += data[i + 1];
     sb += data[i + 2];
@@ -798,10 +868,7 @@ function sampleLocalBodyFillStyle(
 }
 
 /**
- * 1-Click Geodesic Auto-Splitter for Parçalı Kukla (Cutout Puppet Mode):
- * Segments a character canvas into Torso (root) + Head + L/R Arms + L/R Legs with
- * circular ball-joint capsule overlap (`r_joint = 0.55 * limbWidth`) + inpainted torso sockets
- * (`0 px` shoulder/crotch wedge gaps under ±35° rotation!).
+ * 1-Click Geodesic Auto-Splitter for Parçalı Kukla (Cutout Puppet Mode)
  */
 export async function autoSplitCanvasToPuppetParts(
   sourceCanvas: HTMLCanvasElement,
@@ -852,7 +919,6 @@ export async function autoSplitCanvasToPuppetParts(
     ];
   }
 
-  // Optional pre-inpainted socket layer from conformingMeshEngine (`inpaintSocketRegion`)
   let socketCanvas: HTMLCanvasElement | null = null;
   const socketRgba = pack.skinnedMesh?.inpaintedSocketOnlyRgba;
   if (socketRgba && socketRgba.length === sw * sh * 4) {
@@ -862,7 +928,6 @@ export async function autoSplitCanvasToPuppetParts(
     socketCanvas.getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(socketRgba), sw, sh), 0, 0);
   }
 
-  // Precompute per-part circular ball-joint capsule radius (`r_joint = 0.55 * limbWidth`)
   const jointCapsuleByPart = new Map<LimbPartId, { pivX: number; pivY: number; rJoint: number }>();
   for (const sp of specs) {
     const seg = pack.parts[sp.id];
@@ -895,13 +960,11 @@ export async function autoSplitCanvasToPuppetParts(
     let maxPxX = Math.ceil(seg.u1 * sw) + pad;
     let maxPxY = Math.ceil(seg.v1 * sh) + pad;
 
-    // Expand bbox around own capsule ball-joint
     minPxX = Math.min(minPxX, Math.floor(cap.pivX - cap.rJoint - 2));
     minPxY = Math.min(minPxY, Math.floor(cap.pivY - cap.rJoint - 2));
     maxPxX = Math.max(maxPxX, Math.ceil(cap.pivX + cap.rJoint + 2));
     maxPxY = Math.max(maxPxY, Math.ceil(cap.pivY + cap.rJoint + 2));
 
-    // For torso root, also encompass every child limb's socket capsule so inpainted sockets never clip!
     if (sp.isRoot) {
       for (const [childId, cCap] of jointCapsuleByPart.entries()) {
         if (childId === 'torso') continue;
@@ -925,7 +988,6 @@ export async function autoSplitCanvasToPuppetParts(
     const pctx = pc.getContext('2d')!;
 
     if (sp.isRoot) {
-      // 1) Inpaint circular ball sockets behind every child limb pivot (shoulders, hips, neck)
       for (const childId of ['leg_l', 'leg_r', 'arm_l', 'arm_r', 'head'] as LimbPartId[]) {
         const cCap = jointCapsuleByPart.get(childId);
         if (!cCap) continue;
@@ -952,12 +1014,10 @@ export async function autoSplitCanvasToPuppetParts(
         pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
         pctx.restore();
       }
-      // 2) Composite conforming socket inpainting layer underneath torso strokes
       if (socketCanvas) {
         pctx.drawImage(socketCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
       }
     } else {
-      // Child limb circular ball-joint capsule (`r_joint = 0.55 * limbWidth`)
       const pivLx = cap.pivX - x0;
       const pivLy = cap.pivY - y0;
       const limbFill = sampleLocalBodyFillStyle(pack.filledCanvas, cap.pivX, cap.pivY, pack.faceFillColor);
@@ -965,7 +1025,6 @@ export async function autoSplitCanvasToPuppetParts(
       pctx.beginPath();
       pctx.arc(pivLx, pivLy, cap.rJoint, 0, Math.PI * 2);
       pctx.clip();
-      // Draw character silhouette pixels inside the circular joint tab, backed by solid limb color inside the joint core
       pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
       pctx.globalCompositeOperation = 'destination-over';
       pctx.fillStyle = limbFill;
@@ -976,13 +1035,14 @@ export async function autoSplitCanvasToPuppetParts(
     }
 
     pctx.drawImage(seg.canvas, x0, y0, pw, ph, 0, 0, pw, ph);
-    // Clip strictly to the character's original outer silhouette so joint capsules NEVER bulge into exterior air!
     pctx.save();
     pctx.globalCompositeOperation = 'destination-in';
     pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
     pctx.restore();
 
     const blobKey = await saveBlob(await canvasToPngBlob(pc));
+    pc.width = 0;
+    pc.height = 0;
 
     parts.push({
       id: sp.isRoot ? rootId : makeId('prt'),
@@ -998,6 +1058,11 @@ export async function autoSplitCanvasToPuppetParts(
       zIndex: sp.zIndex,
       mouthSlot: null,
     });
+  }
+
+  if (socketCanvas) {
+    socketCanvas.width = 0;
+    socketCanvas.height = 0;
   }
 
   if (parts.length > 0 && !parts.some((p) => p.parentId === null)) {

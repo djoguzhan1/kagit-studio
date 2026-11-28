@@ -1,6 +1,7 @@
 import type { MeshFrameOffsets, MeshPin } from '../types/studio';
 import type { FilmEmotionId, VisemeId } from '../types/film';
 import {
+  drawCroppedPartInActorBounds,
   solveTwoBoneIK,
   type RiggedCharacterPack,
   type SegmentedLimbPart,
@@ -11,7 +12,6 @@ import {
   evaluateConformingSkinnedMesh,
 } from './dualQuatSkinning';
 import {
-  drawInpaintedSocketBackingPass,
   renderConformingMeshAuto,
   renderConformingMeshWebGLGpuSkinned,
 } from './webglSkinnedRenderer';
@@ -917,8 +917,13 @@ export function evaluateCartoonRainWalkPose(
   mood: CartoonMoodId = 'joy',
   startle = 0
 ): ArticulatedCartoonPose {
-  const qSec = Math.floor(tSec * cadenceFps) / cadenceFps;
-  const prevQSec = Math.max(0, qSec - 1 / cadenceFps);
+  const effAnatomy =
+    anatomy && typeof anatomy === 'object' && typeof anatomy.centerX === 'number'
+      ? anatomy
+      : defaultDrawingAnatomy();
+  const effCadence = Number.isFinite(cadenceFps) && cadenceFps >= 6 ? cadenceFps : 12;
+  const qSec = Math.floor(tSec * effCadence) / effCadence;
+  const prevQSec = Math.max(0, qSec - 1 / effCadence);
 
   // Mood-calibrated stride cadence, posture & acting flavor (with non-exaggerated V3 'natural' baseline!)
   const walkHz =
@@ -950,7 +955,7 @@ export function evaluateCartoonRainWalkPose(
   const breath = organicBreathCurve(qSec * 0.35);
 
   const facing: 1 | -1 = 1;
-  const legScale = anatomy.bipedal ? 1.0 : 0.38;
+  const legScale = effAnatomy.bipedal ? 1.0 : 0.38;
   const strideAmp =
     mood === 'sprint' ? 1.18 : mood === 'sneak' ? 0.76 : mood === 'cool' ? 0.86 : mood === 'natural' ? 0.94 : 1.0;
   const liftAmp =
@@ -980,7 +985,7 @@ export function evaluateCartoonRainWalkPose(
 
   return {
     hipShiftX,
-    hipLiftY: baseHipLift + hipY * (anatomy.bipedal ? bounceAmp : bounceAmp * 1.25) + st * 0.09,
+    hipLiftY: baseHipLift + hipY * (effAnatomy.bipedal ? bounceAmp : bounceAmp * 1.25) + st * 0.09,
     squashY,
     squashX: 1 / squashY,
     torsoLeanRad: facing * (baseLean + Math.max(0, hipY) * (mood === 'natural' ? 0.012 : 0.024)) - st * 0.12,
@@ -1598,10 +1603,43 @@ function wrapAngleDelta(d: number): number {
   return Math.atan2(Math.sin(d), Math.cos(d));
 }
 
+const _limbPatchCanvasCache = new WeakMap<
+  SegmentedLimbPart,
+  { normal?: HTMLCanvasElement; dark?: HTMLCanvasElement }
+>();
+
+function getOrCreateLimbPatchCanvas(
+  part: SegmentedLimbPart,
+  variant: 'normal' | 'dark'
+): HTMLCanvasElement | null {
+  const patch = part.croppedPatch;
+  if (!patch || patch.cropW < 1 || patch.cropH < 1 || typeof document === 'undefined') return null;
+  let rec = _limbPatchCanvasCache.get(part);
+  if (!rec) {
+    rec = {};
+    _limbPatchCanvasCache.set(part, rec);
+  }
+  const existing = variant === 'dark' ? rec.dark : rec.normal;
+  if (existing) return existing;
+
+  const c = document.createElement('canvas');
+  c.width = patch.cropW;
+  c.height = patch.cropH;
+  const pctx = c.getContext('2d');
+  if (!pctx) return null;
+  const img = pctx.createImageData(patch.cropW, patch.cropH);
+  const srcRgba = variant === 'dark' ? patch.darkRgba : patch.rgba;
+  img.data.set(srcRgba.subarray(0, patch.cropW * patch.cropH * 4));
+  pctx.putImageData(img, 0, 0);
+  if (variant === 'dark') rec.dark = c;
+  else rec.normal = c;
+  return c;
+}
+
 function renderTwoBoneLimb(
   ctx: CanvasRenderingContext2D,
   part: SegmentedLimbPart,
-  texCanvas: HTMLCanvasElement,
+  variant: 'normal' | 'dark',
   mapTorsoPoint: (u: number, v: number) => Vec2,
   restRoot: Vec2,
   restMid: Vec2,
@@ -1613,13 +1651,18 @@ function renderTwoBoneLimb(
   actorH: number
 ) {
   if (part.pixelCount < 4) return;
-  const sw = texCanvas.width;
-  const sh = texCanvas.height;
+  const patch = part.croppedPatch;
+  if (!patch || patch.cropW < 1 || patch.cropH < 1) return;
+  const texCanvas = getOrCreateLimbPatchCanvas(part, variant);
+  if (!texCanvas) return;
 
-  const su0 = Math.max(0, part.u0 - 0.03);
-  const sv0 = Math.max(0, part.v0 - 0.03);
-  const su1 = Math.min(1, part.u1 + 0.03);
-  const sv1 = Math.min(1, part.v1 + 0.03);
+  const cropSpanU = Math.max(1e-6, patch.cropU1 - patch.cropU0);
+  const cropSpanV = Math.max(1e-6, patch.cropV1 - patch.cropV0);
+  const su0 = Math.max(patch.cropU0, part.u0 - 0.03);
+  const sv0 = Math.max(patch.cropV0, part.v0 - 0.03);
+  const su1 = Math.min(patch.cropU1, part.u1 + 0.03);
+  const sv1 = Math.min(patch.cropV1, part.v1 + 0.03);
+  if (su1 <= su0 || sv1 <= sv0) return;
 
   // Precompute invariants for hot-loop 5x7 curved mesh evaluation
   const rrX = restRoot.x * actorW;
@@ -1700,10 +1743,14 @@ function renderTwoBoneLimb(
       const p10 = verts[i10];
       const p01 = verts[i01];
       const p11 = verts[i11];
-      const x0 = (su0 + (c / cols) * (su1 - su0)) * sw;
-      const y0 = (sv0 + (r / rows) * (sv1 - sv0)) * sh;
-      const x1 = (su0 + ((c + 1) / cols) * (su1 - su0)) * sw;
-      const y1 = (sv0 + ((r + 1) / rows) * (sv1 - sv0)) * sh;
+      const uCell0 = su0 + (c / cols) * (su1 - su0);
+      const vCell0 = sv0 + (r / rows) * (sv1 - sv0);
+      const uCell1 = su0 + ((c + 1) / cols) * (su1 - su0);
+      const vCell1 = sv0 + ((r + 1) / rows) * (sv1 - sv0);
+      const x0 = ((uCell0 - patch.cropU0) / cropSpanU) * patch.cropW;
+      const y0 = ((vCell0 - patch.cropV0) / cropSpanV) * patch.cropH;
+      const x1 = ((uCell1 - patch.cropU0) / cropSpanU) * patch.cropW;
+      const y1 = ((vCell1 - patch.cropV0) / cropSpanV) * patch.cropH;
       drawSeamFreeTriangle(ctx, texCanvas, x0, y0, x1, y0, x0, y1, p00.x, p00.y, p10.x, p10.y, p01.x, p01.y);
       drawSeamFreeTriangle(ctx, texCanvas, x1, y0, x1, y1, x0, y1, p10.x, p10.y, p11.x, p11.y, p01.x, p01.y);
     }
@@ -2240,6 +2287,7 @@ export function renderMultiLayerRiggedCharacter(
         mirrorAxisX: facingLeft ? pelvisX : null,
         klausLight: effectiveKlausLight,
         gpuBones: ev.gpuBones,
+        bounds,
         forceCpuRaster: opts?.forceCpuRaster,
       };
       let cDrawn = false;
@@ -2311,6 +2359,7 @@ export function renderMultiLayerRiggedCharacter(
         mirrorAxisX: facingLeft ? ev.pelvisX : null,
         klausLight: effectiveKlausLight,
         gpuBones: ev.gpuBones,
+        bounds,
         forceCpuRaster: opts?.forceCpuRaster,
       });
       if (!opts?.isReflection) {
@@ -2473,6 +2522,7 @@ export function renderMultiLayerRiggedCharacter(
       },
       hatFollowPx,
       gpuBones: ev.gpuBones,
+      bounds,
       forceCpuRaster: opts?.forceCpuRaster,
     };
 
@@ -2503,9 +2553,6 @@ export function renderMultiLayerRiggedCharacter(
       }
     }
     if (!drawn) {
-      if (!opts?.isReflection && ev.gpuBones.length > 1) {
-        drawInpaintedSocketBackingPass(ctx, mesh, ev.gpuBones, bounds, renderOpts.mirrorAxisX, renderOpts.klausLight);
-      }
       renderConformingMeshAuto(ctx, pack.filledCanvas, mesh, ev.positions, renderOpts);
     }
 
@@ -2681,8 +2728,8 @@ export function renderMultiLayerRiggedCharacter(
   const renderUnifiedLayers = (target: CanvasRenderingContext2D, ox: number, oy: number) => {
     const shift = (p: Vec2): Vec2 => ({ x: p.x - ox, y: p.y - oy });
     const shiftedTorsoMap = (u: number, v: number): Vec2 => shift(mapTorsoPoint(u, v));
-    const pickClean = (part: SegmentedLimbPart, isFar: boolean): HTMLCanvasElement =>
-      isFar && !opts?.isReflection ? part.darkCanvas : part.canvas;
+    const pickVariant = (isFar: boolean): 'normal' | 'dark' =>
+      isFar && !opts?.isReflection ? 'dark' : 'normal';
 
     const drawTorsoClean = () => {
       const part = pack.parts.torso;
@@ -2691,7 +2738,16 @@ export function renderMultiLayerRiggedCharacter(
       target.translate(pelvisX - ox, pelvisY - oy);
       target.rotate(torsoAng);
       target.scale(pose.squashX, pose.squashY);
-      target.drawImage(part.canvas, -anatomy.centerX * W, -anatomy.hipV * H, W, H);
+      drawCroppedPartInActorBounds(
+        target,
+        pack,
+        'torso',
+        'normal',
+        -anatomy.centerX * W,
+        -anatomy.hipV * H,
+        W,
+        H
+      );
       target.restore();
     };
 
@@ -2701,7 +2757,16 @@ export function renderMultiLayerRiggedCharacter(
       target.save();
       target.translate(headPivotX - ox, headPivotY - oy);
       target.rotate(headTotalRot);
-      target.drawImage(part.canvas, -anatomy.neckX * W, -anatomy.headEndV * H, W, H);
+      drawCroppedPartInActorBounds(
+        target,
+        pack,
+        'head',
+        'normal',
+        -anatomy.neckX * W,
+        -anatomy.headEndV * H,
+        W,
+        H
+      );
       target.restore();
 
       if (!opts?.isReflection) {
@@ -2731,7 +2796,7 @@ export function renderMultiLayerRiggedCharacter(
       renderTwoBoneLimb(
         target,
         part,
-        pickClean(part, isFar),
+        pickVariant(isFar),
         shiftedTorsoMap,
         part.root,
         part.mid,

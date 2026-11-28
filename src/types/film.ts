@@ -26,10 +26,13 @@ export type WorldSetId =
   | 'rainy-alley'
   | 'golden-hill'
   | 'moonlit-forest'
+  | 'forest'
   | 'cosmic-nebula'
   | 'concert-stage'
   | 'canyon-chase'
   | 'custom';
+
+export type WorldTimeOfDay = 'day' | 'sunset' | 'night';
 
 export type FilmAspectRatio = '16:9' | '9:16' | '1:1';
 export type FilmAudioMixMode = 'full' | 'voice-only' | 'muted';
@@ -44,6 +47,7 @@ export type CinemaLookId =
   | 'vintage-ink';
 
 export type ShotFraming = 'wide' | 'medium' | 'closeup' | 'low-angle';
+export type ShotSizeAlias = ShotFraming | 'close-up';
 export type ShotTimingMode = 'on2s-12fps' | 'hybrid-12-24' | 'smooth-24fps';
 
 export type FilmActionId =
@@ -170,6 +174,8 @@ export interface FilmShot {
   title: string;
   durationSec: number; // 1.2..10
   framing: ShotFraming;
+  /** Optional shot-size alias ('close-up' | 'closeup' | 'medium' | 'wide' | 'low-angle') */
+  shotSize?: ShotSizeAlias;
   timingMode: ShotTimingMode;
   action: FilmActionId;
   /** Optional V4 expanded creature-aware action */
@@ -274,6 +280,8 @@ export interface FilmActor {
 
 export interface FilmWorldConfig {
   setId: WorldSetId;
+  /** Optional explicit time-of-day lighting mode ('day' | 'sunset' | 'night') */
+  timeOfDay?: WorldTimeOfDay;
   /** Optional user-uploaded background image blobKey auto-sliced into 2.5D parallax planes */
   customBgBlobKey: string | null;
   /** Optional Phase-3 decomposed 5/6-plane parallax background set (Z0..Z5) */

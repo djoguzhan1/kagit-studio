@@ -3,9 +3,10 @@
  *
  * Cross-Browser Strategy:
  *   1. PRIMARY EVERYWHERE: WebCodecs H.264 `VideoEncoder` + `mp4-muxer` (`fastStart: 'in-memory'`, zero `moof` fragments!)
- *      - Resolution-adaptive AVC Level selector: Level 3.1 (`1f`) up to 720p, Level 4.0 (`28`) for 1080p & 9:16 `1080×1920` Reels, Level 4.2 (`2a`) above!
+ *      - ITU-T H.264 `MaxFS` + `MaxMBPS` Level selector: Level 3.1 (`1f`) up to 720p30, Level 4.0 (`28`) up to 1080p30 & 9:16 `1080×1920@30`, Level 4.2 (`2a`) / 5.0 (`32`) for `1080p60` & `1080×1920@60` (`489,600 MB/s`) and above!
+ *      - Event-driven `ondequeue` backpressure (`encodeQueueSize > 6`) with a single final `flush()` (zero pipeline stalls!).
  *      - Dual WebCodecs audio encoder: `mp4a.40.2` (`aac`) first, automatic `opus` (`48 kHz`) fallback when OS lacks patent-encumbered AAC!
- *      - Exact `audioVolume` gain application & minimum playable duration guard so 1-frame projects NEVER output 0-byte or rejected MP4s!
+ *      - Exact rational microsecond timestamps & minimum playable duration guard so 1-frame projects NEVER output 0-byte or rejected MP4s!
  *   2. FALLBACK: Audio-aware `MediaRecorder` (MP4 with audio codecs -> WebM VP9/VP8+Opus) returning `null` cleanly when unsupported!
  */
 
@@ -23,6 +24,7 @@ export type ExportAspectPreset = 'native' | '9:16' | '1:1';
 const MP4_AUDIO_CAPABLE_MIMES = [
   'video/mp4;codecs=avc1.42001f,mp4a.40.2',
   'video/mp4;codecs=avc1.420028,mp4a.40.2',
+  'video/mp4;codecs=avc1.42002a,mp4a.40.2',
   'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
   'video/mp4;codecs=avc1.42001E,mp4a.40.2',
   'video/mp4;codecs=avc1.42001f,opus',
@@ -33,6 +35,7 @@ const MP4_VIDEO_ONLY_MIMES = [
   ...MP4_AUDIO_CAPABLE_MIMES,
   'video/mp4;codecs=avc1.42001f',
   'video/mp4;codecs=avc1.420028',
+  'video/mp4;codecs=avc1.42002a',
   'video/mp4;codecs=avc1.42E01E',
 ] as const;
 
@@ -155,21 +158,70 @@ export function resolveExportDimensions(
 }
 
 /**
- * Selects H.264 profile/level strings matching the macroblock count of `(width, height)`:
- * - `<= 3600` MB (`<= 1280x720`): Level 3.1 (`1f`)
- * - `<= 8192` MB (`1920x1080` and `1080x1920` 9:16 Reels/TikTok/Shorts): Level 4.0 (`28`)
- * - `> 8192` MB: Level 4.2 / 5.0 (`2a` / `32`)
+ * Selects ITU-T H.264 Table A-1 profile/level strings matching BOTH frame macroblocks (`MaxFS`)
+ * AND macroblocks-per-second (`MaxMBPS`) of `(width, height, fps)`:
+ * - `mbCount <= 3,600` & `mbPerSec <= 108,000` (`<= 1280x720@30`): Level 3.1 (`0x1f` = 31)
+ * - `mbCount <= 8,192` & `mbPerSec <= 245,760` (`1920x1080@30` and `1080x1920@30`): Level 4.0 (`0x28` = 40)
+ * - `mbPerSec > 245,760` or `mbCount > 8,192` (`1920x1080@60` / `1080x1920@60` = `489,600 MB/s` or `>1080p`):
+ *   Level 4.2 (`0x2a` = 42, cap `522,240 MB/s`, `8,704 FS`) with Level 5.0/5.1 (`0x32`/`0x33`) fallback!
  */
-export function selectH264CodecCandidates(width: number, height: number): string[] {
+export function selectH264CodecCandidates(width: number, height: number, fps = 30): string[] {
   const { width: w, height: h } = ensureEvenDimensions(width, height);
+  const safeFps = Math.max(1, Math.min(120, Number.isFinite(fps) ? fps : 30));
   const mbCount = Math.ceil(w / 16) * Math.ceil(h / 16);
-  if (mbCount <= 3600) {
-    return ['avc1.64001f', 'avc1.4d001f', 'avc1.42001f'];
+  const mbPerSec = mbCount * safeFps;
+
+  if (mbCount <= 3600 && mbPerSec <= 108_000) {
+    return ['avc1.64001f', 'avc1.4d001f', 'avc1.42001f', 'avc1.42e01f'];
   }
-  if (mbCount <= 8192) {
-    return ['avc1.640028', 'avc1.4d0028', 'avc1.420028'];
+  if (mbCount <= 8192 && mbPerSec <= 245_760) {
+    return [
+      'avc1.640028',
+      'avc1.4d0028',
+      'avc1.420028',
+      'avc1.42e028',
+      'avc1.64002a',
+      'avc1.42002a',
+    ];
   }
-  return ['avc1.64002a', 'avc1.4d002a', 'avc1.42002a', 'avc1.640032'];
+  return [
+    'avc1.64002a',
+    'avc1.4d002a',
+    'avc1.42002a',
+    'avc1.42e02a',
+    'avc1.640032',
+    'avc1.4d0032',
+    'avc1.420032',
+    'avc1.42e032',
+    'avc1.640033',
+  ];
+}
+
+/** Event-driven WebCodecs backpressure helper (`ondequeue` instead of stalling with `flush()`) */
+async function waitForEncoderDrain(encoder: VideoEncoder, maxQueue = 6): Promise<void> {
+  while (encoder.state === 'configured' && encoder.encodeQueueSize > maxQueue) {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        try {
+          encoder.removeEventListener('dequeue', finish);
+        } catch {
+          // ignore
+        }
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, 40);
+      try {
+        encoder.addEventListener('dequeue', finish, { once: true });
+      } catch {
+        clearTimeout(timer);
+        setTimeout(resolve, 4);
+      }
+    });
+  }
 }
 
 /** Linearly resamples mono/stereo PCM channel data to 48000 Hz when Opus fallback is chosen */
@@ -218,13 +270,14 @@ export async function encodeFramesToMp4WebCodecs(opts: {
   const { width, height } = ensureEvenDimensions(opts.width, opts.height);
   const fps = Math.max(6, Math.min(60, Math.round(opts.fps)));
   const pixels = width * height;
-  const targetBitrate = pixels > 1_000_000 ? 7_200_000 : 5_000_000;
+  const targetBitrate =
+    pixels > 1_000_000 ? (fps >= 50 ? 9_600_000 : 7_200_000) : 5_000_000;
 
   // Enforce at least ~0.5s (minimum 6 frames) so 1-frame Draw projects NEVER output 0-byte or unplayable 83ms MP4s!
   const minPlayableFrames = Math.max(6, Math.ceil(fps * 0.5));
   const totalEncodedFrames = Math.max(opts.totalFrames, minPlayableFrames);
 
-  const codecStrings = selectH264CodecCandidates(width, height);
+  const codecStrings = selectH264CodecCandidates(width, height, fps);
   const codecConfigs: VideoEncoderConfig[] = [];
   for (const codec of codecStrings) {
     codecConfigs.push({
@@ -241,7 +294,7 @@ export async function encodeFramesToMp4WebCodecs(opts: {
       codec,
       width,
       height,
-      bitrate: Math.round(targetBitrate * 0.9),
+      bitrate: Math.min(7_200_000, Math.round(targetBitrate * 0.85)),
       framerate: fps,
       hardwareAcceleration: 'prefer-software',
     });
@@ -358,7 +411,6 @@ export async function encodeFramesToMp4WebCodecs(opts: {
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false })!;
 
-  const frameDurationUs = Math.round(1_000_000 / fps);
   const keyFrameInterval = Math.max(12, fps * 2);
 
   try {
@@ -368,19 +420,27 @@ export async function encodeFramesToMp4WebCodecs(opts: {
       const logicalIdx = Math.min(srcCount - 1, i);
       await opts.drawFrame(ctx, logicalIdx, width, height);
 
-      const frame = new VideoFrame(canvas, {
-        timestamp: i * frameDurationUs,
-        duration: frameDurationUs,
-      });
-      videoEncoder.encode(frame, { keyFrame: i % keyFrameInterval === 0 });
-      frame.close();
+      // Drift-free rational microsecond timestamp & duration (exact across 24/30/60 fps)
+      const timestampUs = Math.round((i * 1_000_000) / fps);
+      const nextTimestampUs = Math.round(((i + 1) * 1_000_000) / fps);
+      const durationUs = Math.max(1, nextTimestampUs - timestampUs);
 
-      if (videoEncoder.encodeQueueSize > 8) {
-        await videoEncoder.flush();
+      const frame = new VideoFrame(canvas, {
+        timestamp: timestampUs,
+        duration: durationUs,
+      });
+      try {
+        videoEncoder.encode(frame, { keyFrame: i % keyFrameInterval === 0 });
+      } finally {
+        frame.close();
+      }
+
+      if (videoEncoder.encodeQueueSize > 6) {
+        await waitForEncoderDrain(videoEncoder, 6);
       }
 
       opts.onProgress?.(i + 1, totalEncodedFrames);
-      if (i % 4 === 0) {
+      if (i % 8 === 0) {
         await new Promise<void>((r) => setTimeout(r, 0));
       }
     }
@@ -419,8 +479,11 @@ export async function encodeFramesToMp4WebCodecs(opts: {
             timestamp: Math.round((offset / sr) * 1_000_000),
             data: planar,
           });
-          audioEncoder.encode(audioData);
-          audioData.close();
+          try {
+            audioEncoder.encode(audioData);
+          } finally {
+            audioData.close();
+          }
         }
         await audioEncoder.flush();
       }
@@ -445,6 +508,8 @@ export async function encodeFramesToMp4WebCodecs(opts: {
     } catch {
       // ignore
     }
+    canvas.width = 0;
+    canvas.height = 0;
   }
 }
 

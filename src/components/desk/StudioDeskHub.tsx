@@ -19,7 +19,7 @@ import { AccountButton } from '../account/AccountButton';
 import { soundEngine } from '../../engine/soundEngine';
 import { localizeProjectName, useT, useTFmt } from '../../i18n/translations';
 import { useModalA11y } from '../../hooks/useModalA11y';
-import { preloadStudioModule } from '../../App';
+import { preloadStudioModule } from '../../engine/studioModuleLoaders';
 
 const AWAKEN_SESSION_KEY = 'kagit:desk-awakened:v3';
 

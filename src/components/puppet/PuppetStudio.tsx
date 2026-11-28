@@ -145,6 +145,7 @@ export default function PuppetStudio() {
   const timelineRangeRef = useRef<HTMLInputElement>(null);
   const frameReadoutRef = useRef<HTMLSpanElement>(null);
   const partBitmapMapRef = useRef<Map<string, CanvasImageSource>>(new Map());
+  const ownedPartBitmapsRef = useRef<Map<string, ImageBitmap>>(new Map());
   const customMouthImagesRef = useRef<Partial<Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>>>({});
   const audioPlayerRef = useRef<StudioAudioPlayer | null>(null);
   const recorderRef = useRef<MicVoiceRecorder | null>(null);
@@ -159,27 +160,72 @@ export default function PuppetStudio() {
   const rigFrameRef = useRef(rigFrame);
   rigFrameRef.current = rigFrame;
 
-  // Pre-warm part ImageBitmaps in RAM for 0-blocking synchronous rAF playback
+  // Pre-warm component-owned part ImageBitmaps in RAM & deterministically .close() evicted/unmounted clones
   useEffect(() => {
     if (!activeRig) {
+      for (const owned of ownedPartBitmapsRef.current.values()) {
+        try {
+          owned.close();
+        } catch {
+          // ignore
+        }
+      }
+      ownedPartBitmapsRef.current.clear();
       partBitmapMapRef.current.clear();
       return;
     }
     let cancelled = false;
     void (async () => {
       const next = new Map<string, CanvasImageSource>();
+      const nextOwned = new Map<string, ImageBitmap>();
+      const freshClones: ImageBitmap[] = [];
       for (const part of activeRig.parts) {
+        if (next.has(part.blobKey)) continue;
         const cached = partBitmapMapRef.current.get(part.blobKey);
+        const existingOwned = ownedPartBitmapsRef.current.get(part.blobKey);
         if (cached) {
           next.set(part.blobKey, cached);
+          if (existingOwned) nextOwned.set(part.blobKey, existingOwned);
         } else {
-          const bmp = await getBlobBitmap(part.blobKey);
-          if (bmp) next.set(part.blobKey, bmp);
+          const sharedBmp = await getBlobBitmap(part.blobKey);
+          if (cancelled) break;
+          if (sharedBmp) {
+            let localBmp: CanvasImageSource = sharedBmp;
+            if (typeof createImageBitmap === 'function') {
+              try {
+                const cloned = await createImageBitmap(sharedBmp);
+                freshClones.push(cloned);
+                localBmp = cloned;
+                nextOwned.set(part.blobKey, cloned);
+              } catch {
+                localBmp = sharedBmp;
+              }
+            }
+            next.set(part.blobKey, localBmp);
+          }
         }
       }
-      if (!cancelled) {
-        partBitmapMapRef.current = next;
+      if (cancelled) {
+        for (const cloned of freshClones) {
+          try {
+            cloned.close();
+          } catch {
+            // ignore
+          }
+        }
+        return;
       }
+      for (const [oldKey, oldOwned] of ownedPartBitmapsRef.current.entries()) {
+        if (!nextOwned.has(oldKey)) {
+          try {
+            oldOwned.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      ownedPartBitmapsRef.current = nextOwned;
+      partBitmapMapRef.current = next;
     })();
     return () => {
       cancelled = true;
@@ -609,7 +655,18 @@ export default function PuppetStudio() {
   }, [engineTab, playing, project, soundEnabled, redrawAnimStage]);
 
   useEffect(() => {
+    const ownedMapRef = ownedPartBitmapsRef;
+    const partMapRef = partBitmapMapRef;
     return () => {
+      for (const owned of ownedMapRef.current.values()) {
+        try {
+          owned.close();
+        } catch {
+          // ignore
+        }
+      }
+      ownedMapRef.current.clear();
+      partMapRef.current.clear();
       recorderRef.current?.cleanup();
       audioPlayerRef.current?.dispose();
     };
@@ -859,8 +916,8 @@ export default function PuppetStudio() {
     setPlaying(false);
     setExportingKind('draw');
     setExportPct(5);
+    const preRendered: ImageBitmap[] = [];
     try {
-      const preRendered: ImageBitmap[] = [];
       const work = document.createElement('canvas');
       work.width = project.width;
       work.height = project.height;
@@ -887,11 +944,17 @@ export default function PuppetStudio() {
           },
         }
       );
-      preRendered.forEach((b) => b.close());
       setPuppetExportOpen(false);
       soundEngine.clapperSnap();
       notify(tf('puppetFramesSentDraw', { count: added }));
     } finally {
+      for (const b of preRendered) {
+        try {
+          b.close();
+        } catch {
+          // ignore
+        }
+      }
       setExportingKind(null);
       setExportPct(0);
     }
@@ -947,6 +1010,8 @@ export default function PuppetStudio() {
     setExportingKind('video');
     setExportPct(5);
     const exportPlayer = new StudioAudioPlayer();
+    let capturedVideoStream: MediaStream | null = null;
+    const capturedTracks: MediaStreamTrack[] = [];
     try {
       const W = 1280;
       const H = 720;
@@ -1004,13 +1069,18 @@ export default function PuppetStudio() {
         return;
       }
       const mime = chosen.mime;
-      const tracks = [...off.captureStream(project.fps).getVideoTracks()];
+      const videoStream = off.captureStream(project.fps);
+      capturedVideoStream = videoStream;
+      const tracks = [...videoStream.getVideoTracks()];
+      capturedTracks.push(...tracks);
       let startSilent: (() => void) | null = null;
       if (project.audio && !project.audio.muted) {
         await exportPlayer.ensureLoaded(project.audio);
         const att = exportPlayer.attachSilentExportStream(project.audio.volume);
         if (att) {
-          tracks.push(...att.stream.getAudioTracks());
+          const audioTracks = att.stream.getAudioTracks();
+          tracks.push(...audioTracks);
+          capturedTracks.push(...audioTracks);
           startSilent = att.start;
         }
       }
@@ -1047,6 +1117,20 @@ export default function PuppetStudio() {
       notify(t('puppetVideoDownloaded'));
       setPuppetExportOpen(false);
     } finally {
+      for (const tr of capturedTracks) {
+        try {
+          tr.stop();
+        } catch {
+          // ignore
+        }
+      }
+      capturedVideoStream?.getTracks().forEach((tr) => {
+        try {
+          tr.stop();
+        } catch {
+          // ignore
+        }
+      });
       exportPlayer.dispose();
       setExportingKind(null);
       setExportPct(0);

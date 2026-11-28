@@ -786,40 +786,50 @@ export function drawStorybookWorldBackdrop(
 
   const horizonY = H * 0.64;
 
-  // Distant violet-red desert buttes
+  // Distant violet-red desert buttes (even count + exact ring period so off-screen wrap jump === 0px)
   ctx.fillStyle = '#5C2738';
-  for (let b = 0; b < 5; b++) {
-    const bx = (((b * 270 - scroll * 0.35 - lx * 14) % (W + 260)) + W + 260) % (W + 260) - 130;
+  const butteCount = 6;
+  const butteMargin = 140;
+  const butteSpan = Math.max(W + butteMargin * 2, butteCount * 260);
+  const butteStep = butteSpan / butteCount;
+  for (let b = 0; b < butteCount; b++) {
+    const bx = (((b * butteStep - scroll * 0.35 - lx * 14) % butteSpan) + butteSpan) % butteSpan - butteMargin;
+    const bh = 118 + (b % 2) * 24;
     ctx.beginPath();
-    ctx.moveTo(bx, horizonY);
-    ctx.lineTo(bx + 26, horizonY - 118 - (b % 2) * 24);
-    ctx.lineTo(bx + 98, horizonY - 118 - (b % 2) * 24);
-    ctx.lineTo(bx + 128, horizonY);
+    ctx.moveTo(bx, horizonY + 1);
+    ctx.lineTo(bx + 26, horizonY - bh);
+    ctx.lineTo(bx + 98, horizonY - bh);
+    ctx.lineTo(bx + 128, horizonY + 1);
     ctx.closePath();
     ctx.fill();
   }
 
-  // Midground red-rock canyon mesas + saguaro cactus silhouettes
+  // Midground red-rock canyon mesas (independent closed trapezoids — zero cross-canvas polygon tear!)
   ctx.fillStyle = '#4B1F30';
-  ctx.beginPath();
-  ctx.moveTo(0, horizonY);
-  for (let m = 0; m < 7; m++) {
-    const mx = (((m * 200 - scroll * 0.85) % (W + 240)) + W + 240) % (W + 240) - 120;
-    ctx.lineTo(mx, horizonY);
-    ctx.lineTo(mx + 34, horizonY - 88 - (m % 2) * 28);
-    ctx.lineTo(mx + 122, horizonY - 84 - (m % 2) * 28);
-    ctx.lineTo(mx + 154, horizonY);
+  const mesaCount = 8;
+  const mesaMargin = 164;
+  const mesaSpan = Math.max(W + mesaMargin * 2, mesaCount * 200);
+  const mesaStep = mesaSpan / mesaCount;
+  for (let m = 0; m < mesaCount; m++) {
+    const mx = (((m * mesaStep - scroll * 0.85) % mesaSpan) + mesaSpan) % mesaSpan - mesaMargin;
+    const alt = (m % 2) * 28;
+    ctx.beginPath();
+    ctx.moveTo(mx, horizonY + 2);
+    ctx.lineTo(mx + 34, horizonY - 88 - alt);
+    ctx.lineTo(mx + 122, horizonY - 84 - alt);
+    ctx.lineTo(mx + 154, horizonY + 2);
+    ctx.closePath();
+    ctx.fill();
   }
-  ctx.lineTo(W, horizonY);
-  ctx.lineTo(W, H);
-  ctx.lineTo(0, H);
-  ctx.closePath();
-  ctx.fill();
 
   ctx.strokeStyle = '#341521';
   ctx.lineCap = 'round';
-  for (let c = 0; c < 5; c++) {
-    const cx = (((c * 255 + 90 - scroll * 0.95) % (W + 200)) + W + 200) % (W + 200) - 100;
+  const cactusCount = 6;
+  const cactusMargin = 60;
+  const cactusSpan = Math.max(W + cactusMargin * 2, cactusCount * 240);
+  const cactusStep = cactusSpan / cactusCount;
+  for (let c = 0; c < cactusCount; c++) {
+    const cx = (((c * cactusStep + 90 - scroll * 0.95) % cactusSpan) + cactusSpan) % cactusSpan - cactusMargin;
     const cy = horizonY + 4;
     ctx.lineWidth = 6;
     ctx.beginPath();
@@ -845,8 +855,12 @@ export function drawStorybookWorldBackdrop(
 
   ctx.strokeStyle = 'rgba(255, 224, 178, 0.25)';
   ctx.lineWidth = 2;
-  for (let st = 0; st < 8; st++) {
-    const sx = (((st * 170 - scroll * 2.4) % (W + 140)) + W + 140) % (W + 140) - 70;
+  const streakCount = 8;
+  const streakMargin = 72;
+  const streakSpan = Math.max(W + streakMargin * 2, streakCount * 170);
+  const streakStep = streakSpan / streakCount;
+  for (let st = 0; st < streakCount; st++) {
+    const sx = (((st * streakStep - scroll * 2.4) % streakSpan) + streakSpan) % streakSpan - streakMargin;
     const sy = horizonY + 20 + (st % 4) * 28;
     ctx.beginPath();
     ctx.moveTo(sx, sy);

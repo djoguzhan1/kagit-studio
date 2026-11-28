@@ -183,7 +183,7 @@ export function classifyVisemeFromBands(
   zcr: number
 ): VisemeId {
   if (rms < 0.028) return 'closed';
-  const sum = lowE + midE + highE + 1e-6;
+  const sum = lowE + midE + highE + 1e-12;
   const lowR = lowE / sum;
   const midR = midE / sum;
   const highR = highE / sum;
@@ -203,10 +203,60 @@ export function classifyVisemeFromBands(
   return 'OH';
 }
 
-/** 10th-order Levinson-Durbin recursion returning predictor coefficients a[1..order] & residual error */
+/**
+ * Anti-aliased integer decimation toward ~12,000 Hz (Hamming-windowed sinc FIR low-pass)
+ * so 12..14-pole Levinson-Durbin LPC concentrates all poles inside human speech formants (0..6 kHz)!
+ */
+function decimatePcmFor12kHzLpc(
+  pcm: Float32Array,
+  sampleRate: number,
+  normGain: number
+): { pcmLpc: Float32Array; lpcRate: number } {
+  const decim = sampleRate >= 20000 ? Math.max(2, Math.round(sampleRate / 12000)) : 1;
+  if (decim <= 1) {
+    const scaled = new Float32Array(pcm.length);
+    for (let i = 0; i < pcm.length; i++) scaled[i] = pcm[i] * normGain;
+    return { pcmLpc: scaled, lpcRate: sampleRate };
+  }
+
+  const lpcRate = sampleRate / decim;
+  const halfTaps = 4 * decim;
+  const tapCount = halfTaps * 2 + 1;
+  const kernel = new Float32Array(tapCount);
+  const fc = 0.45 / decim; // ~5.4 kHz anti-aliasing cutoff at 12 kHz target rate
+  let kSum = 0;
+  for (let k = -halfTaps; k <= halfTaps; k++) {
+    const sinc =
+      k === 0 ? 2 * fc : Math.sin(2 * Math.PI * fc * k) / (Math.PI * k);
+    const hamming = 0.54 - 0.46 * Math.cos((2 * Math.PI * (k + halfTaps)) / (tapCount - 1));
+    const w = sinc * hamming;
+    kernel[k + halfTaps] = w;
+    kSum += w;
+  }
+  const invSum = normGain / Math.max(1e-9, kSum);
+  for (let i = 0; i < tapCount; i++) kernel[i] *= invSum;
+
+  const outLen = Math.max(1, Math.floor(pcm.length / decim));
+  const out = new Float32Array(outLen);
+  const n = pcm.length;
+  for (let m = 0; m < outLen; m++) {
+    const center = m * decim;
+    let acc = 0;
+    for (let t = 0; t < tapCount; t++) {
+      let srcIdx = center + t - halfTaps;
+      if (srcIdx < 0) srcIdx = 0;
+      else if (srcIdx >= n) srcIdx = n - 1;
+      acc += pcm[srcIdx] * kernel[t];
+    }
+    out[m] = acc;
+  }
+  return { pcmLpc: out, lpcRate };
+}
+
+/** 12..14th-order Levinson-Durbin recursion returning predictor coefficients a[1..order] & residual error */
 function solveLevinsonDurbin10(
   preSignal: Float32Array,
-  order = 10
+  order = 14
 ): { a: Float64Array; err: number } {
   const n = preSignal.length;
   const r = new Float64Array(order + 1);
@@ -406,8 +456,12 @@ export function analyzePCMToLipSyncTrack(
   }
 
   const normGain = Math.min(8, 0.85 / Math.max(0.001, globalPeak));
+  const { pcmLpc, lpcRate } = decimatePcmFor12kHzLpc(pcm, safeRate, normGain);
+  const lpcOrder = Math.min(14, Math.max(12, Math.round(lpcRate / 1000) + 2));
+
   const hopSec = 0.01; // 10 ms hop for crisp 30-120 ms bilabial consonant resolution
-  const winLen = Math.max(64, Math.round(safeRate * 0.025)); // 25 ms Hann window
+  const winLen = Math.max(64, Math.round(safeRate * 0.025)); // 25 ms Hann window at native rate
+  const lpcWinLen = Math.max(48, Math.round(lpcRate * 0.025)); // 25 ms Hann window at ~12 kHz LPC rate
   const hopCount = Math.max(4, Math.ceil(durationSec / hopSec));
 
   const hann = new Float32Array(winLen);
@@ -415,8 +469,13 @@ export function analyzePCMToLipSyncTrack(
     hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / Math.max(1, winLen - 1)));
   }
 
+  const hannLpc = new Float32Array(lpcWinLen);
+  for (let i = 0; i < lpcWinLen; i++) {
+    hannLpc[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / Math.max(1, lpcWinLen - 1)));
+  }
+
   const rawWin = new Float32Array(winLen);
-  const preWin = new Float32Array(winLen);
+  const preWin = new Float32Array(lpcWinLen);
 
   interface HopFeature {
     t: number;
@@ -449,19 +508,31 @@ export function analyzePCMToLipSyncTrack(
     for (let i = 0; i < winLen; i++) {
       const idx = start + i;
       const cur = idx >= 0 && idx < pcm.length ? pcm[idx] * normGain : 0;
-      const prev = idx - 1 >= 0 && idx - 1 < pcm.length ? pcm[idx - 1] * normGain : cur;
       rawWin[i] = cur * hann[i];
-      preWin[i] = (cur - 0.97 * prev) * hann[i];
       sumSq += cur * cur;
       if (i > 0 && ((cur >= 0 && prevSample < 0) || (cur < 0 && prevSample >= 0))) zc++;
       prevSample = cur;
     }
 
-    const rms = Math.min(1, Math.sqrt(sumSq / winLen) * 1.65);
-    const zcr = zc / winLen;
+    const lpcCenter = Math.floor(tCenter * lpcRate);
+    const lpcStart = lpcCenter - (lpcWinLen >> 1);
+    let zcLpc = 0;
+    let prevLpc = 0;
+    for (let i = 0; i < lpcWinLen; i++) {
+      const idx = lpcStart + i;
+      const cur = idx >= 0 && idx < pcmLpc.length ? pcmLpc[idx] : 0;
+      const prev = idx - 1 >= 0 && idx - 1 < pcmLpc.length ? pcmLpc[idx - 1] : cur;
+      preWin[i] = (cur - 0.97 * prev) * hannLpc[i];
+      if (i > 0 && ((cur >= 0 && prevLpc < 0) || (cur < 0 && prevLpc >= 0))) zcLpc++;
+      prevLpc = cur;
+    }
 
-    const { a, err } = solveLevinsonDurbin10(preWin, 10);
-    const { f1, f2, f3, lpcBark } = estimateFormantsFromLpc(a, err, safeRate);
+    const rms = Math.min(1, Math.sqrt(sumSq / winLen) * 1.65);
+    // Sample-rate-invariant speech-band ZCR normalized to canonical 16 kHz reference rate
+    const zcr = (zcLpc / Math.max(1, lpcWinLen)) * (lpcRate / 16000);
+
+    const { a, err } = solveLevinsonDurbin10(preWin, lpcOrder);
+    const { f1, f2, f3, lpcBark } = estimateFormantsFromLpc(a, err, lpcRate);
 
     // Compute 18-band Bark spectral energies (Hann DFT fused with LPC envelope shape)
     const barkE = new Float32Array(18);
@@ -476,15 +547,19 @@ export function analyzePCMToLipSyncTrack(
     const e330 = hannBinMagnitude(rawWin, safeRate, 330);
     const e120_360 = (e150 * e150 + e240 * e240 + e330 * e330) / 3;
 
-    let e600_4000 = 0;
+    let e600_4000Sum = 0;
+    let e600_4000Peak = 0;
     let count600_4000 = 0;
     for (let b = 5; b <= 16; b++) {
       if (BARK_18_CENTERS_HZ[b] >= safeRate * 0.47) break;
       const m = hannBinMagnitude(rawWin, safeRate, BARK_18_CENTERS_HZ[b]);
-      e600_4000 += m * m;
+      const p2 = m * m;
+      e600_4000Sum += p2;
+      if (p2 > e600_4000Peak) e600_4000Peak = p2;
       count600_4000++;
     }
-    e600_4000 /= Math.max(1, count600_4000);
+    const e600_4000 =
+      0.5 * (e600_4000Sum / Math.max(1, count600_4000)) + 0.5 * e600_4000Peak;
 
     // Aggregate low (Bark 0..4: 150..570Hz), mid (Bark 5..10: 700..1600Hz), high (Bark 11..17: 1850..4800Hz)
     const lowE = (barkE[0] + barkE[1] + barkE[2] + barkE[3] + barkE[4]) / 5;
@@ -735,17 +810,24 @@ export async function analyzeAudioBlobToLipSyncTrack(
   });
 }
 
-/** Real-time AnalyserNode viseme classifier for live microphone monitoring (60 FPS) */
+/**
+ * Real-time AnalyserNode viseme classifier for live microphone monitoring (60 FPS).
+ * Accepts `Float32Array` dBFS (`getFloatFrequencyData` / `getFloatTimeDomainData`) or `Uint8Array`
+ * byte bins and converts decibels into true physical linear power via `Math.pow(10, db / 10)`!
+ */
 export function classifyLiveAnalyserViseme(
-  freqBins: Uint8Array,
-  timeDomain: Uint8Array,
+  freqBins: Float32Array | Uint8Array,
+  timeDomain: Float32Array | Uint8Array,
   sampleRate: number
 ): { energy: number; viseme: VisemeId } {
+  const isFloatTime = timeDomain instanceof Float32Array;
+  const readTime = (i: number) => (isFloatTime ? timeDomain[i] : (timeDomain[i] - 128) / 128);
+
   let sumSq = 0;
   let zc = 0;
-  let prev = (timeDomain[0] - 128) / 128;
+  let prev = timeDomain.length > 0 ? readTime(0) : 0;
   for (let i = 0; i < timeDomain.length; i++) {
-    const v = (timeDomain[i] - 128) / 128;
+    const v = readTime(i);
     sumSq += v * v;
     if ((v >= 0 && prev < 0) || (v < 0 && prev >= 0)) zc++;
     prev = v;
@@ -753,25 +835,43 @@ export function classifyLiveAnalyserViseme(
   const rms = Math.min(1, Math.sqrt(sumSq / Math.max(1, timeDomain.length)) * 3.1);
   const zcr = zc / Math.max(1, timeDomain.length);
 
-  const nyquist = sampleRate * 0.5;
+  const isFloatFreq = freqBins instanceof Float32Array;
+  const nyquist = Math.max(4000, sampleRate * 0.5);
   const binHz = nyquist / Math.max(1, freqBins.length);
-  const avgBand = (minHz: number, maxHz: number) => {
+
+  const avgBandLinearPower = (minHz: number, maxHz: number): number => {
+    if (freqBins.length === 0) return 0;
     const a = Math.max(0, Math.floor(minHz / binHz));
     const b = Math.min(freqBins.length - 1, Math.ceil(maxHz / binHz));
-    let sum = 0;
-    for (let i = a; i <= b; i++) sum += freqBins[i] / 255;
-    return sum / Math.max(1, b - a + 1);
+    if (b < a) return 0;
+    let sumPower = 0;
+    for (let i = a; i <= b; i++) {
+      if (isFloatFreq) {
+        const db = freqBins[i];
+        if (Number.isFinite(db) && db > -120) {
+          sumPower += Math.pow(10, db / 10);
+        }
+      } else {
+        const u = freqBins[i];
+        if (u > 0) {
+          // Web Audio default minDecibels = -100 dB, maxDecibels = -30 dB
+          const db = -100 + (u / 255) * 70;
+          sumPower += Math.pow(10, db / 10);
+        }
+      }
+    }
+    return sumPower / Math.max(1, b - a + 1);
   };
 
-  const eNasal = avgBand(120, 360);
-  const eMidHigh = avgBand(600, 4000);
-  if (rms > 0.03 && eNasal / (eMidHigh + 1e-4) > 3.2 && zcr < 0.14) {
+  const pNasal = avgBandLinearPower(120, 360);
+  const pMidHigh = avgBandLinearPower(600, 4000);
+  if (rms > 0.03 && pNasal / (pMidHigh + 1e-12) > 16.0 && zcr < 0.14) {
     return { energy: 0, viseme: 'closed' };
   }
 
-  const lowE = avgBand(120, 560);
-  const midE = avgBand(560, 1850);
-  const highE = avgBand(1850, 5200);
+  const lowE = Math.sqrt(avgBandLinearPower(120, 560));
+  const midE = Math.sqrt(avgBandLinearPower(560, 1850));
+  const highE = Math.sqrt(avgBandLinearPower(1850, 5200));
   const viseme = classifyVisemeFromBands(rms, lowE, midE, highE, zcr);
   return { energy: Math.min(1, rms * 1.2), viseme };
 }
@@ -903,9 +1003,12 @@ function buildGrayscalePyramid(rgba: Uint8ClampedArray, srcW: number, srcH: numb
           gray[(y + 1) * w + (x - 1)] +
           2 * gray[(y + 1) * w + x] +
           gray[(y + 1) * w + (x + 1)];
-        gradX[idx] = gx * 0.25;
-        gradY[idx] = gy * 0.25;
-        edgeMag[idx] = Math.min(1, Math.hypot(gx, gy) * 0.5);
+        // Exact 3x3 Sobel derivative scale: sum of positive weights is 4 across 2px span => 1/8 = 0.125
+        const ix = gx * 0.125;
+        const iy = gy * 0.125;
+        gradX[idx] = ix;
+        gradY[idx] = iy;
+        edgeMag[idx] = Math.min(1, Math.hypot(ix, iy) * 4);
       }
     }
     return { w, h, gray, gradX, gradY, edgeMag };
@@ -1172,7 +1275,7 @@ export class AdaptiveKltPoseTracker {
     return { cx: bestCx, cy: bestCy, score: bestScore };
   }
 
-  /** Selects Shi-Tomasi high-eigenvalue corner features across anatomical zones */
+  /** Selects Shi-Tomasi high-eigenvalue corner features with spatial NMS across anatomical zones */
   private seedKltPoints(lv0: PyramidLevel, headCx: number, headCy: number, torsoCx: number): void {
     const pts: KltFeaturePoint[] = [];
     const pickZone = (
@@ -1189,8 +1292,8 @@ export class AdaptiveKltPoseTracker {
       const y0 = Math.max(2, Math.floor(ny0 * lv0.h));
       const y1 = Math.min(lv0.h - 3, Math.ceil(ny1 * lv0.h));
 
-      for (let y = y0; y <= y1; y += 3) {
-        for (let x = x0; x <= x1; x += 3) {
+      for (let y = y0; y <= y1; y += 2) {
+        for (let x = x0; x <= x1; x += 2) {
           let gxx = 0,
             gyy = 0,
             gxy = 0;
@@ -1204,18 +1307,52 @@ export class AdaptiveKltPoseTracker {
               gxy += ix * iy;
             }
           }
-          const trace = gxx + gyy;
-          const det = gxx * gyy - gxy * gxy;
-          const disc = Math.sqrt(Math.max(0, trace * trace * 0.25 - det));
-          const minEig = trace * 0.5 - disc;
-          if (minEig > 0.0008) {
-            cands.push({ x: x / (lv0.w - 1), y: y / (lv0.h - 1), corner: minEig });
+          // Numerically stable Shi-Tomasi smallest eigenvalue: 0.5 * ((Ixx + Iyy) - hypot(Ixx - Iyy, 2*Ixy))
+          const minEig = 0.5 * ((gxx + gyy) - Math.hypot(gxx - gyy, 2 * gxy));
+          if (minEig > 0.0002) {
+            cands.push({ x: x / Math.max(1, lv0.w - 1), y: y / Math.max(1, lv0.h - 1), corner: minEig });
           }
         }
       }
       cands.sort((a, b) => b.corner - a.corner);
-      for (let i = 0; i < Math.min(maxPts, cands.length); i++) {
-        pts.push({ x: cands[i].x, y: cands[i].y, zone });
+
+      // Spatial non-maximum suppression so corners spread across eyes/nose/chin/shoulders
+      const chosen: { x: number; y: number }[] = [];
+      const minDistSq = 0.035 * 0.035;
+      for (let i = 0; i < cands.length && chosen.length < maxPts; i++) {
+        const c = cands[i];
+        let tooClose = false;
+        for (let j = 0; j < chosen.length; j++) {
+          const dx = c.x - chosen[j].x;
+          const dy = c.y - chosen[j].y;
+          if (dx * dx + dy * dy < minDistSq) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (!tooClose) {
+          chosen.push({ x: c.x, y: c.y });
+          pts.push({ x: c.x, y: c.y, zone });
+        }
+      }
+      if (chosen.length < Math.min(4, maxPts)) {
+        const fallbackDistSq = 0.012 * 0.012;
+        for (let i = 0; i < cands.length && chosen.length < maxPts; i++) {
+          const c = cands[i];
+          let dup = false;
+          for (let j = 0; j < chosen.length; j++) {
+            const dx = c.x - chosen[j].x;
+            const dy = c.y - chosen[j].y;
+            if (dx * dx + dy * dy < fallbackDistSq) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) {
+            chosen.push({ x: c.x, y: c.y });
+            pts.push({ x: c.x, y: c.y, zone });
+          }
+        }
       }
     };
 
@@ -1295,7 +1432,8 @@ export class AdaptiveKltPoseTracker {
         }
 
         const det = gxx * gyy - gxy * gxy;
-        if (det < 1e-7) {
+        const lambdaMin = 0.5 * ((gxx + gyy) - Math.hypot(gxx - gyy, 2 * gxy));
+        if (lambdaMin < 1e-5 || det < 1e-9) {
           valid = false;
           break;
         }
@@ -1515,7 +1653,7 @@ export class AdaptiveKltPoseTracker {
         const syMouth = Math.max(1, Math.min(gh - 2, Math.round((headCy + 0.055) * gh + dy * 0.45)));
         const pM = syMouth * gw + sx;
         // Oral opening exhibits dark interior cavity + high vertical Sobel gradient
-        mouthEnergy += Math.abs(lv0.gradY[pM]) * 0.7 + Math.max(0, 0.55 - lv0.gray[pM]) * 0.5;
+        mouthEnergy += Math.abs(lv0.gradY[pM]) * 1.4 + Math.max(0, 0.55 - lv0.gray[pM]) * 0.5;
         mouthN++;
 
         const syEye = Math.max(1, Math.min(gh - 2, Math.round((headCy - 0.03) * gh + dy * 0.35)));
@@ -1908,6 +2046,7 @@ export async function extractMocapFromVideoFile(
   video.playsInline = true;
   video.preload = 'auto';
   video.src = url;
+  let canvas: HTMLCanvasElement | null = null;
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -1921,7 +2060,7 @@ export async function extractMocapFromVideoFile(
     const totalFrames = Math.max(8, Math.round(dur * fps));
     const W = 160;
     const H = 120;
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     canvas.width = W;
     canvas.height = H;
     const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
@@ -2014,7 +2153,17 @@ export async function extractMocapFromVideoFile(
     };
     return { track, extractedVoice };
   } finally {
-    video.src = '';
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      video.src = '';
+    }
     URL.revokeObjectURL(url);
   }
 }

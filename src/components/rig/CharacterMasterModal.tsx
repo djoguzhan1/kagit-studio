@@ -36,7 +36,12 @@ import {
   extractViewAnchorsFromCanvas,
   splitMultiPoseSheetCanvas,
 } from '../../engine/turnaroundSlicer';
-import { MasterRigRuntimeCache, renderMasterRigCharacter } from '../../engine/viewRigBlender';
+import {
+  disposeMasterRigRuntimeCache,
+  MasterRigRuntimeCache,
+  renderMasterRigCharacter,
+} from '../../engine/viewRigBlender';
+import { cancelRigChannel } from '../../engine/rigWorkerClient';
 import {
   analyzeDrawingAnatomyFromPixels,
   defaultDrawingAnatomy,
@@ -220,6 +225,45 @@ function loadFileToCanvas(file: File): Promise<HTMLCanvasElement> {
   });
 }
 
+function releaseTempCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function zeroMaterializedModalCanvasProp(obj: object | null | undefined, prop: string): void {
+  if (!obj) return;
+  const desc = Object.getOwnPropertyDescriptor(obj, prop);
+  if (!desc || !('value' in desc)) return;
+  const val = desc.value as HTMLCanvasElement | null | undefined;
+  if (val && typeof val.width === 'number') {
+    val.width = 0;
+    val.height = 0;
+  }
+}
+
+function releaseFrontPackCanvases(pack: RiggedCharacterPack | null | undefined): void {
+  if (!pack) return;
+  // Never touch caller-owned `sourceCanvas` and never trigger lazy `Object.defineProperty` getters!
+  (pack as { disposeLazyCanvases?: () => void }).disposeLazyCanvases?.();
+  zeroMaterializedModalCanvasProp(pack, 'filledCanvas');
+  zeroMaterializedModalCanvasProp(pack, 'nightFilledCanvas');
+  const partsDesc = Object.getOwnPropertyDescriptor(pack, 'parts');
+  const partsObj = partsDesc && 'value' in partsDesc ? (partsDesc.value as Record<string, object> | undefined) : undefined;
+  if (partsObj) {
+    for (const key of Object.keys(partsObj)) {
+      const pDesc = Object.getOwnPropertyDescriptor(partsObj, key);
+      const part = pDesc && 'value' in pDesc ? pDesc.value : null;
+      if (!part) continue;
+      (part as { disposeLazyCanvases?: () => void }).disposeLazyCanvases?.();
+      zeroMaterializedModalCanvasProp(part, 'canvas');
+      zeroMaterializedModalCanvasProp(part, 'darkCanvas');
+      zeroMaterializedModalCanvasProp(part, 'nightCanvas');
+      zeroMaterializedModalCanvasProp(part, 'nightFarCanvas');
+    }
+  }
+}
+
 export default function CharacterMasterModal({
   open,
   initialRig,
@@ -293,6 +337,11 @@ export default function CharacterMasterModal({
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const frontPackRef = useRef<RiggedCharacterPack | null>(null);
   const rigCacheRef = useRef<MasterRigRuntimeCache | null>(null);
+  const activeRigIdRef = useRef<string>(initialRig.id);
+  activeRigIdRef.current = draft.id;
+  const isModalOpenRef = useRef<boolean>(open);
+  isModalOpenRef.current = open;
+  const traceInitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
 
@@ -324,26 +373,66 @@ export default function CharacterMasterModal({
     }
   }, [open, initialRig]);
 
-  // Non-blocking off-main-thread Worker rig build whenever committed `draft` changes!
+  const latestDraftRef = useRef<CharacterMasterRig>(draft);
+  latestDraftRef.current = draft;
+
+  // Lightweight runtime cache sync (handles secondary angle slots & custom mouth sprites without rebuilding front rig!)
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
-    const abortCtrl = new AbortController();
-    const frontUrl = draft.views.front?.dataUrl;
-    if (!frontUrl) return;
-
     if (!rigCacheRef.current) {
       rigCacheRef.current = new MasterRigRuntimeCache(draft);
     } else {
       rigCacheRef.current.syncRig(draft);
     }
+  }, [open, draft]);
+
+  // Structural signature for front-view rig build ONLY (ignores `draft.name`, `faceSprites`, & secondary views!)
+  const frontRigBuildSig = useMemo(() => {
+    const frontUrl = draft.views.front?.dataUrl ?? '';
+    if (!frontUrl) return '';
+    const slitsSig = draft.customSlitLines
+      ? draft.customSlitLines.map((s) => `${s.x0},${s.y0},${s.x1},${s.y1}`).join(';')
+      : '';
+    const jointsSig = draft.jointOverrides
+      ? Object.entries(draft.jointOverrides)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => `${k}:${v.x},${v.y}`)
+          .join(';')
+      : '';
+    const weightsSig = draft.weightStrokes
+      ? draft.weightStrokes.map((w) => `${w.region}:${w.x},${w.y},${w.radius},${w.strength}`).join(';')
+      : '';
+    return `${draft.id}|${draft.creatureClass}|${frontUrl}|s:${slitsSig}|j:${jointsSig}|w:${weightsSig}`;
+  }, [
+    draft.id,
+    draft.creatureClass,
+    draft.views.front?.dataUrl,
+    draft.customSlitLines,
+    draft.jointOverrides,
+    draft.weightStrokes,
+  ]);
+
+  // Non-blocking off-main-thread Worker rig build keyed strictly to `frontRigBuildSig`!
+  useEffect(() => {
+    if (!open || !frontRigBuildSig) return;
+    const snapDraft = latestDraftRef.current;
+    const frontUrl = snapDraft.views.front?.dataUrl;
+    if (!frontUrl) return;
+    let cancelled = false;
+    const abortCtrl = new AbortController();
 
     void loadCanvasFromUrl(frontUrl)
       .then(async (canvas) => {
-        if (cancelled) return;
+        if (cancelled || !isModalOpenRef.current) {
+          releaseTempCanvas(canvas);
+          return;
+        }
         setFrontDims({ w: Math.max(16, canvas.width), h: Math.max(16, canvas.height) });
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return;
+        if (!ctx) {
+          releaseTempCanvas(canvas);
+          return;
+        }
         const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
         const anatomy = analyzeDrawingAnatomyFromPixels(rgba, canvas.width, canvas.height);
 
@@ -353,16 +442,20 @@ export default function CharacterMasterModal({
         }
 
         const pack = await buildRiggedCharacterPackAsync(canvas, anatomy, {
-          creatureClass: draft.creatureClass,
+          creatureClass: snapDraft.creatureClass,
           meshOptions: {
-            customSlitLines: draft.customSlitLines,
-            jointOverrides: draft.jointOverrides,
-            weightStrokes: draft.weightStrokes,
+            customSlitLines: snapDraft.customSlitLines,
+            jointOverrides: snapDraft.jointOverrides,
+            weightStrokes: snapDraft.weightStrokes,
           },
           channelKey: 'master-modal-front',
           signal: abortCtrl.signal,
         });
-        if (cancelled) return;
+        releaseTempCanvas(canvas);
+        if (cancelled || !isModalOpenRef.current) {
+          releaseFrontPackCanvases(pack);
+          return;
+        }
         frontPackRef.current = pack;
         rigCacheRef.current?.prewarmAngle('front', pack, frontUrl);
 
@@ -376,17 +469,38 @@ export default function CharacterMasterModal({
     return () => {
       cancelled = true;
       abortCtrl.abort();
+      cancelRigChannel('master-modal-front');
     };
-  }, [open, draft]);
+  }, [open, frontRigBuildSig]);
 
-  // Dispose preview cache on close
-  useEffect(() => {
-    if (!open && rigCacheRef.current) {
+  // Dispose preview cache, temporary history buffers & worker channels on close or unmount
+  const cleanupModalRuntimeResources = useCallback((rigIdToClean: string) => {
+    if (traceInitTimerRef.current !== null) {
+      clearTimeout(traceInitTimerRef.current);
+      traceInitTimerRef.current = null;
+    }
+    traceHistoryRef.current = [];
+    cancelRigChannel('master-modal-front');
+    if (rigCacheRef.current) {
       rigCacheRef.current.dispose();
       rigCacheRef.current = null;
-      frontPackRef.current = null;
     }
-  }, [open]);
+    disposeMasterRigRuntimeCache(rigIdToClean);
+    frontPackRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      cleanupModalRuntimeResources(activeRigIdRef.current);
+    }
+  }, [open, cleanupModalRuntimeResources]);
+
+  useEffect(() => {
+    return () => {
+      isModalOpenRef.current = false;
+      cleanupModalRuntimeResources(activeRigIdRef.current);
+    };
+  }, [cleanupModalRuntimeResources]);
 
   // Live 360° animated preview loop (cycles visemes on Tab 3 when custom mouths are present!)
   const hasCustomMouthSprites = Boolean(
@@ -477,10 +591,13 @@ export default function CharacterMasterModal({
 
   const handleUploadSlotFile = useCallback(
     async (file: File, angle: CharacterViewAngle) => {
+      let rawCanvas: HTMLCanvasElement | null = null;
+      let cleanCanvas: HTMLCanvasElement | null = null;
       try {
-        const rawCanvas = await loadFileToCanvas(file);
+        rawCanvas = await loadFileToCanvas(file);
+        if (!isModalOpenRef.current) return;
         const prepared = prepareCharacterCanvas(rawCanvas);
-        const cleanCanvas = prepared.canvas;
+        cleanCanvas = prepared.canvas;
         if (angle === 'front') {
           const anchors = extractViewAnchorsFromCanvas(cleanCanvas);
           const slot: RigViewSlot = {
@@ -509,7 +626,12 @@ export default function CharacterMasterModal({
         soundEngine.click(1.18);
         setNotice(null);
       } catch {
-        setNotice({ text: t('rigErrReadSingle'), tone: 'amber' });
+        if (isModalOpenRef.current) {
+          setNotice({ text: t('rigErrReadSingle'), tone: 'amber' });
+        }
+      } finally {
+        if (cleanCanvas !== rawCanvas) releaseTempCanvas(cleanCanvas);
+        releaseTempCanvas(rawCanvas);
       }
     },
     [refAnchors, t]
@@ -534,32 +656,40 @@ export default function CharacterMasterModal({
         let addedCount = 0;
 
         for (const entry of mapped) {
-          const rawCanvas = await loadFileToCanvas(entry.item);
-          const prepared = prepareCharacterCanvas(rawCanvas);
-          if (prepared.empty) continue;
-          const cleanCanvas = prepared.canvas;
-          if (entry.angle === 'front') {
-            const anchors = extractViewAnchorsFromCanvas(cleanCanvas);
-            activeRef = anchors;
-            nextUpdates.front = {
-              angle: 'front',
-              dataUrl: cleanCanvas.toDataURL('image/png'),
-              source: 'original_drawing',
-              anchors,
-              width: cleanCanvas.width,
-              height: cleanCanvas.height,
-              createdAt: Date.now(),
-            };
-          } else {
-            nextUpdates[entry.angle] = alignViewCanvasToReference(
-              cleanCanvas,
-              activeRef,
-              entry.angle,
-              'original_drawing',
-              512
-            );
+          let rawCanvas: HTMLCanvasElement | null = null;
+          let cleanCanvas: HTMLCanvasElement | null = null;
+          try {
+            rawCanvas = await loadFileToCanvas(entry.item);
+            if (!isModalOpenRef.current) return;
+            const prepared = prepareCharacterCanvas(rawCanvas);
+            cleanCanvas = prepared.canvas;
+            if (prepared.empty) continue;
+            if (entry.angle === 'front') {
+              const anchors = extractViewAnchorsFromCanvas(cleanCanvas);
+              activeRef = anchors;
+              nextUpdates.front = {
+                angle: 'front',
+                dataUrl: cleanCanvas.toDataURL('image/png'),
+                source: 'original_drawing',
+                anchors,
+                width: cleanCanvas.width,
+                height: cleanCanvas.height,
+                createdAt: Date.now(),
+              };
+            } else {
+              nextUpdates[entry.angle] = alignViewCanvasToReference(
+                cleanCanvas,
+                activeRef,
+                entry.angle,
+                'original_drawing',
+                512
+              );
+            }
+            addedCount++;
+          } finally {
+            if (cleanCanvas !== rawCanvas) releaseTempCanvas(cleanCanvas);
+            releaseTempCanvas(rawCanvas);
           }
-          addedCount++;
         }
 
         if (addedCount === 0) {
@@ -584,8 +714,10 @@ export default function CharacterMasterModal({
 
   const handleUploadMultiPoseA4 = useCallback(
     async (file: File) => {
+      let rawCanvas: HTMLCanvasElement | null = null;
       try {
-        const rawCanvas = await loadFileToCanvas(file);
+        rawCanvas = await loadFileToCanvas(file);
+        if (!isModalOpenRef.current) return;
         const { slots } = splitMultiPoseSheetCanvas(rawCanvas, 512);
         if (slots.length < 2) {
           setNotice({ text: t('v4MultiPoseSingleWarn'), tone: 'amber' });
@@ -606,7 +738,11 @@ export default function CharacterMasterModal({
         soundEngine.click(1.24);
         setNotice({ text: `✓ ${slots.length} ${t('v4MultiPoseSuccess')}`, tone: 'ok' });
       } catch {
-        setNotice({ text: t('v4MultiPoseSingleWarn'), tone: 'amber' });
+        if (isModalOpenRef.current) {
+          setNotice({ text: t('v4MultiPoseSingleWarn'), tone: 'amber' });
+        }
+      } finally {
+        releaseTempCanvas(rawCanvas);
       }
     },
     [t]
@@ -619,7 +755,12 @@ export default function CharacterMasterModal({
       setTraceUnderlayUrl(underlayUrl ?? draft.views.front?.dataUrl ?? null);
       setTraceTool('pen');
       traceHistoryRef.current = [];
-      setTimeout(() => {
+      if (traceInitTimerRef.current !== null) {
+        clearTimeout(traceInitTimerRef.current);
+      }
+      traceInitTimerRef.current = setTimeout(() => {
+        traceInitTimerRef.current = null;
+        if (!isModalOpenRef.current) return;
         const c = traceCanvasRef.current;
         if (!c) return;
         const ctx = c.getContext('2d');
@@ -628,7 +769,10 @@ export default function CharacterMasterModal({
         const existingUrl = !underlayUrl ? draft.views[angle]?.dataUrl : null;
         if (existingUrl) {
           void loadCanvasFromUrl(existingUrl).then((imgCanvas) => {
-            ctx.drawImage(imgCanvas, 0, 0, c.width, c.height);
+            if (isModalOpenRef.current && traceCanvasRef.current === c) {
+              ctx.drawImage(imgCanvas, 0, 0, c.width, c.height);
+            }
+            releaseTempCanvas(imgCanvas);
           });
         }
       }, 30);
@@ -738,9 +882,20 @@ export default function CharacterMasterModal({
         loadCanvasFromUrl(res.imageDataUrl),
         loadCanvasFromUrl(frontUrl),
       ]);
-      const cleanAi = prepareCharacterCanvas(aiCanvas).canvas;
-      const styledAi = applyStyleLockToCanvas(cleanAi, frontCanvas, 0.78);
-      const alignedSlot = alignViewCanvasToReference(styledAi, refAnchors, aiDrawerAngle, 'ai_style_locked', 512);
+      let cleanAi: HTMLCanvasElement | null = null;
+      let styledAi: HTMLCanvasElement | null = null;
+      let alignedSlot: RigViewSlot;
+      try {
+        if (!isModalOpenRef.current) return;
+        cleanAi = prepareCharacterCanvas(aiCanvas).canvas;
+        styledAi = applyStyleLockToCanvas(cleanAi, frontCanvas, 0.78);
+        alignedSlot = alignViewCanvasToReference(styledAi, refAnchors, aiDrawerAngle, 'ai_style_locked', 512);
+      } finally {
+        if (styledAi && styledAi !== cleanAi) releaseTempCanvas(styledAi);
+        if (cleanAi && cleanAi !== aiCanvas) releaseTempCanvas(cleanAi);
+        releaseTempCanvas(aiCanvas);
+        releaseTempCanvas(frontCanvas);
+      }
 
       setPendingAiApproval({
         angle: aiDrawerAngle,
@@ -875,9 +1030,12 @@ export default function CharacterMasterModal({
   };
 
   const handleUploadCustomMouth = async (file: File, mouthKey: CustomMouthKey) => {
+    let rawCanvas: HTMLCanvasElement | null = null;
+    let clean: HTMLCanvasElement | null = null;
     try {
-      const rawCanvas = await loadFileToCanvas(file);
-      const clean = prepareCharacterCanvas(rawCanvas).canvas;
+      rawCanvas = await loadFileToCanvas(file);
+      if (!isModalOpenRef.current) return;
+      clean = prepareCharacterCanvas(rawCanvas).canvas;
       const url = clean.toDataURL('image/png');
       setDraft((prev) => ({
         ...prev,
@@ -894,6 +1052,9 @@ export default function CharacterMasterModal({
       soundEngine.click(1.14);
     } catch {
       // ignore
+    } finally {
+      if (clean && clean !== rawCanvas) releaseTempCanvas(clean);
+      releaseTempCanvas(rawCanvas);
     }
   };
 

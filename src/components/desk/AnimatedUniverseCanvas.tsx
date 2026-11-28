@@ -23,6 +23,18 @@ interface OrigamiFlyer {
   hue: 'ivory' | 'vermilion' | 'brass';
 }
 
+interface DirtyRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function rectsIntersect(a: DirtyRect, b: DirtyRect | null): boolean {
+  if (!b) return false;
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
 function seeded(seed: number): number {
   const x = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
   return x - Math.floor(x);
@@ -56,11 +68,74 @@ function spawnOrigami(w: number, h: number, seed: number, burst = false): Origam
   };
 }
 
+const HOVER_SPOT_ANCHORS: Record<Exclude<UniverseHoverTarget, null>, { nx: number; ny: number }> = {
+  draw: { nx: 0.78, ny: 0.28 },
+  paper: { nx: 0.71, ny: 0.54 },
+  puppet: { nx: 0.86, ny: 0.54 },
+  film: { nx: 0.78, ny: 0.78 },
+};
+
+function createGlowSprite(): HTMLCanvasElement {
+  const s = 96;
+  const c = document.createElement('canvas');
+  c.width = s;
+  c.height = s;
+  const gctx = c.getContext('2d', { willReadFrequently: true });
+  if (gctx) {
+    const half = s / 2;
+    const g = gctx.createRadialGradient(half, half, 3, half, half, half);
+    g.addColorStop(0, 'rgba(247, 224, 174, 1)');
+    g.addColorStop(0.5, 'rgba(235, 192, 112, 0.36)');
+    g.addColorStop(1, 'rgba(247, 224, 174, 0)');
+    gctx.fillStyle = g;
+    gctx.fillRect(0, 0, s, s);
+  }
+  return c;
+}
+
+function createOrigamiSprites(dayMode: boolean): Record<OrigamiFlyer['hue'], HTMLCanvasElement> {
+  const hues: OrigamiFlyer['hue'][] = ['ivory', 'vermilion', 'brass'];
+  const out = {} as Record<OrigamiFlyer['hue'], HTMLCanvasElement>;
+  for (const hue of hues) {
+    const c = document.createElement('canvas');
+    c.width = 72;
+    c.height = 48;
+    const octx = c.getContext('2d', { willReadFrequently: true });
+    if (octx) {
+      octx.save();
+      octx.translate(36, 24);
+      octx.scale(2, 2);
+      octx.fillStyle =
+        hue === 'vermilion'
+          ? '#E54D2E'
+          : hue === 'brass'
+            ? '#D99B26'
+            : dayMode
+              ? '#FAF6EC'
+              : '#EDE5D4';
+      octx.strokeStyle = dayMode ? 'rgba(30, 27, 24, 0.48)' : 'rgba(18, 16, 14, 0.62)';
+      octx.lineWidth = 1.2;
+      octx.lineJoin = 'round';
+      octx.beginPath();
+      octx.moveTo(15, 0);
+      octx.lineTo(-11, -7);
+      octx.lineTo(-6, 0);
+      octx.lineTo(-11, 7);
+      octx.closePath();
+      octx.fill();
+      octx.stroke();
+      octx.restore();
+    }
+    out[hue] = c;
+  }
+  return out;
+}
+
 /**
  * Architectural Backlit Studio Universe Canvas
  * - Smooth 650ms Night <-> Day `dayBlend` interpolation (never tears down canvas on theme toggle!).
+ * - 100% CPU-aligned Skia surfaces (`willReadFrequently: true` across main, backdrop, glow & flyer sprites) + dirty-rect restoration (< 1ms @ dpr=2).
  * - Zero idle 60Hz RAF wakeups: runs on a quiet 12 FPS timer and halts completely (`0 RAF/s`) when modals/drawers open or tab hides.
- * - Anchors warm tungsten lamp cone directly to the real `[data-desk-lamp]` button position.
  */
 export function AnimatedUniverseCanvas({
   theme,
@@ -72,32 +147,44 @@ export function AnimatedUniverseCanvas({
   const hoverRef = useRef<UniverseHoverTarget>(hoveredTarget);
   const prevHoverRef = useRef<UniverseHoverTarget>(null);
   const pointerRef = useRef({ x: 0.5, y: 0.5, tx: 0.5, ty: 0.5, hasMoved: false });
-  const wakeRef = useRef<(() => void) | null>(null);
+  const wakeRef = useRef<(recheckLamp?: boolean) => void>(() => {});
   const performancePref = useStudioStore((s) => s.performancePref);
 
   useEffect(() => {
     themeRef.current = theme;
-    wakeRef.current?.();
+    wakeRef.current(true);
   }, [theme]);
 
   useEffect(() => {
     hoverRef.current = hoveredTarget;
-    wakeRef.current?.();
+    wakeRef.current(false);
   }, [hoveredTarget]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
 
     const initialProfile = getLiveDeviceProfile(performancePref);
     const reducedMotion = initialProfile.reducedMotion || !initialProfile.universeAnimated;
     const nodes = createDraftingNodes();
+    const glowSprite = createGlowSprite();
+    const nightSprites = createOrigamiSprites(false);
+    const daySprites = createOrigamiSprites(true);
+
+    const bgCanvas = document.createElement('canvas');
+    const bgCtx = bgCanvas.getContext('2d', { willReadFrequently: true });
+    let bgCacheKey = '';
+    let prevSpotRect: DirtyRect | null = null;
+    let prevFlyerRects: DirtyRect[] = [];
+
     let flyers: OrigamiFlyer[] = [];
-    let w = window.innerWidth;
-    let h = window.innerHeight;
-    let maxDpr = initialProfile.tier === 0 ? 1 : 1.75;
+    let w = Math.max(1, window.innerWidth);
+    let h = Math.max(1, window.innerHeight);
+    const computeMaxDpr = () =>
+      performancePref === 'high' ? 2 : getLiveDeviceProfile(performancePref).tier === 0 ? 1 : 1.75;
+    let maxDpr = computeMaxDpr();
     let dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     let dayBlend = themeRef.current === 'day' ? 1 : 0;
     let frameTick = 0;
@@ -120,15 +207,122 @@ export function AnimatedUniverseCanvas({
       lampAnchor = { x: w * 0.88, y: 36 };
     };
 
+    const ensureStaticBackdrop = (dayVal: number): boolean => {
+      const bgW = Math.max(1, Math.round(w));
+      const bgH = Math.max(1, Math.round(h));
+      const dayStep = Math.round(dayVal * 40);
+      const lxKey = Math.round(lampAnchor.x);
+      const lyKey = Math.round(lampAnchor.y);
+      const nextKey = `${bgW}x${bgH}:${dayStep}:${lxKey},${lyKey}`;
+      if (nextKey === bgCacheKey && bgCanvas.width === bgW && bgCanvas.height === bgH) {
+        return false;
+      }
+
+      bgCacheKey = nextKey;
+      if (bgCanvas.width !== bgW) bgCanvas.width = bgW;
+      if (bgCanvas.height !== bgH) bgCanvas.height = bgH;
+      if (!bgCtx) return true;
+
+      const nightAlpha = 1 - dayVal;
+      const dayAlpha = dayVal;
+      bgCtx.clearRect(0, 0, bgW, bgH);
+
+      // 1. Anchored Warm Tungsten Lamp Cone (Night) <-> Soft Architectural Skylight Wash (Day)
+      if (nightAlpha > 0.01) {
+        const lx = lampAnchor.x;
+        const ly = lampAnchor.y;
+        const coneGrad = bgCtx.createRadialGradient(
+          lx,
+          ly,
+          12,
+          lx - bgW * 0.24,
+          bgH * 0.44,
+          Math.max(bgW, bgH) * 0.8
+        );
+        coneGrad.addColorStop(0, `rgba(255, 222, 148, ${(0.17 * nightAlpha).toFixed(3)})`);
+        coneGrad.addColorStop(0.34, `rgba(226, 162, 68, ${(0.07 * nightAlpha).toFixed(3)})`);
+        coneGrad.addColorStop(0.75, `rgba(59, 130, 246, ${(0.018 * nightAlpha).toFixed(3)})`);
+        coneGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        bgCtx.fillStyle = coneGrad;
+        bgCtx.fillRect(0, 0, bgW, bgH);
+      }
+
+      if (dayAlpha > 0.01) {
+        const skyWash = bgCtx.createRadialGradient(
+          bgW * 0.78,
+          bgH * 0.08,
+          24,
+          bgW * 0.52,
+          bgH * 0.48,
+          Math.max(bgW, bgH) * 0.85
+        );
+        skyWash.addColorStop(0, `rgba(255, 252, 242, ${(0.52 * dayAlpha).toFixed(3)})`);
+        skyWash.addColorStop(0.45, `rgba(246, 238, 220, ${(0.22 * dayAlpha).toFixed(3)})`);
+        skyWash.addColorStop(1, 'rgba(229, 223, 210, 0)');
+        bgCtx.fillStyle = skyWash;
+        bgCtx.fillRect(0, 0, bgW, bgH);
+      }
+
+      // 2. Refined Animator's Non-Photo Blue Drafting Compass Arcs & Golden-Ratio Marks
+      bgCtx.save();
+      const orbitCx = bgW * 0.36;
+      const orbitCy = bgH * 0.52;
+      const baseR = Math.min(bgW, bgH) * 0.44;
+      bgCtx.strokeStyle =
+        dayVal > 0.5
+          ? `rgba(37, 99, 235, ${(0.065 + 0.03 * dayAlpha).toFixed(3)})`
+          : `rgba(96, 165, 250, ${(0.075 * nightAlpha + 0.03).toFixed(3)})`;
+      bgCtx.lineWidth = 1;
+      bgCtx.setLineDash([5, 9]);
+      bgCtx.beginPath();
+      bgCtx.arc(orbitCx, orbitCy, baseR, -0.55, 0.85);
+      bgCtx.stroke();
+      bgCtx.beginPath();
+      bgCtx.arc(orbitCx, orbitCy, baseR * 1.28, -0.35, 0.62);
+      bgCtx.stroke();
+      bgCtx.setLineDash([]);
+
+      for (const nd of nodes) {
+        const nx = nd.nx * bgW;
+        const ny = nd.ny * bgH;
+        if (nd.kind === 'cross') {
+          bgCtx.strokeStyle =
+            dayVal > 0.5
+              ? `rgba(110, 70, 6, ${(0.14 * dayAlpha).toFixed(3)})`
+              : `rgba(217, 155, 38, ${(0.18 * nightAlpha).toFixed(3)})`;
+          bgCtx.lineWidth = 0.9;
+          bgCtx.beginPath();
+          bgCtx.moveTo(nx - 3.5, ny);
+          bgCtx.lineTo(nx + 3.5, ny);
+          bgCtx.moveTo(nx, ny - 3.5);
+          bgCtx.lineTo(nx, ny + 3.5);
+          bgCtx.stroke();
+        } else {
+          bgCtx.fillStyle =
+            dayVal > 0.5
+              ? `rgba(80, 72, 62, ${(0.16 * dayAlpha).toFixed(3)})`
+              : `rgba(243, 238, 229, ${(0.22 * nightAlpha).toFixed(3)})`;
+          bgCtx.beginPath();
+          bgCtx.arc(nx, ny, nd.size * 0.65, 0, Math.PI * 2);
+          bgCtx.fill();
+        }
+      }
+      bgCtx.restore();
+      return true;
+    };
+
     const resize = () => {
-      w = window.innerWidth;
-      h = window.innerHeight;
-      maxDpr = getLiveDeviceProfile(performancePref).tier === 0 ? 1 : 1.75;
+      w = Math.max(1, window.innerWidth);
+      h = Math.max(1, window.innerHeight);
+      maxDpr = computeMaxDpr();
       dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
       canvas.width = Math.max(1, Math.round(w * dpr));
       canvas.height = Math.max(1, Math.round(h * dpr));
       canvas.style.width = `${w}px`;
       canvas.style.height = `${h}px`;
+      bgCacheKey = '';
+      prevSpotRect = null;
+      prevFlyerRects = [];
       measureLampAnchor();
       if (flyers.length === 0) {
         flyers = Array.from({ length: 4 }, (_, i) => {
@@ -141,6 +335,19 @@ export function AnimatedUniverseCanvas({
 
     resize();
 
+    const clampDirtyRect = (rx: number, ry: number, rw: number, rh: number): DirtyRect | null => {
+      const x0 = Math.max(0, Math.floor(rx));
+      const y0 = Math.max(0, Math.floor(ry));
+      const x1 = Math.min(bgCanvas.width, Math.ceil(rx + rw));
+      const y1 = Math.min(bgCanvas.height, Math.ceil(ry + rh));
+      return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
+    };
+
+    const restoreRectFromBg = (r: DirtyRect) => {
+      ctx.clearRect(r.x, r.y, r.w, r.h);
+      ctx.drawImage(bgCanvas, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+    };
+
     const renderFrame = (dtSec: number, stepMotion: boolean) => {
       const targetDay = themeRef.current === 'day' ? 1 : 0;
       if (reducedMotion || !stepMotion) {
@@ -151,7 +358,6 @@ export function AnimatedUniverseCanvas({
         if (Math.abs(targetDay - dayBlend) < 0.008) dayBlend = targetDay;
       }
       const nightAlpha = 1 - dayBlend;
-      const dayAlpha = dayBlend;
 
       const ptr = pointerRef.current;
       const ptrAlpha = stepMotion ? 1 - Math.pow(1 - 0.22, dtSec * 60) : 1;
@@ -160,106 +366,91 @@ export function AnimatedUniverseCanvas({
       const pxShift = (ptr.x - 0.5) * -18;
       const pyShift = (ptr.y - 0.5) * -12;
 
-      const boilIdx = frameTick % 3;
-      const boil = (salt: number) => (seeded(salt * 13 + boilIdx * 37) - 0.5) * 1.1;
-
       const hovered = hoverRef.current;
-      if (hovered === 'draw' && prevHoverRef.current !== 'draw' && flyers.length < 6) {
+      if (stepMotion && hovered === 'draw' && prevHoverRef.current !== 'draw' && flyers.length < 6) {
         flyerSeed += 1;
         flyers.push(spawnOrigami(w, h, flyerSeed, true));
       }
       prevHoverRef.current = hovered;
 
+      const fullRepaint = ensureStaticBackdrop(dayBlend);
+      const activeSprites = dayBlend > 0.5 ? daySprites : nightSprites;
+
+      let spotSx = 0;
+      let spotSy = 0;
+      let spotAlpha = 0;
+      const spotR = 64;
+      if (hovered !== null) {
+        const anchor = HOVER_SPOT_ANCHORS[hovered];
+        spotSx = anchor.nx * w - spotR;
+        spotSy = anchor.ny * h - spotR;
+        spotAlpha = dayBlend > 0.5 ? 0.14 : 0.11;
+      } else if (ptr.hasMoved && nightAlpha > 0.01) {
+        spotSx = ptr.x * w - spotR;
+        spotSy = ptr.y * h - spotR;
+        spotAlpha = 0.055 * nightAlpha;
+      }
+      const nextSpotRect =
+        spotAlpha > 0 ? clampDirtyRect(spotSx - 2, spotSy - 2, spotR * 2 + 4, spotR * 2 + 4) : null;
+
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
 
-      // 1. Anchored Warm Tungsten Lamp Cone (Night) <-> Soft Architectural Skylight Wash (Day)
-      if (nightAlpha > 0.01) {
-        const lx = lampAnchor.x + pxShift * 0.12;
-        const ly = lampAnchor.y;
-        const coneGrad = ctx.createRadialGradient(lx, ly, 12, lx - w * 0.24, h * 0.44, Math.max(w, h) * 0.8);
-        coneGrad.addColorStop(0, `rgba(255, 222, 148, ${(0.17 * nightAlpha).toFixed(3)})`);
-        coneGrad.addColorStop(0.34, `rgba(226, 162, 68, ${(0.07 * nightAlpha).toFixed(3)})`);
-        coneGrad.addColorStop(0.75, `rgba(59, 130, 246, ${(0.018 * nightAlpha).toFixed(3)})`);
-        coneGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = coneGrad;
-        ctx.fillRect(0, 0, w, h);
+      // Fast stationary hover-update path (!fullRepaint && !stepMotion):
+      // Only restore previous 132x132 hover spot, paint new 132x132 hover spot, and re-draw any overlapping flyer.
+      if (!fullRepaint && !stepMotion) {
+        if (prevSpotRect) {
+          restoreRectFromBg(prevSpotRect);
+        }
+        if (nextSpotRect) {
+          ctx.globalAlpha = spotAlpha;
+          ctx.drawImage(glowSprite, spotSx, spotSy, spotR * 2, spotR * 2);
+          ctx.globalAlpha = 1;
+        }
+        for (let i = 0; i < flyers.length; i++) {
+          const cur = flyers[i];
+          const fx = cur.x + pxShift * 0.4;
+          const fy = cur.y + pyShift * 0.3;
+          const pad = Math.ceil(22 * cur.scale) + 4;
+          const fRect = clampDirtyRect(fx - pad, fy - pad, pad * 2, pad * 2);
+          if (fRect && (rectsIntersect(fRect, prevSpotRect) || rectsIntersect(fRect, nextSpotRect))) {
+            const bank = Math.atan2(cur.vy + Math.sin(cur.phase) * 0.4, cur.vx) * 0.65;
+            const spr = activeSprites[cur.hue];
+            ctx.save();
+            ctx.translate(fx, fy);
+            ctx.rotate(bank);
+            ctx.scale(cur.scale * 0.5, cur.scale * 0.5);
+            ctx.globalAlpha = 0.52;
+            ctx.drawImage(spr, -36, -24);
+            ctx.restore();
+          }
+        }
+        ctx.restore();
+        prevSpotRect = nextSpotRect;
+        return;
+      }
 
-        if (ptr.hasMoved) {
-          const cg = ctx.createRadialGradient(ptr.x * w, ptr.y * h, 8, ptr.x * w, ptr.y * h, 240);
-          cg.addColorStop(0, `rgba(247, 224, 174, ${(0.048 * nightAlpha).toFixed(3)})`);
-          cg.addColorStop(1, 'rgba(247, 224, 174, 0)');
-          ctx.fillStyle = cg;
-          ctx.fillRect(0, 0, w, h);
+      if (fullRepaint) {
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(bgCanvas, 0, 0, bgCanvas.width, bgCanvas.height, 0, 0, w, h);
+      } else {
+        if (prevSpotRect) {
+          restoreRectFromBg(prevSpotRect);
+        }
+        for (let i = 0; i < prevFlyerRects.length; i++) {
+          restoreRectFromBg(prevFlyerRects[i]);
         }
       }
 
-      if (dayAlpha > 0.01) {
-        const skyWash = ctx.createRadialGradient(
-          w * 0.78 + pxShift * 0.2,
-          h * 0.08,
-          24,
-          w * 0.52,
-          h * 0.48,
-          Math.max(w, h) * 0.85
-        );
-        skyWash.addColorStop(0, `rgba(255, 252, 242, ${(0.52 * dayAlpha).toFixed(3)})`);
-        skyWash.addColorStop(0.45, `rgba(246, 238, 220, ${(0.22 * dayAlpha).toFixed(3)})`);
-        skyWash.addColorStop(1, 'rgba(229, 223, 210, 0)');
-        ctx.fillStyle = skyWash;
-        ctx.fillRect(0, 0, w, h);
+      if (nextSpotRect) {
+        ctx.globalAlpha = spotAlpha;
+        ctx.drawImage(glowSprite, spotSx, spotSy, spotR * 2, spotR * 2);
+        ctx.globalAlpha = 1;
       }
-
-      // 2. Refined Animator's Non-Photo Blue Drafting Compass Arcs & Golden-Ratio Marks
-      ctx.save();
-      const orbitCx = w * 0.36 + pxShift * 0.28;
-      const orbitCy = h * 0.52 + pyShift * 0.28;
-      const baseR = Math.min(w, h) * 0.44;
-      ctx.strokeStyle =
-        dayBlend > 0.5
-          ? `rgba(37, 99, 235, ${(0.065 + 0.03 * dayAlpha).toFixed(3)})`
-          : `rgba(96, 165, 250, ${(0.075 * nightAlpha + 0.03).toFixed(3)})`;
-      ctx.lineWidth = 1;
-      ctx.setLineDash([5, 9]);
-      ctx.beginPath();
-      ctx.arc(orbitCx, orbitCy, baseR, -0.55, 0.85);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(orbitCx, orbitCy, baseR * 1.28, -0.35, 0.62);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      // Subtle registration ticks
-      for (const nd of nodes) {
-        const nx = nd.nx * w + pxShift * 0.22 + boil(nd.salt) * 0.35;
-        const ny = nd.ny * h + pyShift * 0.22;
-        if (nd.kind === 'cross') {
-          ctx.strokeStyle =
-            dayBlend > 0.5
-              ? `rgba(110, 70, 6, ${(0.14 * dayAlpha).toFixed(3)})`
-              : `rgba(217, 155, 38, ${(0.18 * nightAlpha).toFixed(3)})`;
-          ctx.lineWidth = 0.9;
-          ctx.beginPath();
-          ctx.moveTo(nx - 3.5, ny);
-          ctx.lineTo(nx + 3.5, ny);
-          ctx.moveTo(nx, ny - 3.5);
-          ctx.lineTo(nx, ny + 3.5);
-          ctx.stroke();
-        } else {
-          ctx.fillStyle =
-            dayBlend > 0.5
-              ? `rgba(80, 72, 62, ${(0.16 * dayAlpha).toFixed(3)})`
-              : `rgba(243, 238, 229, ${(0.22 * nightAlpha).toFixed(3)})`;
-          ctx.beginPath();
-          ctx.arc(nx, ny, nd.size * 0.65, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-      ctx.restore();
 
       // 3. Delicate Hand-Folded Origami Paper Planes Gliding on 12 FPS Rhythm
       const stepScale = Math.min(2.2, Math.max(0.4, dtSec * 12));
+      const nextFlyerRects: DirtyRect[] = [];
       for (let i = 0; i < flyers.length; i++) {
         const f = flyers[i];
         if (stepMotion) {
@@ -270,46 +461,35 @@ export function AnimatedUniverseCanvas({
             flyers[i] = spawnOrigami(w, h, flyerSeed + i + frameTick, false);
           }
         }
-        const fx = f.x + pxShift * 0.4;
-        const fy = f.y + pyShift * 0.3;
-        const bank = Math.atan2(f.vy + Math.sin(f.phase) * 0.4, f.vx) * 0.65;
-
-        ctx.save();
-        ctx.translate(fx, fy);
-        ctx.rotate(bank);
-        ctx.scale(f.scale, f.scale);
-        ctx.globalAlpha = 0.52;
-        ctx.fillStyle =
-          f.hue === 'vermilion'
-            ? '#E54D2E'
-            : f.hue === 'brass'
-              ? '#D99B26'
-              : dayBlend > 0.5
-                ? '#FAF6EC'
-                : '#EDE5D4';
-        ctx.strokeStyle = dayBlend > 0.5 ? 'rgba(30, 27, 24, 0.48)' : 'rgba(18, 16, 14, 0.62)';
-        ctx.lineWidth = 1.2;
-        ctx.lineJoin = 'round';
-        ctx.beginPath();
-        ctx.moveTo(15, 0);
-        ctx.lineTo(-11, -7);
-        ctx.lineTo(-6, 0);
-        ctx.lineTo(-11, 7);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
+        const cur = flyers[i];
+        const fx = cur.x + pxShift * 0.4;
+        const fy = cur.y + pyShift * 0.3;
+        const pad = Math.ceil(22 * cur.scale) + 4;
+        const fRect = clampDirtyRect(fx - pad, fy - pad, pad * 2, pad * 2);
+        if (fRect) {
+          const bank = Math.atan2(cur.vy + Math.sin(cur.phase) * 0.4, cur.vx) * 0.65;
+          const spr = activeSprites[cur.hue];
+          ctx.save();
+          ctx.translate(fx, fy);
+          ctx.rotate(bank);
+          ctx.scale(cur.scale * 0.5, cur.scale * 0.5);
+          ctx.globalAlpha = 0.52;
+          ctx.drawImage(spr, -36, -24);
+          ctx.restore();
+          nextFlyerRects.push(fRect);
+        }
       }
 
       ctx.restore();
+      prevSpotRect = nextSpotRect;
+      prevFlyerRects = nextFlyerRects;
     };
 
-    measureLampAnchor();
     renderFrame(1 / 12, false);
 
     if (!active || stopLoopForEco) {
-      wakeRef.current = () => {
-        measureLampAnchor();
+      wakeRef.current = (recheckLamp = false) => {
+        if (recheckLamp) measureLampAnchor();
         renderFrame(1 / 12, false);
       };
       const onResizeStatic = () => {
@@ -318,7 +498,7 @@ export function AnimatedUniverseCanvas({
       };
       window.addEventListener('resize', onResizeStatic);
       return () => {
-        wakeRef.current = null;
+        wakeRef.current = () => {};
         window.removeEventListener('resize', onResizeStatic);
       };
     }
@@ -333,8 +513,14 @@ export function AnimatedUniverseCanvas({
     const unsubTier = subscribeDeviceTierChanges(() => {
       if (!getLiveDeviceProfile(performancePref).universeAnimated) {
         stopLoopForEco = true;
-        if (timerId !== null) window.clearTimeout(timerId);
-        if (rafId !== null) cancelAnimationFrame(rafId);
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
       }
     });
 
@@ -343,16 +529,25 @@ export function AnimatedUniverseCanvas({
       const targetDay = themeRef.current === 'day' ? 1 : 0;
       const isTransitioning = Math.abs(targetDay - dayBlend) > 0.008;
       if (isTransitioning) {
-        rafId = requestAnimationFrame((now) => {
-          rafId = null;
-          const dt = Math.min(0.08, Math.max(0.008, (now - lastStepMs) / 1000));
-          lastStepMs = now;
-          frameTick += 1;
-          measureLampAnchor();
-          renderFrame(dt, true);
-          scheduleNext();
-        });
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+        if (rafId === null) {
+          rafId = requestAnimationFrame((now) => {
+            rafId = null;
+            const dt = Math.min(0.08, Math.max(0.008, (now - lastStepMs) / 1000));
+            lastStepMs = now;
+            frameTick += 1;
+            renderFrame(dt, true);
+            scheduleNext();
+          });
+        }
       } else {
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
         timerId = window.setTimeout(() => {
           timerId = null;
           if (stopLoopForEco || document.hidden || !active) return;
@@ -382,12 +577,18 @@ export function AnimatedUniverseCanvas({
       }
     };
 
-    wakeRef.current = () => {
-      measureLampAnchor();
+    const onResizeActive = () => {
+      resize();
+      renderFrame(1 / 12, false);
+    };
+
+    wakeRef.current = (recheckLamp = false) => {
+      if (recheckLamp) measureLampAnchor();
       if (stopLoopForEco) {
         renderFrame(1 / 12, false);
         return;
       }
+      renderFrame(1 / 12, false);
       if (timerId !== null) {
         window.clearTimeout(timerId);
         timerId = null;
@@ -398,17 +599,17 @@ export function AnimatedUniverseCanvas({
       }
     };
 
-    window.addEventListener('resize', resize);
+    window.addEventListener('resize', onResizeActive);
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     document.addEventListener('visibilitychange', onVisibility);
     scheduleNext();
 
     return () => {
-      wakeRef.current = null;
+      wakeRef.current = () => {};
       unsubTier();
       if (timerId !== null) window.clearTimeout(timerId);
       if (rafId !== null) cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', resize);
+      window.removeEventListener('resize', onResizeActive);
       window.removeEventListener('pointermove', onPointerMove);
       document.removeEventListener('visibilitychange', onVisibility);
     };

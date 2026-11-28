@@ -77,6 +77,102 @@ export function applyRgbaRect(
   }
 }
 
+function unionDirtyRect(a: DirtyRect, b: DirtyRect): DirtyRect {
+  const x0 = Math.min(a.x, b.x);
+  const y0 = Math.min(a.y, b.y);
+  const x1 = Math.max(a.x + a.w, b.x + b.w);
+  const y1 = Math.max(a.y + a.h, b.y + b.h);
+  return {
+    x: x0,
+    y: y0,
+    w: Math.max(1, x1 - x0),
+    h: Math.max(1, y1 - y0),
+  };
+}
+
+function computeDiffDirtyRect(
+  before: Uint8ClampedArray,
+  after: Uint8ClampedArray,
+  width: number,
+  height: number
+): DirtyRect | null {
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  const totalPixels = width * height;
+
+  if (before.byteOffset % 4 === 0 && after.byteOffset % 4 === 0) {
+    const a32 = new Uint32Array(before.buffer, before.byteOffset, totalPixels);
+    const b32 = new Uint32Array(after.buffer, after.byteOffset, totalPixels);
+    for (let y = 0; y < height; y++) {
+      const rowOff = y * width;
+      for (let x = 0; x < width; x++) {
+        if (a32[rowOff + x] !== b32[rowOff + x]) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  } else {
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const p = (y * width + x) * 4;
+        if (
+          before[p] !== after[p] ||
+          before[p + 1] !== after[p + 1] ||
+          before[p + 2] !== after[p + 2] ||
+          before[p + 3] !== after[p + 3]
+        ) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+  return {
+    x: minX,
+    y: minY,
+    w: maxX - minX + 1,
+    h: maxY - minY + 1,
+  };
+}
+
+function computeNonEmptyDirtyRect(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): DirtyRect | null {
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < height; y++) {
+    const rowBase = y * width * 4;
+    for (let x = 0; x < width; x++) {
+      if (rgba[rowBase + x * 4 + 3] !== 0) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) return null;
+  return {
+    x: minX,
+    y: minY,
+    w: maxX - minX + 1,
+    h: maxY - minY + 1,
+  };
+}
+
 export interface FloatingSelection {
   canvas: HTMLCanvasElement;
   x: number;
@@ -137,15 +233,17 @@ function entryByteSize(entry: DirtyUndoEntry): number {
 
 /**
  * 10/10 High-Performance 60/120fps Imperative Canvas2D Studio Engine:
+ * - GPU-Accelerated `displayCanvas` (`alpha: false`, zero `willReadFrequently` CPU fallback!)
  * - Offscreen `strokeCanvas` Stroke Accumulator (`0%` semi-transparent joint knots!)
  * - World-Locked Seamless `128x128` Paper-Tooth Graphite & Continuous 5-Bristle Dry Brush
- * - Tapered Tangent-Capsule G-Pen (`0%` high-speed beading) + Stabilizer Tail Catch-Up
- * - Per-Frame LRU Dirty-Rect Undo/Redo (`<= 48 MB`, survives frame switches!)
- * - Zero Full-Canvas GPU->CPU Readbacks on Brush Strokes, Undo & Redo
+ * - Frame-Rate Independent Exponential `1 - Math.exp(-dt * rate)` Stabilizer + Tail Catch-Up
+ * - Per-Frame LRU Dirty-Rect Undo/Redo (`<= 48 MB`, strictly cropped dirty tiles across all tools!)
  */
 export class StudioCanvasEngine {
   private displayCanvas: HTMLCanvasElement;
   private displayCtx: CanvasRenderingContext2D;
+  private pickerCanvas: HTMLCanvasElement | null = null;
+  private pickerCtx: CanvasRenderingContext2D | null = null;
   private width: number;
   private height: number;
   private paperColor: string;
@@ -181,13 +279,12 @@ export class StudioCanvasEngine {
   private grainScratch: HTMLCanvasElement;
   private grainScratchCtx: CanvasRenderingContext2D;
 
-  // Bezier stroke & dirty bounding box state
+  // Bezier stroke & dirty bounding box state (zero full-canvas before-buffers!)
   private isDrawing = false;
   private activePointerId: number | null = null;
   private activePointerType = 'mouse';
   private lastPressure = 0.72;
   private lastRawPt = { x: 0, y: 0 };
-  private strokeBeforeFull: Uint8ClampedArray | null = null;
   private dirtyMinX = 0;
   private dirtyMinY = 0;
   private dirtyMaxX = 0;
@@ -198,6 +295,7 @@ export class StudioCanvasEngine {
   private prevPt = { x: 0, y: 0 };
   private midPt = { x: 0, y: 0 };
   private lastTime = 0;
+  private lastStabilizerTime = 0;
   private lastWidth = 4;
   private lastVelocity = 0;
   private lastDryNormal: { nx: number; ny: number } | null = null;
@@ -213,9 +311,14 @@ export class StudioCanvasEngine {
     isEraser: boolean;
   } | null = null;
 
-  // Lasso + 4-corner Free Transform state
+  // Lasso + 4-corner Free Transform state (cropped origin patch only!)
   private lassoPoints: { x: number; y: number }[] = [];
   private floating: FloatingSelection | null = null;
+  private floatingOriginPatch: {
+    layerId: string;
+    rect: DirtyRect;
+    before: Uint8ClampedArray;
+  } | null = null;
   private floatMode: 'none' | 'move' | 'scale' | 'rotate' = 'none';
   private floatDragStart = {
     x: 0,
@@ -259,7 +362,9 @@ export class StudioCanvasEngine {
     this.displayCanvas = displayCanvas;
     this.displayCanvas.width = width;
     this.displayCanvas.height = height;
-    this.displayCtx = displayCanvas.getContext('2d', { alpha: false, willReadFrequently: true })!;
+    // Keep visible displayCanvas GPU-accelerated (`alpha: false`, NO `willReadFrequently`!).
+    // Pixel reads stay strictly isolated to offscreen layer/undo/picker canvases.
+    this.displayCtx = displayCanvas.getContext('2d', { alpha: false })!;
     this.width = width;
     this.height = height;
     this.paperColor = paperColor;
@@ -287,7 +392,7 @@ export class StudioCanvasEngine {
     const c = document.createElement('canvas');
     c.width = this.width;
     c.height = this.height;
-    // Initialize 2D context with willReadFrequently so dirty sub-rect reads never stall GPU
+    // Initialize offscreen layer 2D context with willReadFrequently so dirty sub-rect reads never stall GPU
     c.getContext('2d', { willReadFrequently: true });
     return c;
   }
@@ -381,14 +486,6 @@ export class StudioCanvasEngine {
 
   public cancelActiveStroke(): boolean {
     if (!this.isDrawing) return false;
-    const active = this.getActiveLayer();
-    if (active && this.strokeBeforeFull) {
-      active.ctx.putImageData(
-        new ImageData(new Uint8ClampedArray(this.strokeBeforeFull), this.width, this.height),
-        0,
-        0
-      );
-    }
     if (this.hasStrokeBuffer) {
       this.strokeCtx.clearRect(0, 0, this.width, this.height);
       this.hasStrokeBuffer = false;
@@ -396,7 +493,6 @@ export class StudioCanvasEngine {
     }
     this.isDrawing = false;
     this.activePointerId = null;
-    this.strokeBeforeFull = null;
     this.shapePreview = null;
     this.lassoPoints = [];
     this.lastDryNormal = null;
@@ -410,6 +506,10 @@ export class StudioCanvasEngine {
     if (key === this.bgBlobKeyLoaded) return;
     this.bgBlobKeyLoaded = key;
     if (!key) {
+      if (this.bgCanvas) {
+        this.bgCanvas.width = 0;
+        this.bgCanvas.height = 0;
+      }
       this.bgCanvas = null;
       this.requestRender();
       return;
@@ -420,6 +520,10 @@ export class StudioCanvasEngine {
     c.width = this.width;
     c.height = this.height;
     c.getContext('2d')!.drawImage(bmp, 0, 0, this.width, this.height);
+    if (this.bgCanvas) {
+      this.bgCanvas.width = 0;
+      this.bgCanvas.height = 0;
+    }
     this.bgCanvas = c;
     this.requestRender();
   }
@@ -439,8 +543,10 @@ export class StudioCanvasEngine {
       }
     }
     // Prune deleted layers from memory and from this frame's undo/redo history
-    for (const existingId of [...this.layerCanvases.keys()]) {
+    for (const [existingId, canvas] of [...this.layerCanvases.entries()]) {
       if (!validIds.has(existingId)) {
+        canvas.width = 0;
+        canvas.height = 0;
         this.layerCanvases.delete(existingId);
       }
     }
@@ -481,6 +587,10 @@ export class StudioCanvasEngine {
     const hist = this.getOrCreateFrameHistory(frame.id);
     this.onHistoryChange?.(hist.undo.length > 0, hist.redo.length > 0);
 
+    for (const oldCanvas of this.layerCanvases.values()) {
+      oldCanvas.width = 0;
+      oldCanvas.height = 0;
+    }
     this.layerCanvases.clear();
     for (const layer of frame.layers) {
       const c = this.createLayerCanvas();
@@ -494,6 +604,14 @@ export class StudioCanvasEngine {
       this.layerCanvases.set(layer.id, c);
     }
 
+    for (const oldOnion of this.onionPrevCanvases) {
+      oldOnion.width = 0;
+      oldOnion.height = 0;
+    }
+    for (const oldOnion of this.onionNextCanvases) {
+      oldOnion.width = 0;
+      oldOnion.height = 0;
+    }
     this.onionPrevCanvases = await this.buildOnionComposites(prevFrames);
     this.onionNextCanvases = await this.buildOnionComposites(nextFrames);
 
@@ -543,6 +661,19 @@ export class StudioCanvasEngine {
   public sampleColorAt(x: number, y: number): string {
     const px = Math.max(0, Math.min(this.width - 1, Math.round(x)));
     const py = Math.max(0, Math.min(this.height - 1, Math.round(y)));
+    if (!this.pickerCtx && typeof document !== 'undefined') {
+      const pc = document.createElement('canvas');
+      pc.width = 1;
+      pc.height = 1;
+      this.pickerCanvas = pc;
+      this.pickerCtx = pc.getContext('2d', { willReadFrequently: true });
+    }
+    if (this.pickerCtx) {
+      this.pickerCtx.clearRect(0, 0, 1, 1);
+      this.pickerCtx.drawImage(this.displayCanvas, px, py, 1, 1, 0, 0, 1, 1);
+      const pixel = this.pickerCtx.getImageData(0, 0, 1, 1).data;
+      return rgbToHex(pixel[0], pixel[1], pixel[2]);
+    }
     const pixel = this.displayCtx.getImageData(px, py, 1, 1).data;
     return rgbToHex(pixel[0], pixel[1], pixel[2]);
   }
@@ -589,6 +720,31 @@ export class StudioCanvasEngine {
       corners: [rotPt(-hw, -hh), rotPt(hw, -hh), rotPt(hw, hh), rotPt(-hw, hh)],
       rotKnob: rotPt(0, -hh - 34),
       topMid: rotPt(0, -hh),
+    };
+  }
+
+  private getFloatingDirtyBounds(f: FloatingSelection): DirtyRect {
+    const handles = this.getFloatingHandlePositions(f);
+    let minX = this.width;
+    let minY = this.height;
+    let maxX = 0;
+    let maxY = 0;
+    for (const c of handles.corners) {
+      if (c.x < minX) minX = c.x;
+      if (c.y < minY) minY = c.y;
+      if (c.x > maxX) maxX = c.x;
+      if (c.y > maxY) maxY = c.y;
+    }
+    const pad = 4;
+    const x0 = Math.max(0, Math.floor(minX - pad));
+    const y0 = Math.max(0, Math.floor(minY - pad));
+    const x1 = Math.min(this.width, Math.ceil(maxX + pad));
+    const y1 = Math.min(this.height, Math.ceil(maxY + pad));
+    return {
+      x: x0,
+      y: y0,
+      w: Math.max(1, x1 - x0),
+      h: Math.max(1, y1 - y0),
     };
   }
 
@@ -1039,10 +1195,7 @@ export class StudioCanvasEngine {
     }
   }
 
-  private getClampedDirtyRect(fullRect = false): DirtyRect {
-    if (fullRect) {
-      return { x: 0, y: 0, w: this.width, h: this.height };
-    }
+  private getClampedDirtyRect(): DirtyRect {
     const x0 = Math.max(0, Math.floor(this.dirtyMinX));
     const y0 = Math.max(0, Math.floor(this.dirtyMinY));
     const x1 = Math.min(this.width, Math.ceil(this.dirtyMaxX));
@@ -1057,7 +1210,7 @@ export class StudioCanvasEngine {
 
   /** Commits `strokeCanvas` onto `active.ctx` reading ONLY the dirty sub-rectangle (zero full-canvas readback!) */
   private commitStrokeBufferToLayer(layerId: string, ctx: CanvasRenderingContext2D): void {
-    const rect = this.getClampedDirtyRect(false);
+    const rect = this.getClampedDirtyRect();
     const beforePatch = new Uint8ClampedArray(
       ctx.getImageData(rect.x, rect.y, rect.w, rect.h).data
     );
@@ -1092,28 +1245,14 @@ export class StudioCanvasEngine {
     this.captureCleanTimelapse();
   }
 
-  private commitDirtyUndo(layerId: string, ctx: CanvasRenderingContext2D, fullRect = false): void {
-    if (!this.strokeBeforeFull) return;
-    const rect = this.getClampedDirtyRect(fullRect);
-    const beforePatch = extractRgbaRect(this.strokeBeforeFull, this.width, rect);
-    const afterPatch = new Uint8ClampedArray(ctx.getImageData(rect.x, rect.y, rect.w, rect.h).data);
-    this.pushUndo({ layerId, rect, before: beforePatch, after: afterPatch });
-    this.strokeBeforeFull = null;
-    if (this.frame) {
-      this.onStrokeCommit?.(layerId, this.frame.id);
-    }
-
-    this.render();
-    this.captureCleanTimelapse();
-  }
-
   public async handlePointerDown(
     x: number,
     y: number,
     pressure: number,
     pointerId: number,
     pointerType: string,
-    modifiers?: { altKey?: boolean; shiftKey?: boolean }
+    modifiers?: { altKey?: boolean; shiftKey?: boolean },
+    eventTimeStamp?: number
   ): Promise<void> {
     if (this.brush.palmRejection && pointerType === 'touch') return;
 
@@ -1201,7 +1340,7 @@ export class StudioCanvasEngine {
       this.commitFloatingSelection();
     }
 
-    // Reference-Aware Gap-Closing Smart Flood Fill Bucket!
+    // Reference-Aware Gap-Closing Smart Flood Fill Bucket (strictly cropped dirty-rect undo!)
     if (this.brush.tool === 'bucket') {
       const before = active.ctx.getImageData(0, 0, this.width, this.height);
       const otherInkLayer = this.brush.bucketReferenceInk
@@ -1240,20 +1379,31 @@ export class StudioCanvasEngine {
         gapClosePx: barrierRgba ? this.brush.bucketGapClose : 0,
       });
 
-      const after = new ImageData(new Uint8ClampedArray(filled), this.width, this.height);
-      active.ctx.putImageData(after, 0, 0);
-      this.pushUndo({
-        layerId: active.id,
-        rect: { x: 0, y: 0, w: this.width, h: this.height },
-        before: new Uint8ClampedArray(before.data),
-        after: new Uint8ClampedArray(after.data),
-      });
-      this.requestRender();
-      if (this.frame) {
-        this.onStrokeCommit?.(active.id, this.frame.id);
+      const afterFull = new Uint8ClampedArray(filled);
+      const diffRect = computeDiffDirtyRect(before.data, afterFull, this.width, this.height);
+      if (diffRect) {
+        const beforePatch = extractRgbaRect(before.data, this.width, diffRect);
+        const afterPatch = extractRgbaRect(afterFull, this.width, diffRect);
+        active.ctx.putImageData(
+          new ImageData(new Uint8ClampedArray(afterPatch), diffRect.w, diffRect.h),
+          diffRect.x,
+          diffRect.y
+        );
+        this.pushUndo({
+          layerId: active.id,
+          rect: diffRect,
+          before: beforePatch,
+          after: afterPatch,
+        });
+        if (this.frame) {
+          this.onStrokeCommit?.(active.id, this.frame.id);
+        }
       }
+      this.requestRender();
       this.render();
-      this.captureCleanTimelapse();
+      if (diffRect) {
+        this.captureCleanTimelapse();
+      }
       return;
     }
 
@@ -1266,14 +1416,11 @@ export class StudioCanvasEngine {
       return;
     }
 
-    // Shape drafting tool OR Shift-held Straight Line Assist
+    // Shape drafting tool OR Shift-held Straight Line Assist (zero full-canvas readback on pointerdown!)
     if (this.brush.tool === 'shape' || modifiers?.shiftKey) {
       this.isDrawing = true;
       this.activePointerId = pointerId;
       this.activePointerType = pointerType;
-      this.strokeBeforeFull = new Uint8ClampedArray(
-        active.ctx.getImageData(0, 0, this.width, this.height).data
-      );
       this.resetDirtyBounds(x, y, this.brush.size + 16);
       this.shapePreview = {
         kind: this.brush.tool === 'shape' ? this.brush.shapeKind : 'line',
@@ -1309,7 +1456,12 @@ export class StudioCanvasEngine {
     this.ropeY = y;
     this.prevPt = { x, y };
     this.midPt = { x, y };
-    this.lastTime = performance.now();
+    const startTs =
+      typeof eventTimeStamp === 'number' && Number.isFinite(eventTimeStamp) && eventTimeStamp > 0
+        ? eventTimeStamp
+        : performance.now();
+    this.lastTime = startTs;
+    this.lastStabilizerTime = startTs;
     this.lastVelocity = 0;
     this.lastWidth = this.computeStrokeWidth(pressure, 0);
     this.resetDirtyBounds(x, y, this.lastWidth * 2 + 16);
@@ -1326,7 +1478,13 @@ export class StudioCanvasEngine {
     this.requestRender();
   }
 
-  public handlePointerMove(x: number, y: number, pressure: number, pointerId: number): void {
+  public handlePointerMove(
+    x: number,
+    y: number,
+    pressure: number,
+    pointerId: number,
+    eventTimeStamp?: number
+  ): void {
     if (this.activePointerId !== pointerId) return;
 
     if (this.floatMode !== 'none' && this.floating) {
@@ -1375,12 +1533,26 @@ export class StudioCanvasEngine {
     this.lastRawPt = { x, y };
     this.lastPressure = pressure;
 
-    const alpha = 1 - Math.min(0.86, Math.max(0, this.brush.stabilizer));
+    const hasEventTs =
+      typeof eventTimeStamp === 'number' && Number.isFinite(eventTimeStamp) && eventTimeStamp > 0;
+    const now = hasEventTs ? eventTimeStamp : performance.now();
+    const rawStabDtMs = now - this.lastStabilizerTime;
+    const stabDtSec =
+      !hasEventTs && rawStabDtMs < 0.5
+        ? 1 / 60
+        : Math.max(1 / 240, Math.min(0.1, (rawStabDtMs > 0 ? rawStabDtMs : 4.1667) / 1000));
+    this.lastStabilizerTime = now;
+
+    // Frame-rate independent exponential stabilizer damping: `1 - Math.exp(-dt * rate)`
+    const clampedStab = Math.min(0.86, Math.max(0, this.brush.stabilizer));
+    const stabRate = clampedStab <= 0.001 ? 0 : -60 * Math.log(Math.max(0.08, clampedStab));
+    const alpha = stabRate <= 0 ? 1 : 1 - Math.exp(-stabDtSec * stabRate);
     this.ropeX += (x - this.ropeX) * alpha;
     this.ropeY += (y - this.ropeY) * alpha;
 
-    const now = performance.now();
-    const dt = Math.max(1, now - this.lastTime);
+    const rawSegDtMs = now - this.lastTime;
+    const dt =
+      !hasEventTs && rawSegDtMs < 0.5 ? 16.6667 : Math.max(1, rawSegDtMs);
     const dist = Math.hypot(this.ropeX - this.prevPt.x, this.ropeY - this.prevPt.y);
     if (dist < 0.9) return;
 
@@ -1431,20 +1603,38 @@ export class StudioCanvasEngine {
     const active = this.getActiveLayer();
 
     if (this.shapePreview) {
-      if (active && this.strokeBeforeFull) {
-        this.drawShapeGeometry(active.ctx, this.shapePreview, false);
+      if (active) {
+        const sp = this.shapePreview;
+        const pad = Math.max(1.5, this.brush.size) + 16;
+        this.expandDirtyBounds(sp.x0, sp.y0, pad);
+        this.expandDirtyBounds(sp.x1, sp.y1, pad);
+        const rect = this.getClampedDirtyRect();
+        const beforePatch = new Uint8ClampedArray(
+          active.ctx.getImageData(rect.x, rect.y, rect.w, rect.h).data
+        );
+        this.drawShapeGeometry(active.ctx, sp, false);
         if (this.brush.symmetryX) {
           this.drawShapeGeometry(
             active.ctx,
             {
-              ...this.shapePreview,
-              x0: this.width - this.shapePreview.x0,
-              x1: this.width - this.shapePreview.x1,
+              ...sp,
+              x0: this.width - sp.x0,
+              x1: this.width - sp.x1,
             },
             false
           );
         }
-        this.commitDirtyUndo(active.id, active.ctx, false);
+        const afterPatch = new Uint8ClampedArray(
+          active.ctx.getImageData(rect.x, rect.y, rect.w, rect.h).data
+        );
+        this.pushUndo({ layerId: active.id, rect, before: beforePatch, after: afterPatch });
+        if (this.frame) {
+          this.onStrokeCommit?.(active.id, this.frame.id);
+        }
+        this.shapePreview = null;
+        this.render();
+        this.captureCleanTimelapse();
+        return;
       }
       this.shapePreview = null;
       this.requestRender();
@@ -1762,7 +1952,7 @@ export class StudioCanvasEngine {
         this.ensureGrainScratchSize(diam);
         const gctx = this.grainScratchCtx;
 
-        // Snap dab box top-left to integer canvas coords so world grain NEVER crawls when `diam` changes!
+        // Snap dab top-left to integer canvas coords so world grain NEVER crawls when `diam` changes!
         const originX = Math.floor(x - diam * 0.5);
         const originY = Math.floor(y - diam * 0.5);
         const localCx = x - originX;
@@ -1846,9 +2036,12 @@ export class StudioCanvasEngine {
     const bh = maxY - minY;
     if (bw < 6 || bh < 6) return;
 
-    this.strokeBeforeFull = new Uint8ClampedArray(
-      active.ctx.getImageData(0, 0, this.width, this.height).data
-    );
+    const originRect: DirtyRect = { x: minX, y: minY, w: bw, h: bh };
+    this.floatingOriginPatch = {
+      layerId: active.id,
+      rect: originRect,
+      before: new Uint8ClampedArray(active.ctx.getImageData(minX, minY, bw, bh).data),
+    };
 
     const cut = document.createElement('canvas');
     cut.width = bw;
@@ -1893,6 +2086,10 @@ export class StudioCanvasEngine {
     clone.width = this.floating.w;
     clone.height = this.floating.h;
     clone.getContext('2d')!.drawImage(this.floating.canvas, 0, 0);
+    if (sharedClipboard) {
+      sharedClipboard.canvas.width = 0;
+      sharedClipboard.canvas.height = 0;
+    }
     sharedClipboard = {
       canvas: clone,
       x: this.floating.x + this.floating.dx,
@@ -1909,9 +2106,7 @@ export class StudioCanvasEngine {
     if (!active) return false;
     if (this.floating) this.commitFloatingSelection();
 
-    this.strokeBeforeFull = new Uint8ClampedArray(
-      active.ctx.getImageData(0, 0, this.width, this.height).data
-    );
+    this.floatingOriginPatch = null;
     const clone = document.createElement('canvas');
     clone.width = sharedClipboard.w;
     clone.height = sharedClipboard.h;
@@ -1947,13 +2142,32 @@ export class StudioCanvasEngine {
   public commitFloatingSelection(): void {
     if (!this.floating) return;
     const active = this.getActiveLayer();
+    const f = this.floating;
     if (active) {
-      const f = this.floating;
-      if (!this.strokeBeforeFull) {
-        this.strokeBeforeFull = new Uint8ClampedArray(
-          active.ctx.getImageData(0, 0, this.width, this.height).data
+      const destRect = this.getFloatingDirtyBounds(f);
+      const orig =
+        this.floatingOriginPatch && this.floatingOriginPatch.layerId === active.id
+          ? this.floatingOriginPatch
+          : null;
+      const rect = orig ? unionDirtyRect(orig.rect, destRect) : destRect;
+
+      const beforePatch = new Uint8ClampedArray(
+        active.ctx.getImageData(rect.x, rect.y, rect.w, rect.h).data
+      );
+      if (orig) {
+        applyRgbaRect(
+          beforePatch,
+          rect.w,
+          {
+            x: orig.rect.x - rect.x,
+            y: orig.rect.y - rect.y,
+            w: orig.rect.w,
+            h: orig.rect.h,
+          },
+          orig.before
         );
       }
+
       active.ctx.save();
       const cx = f.x + f.w / 2 + f.dx;
       const cy = f.y + f.h / 2 + f.dy;
@@ -1962,9 +2176,21 @@ export class StudioCanvasEngine {
       active.ctx.scale(f.flipX ? -f.scale : f.scale, f.scale);
       active.ctx.drawImage(f.canvas, -f.w / 2, -f.h / 2);
       active.ctx.restore();
-      this.commitDirtyUndo(active.id, active.ctx, true);
+
+      const afterPatch = new Uint8ClampedArray(
+        active.ctx.getImageData(rect.x, rect.y, rect.w, rect.h).data
+      );
+      this.pushUndo({ layerId: active.id, rect, before: beforePatch, after: afterPatch });
+      if (this.frame) {
+        this.onStrokeCommit?.(active.id, this.frame.id);
+      }
+      this.render();
+      this.captureCleanTimelapse();
     }
+    f.canvas.width = 0;
+    f.canvas.height = 0;
     this.floating = null;
+    this.floatingOriginPatch = null;
     this.onFloatingChange?.(false);
     this.requestRender();
   }
@@ -1973,11 +2199,24 @@ export class StudioCanvasEngine {
     const active = this.getActiveLayer();
     if (!active) return;
     if (this.floating) this.commitFloatingSelection();
-    this.strokeBeforeFull = new Uint8ClampedArray(
-      active.ctx.getImageData(0, 0, this.width, this.height).data
-    );
+    const full = active.ctx.getImageData(0, 0, this.width, this.height).data;
+    const nonEmptyRect = computeNonEmptyDirtyRect(full, this.width, this.height);
+    if (!nonEmptyRect) return;
+
+    const beforePatch = extractRgbaRect(full, this.width, nonEmptyRect);
     active.ctx.clearRect(0, 0, this.width, this.height);
-    this.commitDirtyUndo(active.id, active.ctx, true);
+    const afterPatch = new Uint8ClampedArray(nonEmptyRect.w * nonEmptyRect.h * 4);
+    this.pushUndo({
+      layerId: active.id,
+      rect: nonEmptyRect,
+      before: beforePatch,
+      after: afterPatch,
+    });
+    if (this.frame) {
+      this.onStrokeCommit?.(active.id, this.frame.id);
+    }
+    this.render();
+    this.captureCleanTimelapse();
     this.requestRender();
   }
 
@@ -2133,11 +2372,49 @@ export class StudioCanvasEngine {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    for (const c of this.layerCanvases.values()) {
+      c.width = 0;
+      c.height = 0;
+    }
     this.layerCanvases.clear();
+    for (const c of this.onionPrevCanvases) {
+      c.width = 0;
+      c.height = 0;
+    }
+    for (const c of this.onionNextCanvases) {
+      c.width = 0;
+      c.height = 0;
+    }
     this.onionPrevCanvases = [];
     this.onionNextCanvases = [];
-    this.bgCanvas = null;
-    this.cleanTimelapseCanvas = null;
+    if (this.bgCanvas) {
+      this.bgCanvas.width = 0;
+      this.bgCanvas.height = 0;
+      this.bgCanvas = null;
+    }
+    if (this.cleanTimelapseCanvas) {
+      this.cleanTimelapseCanvas.width = 0;
+      this.cleanTimelapseCanvas.height = 0;
+      this.cleanTimelapseCanvas = null;
+    }
+    if (this.pickerCanvas) {
+      this.pickerCanvas.width = 0;
+      this.pickerCanvas.height = 0;
+      this.pickerCanvas = null;
+      this.pickerCtx = null;
+    }
+    this.tintCanvas.width = 0;
+    this.tintCanvas.height = 0;
+    this.strokeCanvas.width = 0;
+    this.strokeCanvas.height = 0;
+    this.grainScratch.width = 0;
+    this.grainScratch.height = 0;
+    if (this.floating) {
+      this.floating.canvas.width = 0;
+      this.floating.canvas.height = 0;
+      this.floating = null;
+    }
+    this.floatingOriginPatch = null;
     this.frameHistory.clear();
   }
 }

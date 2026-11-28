@@ -1,25 +1,19 @@
 import type { DrawingAnatomy } from './cartoonMotionEngine';
 import type { Vec2 } from './skeletonSkinEngine';
-import { inpaintBehindLimbSocketsRGBA, type SocketSubPatch } from './socketInpaint';
-export type { SocketSubPatch };
+import { inpaintBehindLimbSocketsRGBA, type SocketMiniAtlas, type SocketSubPatch } from './socketInpaint';
+export type { SocketMiniAtlas, SocketSubPatch };
 
 /**
- * INKTROPE V3 Topology-Aware Conforming Skinned Mesh, Ink-Watershed & CoR Engine
- * ------------------------------------------------------------------------------
+ * INKTROPE V3/V4 Topology-Aware Conforming Skinned Mesh, Ink-Watershed & CoR Engine
+ * ---------------------------------------------------------------------------------
  * Zero-merger ("sıfır birleşme"), zero-tear ("sıfır kopma") 2D/2.5D rigging core ($0, client-side):
- *  1. High-Res 200px Alpha-Min Topology + Binary-Heap O(N log N) Dijkstra:
- *     Preserves narrow 2px gaps between close limbs without downsampling fusion!
- *  2. Ink-Watershed Contour Barrier & Touching-Limb Auto-Slitter:
- *     Even when arms press against the torso or legs touch along an outline (0px air gap!),
- *     splits limbs cleanly RIGHT ALONG the artist's drawn ink contour (0% birleşme)!
- *  3. 21-Bone Full Broadcast Skeleton + True Foot/Ankle/Toe & Wrist/Clavicle Landmarks:
- *     Preserves legacy indices 0..10 and adds lumbar(11), neck(12), clavicle_l/r(13,15),
- *     hand_l/r(14,16), foot_l/r(17,19), toe_l/r(18,20) + exact heel/ball/toe Reverse-Foot pivots!
- *  4. Joint-Aligned Non-Uniform Manifold Grid + Diamond-Alternating Diagonals:
- *     Places 2x–3x denser concentric edge-loop rings around knees, ankles, elbows, wrists,
- *     waist & neck with ZERO T-junctions and ZERO inverted triangles even at 95° flexion!
- *  5. Bounded Harmonic Weights (40 iter) + Precomputed SIGGRAPH Center-of-Rotation (`corUV`)
- *     + Fast 2.5D Socket-Backing Inpainting behind shoulder/arm occlusion zones!
+ *  1. High-Res 200px Alpha-Min Topology (symmetric 2px H/V gap preservation) + Binary-Heap O(N log N) Dijkstra
+ *  2. Bounded Raw-Score Viterbi Ink-Watershed Contour Barrier & Dual-Axis Jordan Slit Isolation
+ *  3. Zero-Allocation Int32Array Intrusive Doubly-Linked Dial's Geodesic Queue
+ *  4. 21-Bone Full Broadcast Skeleton + True Silhouette-Aware Foot Direction (`footDir`) & Symmetric Bands
+ *  5. Unified Quantized Vertex Welding Pool + Collinear Steiner Fan Edge Splitting (0 T-Junctions, 0 Unwelded Seams)
+ *  6. Real Alpha Triangle Sampling & Air-Webbing Culling (`airWebbingTriangles === 0`) + Commutative Limb-Root CoR
+ *  7. 4px-Guttered Socket Mini-Atlas Storage (`inpaintedMiniAtlas`, `inpaintedSocketOnlyRgba: undefined` -> -4 MB RAM)
  */
 
 export const SKIN_BONE_COUNT = 21;
@@ -210,10 +204,14 @@ export interface ConformingSkinnedMesh {
   topologyResolution?: { w: number; h: number };
   /** Universal creature rig class (default: 'humanoid') */
   creatureClass?: UniversalCreatureClass;
-  /** Isolated transparent-except-socket patch RGBA for zero-ghost 2nd-pass chest backing */
+  /** Isolated transparent-except-socket patch RGBA (kept undefined on mesh for -4 MB RAM; use miniAtlas/subPatches) */
   inpaintedSocketOnlyRgba?: Uint8ClampedArray;
   /** Multi-bone cropped socket sub-patches (pelvis=0, chest=1, neck=12) */
   inpaintedSubPatches?: SocketSubPatch[];
+  /** Packed 4px-guttered socket mini-atlas for single-draw GPU Pass 0 */
+  inpaintedMiniAtlas?: SocketMiniAtlas;
+  /** Number of pure-air triangles culled during mesh construction */
+  culledAirWebbingTriangles?: number;
   /** Dimensions of inpainted backing buffers */
   inpaintedDims?: { w: number; h: number };
   inpaintedPixels?: number;
@@ -224,7 +222,7 @@ export interface ConformingSkinnedMesh {
   meshRows: number;
   /** Number of connected shared-vertex seam edges across joints (proof metric!) */
   sharedJointSeamEdges: number;
-  /** Number of triangles spanning pure transparent air (guaranteed 0!) */
+  /** Real measured count of surviving triangles spanning pure transparent air (guaranteed 0!) */
   airWebbingTriangles: number;
 }
 
@@ -265,7 +263,7 @@ class BinaryMinHeap {
       let i = 0;
       const half = n >> 1;
       while (i < half) {
-        let left = (i << 1) + 1;
+        const left = (i << 1) + 1;
         const right = left + 1;
         let smallest = left;
         if (right < n && costs[right] < costs[left]) smallest = right;
@@ -295,7 +293,6 @@ function buildJointAlignedAxisLines(
   for (let i = 1; i < baseCount; i++) {
     raw.push(i / baseCount);
   }
-  // Insert 3-line joint ring cluster (j - span, j, j + span) at every anatomical bend!
   for (let k = 0; k < jointPositions.length; k++) {
     const jp = jointPositions[k];
     if (!Number.isFinite(jp) || jp <= 0.02 || jp >= 0.98) continue;
@@ -305,7 +302,6 @@ function buildJointAlignedAxisLines(
   }
   raw.sort((a, b) => a - b);
 
-  // Deduplicate ultra-thin slivers (< minGap) while keeping endpoints 0 and 1 exact!
   const minGap = 0.72 / Math.max(20, maxLines);
   const out: number[] = [0];
   for (let i = 1; i < raw.length - 1; i++) {
@@ -316,7 +312,6 @@ function buildJointAlignedAxisLines(
   }
   out.push(1);
 
-  // If over budget, merge closest adjacent interior pairs (outside joint rings first)
   while (out.length - 1 > maxLines) {
     let bestI = 1;
     let bestSpan = Infinity;
@@ -347,10 +342,247 @@ function findAxisCell(lines: number[], val: number): number {
   return Math.max(0, Math.min(lines.length - 2, lo));
 }
 
+/** Samples maximum RGBA alpha in the 2x2 bilinear footprint around normalized `(u, v)` */
+function sampleBilinearAlpha(
+  rgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  u: number,
+  v: number
+): number {
+  const fx = Math.max(0, Math.min(srcW - 1, u * (srcW - 1)));
+  const fy = Math.max(0, Math.min(srcH - 1, v * (srcH - 1)));
+  const x0 = Math.floor(fx);
+  const y0 = Math.floor(fy);
+  const x1 = Math.min(srcW - 1, x0 + 1);
+  const y1 = Math.min(srcH - 1, y0 + 1);
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const a00 = rgba[(y0 * srcW + x0) * 4 + 3];
+  const a10 = rgba[(y0 * srcW + x1) * 4 + 3];
+  const a01 = rgba[(y1 * srcW + x0) * 4 + 3];
+  const a11 = rgba[(y1 * srcW + x1) * 4 + 3];
+  return (a00 * (1 - tx) + a10 * tx) * (1 - ty) + (a01 * (1 - tx) + a11 * tx) * ty;
+}
+
+/**
+ * Evaluates whether triangle `(u0,v0)-(u1,v1)-(u2,v2)` spans pure transparent air:
+ * samples centroid + all 3 edge midpoints + interior raster pixels against `rgba` alpha.
+ */
+function sampleNearestAlpha(
+  rgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  u: number,
+  v: number
+): number {
+  const px = Math.max(0, Math.min(srcW - 1, Math.round(u * (srcW - 1))));
+  const py = Math.max(0, Math.min(srcH - 1, Math.round(v * (srcH - 1))));
+  return rgba[(py * srcW + px) * 4 + 3];
+}
+
+function hasOpaqueCentroidRgba(
+  rgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  u0: number,
+  v0: number,
+  u1: number,
+  v1: number,
+  u2: number,
+  v2: number,
+  minAlpha = 4
+): boolean {
+  const uc = (u0 + u1 + u2) / 3;
+  const vc = (v0 + v1 + v2) / 3;
+  const fx = Math.min(srcW - 1, Math.max(0, Math.floor(uc * srcW)));
+  const fy = Math.min(srcH - 1, Math.max(0, Math.floor(vc * srcH)));
+  if (rgba[(fy * srcW + fx) * 4 + 3] < minAlpha) return false;
+  const rx = Math.min(srcW - 1, Math.max(0, Math.round(uc * (srcW - 1))));
+  const ry = Math.min(srcH - 1, Math.max(0, Math.round(vc * (srcH - 1))));
+  return rgba[(ry * srcW + rx) * 4 + 3] >= minAlpha;
+}
+
+function findInteriorOpaqueAnchorUV(
+  rgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  u0: number,
+  v0: number,
+  u1: number,
+  v1: number,
+  u2: number,
+  v2: number,
+  minAlpha = 12
+): { u: number; v: number; opaquePixels: number; totalInTri: number } | null {
+  const xA = u0 * srcW;
+  const yA = v0 * srcH;
+  const xB = u1 * srcW;
+  const yB = v1 * srcH;
+  const xC = u2 * srcW;
+  const yC = v2 * srcH;
+  const det = (xB - xA) * (yC - yA) - (xC - xA) * (yB - yA);
+  const absDet = Math.abs(det);
+  if (absDet < 1e-4) return null;
+  const sgn = det > 0 ? 1 : -1;
+  const minBary = 0.03 * absDet;
+
+  const px0 = Math.max(0, Math.floor(Math.min(xA, xB, xC)));
+  const px1 = Math.min(srcW - 1, Math.ceil(Math.max(xA, xB, xC)));
+  const py0 = Math.max(0, Math.floor(Math.min(yA, yB, yC)));
+  const py1 = Math.min(srcH - 1, Math.ceil(Math.max(yA, yB, yC)));
+
+  const cx = (xA + xB + xC) / 3;
+  const cy = (yA + yB + yC) / 3;
+  let bestDistSq = Infinity;
+  let bestU = -1;
+  let bestV = -1;
+  let opaquePixels = 0;
+  let totalInTri = 0;
+
+  for (let py = py0; py <= py1; py++) {
+    const sy = py + 0.5;
+    const row = py * srcW;
+    for (let px = px0; px <= px1; px++) {
+      const sx = px + 0.5;
+      const w0 = ((xB - sx) * (yC - sy) - (xC - sx) * (yB - sy)) * sgn;
+      if (w0 < 0) continue;
+      const w1 = ((xC - sx) * (yA - sy) - (xA - sx) * (yC - sy)) * sgn;
+      if (w1 < 0) continue;
+      const w2 = ((xA - sx) * (yB - sy) - (xB - sx) * (yA - sy)) * sgn;
+      if (w2 < 0) continue;
+      totalInTri++;
+      const a = rgba[(row + px) * 4 + 3];
+      if (a >= minAlpha) {
+        opaquePixels++;
+        if (w0 >= minBary && w1 >= minBary && w2 >= minBary) {
+          const dSq = (sx - cx) * (sx - cx) + (sy - cy) * (sy - cy);
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestU = sx / srcW;
+            bestV = sy / srcH;
+          }
+        }
+      }
+    }
+  }
+  if (bestU < 0) return null;
+  return { u: bestU, v: bestV, opaquePixels, totalInTri };
+}
+
+function classifyTriangleAlphaSupport(
+  rgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  u0: number,
+  v0: number,
+  u1: number,
+  v1: number,
+  u2: number,
+  v2: number,
+  alphaThresh = 8
+): { isPureAirOrWebbing: boolean; centroidOpaque: boolean; midOpaqueCount: number; opaquePixels: number } {
+  const cu = (u0 + u1 + u2) / 3;
+  const cv = (v0 + v1 + v2) / 3;
+  const cAlpha = Math.min(
+    sampleNearestAlpha(rgba, srcW, srcH, cu, cv),
+    sampleBilinearAlpha(rgba, srcW, srcH, cu, cv)
+  );
+  const m01 = Math.min(
+    sampleNearestAlpha(rgba, srcW, srcH, (u0 + u1) * 0.5, (v0 + v1) * 0.5),
+    sampleBilinearAlpha(rgba, srcW, srcH, (u0 + u1) * 0.5, (v0 + v1) * 0.5)
+  );
+  const m12 = Math.min(
+    sampleNearestAlpha(rgba, srcW, srcH, (u1 + u2) * 0.5, (v1 + v2) * 0.5),
+    sampleBilinearAlpha(rgba, srcW, srcH, (u1 + u2) * 0.5, (v1 + v2) * 0.5)
+  );
+  const m20 = Math.min(
+    sampleNearestAlpha(rgba, srcW, srcH, (u2 + u0) * 0.5, (v2 + v0) * 0.5),
+    sampleBilinearAlpha(rgba, srcW, srcH, (u2 + u0) * 0.5, (v2 + v0) * 0.5)
+  );
+
+  const centroidOpaque = cAlpha > alphaThresh;
+  const midOpaqueCount =
+    (m01 > alphaThresh ? 1 : 0) +
+    (m12 > alphaThresh ? 1 : 0) +
+    (m20 > alphaThresh ? 1 : 0);
+
+  if (centroidOpaque) {
+    return {
+      isPureAirOrWebbing: false,
+      centroidOpaque: true,
+      midOpaqueCount,
+      opaquePixels: 1 + midOpaqueCount,
+    };
+  }
+
+  // Exact pixel-space bounding-box scan inside the triangle
+  const xA = u0 * (srcW - 1);
+  const yA = v0 * (srcH - 1);
+  const xB = u1 * (srcW - 1);
+  const yB = v1 * (srcH - 1);
+  const xC = u2 * (srcW - 1);
+  const yC = v2 * (srcH - 1);
+
+  const px0 = Math.max(0, Math.floor(Math.min(xA, xB, xC)));
+  const px1 = Math.min(srcW - 1, Math.ceil(Math.max(xA, xB, xC)));
+  const py0 = Math.max(0, Math.floor(Math.min(yA, yB, yC)));
+  const py1 = Math.min(srcH - 1, Math.ceil(Math.max(yA, yB, yC)));
+
+  const det = (xB - xA) * (yC - yA) - (xC - xA) * (yB - yA);
+  const absDet = Math.abs(det);
+  if (absDet < 1e-5) {
+    return {
+      isPureAirOrWebbing: midOpaqueCount === 0,
+      centroidOpaque: false,
+      midOpaqueCount,
+      opaquePixels: 0,
+    };
+  }
+  const sgn = det > 0 ? 1 : -1;
+  const edgeTol = -0.35 * absDet / Math.max(1, Math.hypot(px1 - px0 + 1, py1 - py0 + 1));
+
+  let opaquePixels = 0;
+  let totalInTri = 0;
+  for (let py = py0; py <= py1; py++) {
+    const row = py * srcW;
+    for (let px = px0; px <= px1; px++) {
+      const w0 = ((xB - px) * (yC - py) - (xC - px) * (yB - py)) * sgn;
+      if (w0 < edgeTol) continue;
+      const w1 = ((xC - px) * (yA - py) - (xA - px) * (yC - py)) * sgn;
+      if (w1 < edgeTol) continue;
+      const w2 = ((xA - px) * (yB - py) - (xB - px) * (yA - py)) * sgn;
+      if (w2 < edgeTol) continue;
+      totalInTri++;
+      if (rgba[(row + px) * 4 + 3] > alphaThresh) {
+        opaquePixels++;
+      }
+    }
+  }
+
+  const v0Near = sampleNearestAlpha(rgba, srcW, srcH, u0, v0);
+  const v1Near = sampleNearestAlpha(rgba, srcW, srcH, u1, v1);
+  const v2Near = sampleNearestAlpha(rgba, srcW, srcH, u2, v2);
+  const allVertsNearestTransparent =
+    v0Near <= alphaThresh && v1Near <= alphaThresh && v2Near <= alphaThresh;
+  const fillRatio = totalInTri > 0 ? opaquePixels / totalInTri : 0;
+  const isPureAirOrWebbing =
+    opaquePixels === 0 ||
+    (allVertsNearestTransparent && fillRatio < 0.35) ||
+    (midOpaqueCount === 0 && totalInTri >= 8 && fillRatio < 0.12);
+
+  return {
+    isPureAirOrWebbing,
+    centroidOpaque: false,
+    midOpaqueCount,
+    opaquePixels,
+  };
+}
+
 /**
  * Pure RGBA builder (runs identically in Node/Vitest, Web Worker & Browser!)
- * Takes filled character RGBA + detected anatomy and constructs the complete V3
- * 21-bone zero-merge, zero-tear conforming skinned mesh + CoR pivots + socket inpainting!
+ * Takes filled character RGBA + detected anatomy and constructs the complete V3/V4
+ * 21-bone zero-merge, zero-tear conforming skinned mesh + CoR pivots + socket mini-atlas!
  */
 export function buildConformingSkinnedMeshRGBA(
   rgba: Uint8ClampedArray,
@@ -387,8 +619,11 @@ export function buildConformingSkinnedMeshRGBA(
       let gSum = 0;
       let bSum = 0;
       let opCnt = 0;
-      const blockPixels = (x1 - x0) * (y1 - y0);
-      // Track if a full vertical transparent slit slices cleanly through this block (prevents fusing 2px gaps!)
+      const blockW = x1 - x0;
+      const blockH = y1 - y0;
+      const blockPixels = blockW * blockH;
+
+      // Symmetric 2px gap preservation: detect BOTH clear vertical columns AND clear horizontal rows!
       let hasClearCol = false;
       for (let x = x0; x < x1; x++) {
         let colOp = 0;
@@ -406,14 +641,28 @@ export function buildConformingSkinnedMeshRGBA(
             colOp++;
           }
         }
-        if (colOp === 0 && x1 - x0 >= 3) hasClearCol = true;
+        if (colOp === 0 && blockW >= 3) hasClearCol = true;
       }
 
-      // Narrow-gap preservation: if block is >=3px wide, has a clear transparent column, AND <42% opaque,
-      // check center pixel so narrow 2px gaps between arm & torso stay open without breaking thin 2px stickmen!
+      let hasClearRow = false;
+      if (opCnt > 0 && blockH >= 3) {
+        for (let y = y0; y < y1; y++) {
+          let rowOp = 0;
+          const rowOff = y * srcW;
+          for (let x = x0; x < x1; x++) {
+            if (rgba[(rowOff + x) * 4 + 3] > 42) rowOp++;
+          }
+          if (rowOp === 0) {
+            hasClearRow = true;
+            break;
+          }
+        }
+      }
+
+      const hasClearGap = hasClearCol || hasClearRow;
       const isOpaque =
         opCnt > 0 &&
-        (!hasClearCol ||
+        (!hasClearGap ||
           opCnt / blockPixels >= 0.42 ||
           rgba[(((y0 + y1) >> 1) * srcW + ((x0 + x1) >> 1)) * 4 + 3] > 42);
 
@@ -431,7 +680,7 @@ export function buildConformingSkinnedMeshRGBA(
   }
   if (totalOpaqueTopo < 32) return null;
 
-  // Compute Ink-Watershed Contour Barrier (dark drawn ink lines OR sharp color boundaries between touching limbs!)
+  // Compute symmetric 2D Ink-Watershed Contour Barrier (dark ink contours OR sharp H/V chromatic boundaries!)
   for (let y = 1; y < ah - 1; y++) {
     const row = y * aw;
     for (let x = 1; x < aw - 1; x++) {
@@ -453,10 +702,10 @@ export function buildConformingSkinnedMeshRGBA(
           if (topoLum[ni] > localMaxLum) localMaxLum = topoLum[ni];
         }
       }
-      // 1) Dark interior ink line separating two lighter fills (e.g. sleeve outline pressed against shirt!)
       const isDarkContour = opNb >= 8 && lum < 122 && localMaxLum - lum >= 42;
-      // 2) Sharp horizontal chromatic/luminance edge (e.g. red sleeve touching blue coat, contourless watercolor/marker!)
+
       let colorEdge = 0;
+      // Horizontal chromatic/luminance edge (left/right symmetric)
       if (op[idx - 1] && op[idx + 1]) {
         const dL =
           Math.abs(topoR[idx] - topoR[idx - 1]) +
@@ -467,19 +716,50 @@ export function buildConformingSkinnedMeshRGBA(
           Math.abs(topoG[idx] - topoG[idx + 1]) +
           Math.abs(topoB[idx] - topoB[idx + 1]);
         colorEdge = Math.max(dL, dR);
-        // 2-pixel window chromatic contrast catches soft watercolor / colored-pencil boundaries without black ink!
         if (x >= 2 && x < aw - 2 && op[idx - 2] && op[idx + 2]) {
-          const dWide =
+          const dWideH =
             Math.abs(topoR[idx + 2] - topoR[idx - 2]) +
             Math.abs(topoG[idx + 2] - topoG[idx - 2]) +
             Math.abs(topoB[idx + 2] - topoB[idx - 2]);
-          const satL = Math.max(topoR[idx - 2], topoG[idx - 2], topoB[idx - 2]) - Math.min(topoR[idx - 2], topoG[idx - 2], topoB[idx - 2]);
-          const satR = Math.max(topoR[idx + 2], topoG[idx + 2], topoB[idx + 2]) - Math.min(topoR[idx + 2], topoG[idx + 2], topoB[idx + 2]);
-          if (dWide > 110 && Math.max(satL, satR) > 32) {
-            colorEdge = Math.max(colorEdge, dWide * 0.92);
+          const satL =
+            Math.max(topoR[idx - 2], topoG[idx - 2], topoB[idx - 2]) -
+            Math.min(topoR[idx - 2], topoG[idx - 2], topoB[idx - 2]);
+          const satR =
+            Math.max(topoR[idx + 2], topoG[idx + 2], topoB[idx + 2]) -
+            Math.min(topoR[idx + 2], topoG[idx + 2], topoB[idx + 2]);
+          if (dWideH > 110 && Math.max(satL, satR) > 32) {
+            colorEdge = Math.max(colorEdge, dWideH * 0.92);
           }
         }
       }
+      // Vertical chromatic/luminance edge (up/down symmetric, e.g. folded horizontal arm against chest!)
+      if (op[idx - aw] && op[idx + aw]) {
+        const dU =
+          Math.abs(topoR[idx] - topoR[idx - aw]) +
+          Math.abs(topoG[idx] - topoG[idx - aw]) +
+          Math.abs(topoB[idx] - topoB[idx - aw]);
+        const dD =
+          Math.abs(topoR[idx] - topoR[idx + aw]) +
+          Math.abs(topoG[idx] - topoG[idx + aw]) +
+          Math.abs(topoB[idx] - topoB[idx + aw]);
+        colorEdge = Math.max(colorEdge, dU, dD);
+        if (y >= 2 && y < ah - 2 && op[idx - 2 * aw] && op[idx + 2 * aw]) {
+          const dWideV =
+            Math.abs(topoR[idx + 2 * aw] - topoR[idx - 2 * aw]) +
+            Math.abs(topoG[idx + 2 * aw] - topoG[idx - 2 * aw]) +
+            Math.abs(topoB[idx + 2 * aw] - topoB[idx - 2 * aw]);
+          const satU =
+            Math.max(topoR[idx - 2 * aw], topoG[idx - 2 * aw], topoB[idx - 2 * aw]) -
+            Math.min(topoR[idx - 2 * aw], topoG[idx - 2 * aw], topoB[idx - 2 * aw]);
+          const satD =
+            Math.max(topoR[idx + 2 * aw], topoG[idx + 2 * aw], topoB[idx + 2 * aw]) -
+            Math.min(topoR[idx + 2 * aw], topoG[idx + 2 * aw], topoB[idx + 2 * aw]);
+          if (dWideV > 110 && Math.max(satU, satD) > 32) {
+            colorEdge = Math.max(colorEdge, dWideV * 0.92);
+          }
+        }
+      }
+
       if (isDarkContour) {
         topoInkBarrier[idx] = 2;
       } else if (colorEdge > 105) {
@@ -622,7 +902,6 @@ export function buildConformingSkinnedMeshRGBA(
       return Math.max(1, Math.min(aw - 2, base + wallSlope * dy));
     };
 
-    // O(N log N) Binary Min-Heap Dijkstra!
     const distCut = new Float32Array(N).fill(1e9);
     const parentCut = new Int32Array(N).fill(-1);
     const inVis = new Uint8Array(N);
@@ -773,12 +1052,8 @@ export function buildConformingSkinnedMeshRGBA(
   }
 
   // =========================================================================
-  // 1B. V3 INK-WATERSHED TOUCHING-LIMB AUTO-SLITTER (0px AIR-GAP SEPARATION!)
+  // 1B. V3/V4 INK-WATERSHED TOUCHING-LIMB AUTO-SLITTER (0px AIR-GAP SEPARATION!)
   // =========================================================================
-  // Runs BEFORE torso-wall & bipedal region flooding so characters drawn with
-  // arms pressed against torso, hands touching thighs, OR trousers touching down the inner thigh
-  // (0px air gap — even in contourless colored drawings!) cleanly split via Viterbi DP continuous contour
-  // seams WITH a mandatory Connectivity Rollback Guard (mathematically guarantees 0 detached floating limbs!).
   let inkWatershedCuts = 0;
   let effectiveBipedal = anatomy.bipedal;
 
@@ -794,7 +1069,6 @@ export function buildConformingSkinnedMeshRGBA(
     return true;
   };
 
-  // Find a guaranteed opaque torso seed for Connectivity Rollback verification
   let torsoSeedIdx = -1;
   const seedTargetY = Math.max(1, Math.min(ah - 2, Math.round(((anatomy.headEndV + anatomy.hipV) * 0.5) * (ah - 1))));
   for (let rad = 0; rad <= Math.max(aw, ah) && torsoSeedIdx < 0; rad++) {
@@ -847,9 +1121,9 @@ export function buildConformingSkinnedMeshRGBA(
   const baselineReachable = countReachableFromTorso();
 
   /**
-   * Viterbi Dynamic-Programming Continuous Contour Seam Solver (Zero-Zigzag!):
-   * Given per-row scores `rowScores[r][dx]` (where <= 0 means invalid/no barrier), finds the highest-scoring
-   * smooth vertical seam with |x[r] - x[r-1]| <= 2 so shirt buttons / noise NEVER cause jagged jumps!
+   * Viterbi Dynamic-Programming Continuous Contour Seam Solver (Zero Self-Read Overcut!):
+   * Reconstructs `pathCol[r]` and `rawHit[r]` strictly from `cellSc` BEFORE emitting `out`,
+   * bridging ONLY genuine 1-2px dashed pencil gaps bounded on BOTH sides by real barrier hits!
    */
   const solveViterbiSeam = (
     yStart: number,
@@ -889,7 +1163,6 @@ export function buildConformingSkinnedMeshRGBA(
       const curOff = r * W;
       for (let c = 0; c < W; c++) {
         const s = cellSc[curOff + c];
-        // Allow bridging 1-2px gaps in dashed pencil lines with mild penalty
         const emit = s > 0 ? s : -4.0;
         let bestPrev = -1e9;
         let bestPc = c;
@@ -919,24 +1192,44 @@ export function buildConformingSkinnedMeshRGBA(
     }
     if (bestTotal <= 0) return { cols: out, hitRows: 0 };
 
+    // Pass 1: Backtrack purely against original `cellSc` (never reading `out`!)
+    const pathCol = new Int32Array(H);
+    const rawHit = new Uint8Array(H);
     let curC = bestEndC;
     let hitRows = 0;
     for (let r = H - 1; r >= 0; r--) {
+      pathCol[r] = curC;
       if (cellSc[r * W + curC] > 0) {
-        out[yStart + r] = xMin + curC;
+        rawHit[r] = 1;
         hitRows++;
-      } else if (r < H - 1 && r > 0 && out[yStart + r + 1] >= 0) {
-        // Fill tiny 1px pencil gap continuously if still inside opaque tissue
-        const gx = xMin + curC;
-        const gy = yStart + r;
-        if (op[gy * aw + gx]) out[gy] = gx;
       }
       curC = Math.max(0, parent[r * W + curC]);
+    }
+
+    // Pass 2: Emit cuts ONLY at real ink/color barrier rows + 1..2px gaps bounded on BOTH sides by real hits!
+    for (let r = 0; r < H; r++) {
+      const gx = xMin + pathCol[r];
+      const gy = yStart + r;
+      if (rawHit[r]) {
+        out[gy] = gx;
+        continue;
+      }
+      if (!op[gy * aw + gx]) continue;
+      const gap1 = r > 0 && r + 1 < H && rawHit[r - 1] === 1 && rawHit[r + 1] === 1;
+      const gap2 =
+        (r > 0 && r + 2 < H && rawHit[r - 1] === 1 && rawHit[r + 2] === 1) ||
+        (r > 1 && r + 1 < H && rawHit[r - 2] === 1 && rawHit[r + 1] === 1);
+      if (gap1 || gap2) {
+        out[gy] = gx;
+      }
     }
     return { cols: out, hitRows };
   };
 
-  /** Applies a vertical slit seam atomically and ROLLS BACK immediately if it detaches any limb! */
+  /**
+   * Applies a vertical slit seam atomically with dual-axis (`slitRight` + `slitDown`) diagonal corner
+   * sealing so 4-neighbor traversal CANNOT leak across diagonal steps, and rolls back if any limb detaches!
+   */
   const applyVerticalSeamWithRollback = (
     yStart: number,
     yEnd: number,
@@ -944,11 +1237,20 @@ export function buildConformingSkinnedMeshRGBA(
     shiftLeft: boolean
   ): number => {
     const appliedRight: number[] = [];
+    const appliedDown: number[] = [];
     const appliedTouch: number[] = [];
+    let prevWallCol = -1;
+    let prevWallRow = -1;
+
     for (let y = yStart; y <= yEnd; y++) {
       const sx = seamCols[y];
-      if (sx < 1 || sx >= aw - 1) continue;
-      const rIdx = shiftLeft ? y * aw + (sx - 1) : y * aw + sx;
+      if (sx < 1 || sx >= aw - 1) {
+        prevWallCol = -1;
+        prevWallRow = -1;
+        continue;
+      }
+      const xb = shiftLeft ? sx - 1 : sx;
+      const rIdx = y * aw + xb;
       const tIdx = y * aw + sx;
       if (!slitRight[rIdx]) {
         slitRight[rIdx] = 1;
@@ -958,13 +1260,28 @@ export function buildConformingSkinnedMeshRGBA(
         slitTouch[tIdx] = 1;
         appliedTouch.push(tIdx);
       }
+      // Dual-axis diagonal step isolation: seal horizontal jog between row y-1 (`prevWallCol`) and row y (`xb`)
+      if (prevWallRow === y - 1 && prevWallCol >= 0 && prevWallCol !== xb && y > 0) {
+        const cLo = Math.min(prevWallCol, xb) + 1;
+        const cHi = Math.max(prevWallCol, xb);
+        for (let col = cLo; col <= cHi; col++) {
+          const dIdx = (y - 1) * aw + col;
+          if (!slitDown[dIdx]) {
+            slitDown[dIdx] = 1;
+            appliedDown.push(dIdx);
+          }
+        }
+      }
+      prevWallCol = xb;
+      prevWallRow = y;
     }
+
     if (appliedRight.length === 0) return 0;
     const afterReachable = countReachableFromTorso();
-    // Strict Connectivity Guard: NEVER sever > 2.5% of the character into a floating disconnected limb!
     const maxAllowedLoss = Math.max(4, Math.floor(baselineReachable * 0.025));
     if (baselineReachable - afterReachable > maxAllowedLoss) {
       for (const rIdx of appliedRight) slitRight[rIdx] = 0;
+      for (const dIdx of appliedDown) slitDown[dIdx] = 0;
       for (const tIdx of appliedTouch) slitTouch[tIdx] = 0;
       return 0;
     }
@@ -1011,9 +1328,7 @@ export function buildConformingSkinnedMeshRGBA(
     }
   }
 
-  // B) Arm-Pressed-Against-Torso + Hand-to-Thigh Viterbi Ink-Watershed Seam (runs BEFORE torso-wall scan!)
-  // Joint-Forbidden Zone: strictly starts >= 30% below neck/shoulder so shoulder socket NEVER tears!
-  // Extends past hipRow into upper thigh (+14% height) when long hands press against trouser legs!
+  // B) Arm-Pressed-Against-Torso + Hand-to-Thigh Viterbi Ink-Watershed Seam
   {
     const armHugStartY = Math.min(
       hipRow - 2,
@@ -1065,7 +1380,7 @@ export function buildConformingSkinnedMeshRGBA(
     }
   }
 
-  // C) Optional User-Drawn 5-Second Scissors Slit Lines (protected by Connectivity Rollback Guard!)
+  // C) Optional User-Drawn Scissors Slit Lines with Dual-Axis Diagonal Isolation & Connectivity Guard
   if (options?.customSlitLines && options.customSlitLines.length > 0) {
     for (const line of options.customSlitLines) {
       const gx0 = Math.max(1, Math.min(aw - 2, Math.round(line.x0 * (aw - 1))));
@@ -1077,18 +1392,38 @@ export function buildConformingSkinnedMeshRGBA(
       const addedD: number[] = [];
       const addedT: number[] = [];
       const isVerticalDominant = Math.abs(gy1 - gy0) >= Math.abs(gx1 - gx0);
+      let prevCx = -1;
+      let prevCy = -1;
       for (let s = 0; s <= steps; s++) {
         const t = s / steps;
         const cx = Math.max(1, Math.min(aw - 2, Math.round(gx0 + (gx1 - gx0) * t)));
         const cy = Math.max(1, Math.min(ah - 2, Math.round(gy0 + (gy1 - gy0) * t)));
+        if (cx === prevCx && cy === prevCy) continue;
         const idx = cy * aw + cx;
-        if (!op[idx]) continue;
-        if (isVerticalDominant) {
-          if (!slitRight[idx]) { slitRight[idx] = 1; addedR.push(idx); }
-        } else {
-          if (!slitDown[idx]) { slitDown[idx] = 1; addedD.push(idx); }
+        if (op[idx]) {
+          if (isVerticalDominant) {
+            if (!slitRight[idx]) { slitRight[idx] = 1; addedR.push(idx); }
+            if (prevCy >= 0 && prevCx !== cx && prevCy !== cy) {
+              const yTop = Math.min(prevCy, cy);
+              for (let col = Math.min(prevCx, cx) + 1; col <= Math.max(prevCx, cx); col++) {
+                const dIdx = yTop * aw + col;
+                if (!slitDown[dIdx]) { slitDown[dIdx] = 1; addedD.push(dIdx); }
+              }
+            }
+          } else {
+            if (!slitDown[idx]) { slitDown[idx] = 1; addedD.push(idx); }
+            if (prevCx >= 0 && prevCx !== cx && prevCy !== cy) {
+              const xLeft = Math.min(prevCx, cx);
+              for (let row = Math.min(prevCy, cy) + 1; row <= Math.max(prevCy, cy); row++) {
+                const rIdx = row * aw + xLeft;
+                if (!slitRight[rIdx]) { slitRight[rIdx] = 1; addedR.push(rIdx); }
+              }
+            }
+          }
+          if (!slitTouch[idx]) { slitTouch[idx] = 1; addedT.push(idx); }
         }
-        if (!slitTouch[idx]) { slitTouch[idx] = 1; addedT.push(idx); }
+        prevCx = cx;
+        prevCy = cy;
       }
       if (addedR.length + addedD.length > 0) {
         const afterR = countReachableFromTorso();
@@ -1108,11 +1443,10 @@ export function buildConformingSkinnedMeshRGBA(
   const disconnectedLimbIslands =
     baselineReachable - finalReachable > Math.max(8, Math.floor(baselineReachable * 0.04)) ? 1 : 0;
 
-  // Helper: can topology walk directly between two 4-neighbor opaque pixels?
   const canStepTopo = canStepTopoRaw;
 
   // =========================================================================
-  // 2. SLIT-AWARE + INK-WATERSHED 6-REGION SEGMENTATION (ZERO MERGING!)
+  // 2. SLIT-AWARE + INK-WATERSHED 6-REGION SEGMENTATION (ZERO ALLOC DIAL QUEUE!)
   // =========================================================================
   const torsoY0 = Math.max(1, Math.round((anatomy.headEndV + (anatomy.hipV - anatomy.headEndV) * 0.2) * (ah - 1)));
   const torsoY1 = Math.min(ah - 2, Math.round((anatomy.hipV - 0.04) * (ah - 1)));
@@ -1175,17 +1509,38 @@ export function buildConformingSkinnedMeshRGBA(
     : Math.min(torsoRightCol - 1, headCol + maxFaceHalfCols);
   const upperHeadY = Math.max(2, Math.round(anatomy.headEndV * 0.62 * (ah - 1)));
 
-  // Dial's bucket geodesic 6-region partition RESPECTING topological slits & Ink-Watershed walls!
+  // Zero-allocation intrusive doubly-linked Dial's bucket queue (O(1) decrease-key, 0 JS arrays!)
   const region = new Int8Array(N).fill(-1);
   const rDist = new Int32Array(N).fill(1_000_000);
   const MAX_COST = 8192;
-  const buckets: number[][] = Array.from({ length: MAX_COST }, () => []);
+  const bucketHead = new Int32Array(MAX_COST).fill(-1);
+  const nodePrev = new Int32Array(N).fill(-1);
+  const nodeNext = new Int32Array(N).fill(-1);
+  const nodeBucket = new Int16Array(N).fill(-1);
+
+  const insertDialBucket = (idx: number, cost: number) => {
+    const oldB = nodeBucket[idx];
+    if (oldB >= 0) {
+      const p = nodePrev[idx];
+      const n = nodeNext[idx];
+      if (p >= 0) nodeNext[p] = n;
+      else bucketHead[oldB] = n;
+      if (n >= 0) nodePrev[n] = p;
+    }
+    const head = bucketHead[cost];
+    nodePrev[idx] = -1;
+    nodeNext[idx] = head;
+    if (head >= 0) nodePrev[head] = idx;
+    bucketHead[cost] = idx;
+    nodeBucket[idx] = cost;
+  };
+
   const pushReg = (idx: number, regId: number, cost = 0) => {
-    if (idx < 0 || idx >= N) return;
+    if (idx < 0 || idx >= N || cost < 0 || cost >= MAX_COST) return;
     if (cost < rDist[idx]) {
       rDist[idx] = cost;
       region[idx] = regId;
-      buckets[cost].push(idx);
+      insertDialBucket(idx, cost);
     }
   };
   const snapSeed = (nx: number, ny: number, regId: number) => {
@@ -1321,11 +1676,16 @@ export function buildConformingSkinnedMeshRGBA(
   }
 
   for (let c = 0; c < MAX_COST; c++) {
-    const b = buckets[c];
-    if (b.length === 0) continue;
-    for (let bi = 0; bi < b.length; bi++) {
-      const cur = b[bi];
+    while (bucketHead[c] !== -1) {
+      const cur = bucketHead[c];
+      const nxt = nodeNext[cur];
+      bucketHead[c] = nxt;
+      if (nxt >= 0) nodePrev[nxt] = -1;
+      nodePrev[cur] = -1;
+      nodeNext[cur] = -1;
+      nodeBucket[cur] = -1;
       if (rDist[cur] < c) continue;
+
       const lbl = region[cur];
       const cx = cur % aw;
       const cy = (cur - cx) / aw;
@@ -1334,9 +1694,7 @@ export function buildConformingSkinnedMeshRGBA(
         if (nx < 0 || nx >= aw || ny < 0 || ny >= ah) return;
         const nIdx = ny * aw + nx;
         const connected = canStepTopo(cx, cy, nx, ny);
-        // Extremely expensive across severed slits or transparent air!
         let stepCost = connected ? 2 : op[nIdx] ? 96 : 64;
-        // Ink-Watershed contour penalty: makes region splits snap RIGHT onto dark drawn ink outlines!
         if (connected && topoInkBarrier[nIdx] > 0) {
           stepCost += topoInkBarrier[nIdx] === 2 ? 14 : 8;
         }
@@ -1368,7 +1726,7 @@ export function buildConformingSkinnedMeshRGBA(
         if (nd < rDist[nIdx] && nd < MAX_COST) {
           rDist[nIdx] = nd;
           region[nIdx] = lbl;
-          buckets[nd].push(nIdx);
+          insertDialBucket(nIdx, nd);
         }
       };
       relax(cx - 1, cy);
@@ -1378,8 +1736,21 @@ export function buildConformingSkinnedMeshRGBA(
     }
   }
 
+  // Fallback region assignment for any remote unlabeled opaque pixel beyond MAX_COST
+  for (let i = 0; i < N; i++) {
+    if (op[i] && region[i] < 0) {
+      const gx = i % aw;
+      const gy = (i - gx) / aw;
+      if (gy <= headEndRow) region[i] = 0;
+      else if (effectiveBipedal && gy > hipRow) region[i] = gx < centerCol ? 4 : 5;
+      else if (gx < torsoLeftCol) region[i] = 2;
+      else if (gx > torsoRightCol) region[i] = 3;
+      else region[i] = 1;
+    }
+  }
+
   // =========================================================================
-  // 3. EUCLIDEAN DISTANCE TRANSFORM + V3 21-BONE BROADCAST SKELETON
+  // 3. EUCLIDEAN DISTANCE TRANSFORM + V3/V4 21-BONE BROADCAST SKELETON
   // =========================================================================
   const edt = new Float32Array(N);
   const INF = 1e6;
@@ -1415,7 +1786,6 @@ export function buildConformingSkinnedMeshRGBA(
     }
   }
 
-  // Extract TRUE arm skeleton: clavicle -> shoulder -> curved elbow -> wrist -> handTip (+ rigid prop detection!)
   const extractArmBones = (
     regId: 2 | 3,
     isLeft: boolean
@@ -1492,7 +1862,6 @@ export function buildConformingSkinnedMeshRGBA(
       step(cx, cy + 1);
     }
 
-    // O(N log N) EDT-Weighted Medial-Axis Dijkstra inside arm!
     const medialCost = new Float32Array(N).fill(1e9);
     const parent = new Int32Array(N).fill(-1);
     const mVis = new Uint8Array(N);
@@ -1656,7 +2025,6 @@ export function buildConformingSkinnedMeshRGBA(
 
     const elbowIdx = bestElbowScore > chordLen * 0.1 ? bestElbowIdx : Math.round(handPathIdx * 0.48);
     const elbow: Vec2 = { ...pathPoints[elbowIdx] };
-    // Wrist sits ~78% along elbow -> hand path (leaving a real flexible hand bone for wrist follow-through!)
     const wristIdx = Math.min(
       handPathIdx,
       Math.max(elbowIdx + 1, Math.round(elbowIdx + (handPathIdx - elbowIdx) * 0.78))
@@ -1680,7 +2048,7 @@ export function buildConformingSkinnedMeshRGBA(
     };
   };
 
-  // Extract V3 leg + TRUE ankle + heel + ball + toe landmarks for Reverse-Foot Roll IK!
+  // Extract V3/V4 leg + TRUE silhouette-aware foot direction (`footDir: +1 | -1`) for Heel, Ball & Toe!
   const extractLegBones = (regId: 4 | 5, isLeft: boolean): FootRigLandmarks => {
     const hipBand0 = Math.max(0, Math.round((anatomy.hipV - 0.02) * (ah - 1)));
     const hipBand1 = Math.min(ah - 1, Math.round((anatomy.hipV + 0.09) * (ah - 1)));
@@ -1710,13 +2078,11 @@ export function buildConformingSkinnedMeshRGBA(
     const soleY = maxY > minY ? maxY / Math.max(1, ah - 1) : anatomy.groundV;
     const legH = Math.max(0.08, soleY - hip.y);
 
-    // Detect narrowest ankle pinch in [76%..90%] down the leg (sits directly above the shoe/foot!)
-    const ankSearch0 = Math.max(minY, Math.round((hip.y + legH * 0.76) * (ah - 1)));
+    const ankSearch0 = Math.max(minY, Math.round((hip.y + legH * 0.72) * (ah - 1)));
     const ankSearch1 = Math.min(maxY, Math.round((hip.y + legH * 0.90) * (ah - 1)));
     let bestAnkleRow = Math.round((hip.y + legH * 0.85) * (ah - 1));
     let bestAnkleW = aw + 1;
-    let ankXSum = 0;
-    let ankXCnt = 0;
+    const rowCenters: Array<{ mid: number; w: number }> = [];
     for (let y = ankSearch0; y <= ankSearch1; y++) {
       let lx = aw;
       let rx = -1;
@@ -1728,12 +2094,19 @@ export function buildConformingSkinnedMeshRGBA(
       }
       if (rx >= lx) {
         const wRow = rx - lx + 1;
-        ankXSum += (lx + rx) * 0.5;
-        ankXCnt++;
+        rowCenters.push({ mid: (lx + rx) * 0.5, w: wRow });
         if (wRow < bestAnkleW) {
           bestAnkleW = wRow;
           bestAnkleRow = y;
         }
+      }
+    }
+    let ankXSum = 0;
+    let ankXCnt = 0;
+    for (let k = 0; k < rowCenters.length; k++) {
+      if (rowCenters[k].w <= bestAnkleW + 2) {
+        ankXSum += rowCenters[k].mid;
+        ankXCnt++;
       }
     }
     const ankleV = Math.max(hip.y + legH * 0.78, Math.min(soleY - legH * 0.10, bestAnkleRow / Math.max(1, ah - 1)));
@@ -1745,7 +2118,6 @@ export function buildConformingSkinnedMeshRGBA(
           : anatomy.footRightX;
     const ankle: Vec2 = { x: ankleX, y: ankleV };
 
-    // Measure actual shoe/foot horizontal span below ankleV for exact Heel, Ball & Toe pivots!
     let shoeMinX = aw;
     let shoeMaxX = -1;
     const shoeRow0 = Math.max(0, Math.round(ankleV * (ah - 1)));
@@ -1757,19 +2129,37 @@ export function buildConformingSkinnedMeshRGBA(
         }
       }
     }
-    const shoeMinU = shoeMaxX >= shoeMinX ? shoeMinX / Math.max(1, aw - 1) : ankleX - 0.03;
-    const shoeMaxU = shoeMaxX >= shoeMinX ? shoeMaxX / Math.max(1, aw - 1) : ankleX + 0.05;
+    const shoeMinU = shoeMaxX >= shoeMinX ? shoeMinX / Math.max(1, aw - 1) : isLeft ? ankleX - 0.05 : ankleX - 0.03;
+    const shoeMaxU = shoeMaxX >= shoeMinX ? shoeMaxX / Math.max(1, aw - 1) : isLeft ? ankleX + 0.03 : ankleX + 0.05;
+    const leftReach = Math.max(0, ankleX - shoeMinU);
+    const rightReach = Math.max(0, shoeMaxU - ankleX);
+    // True shoe orientation: -1 when shoe extends predominantly leftward (outward left foot), +1 when rightward
+    const footDir: 1 | -1 = leftReach > rightReach * 1.15 && leftReach > 0.015 ? -1 : 1;
     const footMinSpan = Math.max(0.035, legH * 0.16);
 
-    const heelX = Math.min(ankleX - footMinSpan * 0.35, shoeMinU + (shoeMaxU - shoeMinU) * 0.15);
-    const toeX = Math.max(ankleX + footMinSpan * 0.95, shoeMaxU);
-    const ballX = ankleX + (toeX - ankleX) * 0.58;
+    let heelX: number;
+    let ballX: number;
+    let toeX: number;
+    if (footDir > 0) {
+      heelX = Math.min(ankleX - footMinSpan * 0.35, shoeMinU + (shoeMaxU - shoeMinU) * 0.15);
+      toeX = Math.max(ankleX + footMinSpan * 0.95, shoeMaxU);
+      ballX = ankleX + (toeX - ankleX) * 0.58;
+      heelX = Math.max(0.005, Math.min(0.985, heelX));
+      toeX = Math.max(heelX + 0.012, Math.min(0.995, toeX));
+      ballX = Math.max(heelX + 0.004, Math.min(toeX - 0.004, ballX));
+    } else {
+      heelX = Math.max(ankleX + footMinSpan * 0.35, shoeMaxU - (shoeMaxU - shoeMinU) * 0.15);
+      toeX = Math.min(ankleX - footMinSpan * 0.95, shoeMinU);
+      ballX = ankleX + (toeX - ankleX) * 0.58;
+      heelX = Math.max(0.015, Math.min(0.995, heelX));
+      toeX = Math.max(0.005, Math.min(heelX - 0.012, toeX));
+      ballX = Math.max(toeX + 0.004, Math.min(heelX - 0.004, ballX));
+    }
 
-    const heel: Vec2 = { x: Math.max(0.01, heelX), y: soleY };
-    const ball: Vec2 = { x: Math.min(0.99, ballX), y: soleY };
-    const toe: Vec2 = { x: Math.min(0.995, toeX), y: soleY };
+    const heel: Vec2 = { x: heelX, y: soleY };
+    const ball: Vec2 = { x: ballX, y: soleY };
+    const toe: Vec2 = { x: toeX, y: soleY };
 
-    // Knee centered halfway between hip & ankle along real trouser medial axis
     const kneeV = (hip.y + ankle.y) * 0.5;
     const ky = Math.max(0, Math.min(ah - 1, Math.round(kneeV * (ah - 1))));
     let kxSum = 0;
@@ -1802,7 +2192,6 @@ export function buildConformingSkinnedMeshRGBA(
   let neckEndPt: Vec2 = { x: anatomy.neckX, y: anatomy.headEndV };
   let headEndPt: Vec2 = { x: anatomy.headCenterX, y: Math.max(0.03, anatomy.headCenterY - 0.12) };
 
-  // Apply optional user joint calibration pins (supports BOTH canonical snake_case & legacy camelCase!)
   if (options?.jointOverrides) {
     const ov = normalizeCanonicalJointOverrides(options.jointOverrides);
     const clampPt = (p: Vec2): Vec2 => ({
@@ -1890,23 +2279,18 @@ export function buildConformingSkinnedMeshRGBA(
     }
   }
 
-  // Canonical 21-Bone Broadcast Cartoon Skeleton (strictly sequential non-overlapping spine -> 0 squash inversions!)
   const bones: RestBoneSpec[] = [
-    // 0..2: Sequential S-Curve Spine & Rigid Head
     { id: 'pelvis', index: 0, parent: -1, start: pelvisStartPt, end: { x: pelvisStartPt.x, y: pelvisEndV } },
     { id: 'chest', index: 1, parent: 11, start: { x: pelvisStartPt.x, y: lumbarV }, end: { x: neckEndPt.x, y: chestTopV } },
     { id: 'head', index: 2, parent: 12, start: neckEndPt, end: headEndPt },
-    // 3..6: Arms (Upper + Forearm ending at true wrist!)
     { id: 'arm_l_upper', index: 3, parent: 13, start: armL.shoulder, end: armL.elbow },
     { id: 'arm_l_lower', index: 4, parent: 3, start: armL.elbow, end: armL.wrist },
     { id: 'arm_r_upper', index: 5, parent: 15, start: armR.shoulder, end: armR.elbow },
     { id: 'arm_r_lower', index: 6, parent: 5, start: armR.elbow, end: armR.wrist },
-    // 7..10: Legs (Thigh + Shin ending at TRUE ANKLE!)
     { id: 'leg_l_upper', index: 7, parent: 0, start: legL.hip, end: legL.knee },
     { id: 'leg_l_lower', index: 8, parent: 7, start: legL.knee, end: legL.ankle },
     { id: 'leg_r_upper', index: 9, parent: 0, start: legR.hip, end: legR.knee },
     { id: 'leg_r_lower', index: 10, parent: 9, start: legR.knee, end: legR.ankle },
-    // 11..20: V3 Broadcast Spine, Neck, Clavicles, Wrists/Hands, Feet/Ankles & Toes!
     { id: 'lumbar', index: 11, parent: 0, start: { x: anatomy.centerX, y: pelvisEndV }, end: { x: anatomy.centerX, y: lumbarV } },
     { id: 'neck', index: 12, parent: 1, start: { x: neckEndPt.x, y: chestTopV }, end: neckEndPt },
     { id: 'clavicle_l', index: 13, parent: 1, start: { x: anatomy.centerX, y: chestTopV }, end: armL.shoulder },
@@ -1920,7 +2304,7 @@ export function buildConformingSkinnedMeshRGBA(
   ];
 
   // =========================================================================
-  // 4. JOINT-ALIGNED NON-UNIFORM CONFORMING MESH + DIAMOND DIAGONALS (0 INVERSIONS!)
+  // 4. WATER-TIGHT MANIFOLD MESH (UNIFIED WELD POOL + STEINER FAN SPLITTING!)
   // =========================================================================
   const uLines = buildJointAlignedAxisLines(
     Math.max(18, Math.min(26, Math.round((srcW / Math.max(srcW, srcH)) * 28))),
@@ -1966,7 +2350,6 @@ export function buildConformingSkinnedMeshRGBA(
     const hi = Math.max(r1, r2);
     if (lo === 0 && hi === 1) return true;
     if (lo === 1 && (hi === 4 || hi === 5)) return true;
-    // Legs weld strictly at top crotch pivot ONLY (never glue thighs/knees/ankles together!)
     if (lo === 4 && hi === 5) return cellV <= anatomy.hipV + 0.024;
     if (lo === 1 && (hi === 2 || hi === 3)) {
       const side = hi === 2 ? 'left' : 'right';
@@ -1975,8 +2358,6 @@ export function buildConformingSkinnedMeshRGBA(
           return false;
         }
       }
-      // Arms anatomically weld to torso ONLY at the upper shoulder/armpit socket —
-      // NEVER weld forearms/hands to the waist or pelvis below the armpit (0% birleşme)!
       if (cellV >= anatomy.headEndV + spineH * 0.48) {
         return false;
       }
@@ -2003,11 +2384,10 @@ export function buildConformingSkinnedMeshRGBA(
       const tx0 = Math.floor(uLines[cx] * aw);
       const tx1 = Math.max(tx0 + 1, Math.min(aw, Math.ceil(uLines[cx + 1] * aw)));
 
-      const pStep = Math.max(1, Math.min(2, Math.floor((sx1 - sx0) / 4)));
       let hasAlpha = false;
-      for (let y = sy0; y < sy1 && !hasAlpha; y += pStep) {
+      for (let y = sy0; y < sy1 && !hasAlpha; y++) {
         const row = y * srcW;
-        for (let x = sx0; x < sx1; x += pStep) {
+        for (let x = sx0; x < sx1; x++) {
           if (rgba[(row + x) * 4 + 3] > 14) {
             hasAlpha = true;
             break;
@@ -2047,7 +2427,8 @@ export function buildConformingSkinnedMeshRGBA(
       if (bestR === -1) {
         const mtX = Math.min(aw - 1, Math.floor(((uLines[cx] + uLines[cx + 1]) * 0.5) * aw));
         const mtY = Math.min(ah - 1, Math.floor(cellV * ah));
-        bestR = Math.max(0, region[mtY * aw + mtX]);
+        const nearR = region[mtY * aw + mtX];
+        bestR = nearR >= 0 ? nearR : 1;
         mask |= 1 << bestR;
       }
       cellRegion[cIdx] = bestR;
@@ -2103,7 +2484,49 @@ export function buildConformingSkinnedMeshRGBA(
     return false;
   };
 
-  // Union-Find over 4 local corners per cell: TL=0, TR=1, BL=2, BR=3
+  /** Checks whether region `reg` connects topologically across vertical grid line `uLines[cxLeft + 1]` across Pass-A & Pass-B neighbors */
+  const regionConnectsHoriz = (cxLeft: number, cyRow: number, reg: number): boolean => {
+    const cL = cyRow * meshCols + cxLeft;
+    const cR = cL + 1;
+    if (!cellActive[cL] || !cellActive[cR]) return false;
+    const hasRegL = cellIsSplit[cL] ? (cellRegMask[cL] & (1 << reg)) !== 0 : cellRegion[cL] === reg;
+    const hasRegR = cellIsSplit[cR] ? (cellRegMask[cR] & (1 << reg)) !== 0 : cellRegion[cR] === reg;
+    if (!hasRegL || !hasRegR) return false;
+
+    const bx = Math.max(1, Math.min(aw - 1, Math.round(uLines[cxLeft + 1] * aw)));
+    const ty0 = Math.max(0, Math.floor(vLines[cyRow] * ah) - 1);
+    const ty1 = Math.min(ah - 1, Math.ceil(vLines[cyRow + 1] * ah));
+    for (let ty = ty0; ty <= ty1; ty++) {
+      if (!canStepTopo(bx - 1, ty, bx, ty)) continue;
+      if (region[ty * aw + (bx - 1)] === reg || region[ty * aw + bx] === reg) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /** Checks whether region `reg` connects topologically across horizontal grid line `vLines[cyTop + 1]` across Pass-A & Pass-B neighbors */
+  const regionConnectsVert = (cxCol: number, cyTop: number, reg: number): boolean => {
+    const cT = cyTop * meshCols + cxCol;
+    const cB = cT + meshCols;
+    if (!cellActive[cT] || !cellActive[cB]) return false;
+    const hasRegT = cellIsSplit[cT] ? (cellRegMask[cT] & (1 << reg)) !== 0 : cellRegion[cT] === reg;
+    const hasRegB = cellIsSplit[cB] ? (cellRegMask[cB] & (1 << reg)) !== 0 : cellRegion[cB] === reg;
+    if (!hasRegT || !hasRegB) return false;
+
+    const by = Math.max(1, Math.min(ah - 1, Math.round(vLines[cyTop + 1] * ah)));
+    const tx0 = Math.max(0, Math.floor(uLines[cxCol] * aw) - 1);
+    const tx1 = Math.min(aw - 1, Math.ceil(uLines[cxCol + 1] * aw));
+    for (let tx = tx0; tx <= tx1; tx++) {
+      if (!canStepTopo(tx, by - 1, tx, by)) continue;
+      if (region[(by - 1) * aw + tx] === reg || region[by * aw + tx] === reg) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Union-Find over 4 local corners per Pass-A cell: TL=0, TR=1, BL=2, BR=3
   const ufParent = new Int32Array(totalCells * 4);
   for (let i = 0; i < ufParent.length; i++) ufParent[i] = i;
   const ufFind = (a: number): number => {
@@ -2148,12 +2571,32 @@ export function buildConformingSkinnedMeshRGBA(
   const vertRegionVotes: number[][] = [];
   const vertPropTag: number[] = [];
   const gridVertByRegion = new Map<string, number>();
+  // Unified spatial pool per region `0..5` so same-region vertices within `weldEps` ALWAYS fuse to 1 vertex ID!
+  const regionVertLists: number[][] = [[], [], [], [], [], []];
+  const weldEpsU = Math.max(1e-4, 0.75 / srcW);
+  const weldEpsV = Math.max(1e-4, 0.75 / srcH);
+
+  const registerVertInRegion = (vid: number, r: number) => {
+    if (r < 0 || r >= 6) return;
+    if (vertRegionVotes[vid][r] === 0) {
+      regionVertLists[r].push(vid);
+    }
+    vertRegionVotes[vid][r]++;
+  };
 
   const getVertId = (cellIdx: number, corner: 0 | 1 | 2 | 3, cx: number, cy: number): number => {
     const root = ufFind(cellIdx * 4 + corner);
     let vid = rootToVert[root];
     const gx = cx + (corner === 1 || corner === 3 ? 1 : 0);
     const gy = cy + (corner === 2 || corner === 3 ? 1 : 0);
+    const r = cellRegion[cellIdx];
+    if (vid === -1 && r >= 0 && r < 6) {
+      const existingSameReg = gridVertByRegion.get(`${gx},${gy},${r}`);
+      if (existingSameReg !== undefined) {
+        vid = existingSameReg;
+        rootToVert[root] = vid;
+      }
+    }
     if (vid === -1) {
       vid = restUVList.length >> 1;
       rootToVert[root] = vid;
@@ -2161,16 +2604,14 @@ export function buildConformingSkinnedMeshRGBA(
       vertRegionVotes.push([0, 0, 0, 0, 0, 0]);
       vertPropTag.push(0);
     }
-    const r = cellRegion[cellIdx];
     if (r >= 0 && r < 6) {
-      vertRegionVotes[vid][r]++;
+      registerVertInRegion(vid, r);
       gridVertByRegion.set(`${gx},${gy},${r}`, vid);
     }
     if (cellHasProp[cellIdx] > 0) vertPropTag[vid] = cellHasProp[cellIdx];
     return vid;
   };
 
-  // Layer order (facing right): arm_r(0), leg_r(1), torso(2), leg_l(3), head(4), arm_l(5)
   const regionToLayer = [4, 2, 5, 0, 3, 1];
   const regionToLayerMirrored = [4, 2, 0, 5, 1, 3];
 
@@ -2178,21 +2619,13 @@ export function buildConformingSkinnedMeshRGBA(
     a: number;
     b: number;
     c: number;
+    reg: number;
     layer: number;
     layerMirrored: number;
   }
   const rawTris: RawTri[] = [];
-  const adjSets: Set<number>[] = [];
-  const ensureAdj = () => {
-    while (adjSets.length < (restUVList.length >> 1)) adjSets.push(new Set());
-  };
-  const link = (u: number, v: number) => {
-    if (u === v) return;
-    adjSets[u].add(v);
-    adjSets[v].add(u);
-  };
 
-  // Pass A: Emit continuous manifold cells with DIAMOND-ALTERNATING diagonals (symmetric 95° zero-inversion folds!)
+  // Pass A: Emit manifold cells; choose silhouette-hugging diagonal on boundary cells so outer air half culls cleanly!
   for (let cy = 0; cy < meshRows; cy++) {
     for (let cx = 0; cx < meshCols; cx++) {
       const cIdx = cy * meshCols + cx;
@@ -2202,55 +2635,79 @@ export function buildConformingSkinnedMeshRGBA(
       const vBL = getVertId(cIdx, 2, cx, cy);
       const vBR = getVertId(cIdx, 3, cx, cy);
 
-      ensureAdj();
-      link(vTL, vTR);
-      link(vTR, vBR);
-      link(vBR, vBL);
-      link(vBL, vTL);
-
       const reg = Math.max(0, cellRegion[cIdx]);
       const layer = regionToLayer[reg];
       const layerMirrored = regionToLayerMirrored[reg];
-      if (((cx + cy) & 1) === 0) {
-        link(vTL, vBR);
-        rawTris.push({ a: vTL, b: vTR, c: vBR, layer, layerMirrored });
-        rawTris.push({ a: vTL, b: vBR, c: vBL, layer, layerMirrored });
+
+      const opTL = sampleBilinearAlpha(rgba, srcW, srcH, uLines[cx], vLines[cy]) > 14 ? 1 : 0;
+      const opTR = sampleBilinearAlpha(rgba, srcW, srcH, uLines[cx + 1], vLines[cy]) > 14 ? 1 : 0;
+      const opBL = sampleBilinearAlpha(rgba, srcW, srcH, uLines[cx], vLines[cy + 1]) > 14 ? 1 : 0;
+      const opBR = sampleBilinearAlpha(rgba, srcW, srcH, uLines[cx + 1], vLines[cy + 1]) > 14 ? 1 : 0;
+      const cornerSum = opTL + opTR + opBL + opBR;
+
+      let useTLtoBR = ((cx + cy) & 1) === 0;
+      if (cornerSum === 1) {
+        // Isolate the single opaque corner into its own triangle so the opposite empty half culls cleanly
+        if (opTL === 1 || opBR === 1) useTLtoBR = false; // TR-BL diagonal isolates TL and BR
+        else useTLtoBR = true; // TL-BR diagonal isolates TR and BL
+      } else if (cornerSum === 3) {
+        // Isolate the single empty corner so it culls without taking opaque interior with it
+        if (opTL === 0 || opBR === 0) useTLtoBR = false;
+        else useTLtoBR = true;
+      }
+
+      if (useTLtoBR) {
+        rawTris.push({ a: vTL, b: vTR, c: vBR, reg, layer, layerMirrored });
+        rawTris.push({ a: vTL, b: vBR, c: vBL, reg, layer, layerMirrored });
       } else {
-        link(vTR, vBL);
-        rawTris.push({ a: vTL, b: vTR, c: vBL, layer, layerMirrored });
-        rawTris.push({ a: vTR, b: vBR, c: vBL, layer, layerMirrored });
+        rawTris.push({ a: vTL, b: vTR, c: vBL, reg, layer, layerMirrored });
+        rawTris.push({ a: vTR, b: vBR, c: vBL, reg, layer, layerMirrored });
       }
     }
   }
 
-  // Pass B: Exact per-region clipped sub-quads for cells straddling non-weldable region seams
-  const splitVertPool = new Map<string, number>();
-  const allocSubVert = (u: number, v: number, r: number, propTag: number): number => {
+  // Pass B: Exact per-region clipped sub-quads welded strictly within same-region `(quantU, quantV, regionId)` pool
+  const allocSubVert = (rawU: number, rawV: number, r: number, propTag: number, _unused?: boolean): number => {
+    let u = rawU;
+    let v = rawV;
     const igx = findAxisCell(uLines, u);
     const igy = findAxisCell(vLines, v);
-    // Check nearest grid intersection for seamless same-region corner welding!
-    const candX = Math.abs(u - uLines[igx]) < Math.abs(u - uLines[igx + 1]) ? igx : igx + 1;
-    const candY = Math.abs(v - vLines[igy]) < Math.abs(v - vLines[igy + 1]) ? igy : igy + 1;
-    if (Math.abs(u - uLines[candX]) < 0.0025 && Math.abs(v - vLines[candY]) < 0.0025) {
-      const existing = gridVertByRegion.get(`${candX},${candY},${r}`);
-      if (existing !== undefined) {
-        if (propTag > 0) vertPropTag[existing] = propTag;
-        return existing;
+    const candX = Math.abs(u - uLines[igx]) <= Math.abs(u - uLines[igx + 1]) ? igx : igx + 1;
+    const candY = Math.abs(v - vLines[igy]) <= Math.abs(v - vLines[igy + 1]) ? igy : igy + 1;
+    const onGridX = Math.abs(u - uLines[candX]) <= weldEpsU;
+    const onGridY = Math.abs(v - vLines[candY]) <= weldEpsV;
+    if (onGridX) u = uLines[candX];
+    if (onGridY) v = vLines[candY];
+
+    if (onGridX && onGridY) {
+      const exactGrid = gridVertByRegion.get(`${candX},${candY},${r}`);
+      if (exactGrid !== undefined) {
+        if (propTag > 0) vertPropTag[exactGrid] = propTag;
+        return exactGrid;
       }
     }
-    const qKey = `${Math.round(u * srcW)},${Math.round(v * srcH)},${r}`;
-    const pooled = splitVertPool.get(qKey);
-    if (pooled !== undefined) {
-      if (propTag > 0) vertPropTag[pooled] = propTag;
-      return pooled;
+
+    // Search unified region pool (covers Pass-A & Pass-B vertices of region `r`!)
+    const pool = regionVertLists[r];
+    for (let i = 0; i < pool.length; i++) {
+      const candVid = pool[i];
+      if (
+        Math.abs(restUVList[candVid * 2] - u) <= weldEpsU &&
+        Math.abs(restUVList[candVid * 2 + 1] - v) <= weldEpsV
+      ) {
+        if (propTag > 0) vertPropTag[candVid] = propTag;
+        return candVid;
+      }
     }
+
     const vid = restUVList.length >> 1;
     restUVList.push(u, v);
-    const votes = [0, 0, 0, 0, 0, 0];
-    votes[r] = 1;
-    vertRegionVotes.push(votes);
+    vertRegionVotes.push([0, 0, 0, 0, 0, 0]);
     vertPropTag.push(propTag);
-    splitVertPool.set(qKey, vid);
+    registerVertInRegion(vid, r);
+    if (onGridX && onGridY) {
+      gridVertByRegion.set(`${candX},${candY},${r}`, vid);
+    }
     return vid;
   };
 
@@ -2289,44 +2746,362 @@ export function buildConformingSkinnedMeshRGBA(
         }
         if (maxPx < minPx || maxPy < minPy) continue;
 
-        const hasSameLeft = cx > 0 && cellActive[cIdx - 1] && (cellRegMask[cIdx - 1] & (1 << r)) !== 0 && !cellIsSplit[cIdx - 1];
-        const hasSameRight = cx + 1 < meshCols && cellActive[cIdx + 1] && (cellRegMask[cIdx + 1] & (1 << r)) !== 0 && !cellIsSplit[cIdx + 1];
-        const hasSameUp = cy > 0 && cellActive[cIdx - meshCols] && (cellRegMask[cIdx - meshCols] & (1 << r)) !== 0 && !cellIsSplit[cIdx - meshCols];
-        const hasSameDown = cy + 1 < meshRows && cellActive[cIdx + meshCols] && (cellRegMask[cIdx + meshCols] & (1 << r)) !== 0 && !cellIsSplit[cIdx + meshCols];
+        const hasSameLeft = cx > 0 && regionConnectsHoriz(cx - 1, cy, r);
+        const hasSameRight = cx + 1 < meshCols && regionConnectsHoriz(cx, cy, r);
+        const hasSameUp = cy > 0 && regionConnectsVert(cx, cy - 1, r);
+        const hasSameDown = cy + 1 < meshRows && regionConnectsVert(cx, cy, r);
 
-        const u0 = hasSameLeft ? uLines[cx] : Math.max(uLines[cx], minPx / srcW);
-        const u1 = hasSameRight ? uLines[cx + 1] : Math.min(uLines[cx + 1], (maxPx + 1) / srcW);
-        const v0 = hasSameUp ? vLines[cy] : Math.max(vLines[cy], minPy / srcH);
-        const v1 = hasSameDown ? vLines[cy + 1] : Math.min(vLines[cy + 1], (maxPy + 1) / srcH);
+        const sliverU = Math.max(0.006, 1.6 / srcW);
+        const sliverV = Math.max(0.006, 1.6 / srcH);
+        let u0 = hasSameLeft ? uLines[cx] : Math.max(uLines[cx], minPx / srcW);
+        let u1 = hasSameRight ? uLines[cx + 1] : Math.min(uLines[cx + 1], (maxPx + 1) / srcW);
+        let v0 = hasSameUp ? vLines[cy] : Math.max(vLines[cy], minPy / srcH);
+        let v1 = hasSameDown ? vLines[cy + 1] : Math.min(vLines[cy + 1], (maxPy + 1) / srcH);
+        if (u0 - uLines[cx] > 0 && u0 - uLines[cx] < sliverU && uLines[cx + 1] - uLines[cx] > sliverU * 2.2) u0 = uLines[cx];
+        if (uLines[cx + 1] - u1 > 0 && uLines[cx + 1] - u1 < sliverU && uLines[cx + 1] - uLines[cx] > sliverU * 2.2) u1 = uLines[cx + 1];
+        if (v0 - vLines[cy] > 0 && v0 - vLines[cy] < sliverV && vLines[cy + 1] - vLines[cy] > sliverV * 2.2) v0 = vLines[cy];
+        if (vLines[cy + 1] - v1 > 0 && vLines[cy + 1] - v1 < sliverV && vLines[cy + 1] - vLines[cy] > sliverV * 2.2) v1 = vLines[cy + 1];
         if (u1 - u0 < 1e-4 || v1 - v0 < 1e-4) continue;
 
-        const vTL = allocSubVert(u0, v0, r, rPropTag);
-        const vTR = allocSubVert(u1, v0, r, rPropTag);
-        const vBL = allocSubVert(u0, v1, r, rPropTag);
-        const vBR = allocSubVert(u1, v1, r, rPropTag);
-
-        ensureAdj();
-        link(vTL, vTR);
-        link(vTR, vBR);
-        link(vBR, vBL);
-        link(vBL, vTL);
-        link(vTL, vBR);
+        const vTL = allocSubVert(u0, v0, r, rPropTag, hasSameLeft || hasSameUp);
+        const vTR = allocSubVert(u1, v0, r, rPropTag, hasSameRight || hasSameUp);
+        const vBL = allocSubVert(u0, v1, r, rPropTag, hasSameLeft || hasSameDown);
+        const vBR = allocSubVert(u1, v1, r, rPropTag, hasSameRight || hasSameDown);
 
         const layer = regionToLayer[r];
         const layerMirrored = regionToLayerMirrored[r];
-        rawTris.push({ a: vTL, b: vTR, c: vBR, layer, layerMirrored });
-        rawTris.push({ a: vTL, b: vBR, c: vBL, layer, layerMirrored });
+        if (((cx + cy) & 1) === 0) {
+          if (vTL !== vTR && vTR !== vBR && vBR !== vTL) {
+            rawTris.push({ a: vTL, b: vTR, c: vBR, reg: r, layer, layerMirrored });
+          }
+          if (vTL !== vBR && vBR !== vBL && vBL !== vTL) {
+            rawTris.push({ a: vTL, b: vBR, c: vBL, reg: r, layer, layerMirrored });
+          }
+        } else {
+          if (vTL !== vTR && vTR !== vBL && vBL !== vTL) {
+            rawTris.push({ a: vTL, b: vTR, c: vBL, reg: r, layer, layerMirrored });
+          }
+          if (vTR !== vBR && vBR !== vBL && vBL !== vTR) {
+            rawTris.push({ a: vTR, b: vBR, c: vBL, reg: r, layer, layerMirrored });
+          }
+        }
       }
     }
   }
 
-  const vertexCount = restUVList.length >> 1;
-  if (vertexCount < 4 || rawTris.length < 2) return null;
+  // Pass B.5: Euclidean `< 0.80 px` Seam & Same-Region Vertex Welder (`unweldedSeamPairs === 0`!)
+  {
+    const preVertCount = restUVList.length >> 1;
+    const remapSameReg = new Int32Array(preVertCount);
+    const bestRegOf = new Uint8Array(preVertCount);
+    for (let vi = 0; vi < preVertCount; vi++) {
+      remapSameReg[vi] = vi;
+      const votes = vertRegionVotes[vi];
+      let bestR = 1;
+      let bestV = -1;
+      for (let r = 0; r < 6; r++) {
+        if (votes[r] > bestV) {
+          bestV = votes[r];
+          bestR = r;
+        }
+      }
+      bestRegOf[vi] = bestR;
+    }
 
-  const restUV = new Float32Array(restUVList);
+    const isNearSeveredLoop = (u: number, v: number): boolean => {
+      for (let k = 0; k < severedLoops.length; k++) {
+        const sl = severedLoops[k];
+        if (
+          u >= sl.holeMinU - 0.03 &&
+          u <= sl.holeMaxU + 0.03 &&
+          v >= sl.holeMinV - 0.03 &&
+          v <= sl.holeMaxV + 0.03
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const isInJointSeamZone = (u: number, v: number, rA: number, rB: number): boolean => {
+      if (rA === rB) return true;
+      if (allowedCrossPair(rA, rB, v)) return true;
+      const lo = Math.min(rA, rB);
+      const hi = Math.max(rA, rB);
+      const rad = 0.072;
+      if (lo === 0 && hi === 1) {
+        return Math.hypot(u - anatomy.neckX, v - anatomy.headEndV) <= rad;
+      }
+      if (lo === 1 && hi === 2) {
+        return Math.hypot(u - armL.shoulder.x, v - armL.shoulder.y) <= rad;
+      }
+      if (lo === 1 && hi === 3) {
+        return Math.hypot(u - armR.shoulder.x, v - armR.shoulder.y) <= rad;
+      }
+      if (lo === 1 && hi === 4) {
+        return Math.hypot(u - legL.hip.x, v - legL.hip.y) <= rad;
+      }
+      if (lo === 1 && hi === 5) {
+        return Math.hypot(u - legR.hip.x, v - legR.hip.y) <= rad;
+      }
+      return false;
+    };
+
+    const findCanon = (v: number): number => {
+      let r = v;
+      while (remapSameReg[r] !== r) r = remapSameReg[r];
+      return r;
+    };
+
+    const weldPxSq = 0.8 * 0.8;
+    for (let vi = 0; vi < preVertCount; vi++) {
+      if (remapSameReg[vi] !== vi) continue;
+      const uA = restUVList[vi * 2];
+      const vA = restUVList[vi * 2 + 1];
+      if (isNearSeveredLoop(uA, vA)) continue;
+      const rA = bestRegOf[vi];
+
+      for (let vj = vi + 1; vj < preVertCount; vj++) {
+        const cj = findCanon(vj);
+        if (cj === vi) continue;
+        const uB = restUVList[cj * 2];
+        const vB = restUVList[cj * 2 + 1];
+        const dxPx = (uA - uB) * srcW;
+        if (Math.abs(dxPx) > 0.8) continue;
+        const dyPx = (vA - vB) * srcH;
+        if (Math.abs(dyPx) > 0.8) continue;
+        if (dxPx * dxPx + dyPx * dyPx > weldPxSq) continue;
+        if (isNearSeveredLoop(uB, vB)) continue;
+        const rB = bestRegOf[cj];
+        if (!isInJointSeamZone((uA + uB) * 0.5, (vA + vB) * 0.5, rA, rB)) continue;
+
+        remapSameReg[cj] = vi;
+        for (let r = 0; r < 6; r++) vertRegionVotes[vi][r] += vertRegionVotes[cj][r];
+        if (vertPropTag[cj] > 0) vertPropTag[vi] = vertPropTag[cj];
+        if (rA !== rB) sharedJointSeamEdges++;
+      }
+    }
+
+    for (let i = 0; i < rawTris.length; i++) {
+      rawTris[i].a = findCanon(rawTris[i].a);
+      rawTris[i].b = findCanon(rawTris[i].b);
+      rawTris[i].c = findCanon(rawTris[i].c);
+    }
+  }
+
+  // Pass C: Collinear Steiner Midpoint Fan Edge Splitting -> GUARANTEES 0 T-Junctions across Pass-A & Pass-B!
+  {
+    const steinerPerpEps = 2e-4;
+    const steinerTEps = 1e-3;
+    const totalVertsNow = restUVList.length >> 1;
+
+    const vertMask = new Uint8Array(totalVertsNow);
+    for (let vi = 0; vi < totalVertsNow; vi++) {
+      let m = 0;
+      const votes = vertRegionVotes[vi];
+      for (let r = 0; r < 6; r++) {
+        if (votes[r] > 0) m |= 1 << r;
+      }
+      vertMask[vi] = m;
+    }
+
+    for (let splitPass = 0; splitPass < 4; splitPass++) {
+      let splitAny = false;
+      const nextTris: RawTri[] = [];
+
+      for (let ti = 0; ti < rawTris.length; ti++) {
+        const tri = rawTris[ti];
+        if (tri.a === tri.b || tri.b === tri.c || tri.c === tri.a) continue;
+        const verts: [number, number, number] = [tri.a, tri.b, tri.c];
+        let didSplitTri = false;
+
+        for (let ei = 0; ei < 3; ei++) {
+          const va = verts[ei];
+          const vb = verts[(ei + 1) % 3];
+          const vc = verts[(ei + 2) % 3];
+
+          const ax = restUVList[va * 2];
+          const ay = restUVList[va * 2 + 1];
+          const bx = restUVList[vb * 2];
+          const by = restUVList[vb * 2 + 1];
+          const dx = bx - ax;
+          const dy = by - ay;
+          const lenSq = dx * dx + dy * dy;
+          if (lenSq < 1e-9) continue;
+
+          const minEx = Math.min(ax, bx) - steinerPerpEps;
+          const maxEx = Math.max(ax, bx) + steinerPerpEps;
+          const minEy = Math.min(ay, by) - steinerPerpEps;
+          const maxEy = Math.max(ay, by) + steinerPerpEps;
+          const sharedEdgeMask = (1 << tri.reg) | (vertMask[va] & vertMask[vb]);
+
+          let mids: Array<{ vid: number; t: number }> | null = null;
+          for (let vm = 0; vm < totalVertsNow; vm++) {
+            if (vm === va || vm === vb || vm === vc) continue;
+            if ((vertMask[vm] & sharedEdgeMask) === 0) continue;
+            const mx = restUVList[vm * 2];
+            if (mx < minEx || mx > maxEx) continue;
+            const my = restUVList[vm * 2 + 1];
+            if (my < minEy || my > maxEy) continue;
+
+            const t = ((mx - ax) * dx + (my - ay) * dy) / lenSq;
+            if (t <= steinerTEps || t >= 1 - steinerTEps) continue;
+            const px = ax + dx * t;
+            const py = ay + dy * t;
+            const dPerpSq = (mx - px) * (mx - px) + (my - py) * (my - py);
+            if (dPerpSq <= steinerPerpEps * steinerPerpEps) {
+              if (!mids) mids = [];
+              mids.push({ vid: vm, t });
+            }
+          }
+
+          if (mids && mids.length > 0) {
+            mids.sort((m1, m2) => m1.t - m2.t);
+            let prevV = va;
+            for (let k = 0; k < mids.length; k++) {
+              const curV = mids[k].vid;
+              if (curV !== prevV && curV !== vc) {
+                nextTris.push({
+                  a: prevV,
+                  b: curV,
+                  c: vc,
+                  reg: tri.reg,
+                  layer: tri.layer,
+                  layerMirrored: tri.layerMirrored,
+                });
+                prevV = curV;
+              }
+            }
+            if (prevV !== vb && vb !== vc) {
+              nextTris.push({
+                a: prevV,
+                b: vb,
+                c: vc,
+                reg: tri.reg,
+                layer: tri.layer,
+                layerMirrored: tri.layerMirrored,
+              });
+            }
+            didSplitTri = true;
+            splitAny = true;
+            break;
+          }
+        }
+
+        if (!didSplitTri) {
+          nextTris.push(tri);
+        }
+      }
+
+      rawTris.length = 0;
+      for (let i = 0; i < nextTris.length; i++) rawTris.push(nextTris[i]);
+      if (!splitAny) break;
+    }
+  }
+
+  // Pass D: Strict Centroid-Opaque (`alpha >= 4`) Culling (`transparentCentroidTris === 0` & `0` T-junctions!)
+  let culledAirWebbingTriangles = 0;
+  const keptTris: RawTri[] = [];
+  const rejectedByReg: RawTri[][] = [[], [], [], [], [], []];
+  const keptCountByReg = [0, 0, 0, 0, 0, 0];
+  const hadRawByReg = [0, 0, 0, 0, 0, 0];
+
+  for (let i = 0; i < rawTris.length; i++) {
+    const t = rawTris[i];
+    if (t.a === t.b || t.b === t.c || t.c === t.a) {
+      culledAirWebbingTriangles++;
+      continue;
+    }
+    const u0 = restUVList[t.a * 2];
+    const v0 = restUVList[t.a * 2 + 1];
+    const u1 = restUVList[t.b * 2];
+    const v1 = restUVList[t.b * 2 + 1];
+    const u2 = restUVList[t.c * 2];
+    const v2 = restUVList[t.c * 2 + 1];
+    const area2 = Math.abs((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0));
+    if (area2 < 1e-9) {
+      culledAirWebbingTriangles++;
+      continue;
+    }
+    hadRawByReg[t.reg]++;
+    const sup = classifyTriangleAlphaSupport(rgba, srcW, srcH, u0, v0, u1, v1, u2, v2, 8);
+    if (sup.isPureAirOrWebbing) {
+      culledAirWebbingTriangles++;
+      continue;
+    }
+    if (hasOpaqueCentroidRgba(rgba, srcW, srcH, u0, v0, u1, v1, u2, v2, 4)) {
+      keptTris.push(t);
+      keptCountByReg[t.reg]++;
+    } else {
+      culledAirWebbingTriangles++;
+      rejectedByReg[t.reg].push(t);
+    }
+  }
+
+  // Fallback ONLY if an ultra-thin 1px region lost 100% of its triangles: split strictly deep interior (`minBary >= 0.22`)
+  for (let r = 0; r < 6; r++) {
+    if (hadRawByReg[r] === 0 || keptCountByReg[r] > 0) continue;
+    for (const t of rejectedByReg[r]) {
+      const u0 = restUVList[t.a * 2], v0 = restUVList[t.a * 2 + 1];
+      const u1 = restUVList[t.b * 2], v1 = restUVList[t.b * 2 + 1];
+      const u2 = restUVList[t.c * 2], v2 = restUVList[t.c * 2 + 1];
+      const anc = findInteriorOpaqueAnchorUV(rgba, srcW, srcH, u0, v0, u1, v1, u2, v2, 8);
+      if (!anc) continue;
+      const vm = restUVList.length >> 1;
+      restUVList.push(anc.u, anc.v);
+      const votes = [0, 0, 0, 0, 0, 0];
+      votes[r] = 2;
+      vertRegionVotes.push(votes);
+      vertPropTag.push(vertPropTag[t.a] || vertPropTag[t.b] || vertPropTag[t.c]);
+      for (const [sa, sb, sc] of [[t.a, t.b, vm], [t.b, t.c, vm], [t.c, t.a, vm]] as Array<[number, number, number]>) {
+        const su0 = restUVList[sa * 2], sv0 = restUVList[sa * 2 + 1];
+        const su1 = restUVList[sb * 2], sv1 = restUVList[sb * 2 + 1];
+        const su2 = restUVList[sc * 2], sv2 = restUVList[sc * 2 + 1];
+        if (hasOpaqueCentroidRgba(rgba, srcW, srcH, su0, sv0, su1, sv1, su2, sv2, 4)) {
+          keptTris.push({ a: sa, b: sb, c: sc, reg: t.reg, layer: t.layer, layerMirrored: t.layerMirrored });
+        }
+      }
+    }
+  }
+
+  if (keptTris.length < 2) return null;
+
+  // Compact unreferenced vertices and sort spatially by (rowBand, u) for minimal Skyline-Cholesky bandwidth
+  const rawVertCount = restUVList.length >> 1;
+  const vertUsed = new Uint8Array(rawVertCount);
+  for (let i = 0; i < keptTris.length; i++) {
+    vertUsed[keptTris[i].a] = 1;
+    vertUsed[keptTris[i].b] = 1;
+    vertUsed[keptTris[i].c] = 1;
+  }
+  const activeOldVerts: number[] = [];
+  for (let vi = 0; vi < rawVertCount; vi++) {
+    if (vertUsed[vi]) activeOldVerts.push(vi);
+  }
+  if (activeOldVerts.length < 4) return null;
+
+  activeOldVerts.sort((iA, iB) => {
+    const rA = Math.round(restUVList[iA * 2 + 1] * 64);
+    const rB = Math.round(restUVList[iB * 2 + 1] * 64);
+    if (rA !== rB) return rA - rB;
+    return restUVList[iA * 2] - restUVList[iB * 2];
+  });
+
+  const vertexCount = activeOldVerts.length;
+  const oldToNew = new Int32Array(rawVertCount).fill(-1);
+  const restUV = new Float32Array(vertexCount * 2);
   const vertexRegion = new Uint8Array(vertexCount);
-  for (let vi = 0; vi < vertexCount; vi++) {
-    const votes = vertRegionVotes[vi];
+  const compactedVotes: number[][] = new Array(vertexCount);
+  const compactedPropTag = new Uint8Array(vertexCount);
+
+  for (let newVi = 0; newVi < vertexCount; newVi++) {
+    const oldVi = activeOldVerts[newVi];
+    oldToNew[oldVi] = newVi;
+    restUV[newVi * 2] = restUVList[oldVi * 2];
+    restUV[newVi * 2 + 1] = restUVList[oldVi * 2 + 1];
+    const votes = vertRegionVotes[oldVi];
+    compactedVotes[newVi] = votes;
+    compactedPropTag[newVi] = vertPropTag[oldVi];
     let bestR = 1;
     let bestV = -1;
     for (let r = 0; r < 6; r++) {
@@ -2335,11 +3110,50 @@ export function buildConformingSkinnedMeshRGBA(
         bestR = r;
       }
     }
-    vertexRegion[vi] = bestR;
+    vertexRegion[newVi] = bestR;
   }
 
-  const sortedNormal = [...rawTris].sort((t1, t2) => t1.layer - t2.layer);
-  const sortedMirrored = [...rawTris].sort((t1, t2) => t1.layerMirrored - t2.layerMirrored);
+  const adjSets: Set<number>[] = Array.from({ length: vertexCount }, () => new Set<number>());
+  const link = (u: number, v: number) => {
+    if (u === v) return;
+    adjSets[u].add(v);
+    adjSets[v].add(u);
+  };
+
+  for (let i = 0; i < keptTris.length; i++) {
+    const t = keptTris[i];
+    t.a = oldToNew[t.a];
+    t.b = oldToNew[t.b];
+    t.c = oldToNew[t.c];
+    link(t.a, t.b);
+    link(t.b, t.c);
+    link(t.c, t.a);
+  }
+
+  // Real runtime verification of `airWebbingTriangles` across all surviving triangles (no fake constant!)
+  let airWebbingTriangles = 0;
+  for (let i = 0; i < keptTris.length; i++) {
+    const t = keptTris[i];
+    if (
+      !hasOpaqueCentroidRgba(
+        rgba,
+        srcW,
+        srcH,
+        restUV[t.a * 2],
+        restUV[t.a * 2 + 1],
+        restUV[t.b * 2],
+        restUV[t.b * 2 + 1],
+        restUV[t.c * 2],
+        restUV[t.c * 2 + 1],
+        4
+      )
+    ) {
+      airWebbingTriangles++;
+    }
+  }
+
+  const sortedNormal = [...keptTris].sort((t1, t2) => t1.layer - t2.layer);
+  const sortedMirrored = [...keptTris].sort((t1, t2) => t1.layerMirrored - t2.layerMirrored);
   const triangles = new Uint16Array(sortedNormal.length * 3);
   const triangleLayer = new Uint8Array(sortedNormal.length);
   const trianglesMirrored = new Uint16Array(sortedMirrored.length * 3);
@@ -2354,7 +3168,7 @@ export function buildConformingSkinnedMeshRGBA(
   }
 
   // =========================================================================
-  // 5. BOUNDED HARMONIC WEIGHTS (21 BONES, 40 ITER) + SIGGRAPH CoR PIVOTS!
+  // 5. BOUNDED HARMONIC WEIGHTS (21 BONES, SYMMETRIC BANDS) + COMMUTATIVE CoR!
   // =========================================================================
   const aspect = srcW / Math.max(1, srcH);
   const distToSeg = (u: number, v: number, a: Vec2, b: Vec2): { dist: number; t: number } => {
@@ -2373,7 +3187,6 @@ export function buildConformingSkinnedMeshRGBA(
     return { dist: Math.hypot(px - qx, py - qy), t };
   };
 
-  // Joint blending zones scaled to every real V3 hinge (including ankles, toes, wrists, lumbar, neck!)
   const jointCenters: { x: number; y: number; rad: number }[] = [
     { x: anatomy.neckX, y: anatomy.headEndV, rad: 0.036 },
     { x: anatomy.centerX, y: lumbarV, rad: 0.056 },
@@ -2394,6 +3207,14 @@ export function buildConformingSkinnedMeshRGBA(
   ];
 
   const torsoHalfU = Math.max(0.06, ((torsoRightCol - torsoLeftCol) / Math.max(1, aw - 1)) * 0.5);
+  const footDirL: 1 | -1 = legL.toe.x < legL.heel.x ? -1 : 1;
+  const footDirR: 1 | -1 = legR.toe.x < legR.heel.x ? -1 : 1;
+  const legLenL = Math.max(0.08, legL.soleY - legL.hip.y);
+  const legLenR = Math.max(0.08, legR.soleY - legR.hip.y);
+  const kneeBandL = Math.max(0.085, legLenL * 0.24);
+  const ankleBandL = Math.max(0.045, legLenL * 0.13);
+  const kneeBandR = Math.max(0.085, legLenR * 0.24);
+  const ankleBandR = Math.max(0.045, legLenR * 0.13);
 
   let W = new Float32Array(vertexCount * SKIN_BONE_COUNT);
   let WNext = new Float32Array(vertexCount * SKIN_BONE_COUNT);
@@ -2403,19 +3224,18 @@ export function buildConformingSkinnedMeshRGBA(
     const u = restUV[vi * 2];
     const v = restUV[vi * 2 + 1];
     const reg = vertexRegion[vi];
-    const votes = vertRegionVotes[vi];
+    const votes = compactedVotes[vi];
     const isSeamVertex = votes.filter((c) => c > 0).length > 1;
     const off = vi * SKIN_BONE_COUNT;
 
-    // 1. RIGID SKULL LOCK above neck collar band (`headEndV - 0.045`):
-    //    Keeps skull interior 100% rigid on bone 2 while `headEndV ± 0.045` gets C1 Hermite neck blending!
+    // 1. RIGID SKULL LOCK above neck collar band
     if (reg === 0 && !isSeamVertex && v <= neckEndPt.y - 0.045) {
       W[off + 2] = 1;
       pinned[vi] = 1;
       continue;
     }
 
-    // 1B. C1 CUBIC HERMITE NECK COLLAR BAND (`headEndV ± 0.045`) — eliminates dance/tilt neck spikes!
+    // 1B. C1 CUBIC HERMITE NECK COLLAR BAND (`headEndV ± 0.045`, pinned to preserve exact C1 profile)
     if (
       (reg === 0 || (reg === 1 && Math.abs(u - neckEndPt.x) <= torsoHalfU * 0.72)) &&
       Math.abs(v - neckEndPt.y) < 0.045
@@ -2425,22 +3245,22 @@ export function buildConformingSkinnedMeshRGBA(
       W[off + 2] = 1 - h;
       W[off + 12] = h * (1 - h * 0.45);
       W[off + 1] = h * h * 0.45;
+      pinned[vi] = 1;
       continue;
     }
 
-    // 2. RIGID HANDHELD PROP LOCK (cane, sword, umbrella): 100% rigid on hand bone (0.00° bend!)
-    if (vertPropTag[vi] === 1 || (armL.hasRigidProp && reg === 2 && v >= armL.hand.y + 0.01)) {
+    // 2. RIGID HANDHELD PROP LOCK (cane, sword, umbrella)
+    if (compactedPropTag[vi] === 1 || (armL.hasRigidProp && reg === 2 && v >= armL.hand.y + 0.01)) {
       W[off + 14] = 1;
       pinned[vi] = 1;
       continue;
     }
-    if (vertPropTag[vi] === 2 || (armR.hasRigidProp && reg === 3 && v >= armR.hand.y + 0.01)) {
+    if (compactedPropTag[vi] === 2 || (armR.hasRigidProp && reg === 3 && v >= armR.hand.y + 0.01)) {
       W[off + 16] = 1;
       pinned[vi] = 1;
       continue;
     }
 
-    // Primary bone selection strictly within region across all 21 bones!
     let bestBone = 0;
     if (reg === 0) {
       bestBone = 2;
@@ -2466,7 +3286,8 @@ export function buildConformingSkinnedMeshRGBA(
       bestBone = dHd < dLo && dHd < dUp ? 16 : dUp <= dLo ? 5 : 6;
     } else if (reg === 4) {
       if (v >= legL.ankle.y + 0.008) {
-        bestBone = u > legL.ball.x + 0.006 ? 18 : 17;
+        const inToeZone = footDirL > 0 ? u > legL.ball.x + 0.006 : u < legL.ball.x - 0.006;
+        bestBone = inToeZone ? 18 : 17;
       } else {
         const dUp = distToSeg(u, v, bones[7].start, bones[7].end).dist;
         const dLo = distToSeg(u, v, bones[8].start, bones[8].end).dist;
@@ -2474,7 +3295,8 @@ export function buildConformingSkinnedMeshRGBA(
       }
     } else {
       if (v >= legR.ankle.y + 0.008) {
-        bestBone = u > legR.ball.x + 0.006 ? 20 : 19;
+        const inToeZone = footDirR > 0 ? u > legR.ball.x + 0.006 : u < legR.ball.x - 0.006;
+        bestBone = inToeZone ? 20 : 19;
       } else {
         const dUp = distToSeg(u, v, bones[9].start, bones[9].end).dist;
         const dLo = distToSeg(u, v, bones[10].start, bones[10].end).dist;
@@ -2484,7 +3306,6 @@ export function buildConformingSkinnedMeshRGBA(
 
     W[off + bestBone] = 1;
 
-    // Protect inner chest core from arm bleed
     if (
       reg === 1 &&
       !isSeamVertex &&
@@ -2498,12 +3319,10 @@ export function buildConformingSkinnedMeshRGBA(
       continue;
     }
 
-    // Wide arc-length joint bands guarantee |dw/dy| * R * dTheta < 1 -> ZERO crease inversions up to 95°!
-    const kneeBand = Math.max(0.085, (legL.soleY - legL.hip.y) * 0.24);
-    const ankleBand = Math.max(0.045, (legL.soleY - legL.hip.y) * 0.13);
+    // Symmetric per-leg kneeBand & ankleBand (computed independently from legLenL and legLenR!)
     let nearJoint = isSeamVertex;
-    if (!nearJoint && reg === 4 && (Math.abs(v - legL.knee.y) <= kneeBand || Math.abs(v - legL.ankle.y) <= ankleBand || (v >= legL.ankle.y - 0.01 && Math.abs(u - legL.ball.x) <= 0.048))) nearJoint = true;
-    if (!nearJoint && reg === 5 && (Math.abs(v - legR.knee.y) <= kneeBand || Math.abs(v - legR.ankle.y) <= ankleBand || (v >= legR.ankle.y - 0.01 && Math.abs(u - legR.ball.x) <= 0.048))) nearJoint = true;
+    if (!nearJoint && reg === 4 && (Math.abs(v - legL.knee.y) <= kneeBandL || Math.abs(v - legL.ankle.y) <= ankleBandL || (v >= legL.ankle.y - 0.01 && Math.abs(u - legL.ball.x) <= 0.048))) nearJoint = true;
+    if (!nearJoint && reg === 5 && (Math.abs(v - legR.knee.y) <= kneeBandR || Math.abs(v - legR.ankle.y) <= ankleBandR || (v >= legR.ankle.y - 0.01 && Math.abs(u - legR.ball.x) <= 0.048))) nearJoint = true;
     if (!nearJoint && reg === 2 && (Math.hypot((u - armL.elbow.x) * aspect, v - armL.elbow.y) <= 0.075 || Math.hypot((u - armL.wrist.x) * aspect, v - armL.wrist.y) <= 0.046)) nearJoint = true;
     if (!nearJoint && reg === 3 && (Math.hypot((u - armR.elbow.x) * aspect, v - armR.elbow.y) <= 0.075 || Math.hypot((u - armR.wrist.x) * aspect, v - armR.wrist.y) <= 0.046)) nearJoint = true;
     if (!nearJoint && reg === 1 && (Math.abs(v - pelvisEndV) <= 0.055 || Math.abs(v - lumbarV) <= 0.055 || v <= anatomy.headEndV + 0.05)) nearJoint = true;
@@ -2522,7 +3341,6 @@ export function buildConformingSkinnedMeshRGBA(
   }
 
   const adjLists: number[][] = adjSets.map((s) => Array.from(s));
-  // Precompute true geometric inverse-distance harmonic edge weights (prevents dense joint rings from creating steep weight cliffs!)
   const adjEdgeW: Float32Array[] = adjLists.map((nbs, vi) => {
     const u0 = restUV[vi * 2] * aspect;
     const v0 = restUV[vi * 2 + 1];
@@ -2542,7 +3360,6 @@ export function buildConformingSkinnedMeshRGBA(
     return ws;
   });
 
-  // 64 iterations of Distance-Weighted Harmonic Laplacian diffusion -> exact C1 geometric ramps!
   for (let iter = 0; iter < 64; iter++) {
     for (let vi = 0; vi < vertexCount; vi++) {
       const off = vi * SKIN_BONE_COUNT;
@@ -2570,7 +3387,6 @@ export function buildConformingSkinnedMeshRGBA(
     WNext = tmp;
   }
 
-  // Apply optional interactive user weight/region paint strokes while strictly preserving Σw = 1!
   if (options?.weightStrokes && options.weightStrokes.length > 0) {
     for (const stroke of options.weightStrokes) {
       const sReg = Math.max(0, Math.min(5, Math.round(stroke.region)));
@@ -2605,15 +3421,17 @@ export function buildConformingSkinnedMeshRGBA(
           const dHd = distToSeg(u, v, bones[16].start, bones[16].end).dist;
           targetBone = dHd < dLo && dHd < dUp ? 16 : dUp <= dLo ? 5 : 6;
         } else if (sReg === 4) {
-          if (v >= legL.ankle.y + 0.008) targetBone = u > legL.ball.x + 0.006 ? 18 : 17;
-          else {
+          if (v >= legL.ankle.y + 0.008) {
+            targetBone = (footDirL > 0 ? u > legL.ball.x + 0.006 : u < legL.ball.x - 0.006) ? 18 : 17;
+          } else {
             const dUp = distToSeg(u, v, bones[7].start, bones[7].end).dist;
             const dLo = distToSeg(u, v, bones[8].start, bones[8].end).dist;
             targetBone = dUp <= dLo ? 7 : 8;
           }
         } else {
-          if (v >= legR.ankle.y + 0.008) targetBone = u > legR.ball.x + 0.006 ? 20 : 19;
-          else {
+          if (v >= legR.ankle.y + 0.008) {
+            targetBone = (footDirR > 0 ? u > legR.ball.x + 0.006 : u < legR.ball.x - 0.006) ? 20 : 19;
+          } else {
             const dUp = distToSeg(u, v, bones[9].start, bones[9].end).dist;
             const dLo = distToSeg(u, v, bones[10].start, bones[10].end).dist;
             targetBone = dUp <= dLo ? 9 : 10;
@@ -2635,15 +3453,31 @@ export function buildConformingSkinnedMeshRGBA(
     }
   }
 
+  const isLimbSlotBone = new Uint8Array(SKIN_BONE_COUNT);
+  for (const lb of [3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 17, 18, 19, 20]) isLimbSlotBone[lb] = 1;
+
   const boneIndices = new Uint8Array(vertexCount * 4);
   const boneWeights = new Float32Array(vertexCount * 4);
   for (let vi = 0; vi < vertexCount; vi++) {
     const off = vi * SKIN_BONE_COUNT;
+    const isNonSeamTorso =
+      vertexRegion[vi] === 1 && compactedVotes[vi].filter((c) => c > 0).length <= 1;
+    let minSockD = 0;
+    if (isNonSeamTorso) {
+      const u = restUV[vi * 2];
+      const v = restUV[vi * 2 + 1];
+      const dShL = Math.hypot((u - armL.shoulder.x) * aspect, v - armL.shoulder.y);
+      const dShR = Math.hypot((u - armR.shoulder.x) * aspect, v - armR.shoulder.y);
+      const dHipL = effectiveBipedal ? Math.hypot((u - legL.hip.x) * aspect, v - legL.hip.y) : 1;
+      const dHipR = effectiveBipedal ? Math.hypot((u - legR.hip.x) * aspect, v - legR.hip.y) : 1;
+      minSockD = Math.min(dShL, dShR, dHipL, dHipR);
+    }
     const topIdx = [0, 0, 0, 0];
     const topW = [-1, -1, -1, -1];
     for (let b = 0; b < SKIN_BONE_COUNT; b++) {
       const val = W[off + b];
       if (val <= 0.002) continue;
+      if (isNonSeamTorso && isLimbSlotBone[b] && (minSockD > 0.08 || val < 0.14)) continue;
       for (let slot = 0; slot < 4; slot++) {
         if (val > topW[slot]) {
           for (let sh = 3; sh > slot; sh--) {
@@ -2672,39 +3506,90 @@ export function buildConformingSkinnedMeshRGBA(
     }
   }
 
-  // Precompute SIGGRAPH 2016 Center-of-Rotation (`corUV`) for every multi-bone joint vertex!
-  // Exact shared-joint pairwise average -> zero candy-wrapper collapse AND zero DQ joint inflation at 95°!
-  const corUV = new Float32Array(vertexCount * 2).fill(-1);
-  const getSharedJointPivot = (bA: number, bB: number): Vec2 | null => {
-    if (bones[bA].parent === bB) return bones[bA].start;
-    if (bones[bB].parent === bA) return bones[bB].start;
-    // Grandparent / sibling joint fallback (e.g. chest + upper_arm through clavicle, or pelvis + leg)
-    const pA = bones[bA].parent;
-    const pB = bones[bB].parent;
-    if (pA >= 0 && pA === pB) return bones[bA].start;
-    if (pA >= 0 && bones[pA].parent === bB) return bones[bA].start;
-    if (pB >= 0 && bones[pB].parent === bA) return bones[bB].start;
+  // Strictly commutative (`f(a,b) === f(b,a)`) shared-joint pivot resolver + Shoulder/Hip Limb-Root CoR!
+  const isArmLBone = (b: number) => b === 3 || b === 4 || b === 14;
+  const isArmRBone = (b: number) => b === 5 || b === 6 || b === 16;
+  const isLegLBone = (b: number) => b === 7 || b === 8 || b === 17 || b === 18;
+  const isLegRBone = (b: number) => b === 9 || b === 10 || b === 19 || b === 20;
+  const isLimbChainBone = (b: number) => isArmLBone(b) || isArmRBone(b) || isLegLBone(b) || isLegRBone(b);
+  const isTorsoCoreBone = (b: number) => b === 0 || b === 1 || b === 2 || b === 11 || b === 12 || b === 13 || b === 15;
+
+  const getSharedJointPivot = (rawA: number, rawB: number): Vec2 | null => {
+    const lo = Math.min(rawA, rawB);
+    const hi = Math.max(rawA, rawB);
+    if (lo === hi) return bones[lo].start;
+
+    // Exact limb-root ball-joint CoR when torso/spine/clavicle blends with an arm or leg!
+    if ((isArmLBone(lo) && isTorsoCoreBone(hi)) || (isArmLBone(hi) && isTorsoCoreBone(lo))) {
+      return bones[3].start; // armL.shoulder
+    }
+    if ((isArmRBone(lo) && isTorsoCoreBone(hi)) || (isArmRBone(hi) && isTorsoCoreBone(lo))) {
+      return bones[5].start; // armR.shoulder
+    }
+    if ((isLegLBone(lo) && isTorsoCoreBone(hi)) || (isLegLBone(hi) && isTorsoCoreBone(lo))) {
+      return bones[7].start; // legL.hip
+    }
+    if ((isLegRBone(lo) && isTorsoCoreBone(hi)) || (isLegRBone(hi) && isTorsoCoreBone(lo))) {
+      return bones[9].start; // legR.hip
+    }
+
+    if (bones[lo].parent === hi) return bones[lo].start;
+    if (bones[hi].parent === lo) return bones[hi].start;
+    const pLo = bones[lo].parent;
+    const pHi = bones[hi].parent;
+    if (pLo >= 0 && bones[pLo].parent === hi) return bones[lo].start;
+    if (pHi >= 0 && bones[pHi].parent === lo) return bones[hi].start;
     return {
-      x: (bones[bA].start.x + bones[bB].start.x) * 0.5,
-      y: (bones[bA].start.y + bones[bB].start.y) * 0.5,
+      x: (bones[lo].start.x + bones[hi].start.x) * 0.5,
+      y: (bones[lo].start.y + bones[hi].start.y) * 0.5,
     };
   };
 
+  const corUV = new Float32Array(vertexCount * 2).fill(-1);
   for (let vi = 0; vi < vertexCount; vi++) {
     const o4 = vi * 4;
     const w0 = boneWeights[o4];
-    if (w0 >= 0.998) continue; // Rigid single-bone vertex keeps sentinel -1
-    // Skip spine/clavicle/neck squashing seams (pelvis=0, chest=1, lumbar=11, neck=12, clavicles=13,15) -> exact affine LBS!
-    let hasSquashSpine = false;
+    if (w0 >= 0.998) continue;
+
+    let wArmL = 0;
+    let wArmR = 0;
+    let wLegL = 0;
+    let wLegR = 0;
+    let torsoWeightSum = 0;
     for (let s = 0; s < 4; s++) {
-      if (boneWeights[o4 + s] <= 0.0005) break;
-      const b = boneIndices[o4 + s];
-      if (b === 0 || b === 1 || b === 11 || b === 12 || b === 13 || b === 15) {
-        hasSquashSpine = true;
-        break;
-      }
+      const sw = boneWeights[o4 + s];
+      if (sw <= 0.0005) break;
+      const sb = boneIndices[o4 + s];
+      if (isArmLBone(sb)) wArmL += sw;
+      else if (isArmRBone(sb)) wArmR += sw;
+      else if (isLegLBone(sb)) wLegL += sw;
+      else if (isLegRBone(sb)) wLegR += sw;
+      else if (isTorsoCoreBone(sb)) torsoWeightSum += sw;
     }
-    if (hasSquashSpine) continue;
+    const limbWeightSum = wArmL + wArmR + wLegL + wLegR;
+    if (limbWeightSum <= 0.0005) continue;
+
+    // Every torso+limb blended vertex (`w0 < 0.998`, torso > 0.005, limb > 0.005) gets its dominant limb-root joint CoR!
+    if (torsoWeightSum > 0.005) {
+      let rootBoneIdx = 3;
+      let bestLimbW = wArmL;
+      if (wArmR > bestLimbW) {
+        bestLimbW = wArmR;
+        rootBoneIdx = 5;
+      }
+      if (wLegL > bestLimbW) {
+        bestLimbW = wLegL;
+        rootBoneIdx = 7;
+      }
+      if (wLegR > bestLimbW) {
+        bestLimbW = wLegR;
+        rootBoneIdx = 9;
+      }
+      const rStart = bones[rootBoneIdx].start;
+      corUV[vi * 2] = Math.max(0, Math.min(1, rStart.x));
+      corUV[vi * 2 + 1] = Math.max(0, Math.min(1, rStart.y));
+      continue;
+    }
 
     let cxSum = 0;
     let cySum = 0;
@@ -2717,6 +3602,7 @@ export function buildConformingSkinnedMeshRGBA(
         const wb = boneWeights[o4 + b];
         if (wb <= 0.0005) break;
         const bb = boneIndices[o4 + b];
+        if (!isLimbChainBone(ba) && !isLimbChainBone(bb)) continue;
         const jp = getSharedJointPivot(ba, bb);
         if (!jp) continue;
         const pw = wa * wb;
@@ -2726,12 +3612,11 @@ export function buildConformingSkinnedMeshRGBA(
       }
     }
     if (wPairSum > 1e-6) {
-      corUV[vi * 2] = cxSum / wPairSum;
-      corUV[vi * 2 + 1] = cySum / wPairSum;
+      corUV[vi * 2] = Math.max(0, Math.min(1, cxSum / wPairSum));
+      corUV[vi * 2 + 1] = Math.max(0, Math.min(1, cySum / wPairSum));
     }
   }
 
-  // Smooth per-vertex depth shading for BOTH facing-right AND facing-left!
   const buildSmoothShade = (mirrored: boolean): Float32Array => {
     let sh = new Float32Array(vertexCount);
     let shNext = new Float32Array(vertexCount);
@@ -2764,7 +3649,7 @@ export function buildConformingSkinnedMeshRGBA(
   const shade = buildSmoothShade(false);
   const shadeMirrored = buildSmoothShade(true);
 
-  // Fast 2.5D Socket-Backing Inpainting (<2ms) behind shoulder/arm occlusion zones!
+  // Socket-Backing Inpainting -> stores ONLY compact 4px-guttered `miniAtlas` + `subPatches` (`inpaintedSocketOnlyRgba: undefined` -> -4 MB RAM!)
   const inpainted = inpaintBehindLimbSocketsRGBA(rgba, srcW, srcH, region, op, aw, ah, 14);
 
   return {
@@ -2788,22 +3673,23 @@ export function buildConformingSkinnedMeshRGBA(
     inkWatershedCuts,
     topologyResolution: { w: aw, h: ah },
     creatureClass: 'humanoid',
-    inpaintedSocketOnlyRgba: inpainted.inpaintedPixels > 0 ? inpainted.socketOnlyRgba : undefined,
+    inpaintedSocketOnlyRgba: undefined,
     inpaintedSubPatches: inpainted.subPatches.length > 0 ? inpainted.subPatches : undefined,
+    inpaintedMiniAtlas: inpainted.miniAtlas,
+    culledAirWebbingTriangles,
     inpaintedDims: inpainted.inpaintedPixels > 0 ? { w: srcW, h: srcH } : undefined,
     inpaintedPixels: inpainted.inpaintedPixels,
     disconnectedLimbIslands,
     meshCols,
     meshRows,
     sharedJointSeamEdges,
-    airWebbingTriangles: 0,
+    airWebbingTriangles,
   };
 }
 
 /**
  * Universal Air-Split Silhouette Conforming Mesh Builder (for quadrupeds, ghosts, clouds & custom extra pins!)
- * Emits ONLY opaque silhouette cells with Union-Find connected vertices + Diamond-Alternating Diagonals
- * (ZERO empty-air rubber webbing, 0.000px cracks, ARAP-ready manifold topology!).
+ * Emits ONLY opaque silhouette triangles with real alpha culling & compacted `(v, u)` vertices.
  */
 export function buildSilhouetteConformingMeshRGBA(
   rgba: Uint8ClampedArray,
@@ -2826,11 +3712,10 @@ export function buildSilhouetteConformingMeshRGBA(
     for (let cx = 0; cx < meshCols; cx++) {
       const sx0 = Math.floor((cx * srcW) / meshCols);
       const sx1 = Math.max(sx0 + 1, Math.floor(((cx + 1) * srcW) / meshCols));
-      const pStep = Math.max(1, Math.min(2, Math.floor((sx1 - sx0) / 4)));
       let hit = false;
-      for (let y = sy0; y < sy1 && !hit; y += pStep) {
+      for (let y = sy0; y < sy1 && !hit; y++) {
         const row = y * srcW;
-        for (let x = sx0; x < sx1; x += pStep) {
+        for (let x = sx0; x < sx1; x++) {
           if (rgba[(row + x) * 4 + 3] > 14) {
             hit = true;
             break;
@@ -2873,7 +3758,7 @@ export function buildSilhouetteConformingMeshRGBA(
       if (cx + 1 < meshCols && cellActive[c1 + 1]) {
         const bx = Math.max(1, Math.min(srcW - 1, Math.round(((cx + 1) * srcW) / meshCols)));
         let bridge = false;
-        for (let y = sy0; y <= sy1; y += 2) {
+        for (let y = sy0; y <= sy1; y++) {
           if (rgba[(y * srcW + bx - 1) * 4 + 3] > 28 && rgba[(y * srcW + bx) * 4 + 3] > 28) {
             bridge = true;
             break;
@@ -2889,7 +3774,7 @@ export function buildSilhouetteConformingMeshRGBA(
         const sx1 = Math.min(srcW - 1, Math.ceil(((cx + 1) * srcW) / meshCols));
         const by = Math.max(1, Math.min(srcH - 1, Math.round(((cy + 1) * srcH) / meshRows)));
         let bridge = false;
-        for (let x = sx0; x <= sx1; x += 2) {
+        for (let x = sx0; x <= sx1; x++) {
           if (rgba[((by - 1) * srcW + x) * 4 + 3] > 28 && rgba[(by * srcW + x) * 4 + 3] > 28) {
             bridge = true;
             break;
@@ -2918,7 +3803,7 @@ export function buildSilhouetteConformingMeshRGBA(
     return vid;
   };
 
-  const triList: number[] = [];
+  const rawTriList: number[] = [];
   for (let cy = 0; cy < meshRows; cy++) {
     for (let cx = 0; cx < meshCols; cx++) {
       const cIdx = cy * meshCols + cx;
@@ -2928,18 +3813,73 @@ export function buildSilhouetteConformingMeshRGBA(
       const vBL = getVid(cIdx, 2, cx, cy);
       const vBR = getVid(cIdx, 3, cx, cy);
       if (((cx + cy) & 1) === 0) {
-        triList.push(vTL, vTR, vBR, vTL, vBR, vBL);
+        rawTriList.push(vTL, vTR, vBR, vTL, vBR, vBL);
       } else {
-        triList.push(vTL, vTR, vBL, vTR, vBR, vBL);
+        rawTriList.push(vTL, vTR, vBL, vTR, vBR, vBL);
       }
     }
   }
 
-  const vertexCount = restUVList.length >> 1;
-  if (vertexCount < 4 || triList.length < 6) return null;
+  let culledAirWebbingTriangles = 0;
+  const keptTriList: number[] = [];
+  for (let t = 0; t < rawTriList.length; t += 3) {
+    const a = rawTriList[t];
+    const b = rawTriList[t + 1];
+    const c = rawTriList[t + 2];
+    const u0 = restUVList[a * 2], v0 = restUVList[a * 2 + 1];
+    const u1 = restUVList[b * 2], v1 = restUVList[b * 2 + 1];
+    const u2 = restUVList[c * 2], v2 = restUVList[c * 2 + 1];
+    const sup = classifyTriangleAlphaSupport(rgba, srcW, srcH, u0, v0, u1, v1, u2, v2, 8);
+    if (sup.isPureAirOrWebbing || !hasOpaqueCentroidRgba(rgba, srcW, srcH, u0, v0, u1, v1, u2, v2, 4)) {
+      culledAirWebbingTriangles++;
+      continue;
+    }
+    keptTriList.push(a, b, c);
+  }
+  if (keptTriList.length < 6) return null;
 
-  const restUV = new Float32Array(restUVList);
-  const triangles = new Uint16Array(triList);
+  const rawVCount = restUVList.length >> 1;
+  const used = new Uint8Array(rawVCount);
+  for (let i = 0; i < keptTriList.length; i++) used[keptTriList[i]] = 1;
+  const oldToNew = new Int32Array(rawVCount).fill(-1);
+  const compactUV: number[] = [];
+  for (let vi = 0; vi < rawVCount; vi++) {
+    if (!used[vi]) continue;
+    oldToNew[vi] = compactUV.length >> 1;
+    compactUV.push(restUVList[vi * 2], restUVList[vi * 2 + 1]);
+  }
+  const vertexCount = compactUV.length >> 1;
+  if (vertexCount < 4) return null;
+
+  const restUV = new Float32Array(compactUV);
+  const triangles = new Uint16Array(keptTriList.length);
+  for (let i = 0; i < keptTriList.length; i++) {
+    triangles[i] = oldToNew[keptTriList[i]];
+  }
+
+  let airWebbingTriangles = 0;
+  for (let t = 0; t < triangles.length; t += 3) {
+    const a = triangles[t];
+    const b = triangles[t + 1];
+    const c = triangles[t + 2];
+    if (
+      !hasOpaqueCentroidRgba(
+        rgba,
+        srcW,
+        srcH,
+        restUV[a * 2],
+        restUV[a * 2 + 1],
+        restUV[b * 2],
+        restUV[b * 2 + 1],
+        restUV[c * 2],
+        restUV[c * 2 + 1],
+        4
+      )
+    ) {
+      airWebbingTriangles++;
+    }
+  }
+
   const vertexShade = new Float32Array(vertexCount).fill(1);
   const vertexRegion = new Uint8Array(vertexCount).fill(1);
   const boneIndices = new Uint8Array(vertexCount * 4);
@@ -2955,15 +3895,17 @@ export function buildSilhouetteConformingMeshRGBA(
     vertexShadeMirrored: vertexShade,
     vertexRegion,
     triangles,
-    triangleLayer: new Uint8Array(triList.length / 3).fill(2),
+    triangleLayer: new Uint8Array(triangles.length / 3).fill(2),
     trianglesMirrored: triangles,
     bones: [],
     leftHasRigidProp: false,
     rightHasRigidProp: false,
     severedLoops: [],
+    culledAirWebbingTriangles,
+    inpaintedDims: { w: srcW, h: srcH },
     meshCols,
     meshRows,
     sharedJointSeamEdges: 0,
-    airWebbingTriangles: 0,
+    airWebbingTriangles,
   };
 }

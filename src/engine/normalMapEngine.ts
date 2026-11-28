@@ -1,6 +1,7 @@
 /**
  * Pure zero-DOM 2.5D Exact Euclidean Distance Transform (Felzenszwalb-Huttenlocher 1D-Parabola EDT)
- * + Cylindrical Limb Dome + Interior Ink Contour Crease Relief + Sobel Normal Map Engine.
+ * + Cylindrical Limb Dome + Local-Contrast Interior Ink Crease Relief + Sobel Normal Map Engine
+ * + Exact Euclidean Voronoi Rim Normal Extrapolation across transparent contour fringes.
  * Safe to run on both the Main Thread and inside `rigWorker.ts` Web Worker.
  */
 
@@ -9,14 +10,16 @@ const EDT_ENV_BOUND = 1e20;
 
 /**
  * Exact 1D squared Euclidean Distance Transform via lower envelope of parabolas
- * (Felzenszwalb & Huttenlocher, Theory of Computing 2012 — O(N) exact).
+ * (Felzenszwalb & Huttenlocher, Theory of Computing 2012 — O(N) exact),
+ * optionally recording `arg[q]` = index of minimizing parabola `v[k]`.
  */
 function edt1d(
   f: Float64Array,
   n: number,
   d: Float64Array,
   v: Int32Array,
-  z: Float64Array
+  z: Float64Array,
+  arg?: Int32Array
 ): void {
   let k = 0;
   v[0] = 0;
@@ -48,8 +51,10 @@ function edt1d(
   k = 0;
   for (let q = 0; q < n; q++) {
     while (z[k + 1] < q) k++;
-    const dx = q - v[k];
-    d[q] = dx * dx + f[v[k]];
+    const vk = v[k];
+    const dx = q - vk;
+    d[q] = dx * dx + f[vk];
+    if (arg) arg[q] = vk;
   }
 }
 
@@ -60,9 +65,16 @@ export function computeDepthAndNormalRGBA(
 ): { depthRgba: Uint8ClampedArray; normalRgba: Uint8ClampedArray } {
   const total = width * height;
   if (width < 3 || height < 3 || rgba.length < total * 4) {
+    const safeLen = Math.max(0, total * 4);
+    const neutralNormals = new Uint8ClampedArray(safeLen);
+    for (let o = 0; o + 3 < safeLen; o += 4) {
+      neutralNormals[o] = 128;
+      neutralNormals[o + 1] = 128;
+      neutralNormals[o + 2] = 255;
+    }
     return {
-      depthRgba: new Uint8ClampedArray(Math.max(0, total * 4)),
-      normalRgba: new Uint8ClampedArray(Math.max(0, total * 4)),
+      depthRgba: new Uint8ClampedArray(safeLen),
+      normalRgba: neutralNormals,
     };
   }
 
@@ -83,20 +95,26 @@ export function computeDepthAndNormalRGBA(
   }
 
   if (opaqueCount === 0) {
+    const neutralNormals = new Uint8ClampedArray(total * 4);
+    for (let o = 0; o < total * 4; o += 4) {
+      neutralNormals[o] = 128;
+      neutralNormals[o + 1] = 128;
+      neutralNormals[o + 2] = 255;
+    }
     return {
       depthRgba: new Uint8ClampedArray(total * 4),
-      normalRgba: new Uint8ClampedArray(total * 4),
+      normalRgba: neutralNormals,
     };
   }
 
-  // Estimate bright paper/fill reference luminance (85th percentile of opaque pixels, clamped to [145, 250])
-  let paperLum = 235;
+  // True unclamped 85th-percentile fill luminance (no artificial >=145 floor that erodes dark coats!)
+  let p85Lum = 235;
   const targetRank = Math.floor(opaqueCount * 0.85);
   let acc = 0;
   for (let b = 0; b < 256; b++) {
     acc += lumHist[b];
     if (acc >= targetRank) {
-      paperLum = Math.max(145, Math.min(250, b));
+      p85Lum = Math.min(250, b);
       break;
     }
   }
@@ -110,6 +128,7 @@ export function computeDepthAndNormalRGBA(
   const dBuf = new Float64Array(maxDim);
   const vBuf = new Int32Array(maxDim);
   const zBuf = new Float64Array(maxDim + 2);
+  const argBuf = new Int32Array(maxDim);
 
   for (let y = 0; y < height; y++) {
     const srcRow = y * width;
@@ -119,7 +138,7 @@ export function computeDepthAndNormalRGBA(
     }
   }
 
-  // Pass 1: 1D parabola EDT along columns
+  // Pass 1: 1D parabola EDT along columns (interior distance to background)
   for (let x = 0; x < pw; x++) {
     for (let y = 0; y < ph; y++) {
       fBuf[y] = grid[y * pw + x];
@@ -149,15 +168,46 @@ export function computeDepthAndNormalRGBA(
     }
   }
 
-  // Soft interior ink-contour crease field (`lum < 0.35 * paperLum` away from outer silhouette rim)
-  const inkCutoff = 0.35 * paperLum;
+  // Separable 9x9 local foreground luminance ceiling so solid dark coats/spheres NEVER carve false ink grooves,
+  // while genuine dark ink creases on either bright OR mid-dark clothing register crisp concave relief!
+  const localMaxH = new Float32Array(total);
+  const winR = 4;
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const x0 = Math.max(0, x - winR);
+      const x1 = Math.min(width - 1, x + winR);
+      let mx = 0;
+      for (let sx = x0; sx <= x1; sx++) {
+        const idx = row + sx;
+        if (mask[idx] && lumArr[idx] > mx) mx = lumArr[idx];
+      }
+      localMaxH[row + x] = mx;
+    }
+  }
+
   const rawCrease = new Float32Array(total);
-  for (let i = 0; i < total; i++) {
-    if (!mask[i] || dist[i] < 1.6) continue;
-    const lum = lumArr[i];
-    if (lum < inkCutoff) {
-      const rimFade = Math.min(1, (dist[i] - 1.6) / 2.4);
-      rawCrease[i] = ((inkCutoff - lum) / Math.max(1, inkCutoff)) * rimFade;
+  const globalInkCap = Math.max(40, p85Lum * 0.42);
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - winR);
+    const y1 = Math.min(height - 1, y + winR);
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const i = row + x;
+      if (!mask[i] || dist[i] < 1.6) continue;
+      let localRef = 0;
+      for (let sy = y0; sy <= y1; sy++) {
+        const v = localMaxH[sy * width + x];
+        if (v > localRef) localRef = v;
+      }
+      const lum = lumArr[i];
+      const localContrast = localRef - lum;
+      const effCutoff = Math.min(localRef * 0.52, Math.max(globalInkCap, localRef * 0.38));
+      if (localRef >= 62 && localContrast >= 28 && lum < effCutoff) {
+        const rimFade = Math.min(1, (dist[i] - 1.6) / 2.4);
+        const contrastWeight = Math.min(1, (localContrast - 24) / 48);
+        rawCrease[i] = ((effCutoff - lum) / Math.max(1, effCutoff)) * rimFade * contrastWeight;
+      }
     }
   }
 
@@ -207,24 +257,31 @@ export function computeDepthAndNormalRGBA(
     }
   }
 
-  // Sobel gradient -> RGB Tangent-Space Surface Normal Map (Nx, Ny, Nz)
+  // Sobel gradient -> RGB Tangent-Space Surface Normal Map (Nx, Ny, Nz) across ALL foreground pixels
+  // (including 1px image borders via clamped virtual-zero exterior so 0 border angle jump occurs!)
   const normalRgba = new Uint8ClampedArray(total * 4);
   const strength = 2.6;
-  for (let y = 1; y < height - 1; y++) {
+  const sampleZ = (sx: number, sy: number): number => {
+    if (sx < 0 || sx >= width || sy < 0 || sy >= height) return 0;
+    return zField[sy * width + sx];
+  };
+
+  for (let y = 0; y < height; y++) {
     const row = y * width;
-    for (let x = 1; x < width - 1; x++) {
+    for (let x = 0; x < width; x++) {
       const idx = row + x;
       if (!mask[idx]) continue;
+
       const dzdx =
-        zField[idx + 1 - width] +
-        2 * zField[idx + 1] +
-        zField[idx + 1 + width] -
-        (zField[idx - 1 - width] + 2 * zField[idx - 1] + zField[idx - 1 + width]);
+        sampleZ(x + 1, y - 1) +
+        2 * sampleZ(x + 1, y) +
+        sampleZ(x + 1, y + 1) -
+        (sampleZ(x - 1, y - 1) + 2 * sampleZ(x - 1, y) + sampleZ(x - 1, y + 1));
       const dzdy =
-        zField[idx - 1 + width] +
-        2 * zField[idx + width] +
-        zField[idx + 1 + width] -
-        (zField[idx - 1 - width] + 2 * zField[idx - width] + zField[idx + 1 - width]);
+        sampleZ(x - 1, y + 1) +
+        2 * sampleZ(x, y + 1) +
+        sampleZ(x + 1, y + 1) -
+        (sampleZ(x - 1, y - 1) + 2 * sampleZ(x, y - 1) + sampleZ(x + 1, y - 1));
 
       let nx = -dzdx * strength;
       let ny = -dzdy * strength;
@@ -242,30 +299,48 @@ export function computeDepthAndNormalRGBA(
     }
   }
 
-  // Clean 1px border fallback so edge foreground pixels also carry valid unit normals
+  // Exact 2D Euclidean Voronoi Extrapolation (`O(N)` Felzenszwalb-Huttenlocher Feature Transform):
+  // Copies the exact `(nx, ny, nz)` RGB normal of the closest opaque silhouette pixel into EVERY
+  // transparent background pixel (`alpha = 0` preserved!) -> eliminates BOTH `[0,0,0] -> (-1,-1,-1)`
+  // bilinear fringe artifacts AND flat `(0,0,1)` rim-light attenuation across >= 4px contour bands!
+  const colNearestY = new Int32Array(total).fill(-1);
+  const colDistSq = new Float64Array(total);
+
   for (let x = 0; x < width; x++) {
-    for (const y of [0, height - 1]) {
+    for (let y = 0; y < height; y++) {
+      fBuf[y] = mask[y * width + x] ? 0 : EDT_INF;
+    }
+    edt1d(fBuf, height, dBuf, vBuf, zBuf, argBuf);
+    for (let y = 0; y < height; y++) {
       const idx = y * width + x;
-      if (!mask[idx]) continue;
-      const o = idx * 4;
-      if (normalRgba[o + 3] === 0) {
-        normalRgba[o] = 128;
-        normalRgba[o + 1] = y === 0 ? 96 : 160;
-        normalRgba[o + 2] = 248;
-        normalRgba[o + 3] = 255;
-      }
+      colDistSq[idx] = dBuf[y];
+      colNearestY[idx] = dBuf[y] < EDT_INF * 0.5 ? argBuf[y] : -1;
     }
   }
-  for (let y = 1; y < height - 1; y++) {
-    for (const x of [0, width - 1]) {
-      const idx = y * width + x;
-      if (!mask[idx]) continue;
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      fBuf[x] = colDistSq[row + x];
+    }
+    edt1d(fBuf, width, dBuf, vBuf, zBuf, argBuf);
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      if (mask[idx]) continue;
+      const bestX = argBuf[x];
+      const bestY = colNearestY[row + bestX];
       const o = idx * 4;
-      if (normalRgba[o + 3] === 0) {
-        normalRgba[o] = x === 0 ? 96 : 160;
+      if (bestY >= 0) {
+        const srcO = (bestY * width + bestX) * 4;
+        normalRgba[o] = normalRgba[srcO];
+        normalRgba[o + 1] = normalRgba[srcO + 1];
+        normalRgba[o + 2] = normalRgba[srcO + 2];
+        normalRgba[o + 3] = 0;
+      } else {
+        normalRgba[o] = 128;
         normalRgba[o + 1] = 128;
-        normalRgba[o + 2] = 248;
-        normalRgba[o + 3] = 255;
+        normalRgba[o + 2] = 255;
+        normalRgba[o + 3] = 0;
       }
     }
   }

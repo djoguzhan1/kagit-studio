@@ -1,10 +1,13 @@
 import type { FilmEmotionId, FilmProjectGraph, VisemeId } from './film';
+import type { CharacterMasterRig } from './masterRig';
 
 export type StudioTheme = 'night' | 'day';
 
 export type StudioLocale = 'tr' | 'en';
 
 export type StudioMode = 'desk' | 'draw' | 'paper' | 'puppet' | 'film';
+
+export type ExportPrewarmTarget = 'draw' | 'puppet' | 'film';
 
 export type AspectPreset = '16:9' | '9:16' | '1:1' | '4:3';
 
@@ -221,6 +224,7 @@ export interface StudioProject {
   atmosphere?: SceneAtmosphereId;
   rigs: PuppetRig[];
   meshRigs?: MeshWarpRig[];
+  masterRig?: CharacterMasterRig | null;
   filmGraph?: FilmProjectGraph | null;
   audio: AudioTrackData | null;
   references: ReferenceItem[];

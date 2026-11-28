@@ -18,7 +18,7 @@ import type {
   WorldSetId,
 } from '../types/film';
 import type { CustomMouthKey } from '../types/masterRig';
-import { UNIVERSAL_CREATURE_CATALOG, type UniversalActionId } from './universalCreatureRig';
+import { evaluateUniversalCreatureMesh, UNIVERSAL_CREATURE_CATALOG, type UniversalActionId } from './universalCreatureRig';
 import { MasterRigRuntimeCache, renderMasterRigCharacter } from './viewRigBlender';
 import type { DirectedShotPlan } from './aiStudioClient';
 import { makeId } from './db';
@@ -30,6 +30,7 @@ import {
 import { evaluateDeterministicVerletRibbon } from './verletPhysics';
 import {
   drawCartoonMouth,
+  drawCharacterFacialActing,
   easeOutCubic,
   evalNaturalFootRoll,
   evalWilliamsHipBounce,
@@ -38,8 +39,11 @@ import {
   renderMultiLayerRiggedCharacter,
   type ArticulatedCartoonPose,
 } from './cartoonMotionEngine';
-import type { KlausLightConfig } from './cpuRasterizer';
+import { rasterizeSkinnedMeshToRgba, type KlausLightConfig } from './cpuRasterizer';
+import { evaluateArchetypeSilhouetteMesh, evaluateConformingSkinnedMesh } from './dualQuatSkinning';
+import { getOrComputeCharacterSourcePixels } from './webglResourcePool';
 import { getOrBuildCachedRigPack } from './characterIntakeEngine';
+import { getCanvasRevision } from './renderParitySpec';
 import type { RiggedCharacterPack } from './skeletonSkinEngine';
 import {
   getCachedSampleHeroCanvas,
@@ -845,7 +849,12 @@ function sampleMotionPath(
   };
 }
 
-/** Integrates cumulative path travel distance from t=0..targetT so walking stride locks 0.00px to ground! */
+const _motionPathArcLutCache = new WeakMap<
+  object,
+  { steps: number; len: number; x0: number; y0: number; xN: number; yN: number; cum: Float32Array; totalDist: number }
+>();
+
+/** Integrates cumulative path travel distance from t=0..targetT via cached O(1) LUT so walking stride locks 0.00px to ground! */
 export function computeMotionPathArcDistance(
   pts: { x: number; y: number }[],
   targetT: number,
@@ -853,28 +862,51 @@ export function computeMotionPathArcDistance(
 ): { cumDist: number; totalDist: number } {
   if (pts.length < 2) return { cumDist: 0, totalDist: 0 };
   const clamped = Math.max(0, Math.min(1, targetT));
-  let cumDist = 0;
-  let totalDist = 0;
-  let prev = sampleMotionPath(pts, 0);
-  for (let i = 1; i <= steps; i++) {
-    const u = i / steps;
-    const cur = sampleMotionPath(pts, u);
-    const seg = Math.hypot(cur.x - prev.x, (cur.y - prev.y) * 0.56);
-    totalDist += seg;
-    if (u <= clamped) {
-      cumDist += seg;
-    } else if ((i - 1) / steps < clamped) {
-      const frac = (clamped - (i - 1) / steps) * steps;
-      cumDist += seg * frac;
+  const nSteps = Math.max(4, steps | 0);
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  let cached = _motionPathArcLutCache.get(pts);
+  if (
+    !cached ||
+    cached.steps !== nSteps ||
+    cached.len !== pts.length ||
+    cached.x0 !== first.x ||
+    cached.y0 !== first.y ||
+    cached.xN !== last.x ||
+    cached.yN !== last.y
+  ) {
+    const cum = new Float32Array(nSteps + 1);
+    let total = 0;
+    let prev = sampleMotionPath(pts, 0);
+    for (let i = 1; i <= nSteps; i++) {
+      const cur = sampleMotionPath(pts, i / nSteps);
+      total += Math.hypot(cur.x - prev.x, (cur.y - prev.y) * 0.56);
+      cum[i] = total;
+      prev = cur;
     }
-    prev = cur;
+    cached = {
+      steps: nSteps,
+      len: pts.length,
+      x0: first.x,
+      y0: first.y,
+      xN: last.x,
+      yN: last.y,
+      cum,
+      totalDist: total,
+    };
+    _motionPathArcLutCache.set(pts, cached);
   }
-  return { cumDist, totalDist };
+  const fIdx = clamped * nSteps;
+  const idx0 = Math.min(nSteps, Math.floor(fIdx));
+  const idx1 = Math.min(nSteps, idx0 + 1);
+  const frac = fIdx - idx0;
+  const cumDist = cached.cum[idx0] + (cached.cum[idx1] - cached.cum[idx0]) * frac;
+  return { cumDist, totalDist: cached.totalDist };
 }
 
 /**
  * Evaluates a cinematic Disney-12-Principles 2.5D character pose at local shot time.
- * Applies On-2s (12 FPS) or Hybrid (12/24 FPS) timing cadence for authentic hand-drawn feel!
+ * Separates continuous 60 Hz ground/camera trajectory (`contT`) from stepped 12/24 FPS hand-drawn pose (`t`)!
  */
 export function evaluateCharacterPose25D(
   shot: FilmShot,
@@ -891,17 +923,24 @@ export function evaluateCharacterPose25D(
           ? 24
           : 12
         : 24;
+  const contSec = Math.max(0, Math.min(dur, localSec));
+  const contT = Math.max(0, Math.min(1, contSec / dur));
   const qSec = Math.floor(localSec * stepFps) / stepFps;
   const t = Math.max(0, Math.min(1, qSec / dur));
 
-  const mp = sampleMotionPath(shot.motionPath, t);
+  // Continuous 60 Hz trajectory on ground plane prevents camera/cloth staircase jitter,
+  // while stepped 12/24 FPS `mpPose` keeps hand-drawn character posture strictly on-2s!
+  const mp = sampleMotionPath(shot.motionPath, contT);
+  const mpPose = contT === t ? mp : sampleMotionPath(shot.motionPath, t);
   const pathVelocity = Math.hypot(mp.vx, mp.vy);
   const depthFactor = Math.max(0.25, (mp.y - horizonY) / Math.max(0.18, 0.9 - horizonY));
   const depthScale = 0.58 + depthFactor * 0.54;
+  const poseDepthFactor = Math.max(0.25, (mpPose.y - horizonY) / Math.max(0.18, 0.9 - horizonY));
+  const poseDepthScale = 0.58 + poseDepthFactor * 0.54;
 
   let targetYawDeg = shot.headAngleX;
   if (shot.lookAt) {
-    const dx = shot.lookAt.x - mp.x;
+    const dx = shot.lookAt.x - mpPose.x;
     targetYawDeg = Math.max(-35, Math.min(35, dx * 65 + shot.headAngleX * 0.35));
   }
   const headLeadT = Math.min(1, (qSec + 0.16) / dur);
@@ -911,7 +950,7 @@ export function evaluateCharacterPose25D(
   let eyeLeadX = Math.max(-1, Math.min(1, (targetYawDeg / 35) * eyeEase));
 
   let headTiltRad = Math.sin(qSec * 2.1) * 0.035;
-  let bodyLeanRad = mp.vx * 0.18;
+  let bodyLeanRad = mpPose.vx * 0.18;
   let squashY = 1 + Math.sin(qSec * 2.6) * 0.018;
   let verticalLiftNorm = 0;
   let leftArmSwing = 0;
@@ -926,8 +965,8 @@ export function evaluateCharacterPose25D(
   let gestureMode: FilmGestureMode = 'none';
 
   let facing: 1 | -1 = 1;
-  if (Math.abs(mp.vx) > 0.015) {
-    facing = mp.vx >= 0 ? 1 : -1;
+  if (Math.abs(mpPose.vx) > 0.015) {
+    facing = mpPose.vx >= 0 ? 1 : -1;
   } else if (shot.motionPath.length >= 2) {
     const netDx = shot.motionPath[shot.motionPath.length - 1].x - shot.motionPath[0].x;
     if (Math.abs(netDx) > 0.02) {
@@ -964,7 +1003,7 @@ export function evaluateCharacterPose25D(
       shot.motionPath,
       Math.max(0, (qSec - 1 / stepFps) / dur)
     );
-    const fullStrideNorm = Math.max(0.08, (act === 'run' ? 0.24 : 0.165) * depthScale);
+    const fullStrideNorm = Math.max(0.08, (act === 'run' ? 0.24 : 0.165) * poseDepthScale);
     const useDistanceLock = totalDist > 0.035;
     const cycle = useDistanceLock
       ? ((cumDist / fullStrideNorm) % 1 + 1) % 1
@@ -1357,73 +1396,112 @@ export function deform25DRigidVertex(
   };
 }
 
-// Reusable scratch buffers for zero-GC 60fps compositing, behind-body Verlet cloth & water reflections
-let actorScratchA: HTMLCanvasElement | null = null;
-let actorScratchB: HTMLCanvasElement | null = null;
-let actorScratchC: HTMLCanvasElement | null = null;
+// Monotonically growing slot-isolated scratch canvas pool (0 intra-frame slot collisions, 0 per-frame reallocations!)
+const _scratchCanvasPool = new Map<string, HTMLCanvasElement>();
 
-function getScratchCanvas(slot: 'a' | 'b' | 'c', w: number, h: number): HTMLCanvasElement {
-  const existing = slot === 'a' ? actorScratchA : slot === 'b' ? actorScratchB : actorScratchC;
-  if (existing && existing.width === w && existing.height === h) return existing;
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  if (slot === 'a') actorScratchA = c;
-  else if (slot === 'b') actorScratchB = c;
-  else actorScratchC = c;
+function getFastOffscreen2D(c: HTMLCanvasElement): CanvasRenderingContext2D | null {
+  return c.getContext('2d', { willReadFrequently: true }) ?? c.getContext('2d');
+}
+
+function getScratchCanvas(slot: string, w: number, h: number): HTMLCanvasElement {
+  const reqW = Math.max(16, Math.ceil(w));
+  const reqH = Math.max(16, Math.ceil(h));
+  const existing = _scratchCanvasPool.get(slot);
+  if (existing && existing.width >= reqW && existing.height >= reqH) {
+    return existing;
+  }
+  const nextW = Math.min(2560, Math.max(existing?.width ?? 0, Math.ceil(reqW / 64) * 64));
+  const nextH = Math.min(2560, Math.max(existing?.height ?? 0, Math.ceil(reqH / 64) * 64));
+  const c = existing ?? document.createElement('canvas');
+  c.width = Math.max(reqW, nextW);
+  c.height = Math.max(reqH, nextH);
+  getFastOffscreen2D(c);
+  _scratchCanvasPool.set(slot, c);
   return c;
 }
 
-// Cache sampled local face skin/paper fill color around mouth so double-mouth masking is 0ms per frame
+interface SteppedActorSlotCacheEntry {
+  sig: string;
+  canvas: HTMLCanvasElement;
+  screenCanvas: HTMLCanvasElement | null;
+  screenZoom: number;
+  screenCropX: number;
+  screenCropY: number;
+  handRightPt: { x: number; y: number };
+  footLeftLocalPt: { x: number; y: number };
+  footRightLocalPt: { x: number; y: number };
+}
+const _steppedActorSlotCache = new Map<number, SteppedActorSlotCacheEntry>();
+
+let _filmSkinnedPosBuf = new Float32Array(2048);
+let _filmRasterImgData: ImageData | null = null;
+let _filmRasterImgW = 0;
+let _filmRasterImgH = 0;
+
+// Revision-tracked WeakMap actor rig cache -> guarantees 0 getImageData calls after warmup frame!
+const _filmActorRigCache = new WeakMap<
+  object,
+  { w: number; h: number; rev: number; pack: RiggedCharacterPack }
+>();
+
+function getCachedFilmActorRigPack(sourceImg: HTMLCanvasElement | ImageBitmap): RiggedCharacterPack {
+  const sw = Math.max(16, sourceImg.width || 16);
+  const sh = Math.max(16, sourceImg.height || 16);
+  const rev = getCanvasRevision(sourceImg);
+  const hit = _filmActorRigCache.get(sourceImg);
+  if (hit && hit.w === sw && hit.h === sh && hit.rev === rev) {
+    return hit.pack;
+  }
+  const pack = getOrBuildCachedRigPack(sourceImg);
+  if (pack.filledCanvas) {
+    getOrComputeCharacterSourcePixels(pack.filledCanvas);
+  }
+  _filmActorRigCache.set(sourceImg, { w: sw, h: sh, rev, pack });
+  return pack;
+}
+
+// Once-generated 64x64 soft radial bokeh/glow sprite cache -> replaces per-frame createRadialGradient loops!
+const _softRadialSpriteCache = new Map<string, HTMLCanvasElement>();
+
+function getSoftRadialSpriteCanvas(
+  innerColor: string,
+  midColor?: string,
+  midStop = 0.45
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const key = `${innerColor}|${midColor ?? ''}|${midStop.toFixed(2)}`;
+  const hit = _softRadialSpriteCache.get(key);
+  if (hit) return hit;
+
+  const S = 64;
+  const c = document.createElement('canvas');
+  c.width = S;
+  c.height = S;
+  const ctx = getFastOffscreen2D(c);
+  if (!ctx) return null;
+  const half = S * 0.5;
+  const g = ctx.createRadialGradient(half, half, 1.5, half, half, half);
+  g.addColorStop(0, innerColor);
+  if (midColor) g.addColorStop(midStop, midColor);
+  g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, S, S);
+
+  if (_softRadialSpriteCache.size >= 48) {
+    const oldest = _softRadialSpriteCache.keys().next().value;
+    if (oldest !== undefined) _softRadialSpriteCache.delete(oldest);
+  }
+  _softRadialSpriteCache.set(key, c);
+  return c;
+}
+
+// Zero-getImageData local face fill resolver (uses pre-analyzed pack.faceFillColor / StyleDNA)
 const sampledFaceFillCache = new WeakMap<RiggedCharacterPack, string>();
 
 function resolveLocalMouthFaceColor(pack: RiggedCharacterPack, actor: FilmActor): string {
   const cached = sampledFaceFillCache.get(pack);
   if (cached) return cached;
-
-  let color = actor.styleDna.paperBaseColor || pack.faceFillColor || '#FAF3E4';
-  try {
-    const fc = pack.filledCanvas;
-    if (fc && fc.width >= 16 && fc.height >= 16) {
-      const fctx = fc.getContext('2d');
-      if (fctx && typeof fctx.getImageData === 'function') {
-        const mx = Math.round(pack.anatomy.mouthX * fc.width);
-        const my = Math.round(Math.max(0.04, pack.anatomy.mouthY - 0.022) * fc.height);
-        const rad = Math.max(4, Math.round(fc.width * 0.055));
-        const x0 = Math.max(0, mx - rad);
-        const y0 = Math.max(0, my - rad);
-        const sw = Math.min(fc.width - x0, rad * 2);
-        const sh = Math.min(fc.height - y0, rad * 2);
-        if (sw > 2 && sh > 2) {
-          const data = fctx.getImageData(x0, y0, sw, sh).data;
-          let rSum = 0;
-          let gSum = 0;
-          let bSum = 0;
-          let cnt = 0;
-          for (let i = 0; i < data.length; i += 4) {
-            const a = data[i + 3];
-            if (a < 180) continue;
-            const r = data[i];
-            const g = data[i + 1];
-            const b = data[i + 2];
-            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            // Exclude dark ink lines so we sample pure face interior fill!
-            if (lum < 85) continue;
-            rSum += r;
-            gSum += g;
-            bSum += b;
-            cnt++;
-          }
-          if (cnt >= 4) {
-            color = rgbToHex(rSum / cnt, gSum / cnt, bSum / cnt);
-          }
-        }
-      }
-    }
-  } catch {
-    // Fallback cleanly in headless environments
-  }
-
+  const color = pack.faceFillColor || actor.styleDna.paperBaseColor || '#FAF3E4';
   sampledFaceFillCache.set(pack, color);
   return color;
 }
@@ -1724,9 +1802,36 @@ function computeAspectBalancedActorNormH(
  * Renders the studio-grade Sole-Locked Water Reflection (`0.0 px` shoe-reflection gap!)
  * with horizontal sine-wave puddle refraction and vertical attenuation mask BEHIND the Z4 actor!
  */
+type CanonicalPresetWorldSetId =
+  | 'rainy-alley'
+  | 'golden-hill'
+  | 'moonlit-forest'
+  | 'cosmic-nebula'
+  | 'concert-stage'
+  | 'canyon-chase';
+
+function resolveEffectiveWorldSetId(world: FilmWorldConfig): CanonicalPresetWorldSetId {
+  if (world.setId === 'forest') {
+    if (world.timeOfDay === 'sunset') return 'golden-hill';
+    return 'moonlit-forest';
+  }
+  if (world.setId === 'custom') return 'rainy-alley';
+  return world.setId;
+}
+
+function resolveEffectiveShotFraming(shot: FilmShot): ShotFraming {
+  if (shot.shotSize === 'close-up' || shot.shotSize === 'closeup') return 'closeup';
+  if (shot.shotSize === 'medium' || shot.shotSize === 'wide' || shot.shotSize === 'low-angle') {
+    return shot.shotSize;
+  }
+  return shot.framing;
+}
+
 function drawSoleLockedPuddleReflection(
   targetCtx: CanvasRenderingContext2D,
   actorCanvas: HTMLCanvasElement,
+  bufW: number,
+  bufH: number,
   footX: number,
   footY: number,
   soleBufX: number,
@@ -1736,23 +1841,18 @@ function drawSoleLockedPuddleReflection(
   timeSec: number,
   opacity = 0.24
 ) {
-  const bufW = actorCanvas.width;
-  const bufH = actorCanvas.height;
   if (bufW < 8 || bufH < 8) return;
 
-  const reflBuf = getScratchCanvas('b', bufW, bufH);
+  const reflBuf = getScratchCanvas('actor-refl', bufW, bufH);
   const rctx = reflBuf.getContext('2d');
   if (!rctx) return;
   rctx.clearRect(0, 0, bufW, bufH);
 
   const reflectScaleY = 0.58;
-  // Exact sole contact pivot in actorCanvas: `(soleBufX, soleBufY + liftPx)` / sole plane
   const shoeBufY = Math.max(0, soleBufY - liftPx);
   const maxReflSrcSpan = Math.min(shoeBufY, Math.round(drawH * 1.15));
-  const strips = 18;
+  const strips = 14;
   const srcStripH = Math.max(2, maxReflSrcSpan / strips);
-  // Mirror across ground plane: when standing (liftPx = 0), top of reflection starts at y = 0 (`footY`);
-  // when jumping (`liftPx > 0`), reflection separates downward by `liftPx * reflectScaleY`!
   const startDstY = liftPx * reflectScaleY;
 
   for (let s = 0; s < strips; s++) {
@@ -1774,7 +1874,6 @@ function drawSoleLockedPuddleReflection(
     rctx.restore();
   }
 
-  // Vertical puddle attenuation mask (crisp near sole contact, smoothly dissolving downward)
   const maxDstY = startDstY + maxReflSrcSpan * reflectScaleY;
   rctx.save();
   rctx.globalCompositeOperation = 'destination-in';
@@ -1789,13 +1888,15 @@ function drawSoleLockedPuddleReflection(
 
   targetCtx.save();
   targetCtx.globalAlpha = opacity;
-  targetCtx.drawImage(reflBuf, footX - soleBufX, footY);
+  targetCtx.drawImage(reflBuf, 0, 0, bufW, bufH, footX - soleBufX, footY, bufW, bufH);
   targetCtx.restore();
 }
 
 function resolveNightAmbientTint(
-  setId: WorldSetId
+  world: FilmWorldConfig
 ): { r: number; g: number; b: number; strength: number } | undefined {
+  if (world.timeOfDay === 'day') return undefined;
+  const setId = resolveEffectiveWorldSetId(world);
   if (setId === 'rainy-alley') return { r: 28, g: 42, b: 68, strength: 0.18 };
   if (setId === 'moonlit-forest') return { r: 22, g: 52, b: 78, strength: 0.18 };
   if (setId === 'cosmic-nebula') return { r: 44, g: 30, b: 84, strength: 0.18 };
@@ -1803,14 +1904,35 @@ function resolveNightAmbientTint(
   return undefined;
 }
 
-/**
- * Renders the studio-grade 2-Bone IK + Continuous LBS 2.5D actor into an offscreen buffer,
- * applies behind-body trajectory-integrated Verlet cloth, Klaus Fresnel rim + ambient tint
- * (with `nightHalo: false` — zero paper sticker halo!), double-mouth masking, luminous props,
- * sole-locked water reflection BEHIND the actor, and phase-locked footstep effects!
- */
-function render25DActorLayer(
-  targetCtx: CanvasRenderingContext2D,
+interface Prepared25DActorPassData {
+  actor: FilmActor;
+  shot: FilmShot;
+  pose: CharacterPose25D;
+  charBuf: HTMLCanvasElement;
+  screenCharBuf: HTMLCanvasElement | null;
+  screenZoom: number;
+  screenCropX: number;
+  screenCropY: number;
+  bufW: number;
+  bufH: number;
+  drawW: number;
+  drawH: number;
+  footX: number;
+  footY: number;
+  drawLeft: number;
+  drawTop: number;
+  soleBufX: number;
+  soleBufY: number;
+  liftPx: number;
+  handRightX: number;
+  flWorldX: number;
+  frWorldX: number;
+  lx: number;
+  isNightWorld: boolean;
+}
+
+function prepare25DActorPassData(
+  slotIdx: number,
   sourceImg: HTMLCanvasElement | ImageBitmap,
   srcW: number,
   srcH: number,
@@ -1826,44 +1948,52 @@ function render25DActorLayer(
   masterCache?: MasterRigRuntimeCache | null,
   overrideYawDeg?: number,
   overrideUniversalAction?: UniversalActionId,
+  screenSpaceZoom = 0,
   liveOverride?: LivePerformanceOverride | null
-): {
-  footX: number;
-  footY: number;
-  drawW: number;
-  drawH: number;
-  soleBufX: number;
-  soleBufY: number;
-  liftPx: number;
-  actorCanvas: HTMLCanvasElement;
-} {
+): Prepared25DActorPassData {
+  const effSetId = resolveEffectiveWorldSetId(world);
+  const poseStepFps =
+    shot.timingMode === 'smooth-24fps'
+      ? 24
+      : shot.timingMode === 'hybrid-12-24' && (shot.action === 'run' || shot.action === 'jump-joy')
+        ? 24
+        : 12;
+  const poseTimeSec = shot.mocapTrack ? timeSec : Math.floor(timeSec * poseStepFps) / poseStepFps;
+  const steppedPose =
+    !shot.mocapTrack && Math.abs(poseTimeSec - timeSec) > 1e-6
+      ? evaluateCharacterPose25D(shot, poseTimeSec, world.horizonY, liveOverride)
+      : pose;
+
   const actorScale = Math.max(0.65, Math.min(1.5, actor.scale ?? 1));
-  const actorNormH = computeAspectBalancedActorNormH(stageW, stageH, pose.depthScale, actorScale);
+  const actorNormH = computeAspectBalancedActorNormH(stageW, stageH, steppedPose.depthScale, actorScale);
   const baseH = stageH * actorNormH;
   const aspect = srcW / Math.max(1, srcH);
-  const drawH = Math.max(64, Math.round(baseH));
+  const drawH = Math.max(64, Math.round(baseH / 16) * 16);
   const drawW = Math.max(64, Math.round(drawH * aspect));
 
-  const bufW = Math.round(drawW * 1.9);
-  const bufH = Math.round(drawH * 1.95);
+  const isHighJump = shot.action === 'jump-joy' || steppedPose.verticalLiftNorm > 0.12;
+  const bufW = Math.round(drawW * (shot.prop === 'umbrella' ? 1.85 : 1.48));
+  const bufH = Math.round(drawH * (isHighJump ? 1.85 : 1.44));
   const padX = Math.round((bufW - drawW) / 2);
-  const padY = Math.round(drawH * 0.72);
+  const padY = Math.round(drawH * (isHighJump ? 0.66 : 0.28));
 
-  const charBuf = getScratchCanvas('a', bufW, bufH);
-  const cctx = charBuf.getContext('2d')!;
-  cctx.clearRect(0, 0, bufW, bufH);
+  const charBuf = getScratchCanvas(`actor-char-${slotIdx}`, bufW, bufH);
+  const cctx = getFastOffscreen2D(charBuf)!;
 
-  const bodyBuf = getScratchCanvas('c', bufW, bufH);
-  const bctx = bodyBuf.getContext('2d')!;
-  bctx.clearRect(0, 0, bufW, bufH);
+  // Only allocate/blit separate bodyBuf when secondary behind-body scarf physics is enabled!
+  const needSeparateBodyBuf = Boolean(actor.secondaryPhysics);
+  const bodyBuf = needSeparateBodyBuf ? getScratchCanvas('actor-body', bufW, bufH) : charBuf;
+  const bctx = needSeparateBodyBuf ? getFastOffscreen2D(bodyBuf)! : cctx;
 
-  const pack = getOrBuildCachedRigPack(sourceImg);
+  const pack = getCachedFilmActorRigPack(sourceImg);
   const { anatomy } = pack;
   const isNightWorld =
-    world.setId === 'rainy-alley' ||
-    world.setId === 'moonlit-forest' ||
-    world.setId === 'cosmic-nebula' ||
-    world.setId === 'concert-stage';
+    world.timeOfDay === 'night' ||
+    (world.timeOfDay !== 'day' &&
+      (effSetId === 'rainy-alley' ||
+        effSetId === 'moonlit-forest' ||
+        effSetId === 'cosmic-nebula' ||
+        effSetId === 'concert-stage'));
   const lightRad = (world.lightAngleDeg * Math.PI) / 180;
   const lx = Math.cos(lightRad);
   const ly = Math.sin(lightRad);
@@ -1890,25 +2020,110 @@ function render25DActorLayer(
   let footLeftLocalPt = { x: padX + anatomy.footLeftX * drawW, y: padY + anatomy.groundV * drawH };
   let footRightLocalPt = { x: padX + anatomy.footRightX * drawW, y: padY + anatomy.groundV * drawH };
 
-  // Smart cane/prop free-hand wave routing: if right hand holds a drawn rigid prop (e.g. Baron's cane)
-  // and left hand is free, route wave swing to the FREE left arm!
   const rightBusy = Boolean(pack.skinnedMesh?.rightHasRigidProp);
   const leftBusy = Boolean(pack.skinnedMesh?.leftHasRigidProp);
-  let effLeftArmSwing = pose.leftArmSwing;
-  let effRightArmSwing = pose.rightArmSwing;
+  let effLeftArmSwing = steppedPose.leftArmSwing;
+  let effRightArmSwing = steppedPose.rightArmSwing;
   if (
     rightBusy &&
     !leftBusy &&
     (shot.action === 'wave' ||
-      pose.gestureMode === 'wave' ||
-      (pose.rightArmSwing > 0.55 && pose.leftArmSwing < 0.35))
+      steppedPose.gestureMode === 'wave' ||
+      (steppedPose.rightArmSwing > 0.55 && steppedPose.leftArmSwing < 0.35))
   ) {
-    effLeftArmSwing = Math.max(pose.leftArmSwing, pose.rightArmSwing);
-    effRightArmSwing = Math.min(0.22, pose.leftArmSwing);
+    effLeftArmSwing = Math.max(steppedPose.leftArmSwing, steppedPose.rightArmSwing);
+    effRightArmSwing = Math.min(0.22, steppedPose.leftArmSwing);
   }
 
-  const ambientTint = resolveNightAmbientTint(world.setId);
+  const ambientTint = resolveNightAmbientTint(world);
   const customMouths = resolveCustomMouthMap(actor);
+
+  const canCacheSteppedActorBuf =
+    !needSeparateBodyBuf &&
+    !useCloudMultiPart &&
+    shot.prop === 'none' &&
+    !(masterCache && masterCache.getAvailableAngles().length >= 2);
+  const effectiveYawForKey =
+    overrideYawDeg ??
+    shot.viewYawDeg ??
+    (steppedPose.facing < 0
+      ? -Math.min(85, Math.abs(shot.headAngleX) + 35)
+      : Math.min(85, Math.abs(shot.headAngleX)));
+  const boilTickStep = Math.floor(poseTimeSec * 6);
+  const actorPoseSig = canCacheSteppedActorBuf
+    ? `${actor.id}|${getCanvasRevision(sourceImg)}|${bufW}x${bufH}|${effSetId}|${world.timeOfDay ?? ''}|${world.klausLighting ? 1 : 0}|${Math.round(world.lightAngleDeg)}|${Math.round(lightningFlash * 20)}|${shot.emotion}|${overrideUniversalAction ?? shot.universalAction ?? shot.action}|${Math.round(effectiveYawForKey * 2)}|${steppedPose.facing}|${steppedPose.viseme}|${Math.round(steppedPose.mouthOpen * 40)}|${Math.round(steppedPose.blink * 20)}|${Math.round(steppedPose.bodyLeanRad * 240)}|${Math.round(steppedPose.headTiltRad * 240)}|${Math.round(steppedPose.headYawRad * 240)}|${Math.round(effLeftArmSwing * 240)}|${Math.round(effRightArmSwing * 240)}|${Math.round(steppedPose.leftLegPhase * 240)}|${Math.round(steppedPose.rightLegPhase * 240)}|${Math.round(steppedPose.leftFootLift * 240)}|${Math.round(steppedPose.rightFootLift * 240)}|${Math.round(steppedPose.squashX * 240)}|${Math.round(steppedPose.squashY * 240)}|${boilTickStep}|${Math.round(poseTimeSec * 24)}`
+    : '';
+  const qScreenZoom = screenSpaceZoom > 0.1 ? Math.round(screenSpaceZoom * 32) / 32 : 0;
+  const tightMarginX = Math.max(12, Math.round(drawW * 0.12));
+  const tightMarginTop = Math.max(16, Math.round(drawH * (isHighJump ? 0.42 : 0.14)));
+  const tightMarginBot = Math.max(12, Math.round(drawH * 0.08));
+  const cropX = shot.prop === 'none' ? Math.max(0, padX - tightMarginX) : 0;
+  const cropY = shot.prop === 'none' ? Math.max(0, padY - tightMarginTop) : 0;
+  const cropW =
+    shot.prop === 'none'
+      ? Math.min(bufW - cropX, drawW + tightMarginX * 2)
+      : bufW;
+  const cropH =
+    shot.prop === 'none'
+      ? Math.min(bufH - cropY, drawH + tightMarginTop + tightMarginBot)
+      : bufH;
+
+  const prevSlotCache = canCacheSteppedActorBuf ? _steppedActorSlotCache.get(slotIdx) : undefined;
+  if (
+    prevSlotCache &&
+    prevSlotCache.canvas === charBuf &&
+    prevSlotCache.sig === actorPoseSig
+  ) {
+    let screenCharBuf = prevSlotCache.screenCanvas;
+    if (qScreenZoom > 0.1 && (!screenCharBuf || Math.abs(prevSlotCache.screenZoom - qScreenZoom) > 1e-4)) {
+      const sw = Math.max(16, Math.round(cropW * qScreenZoom));
+      const sh = Math.max(16, Math.round(cropH * qScreenZoom));
+      screenCharBuf = getScratchCanvas(`actor-screen-${slotIdx}`, sw, sh);
+      const sctx = getFastOffscreen2D(screenCharBuf)!;
+      sctx.clearRect(0, 0, screenCharBuf.width, screenCharBuf.height);
+      sctx.imageSmoothingEnabled = true;
+      sctx.drawImage(charBuf, cropX, cropY, cropW, cropH, 0, 0, sw, sh);
+      prevSlotCache.screenCanvas = screenCharBuf;
+      prevSlotCache.screenZoom = qScreenZoom;
+      prevSlotCache.screenCropX = cropX;
+      prevSlotCache.screenCropY = cropY;
+    }
+    const footX = pose.groundX * stageW;
+    const footY = pose.groundY * stageH;
+    const drawLeft = footX - soleBufX;
+    const drawTop = footY - soleBufY;
+    return {
+      actor,
+      shot,
+      pose,
+      charBuf,
+      screenCharBuf: qScreenZoom > 0.1 ? screenCharBuf : null,
+      screenZoom: qScreenZoom,
+      screenCropX: prevSlotCache.screenCropX,
+      screenCropY: prevSlotCache.screenCropY,
+      bufW,
+      bufH,
+      drawW,
+      drawH,
+      footX,
+      footY,
+      drawLeft,
+      drawTop,
+      soleBufX,
+      soleBufY,
+      liftPx,
+      handRightX: prevSlotCache.handRightPt.x,
+      flWorldX: drawLeft + prevSlotCache.footLeftLocalPt.x,
+      frWorldX: drawLeft + prevSlotCache.footRightLocalPt.x,
+      lx,
+      isNightWorld,
+    };
+  }
+
+  cctx.clearRect(0, 0, charBuf.width, charBuf.height);
+  if (needSeparateBodyBuf) {
+    bctx.clearRect(0, 0, bodyBuf.width, bodyBuf.height);
+  }
 
   if (useCloudMultiPart && decomposedParts && decomposedPartBitmaps) {
     const sx = drawW / Math.max(1, srcW);
@@ -1965,7 +2180,7 @@ function render25DActorLayer(
   } else {
     const armMotionAmt = Math.min(
       1,
-      Math.abs(effLeftArmSwing) + Math.abs(effRightArmSwing) + pose.velocity * 1.6
+      Math.abs(effLeftArmSwing) + Math.abs(effRightArmSwing) + steppedPose.velocity * 1.6
     );
     const effectiveAction =
       overrideUniversalAction ??
@@ -1976,44 +2191,45 @@ function render25DActorLayer(
     const effectiveYawDeg =
       overrideYawDeg ??
       shot.viewYawDeg ??
-      (pose.facing < 0 ? -Math.min(85, Math.abs(shot.headAngleX) + 35) : Math.min(85, Math.abs(shot.headAngleX)));
+      (steppedPose.facing < 0
+        ? -Math.min(85, Math.abs(shot.headAngleX) + 35)
+        : Math.min(85, Math.abs(shot.headAngleX)));
 
     const artPose: ArticulatedCartoonPose & {
       viewYawRad?: number;
       gestureMode?: FilmGestureMode;
     } = {
       hipShiftX: 0,
-      hipLiftY: pose.verticalLiftNorm,
-      squashY: pose.squashY,
-      squashX: pose.squashX,
-      torsoLeanRad: pose.bodyLeanRad,
-      chestCounterRad: -pose.bodyLeanRad * 0.25,
-      headTiltRad: pose.headTiltRad,
-      headLagY: Math.sin(timeSec * 4.2) * 0.008 * Math.max(0.25, armMotionAmt),
-      headTurnX: Math.max(-1, Math.min(1, pose.headYawRad / 0.55)),
+      hipLiftY: steppedPose.verticalLiftNorm,
+      squashY: steppedPose.squashY,
+      squashX: steppedPose.squashX,
+      torsoLeanRad: steppedPose.bodyLeanRad,
+      chestCounterRad: -steppedPose.bodyLeanRad * 0.25,
+      headTiltRad: steppedPose.headTiltRad,
+      headLagY: Math.sin(poseTimeSec * 4.2) * 0.008 * Math.max(0.25, armMotionAmt),
+      headTurnX: Math.max(-1, Math.min(1, steppedPose.headYawRad / 0.55)),
       leftArmAngle: effLeftArmSwing,
       rightArmAngle: effRightArmSwing,
-      leftArmLag: Math.cos(timeSec * 5.2) * 0.14 * armMotionAmt,
-      rightArmLag: -Math.cos(timeSec * 5.2) * 0.14 * armMotionAmt,
-      leftLegStride: pose.leftLegPhase,
-      rightLegStride: pose.rightLegPhase,
-      leftFootLift: pose.leftFootLift,
-      rightFootLift: pose.rightFootLift,
-      leftFootRoll: pose.leftFootRoll,
-      rightFootRoll: pose.rightFootRoll,
-      leftWristLag: pose.leftWristLag,
-      rightWristLag: pose.rightWristLag,
-      footContact: pose.footContact,
-      contactSide: pose.contactSide,
-      mouthOpen: pose.mouthOpen,
-      viseme: pose.viseme,
-      blink: pose.blink,
-      facing: pose.facing,
+      leftArmLag: Math.cos(poseTimeSec * 5.2) * 0.14 * armMotionAmt,
+      rightArmLag: -Math.cos(poseTimeSec * 5.2) * 0.14 * armMotionAmt,
+      leftLegStride: steppedPose.leftLegPhase,
+      rightLegStride: steppedPose.rightLegPhase,
+      leftFootLift: steppedPose.leftFootLift,
+      rightFootLift: steppedPose.rightFootLift,
+      leftFootRoll: steppedPose.leftFootRoll,
+      rightFootRoll: steppedPose.rightFootRoll,
+      leftWristLag: steppedPose.leftWristLag,
+      rightWristLag: steppedPose.rightWristLag,
+      footContact: steppedPose.footContact,
+      contactSide: steppedPose.contactSide,
+      mouthOpen: steppedPose.mouthOpen,
+      viseme: steppedPose.viseme,
+      blink: steppedPose.blink,
+      facing: steppedPose.facing,
       viewYawRad: (effectiveYawDeg * Math.PI) / 180,
-      gestureMode: pose.gestureMode ?? 'none',
+      gestureMode: steppedPose.gestureMode ?? 'none',
     };
 
-    // Directional Klaus Fresnel Rim + Shadow Config (with nightHalo strictly OFF — zero white sticker halo!)
     const klausLight: KlausLightConfig | null = world.klausLighting
       ? {
           lx,
@@ -2021,36 +2237,36 @@ function render25DActorLayer(
           rimR:
             lightningFlash > 0.1
               ? 0.86
-              : world.setId === 'moonlit-forest'
+              : effSetId === 'moonlit-forest'
                 ? 0.62
-                : world.setId === 'cosmic-nebula'
+                : effSetId === 'cosmic-nebula'
                   ? 0.78
-                  : world.setId === 'concert-stage'
+                  : effSetId === 'concert-stage'
                     ? 1.0
                     : 1.0,
           rimG:
             lightningFlash > 0.1
               ? 0.93
-              : world.setId === 'moonlit-forest'
+              : effSetId === 'moonlit-forest'
                 ? 0.86
-                : world.setId === 'cosmic-nebula'
+                : effSetId === 'cosmic-nebula'
                   ? 0.68
-                  : world.setId === 'concert-stage'
+                  : effSetId === 'concert-stage'
                     ? 0.76
                     : 0.83,
           rimB:
             lightningFlash > 0.1
               ? 1.0
-              : world.setId === 'moonlit-forest' || world.setId === 'cosmic-nebula'
+              : effSetId === 'moonlit-forest' || effSetId === 'cosmic-nebula'
                 ? 1.0
-                : world.setId === 'concert-stage'
+                : effSetId === 'concert-stage'
                   ? 0.88
                   : 0.48,
           rimStrength: lightningFlash > 0.1 ? 0.76 + lightningFlash * 0.42 : isNightWorld ? 0.84 : 0.76,
-          shadowR: world.setId === 'golden-hill' || world.setId === 'canyon-chase' ? 0.24 : 0.06,
-          shadowG: world.setId === 'golden-hill' || world.setId === 'canyon-chase' ? 0.12 : 0.09,
-          shadowB: world.setId === 'golden-hill' ? 0.19 : world.setId === 'canyon-chase' ? 0.14 : 0.22,
-          shadowStrength: world.setId === 'golden-hill' ? 0.24 : isNightWorld ? 0.38 : 0.30,
+          shadowR: effSetId === 'golden-hill' || effSetId === 'canyon-chase' ? 0.24 : 0.06,
+          shadowG: effSetId === 'golden-hill' || effSetId === 'canyon-chase' ? 0.12 : 0.09,
+          shadowB: effSetId === 'golden-hill' ? 0.19 : effSetId === 'canyon-chase' ? 0.14 : 0.22,
+          shadowStrength: effSetId === 'golden-hill' ? 0.24 : isNightWorld ? 0.38 : 0.30,
         }
       : null;
 
@@ -2061,19 +2277,40 @@ function render25DActorLayer(
       customMouths?: Partial<Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>>;
       yawDeg: number;
     } = {
-      boilTick: Math.floor(timeSec * 6),
-      nightLampPos: null, // Strictly null so cartoonMotionEngine NEVER enables opaque cream nightHalo!
+      boilTick: Math.floor(poseTimeSec * 6),
+      nightLampPos: null,
       nightHalo: false,
       ambientTint,
       customMouths,
       emotion: shot.emotion,
-      eyeLeadX: pose.eyeLeadX,
+      eyeLeadX: steppedPose.eyeLeadX,
       klausLight,
       universalAction: effectiveAction,
       yawDeg: effectiveYawDeg,
     };
 
     const useMultiViewRig = Boolean(masterCache && masterCache.getAvailableAngles().length >= 2);
+    const activeDirectMesh = !useMultiViewRig
+      ? pack.useMultiPart && pack.skinnedMesh
+        ? pack.skinnedMesh
+        : !pack.useMultiPart &&
+            pack.skinnedMesh &&
+            pack.skinnedMesh.creatureClass &&
+            pack.skinnedMesh.creatureClass !== 'humanoid' &&
+            pack.skinnedMesh.bones.length >= 6
+          ? pack.skinnedMesh
+          : !pack.useMultiPart && pack.silhouetteMesh
+            ? pack.silhouetteMesh
+            : null
+      : null;
+    const cachedMeshPixels =
+      activeDirectMesh &&
+      pack.filledCanvas &&
+      typeof ImageData !== 'undefined' &&
+      typeof bctx.putImageData === 'function'
+        ? getOrComputeCharacterSourcePixels(pack.filledCanvas)
+        : null;
+
     const anchors = useMultiViewRig
       ? renderMasterRigCharacter(
           bctx,
@@ -2083,22 +2320,216 @@ function render25DActorLayer(
           { x: padX, y: padY, w: drawW, h: drawH },
           sharedRenderOpts
         ).anchors
-      : renderMultiLayerRiggedCharacter(
-          bctx,
-          pack,
-          artPose,
-          { x: padX, y: padY, w: drawW, h: drawH },
-          sharedRenderOpts
-        );
+      : cachedMeshPixels && activeDirectMesh
+        ? (() => {
+            const mesh = activeDirectMesh;
+            const bounds = { x: padX, y: padY, w: drawW, h: drawH };
+            const facingLeft = artPose.facing < 0;
+            if (_filmSkinnedPosBuf.length < mesh.vertexCount * 2) {
+              _filmSkinnedPosBuf = new Float32Array(mesh.vertexCount * 2);
+            }
 
-    // Subtle atmospheric night ambient wrap so paper highlights harmonize with dark night scenes
-    if (ambientTint && ambientTint.strength > 0) {
+            let positions: Float32Array;
+            let gpuBones: ReturnType<typeof evaluateConformingSkinnedMesh>['gpuBones'];
+            let mirrorAxisX: number | null = null;
+            let outAnchors: ReturnType<typeof renderMultiLayerRiggedCharacter>;
+            let headActInfo: {
+              pelvisX: number;
+              headMapLocal: (u: number, v: number) => { x: number; y: number };
+              headTotalRot: number;
+            } | null = null;
+
+            if (pack.useMultiPart && mesh === pack.skinnedMesh) {
+              const ev = evaluateConformingSkinnedMesh(
+                mesh,
+                anatomy,
+                artPose,
+                bounds,
+                undefined,
+                _filmSkinnedPosBuf,
+                false
+              );
+              positions = ev.positions;
+              gpuBones = ev.gpuBones;
+              mirrorAxisX = facingLeft ? ev.pelvisX : null;
+              outAnchors = ev.anchors;
+              headActInfo = {
+                pelvisX: ev.pelvisX,
+                headMapLocal: ev.headMapLocal,
+                headTotalRot: ev.headTotalRot,
+              };
+            } else if (!pack.useMultiPart && mesh === pack.skinnedMesh) {
+              const cls = mesh.creatureClass ?? 'quadruped';
+              const cAct: UniversalActionId =
+                effectiveAction ?? UNIVERSAL_CREATURE_CATALOG[cls].defaultAction;
+              const ev = evaluateUniversalCreatureMesh(
+                mesh,
+                bounds,
+                {
+                  timeSec: poseTimeSec,
+                  action: cAct,
+                  facingLeft,
+                  headTiltRad: artPose.headTiltRad,
+                  mouthOpen: artPose.mouthOpen,
+                  yawDeg: effectiveYawDeg,
+                },
+                false,
+                _filmSkinnedPosBuf
+              );
+              positions = ev.positions;
+              gpuBones = ev.gpuBones;
+              const pelvisX = bounds.x + anatomy.centerX * drawW;
+              mirrorAxisX = facingLeft ? pelvisX : null;
+              const toW = (pt: { x: number; y: number }) =>
+                facingLeft ? { x: 2 * pelvisX - pt.x, y: pt.y } : pt;
+              const headPt = toW(ev.headAnchor);
+              const groundY = bounds.y + anatomy.groundV * drawH;
+              outAnchors = {
+                mouthScreen: { x: headPt.x, y: headPt.y + drawH * 0.04 },
+                neckScreen: { x: headPt.x, y: headPt.y + drawH * 0.09 },
+                footLeftScreen: toW({ x: bounds.x + drawW * 0.34, y: groundY }),
+                footRightScreen: toW({ x: bounds.x + drawW * 0.66, y: groundY }),
+                headTopScreen: { x: headPt.x, y: Math.max(bounds.y, headPt.y - drawH * 0.08) },
+                handLeftScreen: toW({ x: bounds.x + drawW * 0.25, y: bounds.y + drawH * 0.52 }),
+                handRightScreen: toW({ x: bounds.x + drawW * 0.75, y: bounds.y + drawH * 0.52 }),
+                pelvisScreen: { x: pelvisX, y: bounds.y + anatomy.hipV * drawH },
+              };
+            } else {
+              const archKind = pack.archetype === 'quadruped' ? 'quadruped' : 'floater';
+              const ev = evaluateArchetypeSilhouetteMesh(
+                mesh,
+                archKind,
+                anatomy,
+                artPose,
+                bounds,
+                poseTimeSec,
+                _filmSkinnedPosBuf
+              );
+              positions = ev.positions;
+              gpuBones = ev.gpuBones;
+              mirrorAxisX = facingLeft ? ev.pelvisX : null;
+              outAnchors = ev.anchors;
+              headActInfo = {
+                pelvisX: ev.pelvisX,
+                headMapLocal: ev.headMapLocal,
+                headTotalRot: ev.headTotalRot,
+              };
+            }
+
+            let minX = Infinity;
+            let minY = Infinity;
+            let maxX = -Infinity;
+            let maxY = -Infinity;
+            for (let vi = 0; vi < mesh.vertexCount; vi++) {
+              const rx = positions[vi * 2];
+              const x = mirrorAxisX !== null ? 2 * mirrorAxisX - rx : rx;
+              const y = positions[vi * 2 + 1];
+              if (x < minX) minX = x;
+              if (y < minY) minY = y;
+              if (x > maxX) maxX = x;
+              if (y > maxY) maxY = y;
+            }
+            const ox = Math.max(0, Math.floor(minX) - 4);
+            const oy = Math.max(0, Math.floor(minY) - 4);
+            const ex = Math.min(bodyBuf.width, Math.ceil(maxX) + 4);
+            const ey = Math.min(bodyBuf.height, Math.ceil(maxY) + 4);
+            const cw = ex - ox;
+            const ch = ey - oy;
+            if (cw >= 2 && ch >= 2 && cw <= 2048 && ch <= 2048) {
+              if (!_filmRasterImgData || _filmRasterImgW !== cw || _filmRasterImgH !== ch) {
+                _filmRasterImgData = new ImageData(cw, ch);
+                _filmRasterImgW = cw;
+                _filmRasterImgH = ch;
+              }
+              const effKlaus: KlausLightConfig | null = (() => {
+                if (!ambientTint || ambientTint.strength <= 0.005) return klausLight;
+                const tr = ambientTint.r / 255;
+                const tg = ambientTint.g / 255;
+                const tb = ambientTint.b / 255;
+                const ts = Math.min(0.6, ambientTint.strength);
+                if (klausLight) {
+                  return {
+                    ...klausLight,
+                    shadowR: klausLight.shadowR * 0.65 + tr * 0.35,
+                    shadowG: klausLight.shadowG * 0.65 + tg * 0.35,
+                    shadowB: klausLight.shadowB * 0.65 + tb * 0.35,
+                    shadowStrength: Math.min(0.58, klausLight.shadowStrength + ts * 0.45),
+                  };
+                }
+                return {
+                  lx: 0.35,
+                  ly: -0.45,
+                  rimR: 0.96,
+                  rimG: 0.82,
+                  rimB: 0.54,
+                  rimStrength: 0.18,
+                  shadowR: tr,
+                  shadowG: tg,
+                  shadowB: tb,
+                  shadowStrength: ts,
+                };
+              })();
+              rasterizeSkinnedMeshToRgba(
+                cachedMeshPixels.srcRgba,
+                cachedMeshPixels.w,
+                cachedMeshPixels.h,
+                mesh,
+                positions,
+                _filmRasterImgData.data,
+                cw,
+                ch,
+                ox,
+                oy,
+                {
+                  mirroredOrder: facingLeft,
+                  nightHalo: false,
+                  isReflection: false,
+                  mirrorAxisX,
+                  klausLight: effKlaus,
+                  gpuBones,
+                  bounds,
+                  bilinear: qScreenZoom <= 1.05,
+                  premulRgba: cachedMeshPixels.premulRgba,
+                  normalRgba: effKlaus ? cachedMeshPixels.normalRgba : null,
+                }
+              );
+              bctx.putImageData(_filmRasterImgData, ox, oy);
+            }
+            if (headActInfo) {
+              bctx.save();
+              if (facingLeft) {
+                bctx.translate(headActInfo.pelvisX, 0);
+                bctx.scale(-1, 1);
+                bctx.translate(-headActInfo.pelvisX, 0);
+              }
+              drawCharacterFacialActing(bctx, pack, {
+                blink: artPose.blink,
+                emotion: shot.emotion,
+                eyeLeadX: facingLeft ? -steppedPose.eyeLeadX : steppedPose.eyeLeadX,
+                headMap: headActInfo.headMapLocal,
+                actorW: drawW,
+                headRot: headActInfo.headTotalRot,
+                mouthOpen: artPose.mouthOpen,
+              });
+              bctx.restore();
+            }
+            return outAnchors;
+          })()
+        : renderMultiLayerRiggedCharacter(
+            bctx,
+            pack,
+            artPose,
+            { x: padX, y: padY, w: drawW, h: drawH },
+            sharedRenderOpts
+          );
+
+    if (ambientTint && ambientTint.strength > 0 && !(cachedMeshPixels && activeDirectMesh)) {
       bctx.save();
       bctx.globalCompositeOperation = 'source-atop';
       bctx.fillStyle = `rgba(${ambientTint.r}, ${ambientTint.g}, ${ambientTint.b}, ${(
         ambientTint.strength * 0.55
       ).toFixed(3)})`;
-      bctx.fillRect(0, 0, bufW, bufH);
+      bctx.fillRect(cropX, cropY, cropW, cropH);
       bctx.restore();
     }
 
@@ -2116,12 +2547,13 @@ function render25DActorLayer(
     }
   }
 
-  // 1B. Trajectory-Integrated Verlet Scarf/Cloth Drawn BEHIND Character (`Z-behind` Conical Polygon Ribbon!)
-  if (actor.secondaryPhysics) {
+  // Smooth 60 Hz continuous trajectory Verlet scarf behind character (0 staircase impulse spikes!)
+  if (needSeparateBodyBuf) {
     const windForce = world.windStrength * 1.45 - pose.velocity * 1.15 * pose.facing;
     const segLen = Math.max(5, drawW * 0.044);
     const collarX = neckPt.x - pose.facing * drawW * 0.024;
     const collarY = neckPt.y + drawH * 0.016;
+    const dur = Math.max(0.5, shot.durationSec);
 
     const pts = evaluateDeterministicVerletRibbon({
       anchorX: collarX,
@@ -2132,18 +2564,11 @@ function render25DActorLayer(
       segmentLength: segLen,
       nodeCount: 9,
       anchorTrajectory: (tHistSec: number) => {
-        const pHist = evaluateCharacterPose25D(
-          shot,
-          tHistSec,
-          world.horizonY,
-          Math.abs(tHistSec - timeSec) < 1e-3 ? liveOverride : undefined
-        );
-        const dxStage = (pHist.groundX - pose.groundX) * stageW;
-        const dyStage =
-          (pHist.groundY - pose.groundY) * stageH -
-          (pHist.verticalLiftNorm - pose.verticalLiftNorm) * drawH;
-        const dLeanX =
-          (Math.sin(pHist.bodyLeanRad) - Math.sin(pose.bodyLeanRad)) * drawW * 0.14;
+        const histT = Math.max(0, Math.min(1, tHistSec / dur));
+        const mpHist = sampleMotionPath(shot.motionPath, histT);
+        const dxStage = (mpHist.x - pose.groundX) * stageW;
+        const dyStage = (mpHist.y - pose.groundY) * stageH;
+        const dLeanX = (mpHist.vx * 0.18 - Math.sin(pose.bodyLeanRad)) * drawW * 0.14;
         return {
           x: collarX + dxStage + dLeanX,
           y: collarY + dyStage,
@@ -2152,13 +2577,7 @@ function render25DActorLayer(
     });
 
     drawConicalVerletFabricBehind(cctx, pts, drawW, actor.styleDna, pose.facing);
-  }
-
-  // Blit rendered character body ON TOP of trailing scarf (`Z-behind` guaranteed — never covers chest/tie!)
-  cctx.drawImage(bodyBuf, 0, 0);
-
-  // Slim collar wrap right at the neck base when secondary cloth physics is active
-  if (actor.secondaryPhysics) {
+    cctx.drawImage(bodyBuf, 0, 0);
     drawSlimNeckCollarRing(
       cctx,
       neckPt.x,
@@ -2170,40 +2589,42 @@ function render25DActorLayer(
     );
   }
 
-  // 2. Double-Mouth Prevention Mask + Custom `faceSprites.mouths` / 6-Viseme Lip-Sync Mouth!
-  if (pose.viseme !== 'closed' && pose.mouthOpen > 0.08) {
+  if (steppedPose.viseme !== 'closed' && steppedPose.mouthOpen > 0.08) {
     const mouthScale = Math.max(0.55, Math.min(1.65, (drawW / 245) * anatomy.mouthScale));
     const faceMaskColor = resolveLocalMouthFaceColor(pack, actor);
 
-    // Guarantee 0% double-mouth: soft-edged face-fill ellipse hides static drawn grin during speech!
     if (pack.hasDrawnMouth) {
       const coverRx = Math.max(15, 21 * mouthScale);
       const coverRy = Math.max(10, 14 * mouthScale);
+      const sprite = getSoftRadialSpriteCanvas(
+        hexToRgba(faceMaskColor, 1),
+        hexToRgba(faceMaskColor, 0.94),
+        0.68
+      );
       cctx.save();
       cctx.translate(mouthPt.x, mouthPt.y);
       cctx.rotate(pose.headTiltRad * 0.85);
-      cctx.scale(1, coverRy / coverRx);
-      const maskGrad = cctx.createRadialGradient(0, 0, coverRx * 0.45, 0, 0, coverRx);
-      maskGrad.addColorStop(0, hexToRgba(faceMaskColor, 1));
-      maskGrad.addColorStop(0.68, hexToRgba(faceMaskColor, 0.96));
-      maskGrad.addColorStop(1, hexToRgba(faceMaskColor, 0));
-      cctx.fillStyle = maskGrad;
-      cctx.beginPath();
-      cctx.arc(0, 0, coverRx, 0, Math.PI * 2);
-      cctx.fill();
+      if (sprite) {
+        cctx.drawImage(sprite, -coverRx, -coverRy, coverRx * 2, coverRy * 2);
+      } else {
+        cctx.fillStyle = faceMaskColor;
+        cctx.beginPath();
+        cctx.ellipse(0, 0, coverRx, coverRy, 0, 0, Math.PI * 2);
+        cctx.fill();
+      }
       cctx.restore();
     }
 
     const mappedSlot: 'A' | 'E' | 'O' =
-      pose.viseme === 'AA' ? 'A' : pose.viseme === 'EE' || pose.viseme === 'FV' ? 'E' : 'O';
+      steppedPose.viseme === 'AA' ? 'A' : steppedPose.viseme === 'EE' || steppedPose.viseme === 'FV' ? 'E' : 'O';
     const customSprite = customMouths?.[mappedSlot];
 
     if (customSprite) {
       const sw = Math.max(20, 34 * mouthScale);
-      const sh = Math.max(14, (22 + pose.mouthOpen * 12) * mouthScale);
+      const sh = Math.max(14, (22 + steppedPose.mouthOpen * 12) * mouthScale);
       cctx.save();
       cctx.translate(mouthPt.x, mouthPt.y);
-      cctx.rotate(pose.headTiltRad * 0.85);
+      cctx.rotate(steppedPose.headTiltRad * 0.85);
       cctx.drawImage(customSprite, -sw * 0.5, -sh * 0.5, sw, sh);
       cctx.restore();
     } else {
@@ -2226,9 +2647,9 @@ function render25DActorLayer(
         mouthPt.x,
         mouthPt.y,
         mouthScale,
-        pose.viseme,
-        pose.mouthOpen,
-        pose.headTiltRad * 0.85,
+        steppedPose.viseme,
+        steppedPose.mouthOpen,
+        steppedPose.headTiltRad * 0.85,
         {
           maskUnderlayColor: faceMaskColor,
           hasDrawnMouth: pack.hasDrawnMouth,
@@ -2263,9 +2684,8 @@ function render25DActorLayer(
     cctx.restore();
   }
 
-  // Legacy 2D Klaus rim pass ONLY for remote Cloud GPU multi-part cutouts
   if (world.klausLighting && useCloudMultiPart) {
-    const lightBuf = getScratchCanvas('b', bufW, bufH);
+    const lightBuf = getScratchCanvas('actor-klaus', bufW, bufH);
     const lctx = lightBuf.getContext('2d')!;
     lctx.clearRect(0, 0, bufW, bufH);
 
@@ -2273,22 +2693,22 @@ function render25DActorLayer(
     const rimColor =
       lightningFlash > 0.1
         ? `rgba(218, 238, 255, ${(0.55 + lightningFlash * 0.45).toFixed(2)})`
-        : world.setId === 'golden-hill'
+        : effSetId === 'golden-hill'
           ? 'rgba(255, 214, 128, 0.62)'
-          : world.setId === 'moonlit-forest'
+          : effSetId === 'moonlit-forest'
             ? 'rgba(155, 216, 255, 0.52)'
             : 'rgba(255, 206, 118, 0.56)';
 
     const shadowColor =
-      world.setId === 'golden-hill'
+      effSetId === 'golden-hill'
         ? 'rgba(62, 34, 48, 0.24)'
-        : world.setId === 'moonlit-forest'
+        : effSetId === 'moonlit-forest'
           ? 'rgba(12, 24, 52, 0.34)'
           : 'rgba(16, 22, 42, 0.32)';
 
-    lctx.drawImage(charBuf, 0, 0);
+    lctx.drawImage(charBuf, 0, 0, bufW, bufH, 0, 0, bufW, bufH);
     lctx.globalCompositeOperation = 'destination-out';
-    lctx.drawImage(charBuf, -lx * rimDist, -ly * rimDist);
+    lctx.drawImage(charBuf, 0, 0, bufW, bufH, -lx * rimDist, -ly * rimDist, bufW, bufH);
     lctx.globalCompositeOperation = 'source-in';
     lctx.fillStyle = rimColor;
     lctx.fillRect(0, 0, bufW, bufH);
@@ -2309,23 +2729,19 @@ function render25DActorLayer(
     cctx.fillRect(0, 0, bufW, bufH);
 
     cctx.globalCompositeOperation = 'lighter';
-    cctx.drawImage(lightBuf, 0, 0);
+    cctx.drawImage(lightBuf, 0, 0, bufW, bufH, 0, 0, bufW, bufH);
     cctx.restore();
   }
 
-  // Anatomically Hand-Attached Interactive Props (Glowing Letter / Lantern / Umbrella)
   const px = handRightPt.x;
   const py = handRightPt.y;
   if (shot.prop === 'glowing-letter') {
     cctx.save();
-    const glow = cctx.createRadialGradient(px, py, 2, px, py, drawW * 0.32);
-    glow.addColorStop(0, 'rgba(255, 232, 148, 0.78)');
-    glow.addColorStop(1, 'rgba(255, 198, 72, 0)');
-    cctx.fillStyle = glow;
-    cctx.beginPath();
-    cctx.arc(px, py, drawW * 0.32, 0, Math.PI * 2);
-    cctx.fill();
-
+    const glowR = drawW * 0.32;
+    const glowSprite = getSoftRadialSpriteCanvas('rgba(255, 232, 148, 0.78)', 'rgba(255, 212, 98, 0.28)');
+    if (glowSprite) {
+      cctx.drawImage(glowSprite, px - glowR, py - glowR, glowR * 2, glowR * 2);
+    }
     cctx.translate(px, py);
     cctx.rotate((-0.18 + Math.sin(timeSec * 3) * 0.06) * pose.facing);
     cctx.fillStyle = '#FFFDF5';
@@ -2343,15 +2759,12 @@ function render25DActorLayer(
   } else if (shot.prop === 'lantern') {
     cctx.save();
     const flicker = 0.94 + Math.sin(timeSec * 14.3) * 0.06;
-    const glow = cctx.createRadialGradient(px, py + drawH * 0.06, 4, px, py + drawH * 0.06, drawW * 0.52 * flicker);
-    glow.addColorStop(0, 'rgba(255, 228, 138, 0.85)');
-    glow.addColorStop(0.5, 'rgba(245, 162, 46, 0.28)');
-    glow.addColorStop(1, 'rgba(245, 162, 46, 0)');
-    cctx.fillStyle = glow;
-    cctx.beginPath();
-    cctx.arc(px, py + drawH * 0.06, drawW * 0.52 * flicker, 0, Math.PI * 2);
-    cctx.fill();
-
+    const glowR = drawW * 0.52 * flicker;
+    const glowCy = py + drawH * 0.06;
+    const lanternSprite = getSoftRadialSpriteCanvas('rgba(255, 228, 138, 0.85)', 'rgba(245, 162, 46, 0.28)', 0.5);
+    if (lanternSprite) {
+      cctx.drawImage(lanternSprite, px - glowR, glowCy - glowR, glowR * 2, glowR * 2);
+    }
     cctx.strokeStyle = '#1C1917';
     cctx.lineWidth = 2.4;
     cctx.beginPath();
@@ -2404,7 +2817,7 @@ function render25DActorLayer(
     cctx.fill();
     cctx.stroke();
 
-    if (world.weather === 'rain' || world.setId === 'rainy-alley') {
+    if (world.weather === 'rain' || effSetId === 'rainy-alley') {
       cctx.strokeStyle = 'rgba(220, 240, 255, 0.78)';
       cctx.lineWidth = 1.4;
       for (let d = 0; d < 4; d++) {
@@ -2420,53 +2833,112 @@ function render25DActorLayer(
     cctx.restore();
   }
 
-  // Exact grounded foot position on 3D Floor Plane
+  let screenCharBuf: HTMLCanvasElement | null = null;
+  if (qScreenZoom > 0.1) {
+    const sw = Math.max(16, Math.round(cropW * qScreenZoom));
+    const sh = Math.max(16, Math.round(cropH * qScreenZoom));
+    screenCharBuf = getScratchCanvas(`actor-screen-${slotIdx}`, sw, sh);
+    const sctx = getFastOffscreen2D(screenCharBuf)!;
+    sctx.clearRect(0, 0, screenCharBuf.width, screenCharBuf.height);
+    sctx.imageSmoothingEnabled = true;
+    sctx.drawImage(charBuf, cropX, cropY, cropW, cropH, 0, 0, sw, sh);
+  }
+
+  if (canCacheSteppedActorBuf && actorPoseSig) {
+    _steppedActorSlotCache.set(slotIdx, {
+      sig: actorPoseSig,
+      canvas: charBuf,
+      screenCanvas: screenCharBuf,
+      screenZoom: qScreenZoom,
+      screenCropX: cropX,
+      screenCropY: cropY,
+      handRightPt,
+      footLeftLocalPt,
+      footRightLocalPt,
+    });
+  }
+
   const footX = pose.groundX * stageW;
   const footY = pose.groundY * stageH;
   const drawLeft = footX - soleBufX;
   const drawTop = footY - soleBufY;
 
-  // 1. Sole-Locked Water Reflection Drawn BEHIND Z4 Actor (`0.0 px` sole gap!)
-  if (world.setId === 'rainy-alley' || world.setId === 'concert-stage') {
+  return {
+    actor,
+    shot,
+    pose,
+    charBuf,
+    screenCharBuf,
+    screenZoom: qScreenZoom,
+    screenCropX: cropX,
+    screenCropY: cropY,
+    bufW,
+    bufH,
+    drawW,
+    drawH,
+    footX,
+    footY,
+    drawLeft,
+    drawTop,
+    soleBufX,
+    soleBufY,
+    liftPx,
+    handRightX: px,
+    flWorldX: drawLeft + footLeftLocalPt.x,
+    frWorldX: drawLeft + footRightLocalPt.x,
+    lx,
+    isNightWorld,
+  };
+}
+
+// Pass 1 of 3: All actors' water reflections (strictly below all ground shadows & actor bodies)
+function drawActorPass1Reflection(
+  targetCtx: CanvasRenderingContext2D,
+  item: Prepared25DActorPassData,
+  world: FilmWorldConfig,
+  timeSec: number
+) {
+  const effSetId = resolveEffectiveWorldSetId(world);
+  if (effSetId === 'rainy-alley' || effSetId === 'concert-stage') {
     drawSoleLockedPuddleReflection(
       targetCtx,
-      charBuf,
-      footX,
-      footY,
-      soleBufX,
-      soleBufY,
-      liftPx,
-      drawH,
+      item.charBuf,
+      item.bufW,
+      item.bufH,
+      item.footX,
+      item.footY,
+      item.soleBufX,
+      item.soleBufY,
+      item.liftPx,
+      item.drawH,
       timeSec,
-      world.setId === 'rainy-alley' ? 0.24 : 0.14
+      effSetId === 'rainy-alley' ? 0.24 : 0.14
     );
   }
+}
 
-  // 2. Dynamic Contact Shadow, Cast Shadow & Lantern Ground Illumination Pool
+// Pass 2 of 3: All actors' ground illumination pools, contact/cast shadows & footstep ground bursts
+function drawActorPass2GroundShadows(
+  targetCtx: CanvasRenderingContext2D,
+  item: Prepared25DActorPassData,
+  world: FilmWorldConfig,
+  timeSec: number
+) {
+  const { pose, shot, drawW, drawH, footX, footY, drawLeft, handRightX, flWorldX, frWorldX, lx } = item;
   targetCtx.save();
   const shadowShrink = Math.max(0.45, 1 - pose.verticalLiftNorm * 1.4);
   const shadowAlpha = Math.max(0.12, 0.36 - pose.verticalLiftNorm * 0.45);
   const castSkew = -lx * drawW * 0.22;
 
   if (shot.prop === 'lantern') {
-    const lanternWorldX = drawLeft + px;
-    const poolR = drawW * 0.85;
+    const lanternWorldX = drawLeft + handRightX;
     const flick = 0.92 + Math.sin(timeSec * 13.7) * 0.08;
-    const pool = targetCtx.createRadialGradient(
-      lanternWorldX,
-      footY + 4,
-      4,
-      lanternWorldX,
-      footY + 4,
-      poolR * flick
-    );
-    pool.addColorStop(0, 'rgba(255, 214, 118, 0.44)');
-    pool.addColorStop(0.45, 'rgba(245, 166, 54, 0.18)');
-    pool.addColorStop(1, 'rgba(245, 166, 54, 0)');
-    targetCtx.fillStyle = pool;
-    targetCtx.beginPath();
-    targetCtx.ellipse(lanternWorldX, footY + 4, poolR * flick, drawH * 0.14 * flick, 0, 0, Math.PI * 2);
-    targetCtx.fill();
+    const rx = drawW * 0.85 * flick;
+    const ry = drawH * 0.14 * flick;
+    const poolSprite = getSoftRadialSpriteCanvas('rgba(255, 214, 118, 0.44)', 'rgba(245, 166, 54, 0.18)');
+    if (poolSprite) {
+      targetCtx.drawImage(poolSprite, lanternWorldX - rx, footY + 4 - ry, rx * 2, ry * 2);
+    }
   }
 
   targetCtx.fillStyle = `rgba(12, 10, 14, ${(shadowAlpha * 0.48).toFixed(2)})`;
@@ -2482,8 +2954,6 @@ function render25DActorLayer(
   );
   targetCtx.fill();
 
-  const flWorldX = drawLeft + footLeftLocalPt.x;
-  const frWorldX = drawLeft + footRightLocalPt.x;
   const flScale = Math.max(0.45, 1 - pose.leftFootLift * 0.55) * shadowShrink;
   const frScale = Math.max(0.45, 1 - pose.rightFootLift * 0.55) * shadowShrink;
   targetCtx.fillStyle = `rgba(8, 7, 10, ${(shadowAlpha * flScale).toFixed(2)})`;
@@ -2496,7 +2966,6 @@ function render25DActorLayer(
   targetCtx.fill();
   targetCtx.restore();
 
-  // 3. Phase-Locked Footstep Puddle Ripples / Dust Puffs
   drawDeterministicFootstepEffects(
     targetCtx,
     world,
@@ -2509,8 +2978,11 @@ function render25DActorLayer(
     drawH,
     timeSec
   );
+}
 
-  // 4. Direction-Aware Smear Speed Lines
+// Pass 3 of 3: Z-sorted character bodies + directional speed smear lines
+function drawActorPass3Body(targetCtx: CanvasRenderingContext2D, item: Prepared25DActorPassData) {
+  const { pose, shot, drawW, drawH, footX, footY, charBuf, bufW, bufH, drawLeft, drawTop, isNightWorld } = item;
   if (pose.velocity > 0.22 || (shot.action === 'run' && pose.velocity > 0.03)) {
     const trail = -pose.facing;
     targetCtx.save();
@@ -2526,20 +2998,9 @@ function render25DActorLayer(
     }
     targetCtx.restore();
   }
-
-  // 5. Blit final 2.5D character ON TOP of reflection & ground shadows!
-  targetCtx.drawImage(charBuf, drawLeft, drawTop);
-
-  return {
-    footX,
-    footY,
-    drawW,
-    drawH,
-    soleBufX,
-    soleBufY,
-    liftPx,
-    actorCanvas: charBuf,
-  };
+  void bufW;
+  void bufH;
+  targetCtx.drawImage(charBuf, Math.round(drawLeft), Math.round(drawTop));
 }
 
 // ============================================================================
@@ -2671,6 +3132,224 @@ function drawFractalFoliageTree25D(
  * Renders ONLY distant/midground layers `Z0..Z2` (BEFORE Depth-of-Field Bokeh Pass!)
  * Returns key scene light source coordinates in world space for optical halation!
  */
+interface CachedWorldBackdropPlanes {
+  key: string;
+  padX: number;
+  padY: number;
+  fullW: number;
+  fullH: number;
+  upperBandH: number;
+  z3H: number;
+  zBake: number;
+  refCamX: number;
+  refCamY: number;
+  z0Sharp: HTMLCanvasElement;
+  z2Sharp: HTMLCanvasElement;
+  z0Bokeh: HTMLCanvasElement;
+  z2Bokeh: HTMLCanvasElement;
+  z3Ground: HTMLCanvasElement;
+  z3TopInFull: number;
+  baseLights: { x: number; y: number; parallax: number; color: string; radius: number }[];
+}
+
+const _worldBackdropPlaneCache = new Map<string, CachedWorldBackdropPlanes>();
+
+function buildSoftPlane1to1(
+  srcPlane: HTMLCanvasElement,
+  scaleFactor: number,
+  opaque = false
+): HTMLCanvasElement {
+  const fw = srcPlane.width;
+  const fh = srcPlane.height;
+  const sw = Math.max(32, Math.round(fw * scaleFactor));
+  const sh = Math.max(24, Math.round(fh * scaleFactor));
+  const midW = Math.max(64, Math.round(fw * Math.min(0.65, scaleFactor * 1.8)));
+  const midH = Math.max(48, Math.round(fh * Math.min(0.65, scaleFactor * 1.8)));
+
+  const tmp = getScratchCanvas('bg-bake-mid', midW, midH);
+  const tctx = getFastOffscreen2D(tmp)!;
+  tctx.clearRect(0, 0, midW, midH);
+  tctx.imageSmoothingEnabled = true;
+  tctx.drawImage(srcPlane, 0, 0, fw, fh, 0, 0, midW, midH);
+
+  const low = getScratchCanvas('bg-bake-low', sw, sh);
+  const lctx = getFastOffscreen2D(low)!;
+  lctx.clearRect(0, 0, sw, sh);
+  lctx.imageSmoothingEnabled = true;
+  lctx.drawImage(tmp, 0, 0, midW, midH, 0, 0, sw, sh);
+
+  const out = document.createElement('canvas');
+  out.width = fw;
+  out.height = fh;
+  const octx = out.getContext('2d', { willReadFrequently: true, alpha: !opaque }) ?? getFastOffscreen2D(out)!;
+  octx.imageSmoothingEnabled = true;
+  octx.drawImage(low, 0, 0, sw, sh, 0, 0, fw, fh);
+  return out;
+}
+
+function getOrBuildCachedPresetWorldPlanes(
+  world: FilmWorldConfig,
+  dna: StyleDNA,
+  width: number,
+  height: number,
+  horizonPx: number,
+  zBake: number,
+  refCamX: number,
+  refCamY: number
+): CachedWorldBackdropPlanes | null {
+  if (typeof document === 'undefined' || world.setId === 'custom') return null;
+  const effSetId = resolveEffectiveWorldSetId(world);
+  const tod = world.timeOfDay ?? '';
+  const key = `${effSetId}|${tod}|${width}x${height}|${Math.round(horizonPx)}|${zBake.toFixed(3)}|${refCamX.toFixed(3)}|${refCamY.toFixed(3)}|${world.harmonizeToStyleDna ? dna.accentColor : 'std'}`;
+  const hit = _worldBackdropPlaneCache.get(key);
+  if (hit) return hit;
+
+  const bakeWorld: FilmWorldConfig =
+    world.setId === 'forest' ? { ...world, setId: effSetId } : world;
+
+  const padX = Math.max(224, Math.round(width * 0.20));
+  const padY = Math.max(64, Math.round(height * 0.10));
+  const fullW = width + padX * 2;
+  const fullH = height + padY * 2;
+
+  const z01LightParallax = effSetId === 'cosmic-nebula' || effSetId === 'concert-stage' ? 0.25 : 0.08;
+  const pZ01LightRef = computeParallaxOffset(refCamX, refCamY, z01LightParallax, width, height);
+  const p2Ref = computeParallaxOffset(refCamX, refCamY, 0.58, width, height);
+  const p3Ref = computeParallaxOffset(refCamX, refCamY, 0.96, width, height);
+
+  const horizonScreenInFull = Math.round(
+    padY + height * 0.5 + (horizonPx + p3Ref.oy - height * 0.5) * zBake
+  );
+  const crestMargin = effSetId === 'golden-hill' ? 28 : 14;
+  const z3TopInFull = Math.max(
+    0,
+    Math.min(fullH - 64, horizonScreenInFull - Math.round(crestMargin * zBake))
+  );
+  const z2ExtraBelow = effSetId === 'rainy-alley' ? Math.round(height * 0.28 * zBake) : Math.round(80 * zBake);
+  const upperBandH = Math.min(fullH, Math.max(120, z3TopInFull + z2ExtraBelow));
+  const z3H = Math.max(64, fullH - z3TopInFull);
+
+  // 1. Bake Z0 + Z1 Distant Sky & Horizon Plane (0.14x effective parallax) for ANY of the 6 preset worlds!
+  const z0Sharp = document.createElement('canvas');
+  z0Sharp.width = fullW;
+  z0Sharp.height = upperBandH;
+  const z0Ctx = (z0Sharp.getContext('2d', { willReadFrequently: true, alpha: false }) ?? getFastOffscreen2D(z0Sharp))!;
+  z0Ctx.save();
+  z0Ctx.translate(padX + width * 0.5, padY + height * 0.5);
+  z0Ctx.scale(zBake, zBake);
+  z0Ctx.translate(-width * 0.5, -height * 0.5);
+  const lightsZ01 = drawWorldBackgroundLayersZ0ToZ2(
+    z0Ctx,
+    bakeWorld,
+    dna,
+    width,
+    height,
+    horizonPx,
+    refCamX,
+    refCamY,
+    1.45,
+    0.35,
+    0,
+    'z0z1'
+  );
+  z0Ctx.restore();
+
+  // 2. Bake Z2 Midground Plane (0.58x parallax) for ANY of the 6 preset worlds!
+  const z2Sharp = document.createElement('canvas');
+  z2Sharp.width = fullW;
+  z2Sharp.height = upperBandH;
+  const z2Ctx = getFastOffscreen2D(z2Sharp)!;
+  z2Ctx.save();
+  z2Ctx.translate(padX + width * 0.5, padY + height * 0.5);
+  z2Ctx.scale(zBake, zBake);
+  z2Ctx.translate(-width * 0.5, -height * 0.5);
+  const lightsZ2 = drawWorldBackgroundLayersZ0ToZ2(
+    z2Ctx,
+    bakeWorld,
+    dna,
+    width,
+    height,
+    horizonPx,
+    refCamX,
+    refCamY,
+    1.45,
+    0.35,
+    0,
+    'z2'
+  );
+  z2Ctx.restore();
+
+  // 3. Pre-bake progressive optical Circle-of-Confusion bokeh variants (0 per-frame blur!)
+  const z0Bokeh = buildSoftPlane1to1(z0Sharp, 0.22, true);
+  const z2Bokeh = buildSoftPlane1to1(z2Sharp, 0.32, false);
+
+  // 4. Bake Sharp Focal-Plane Walkable Ground Layer Z3 (0.96x parallax, alpha=true preserves curved hill crests!)
+  const z3Ground = document.createElement('canvas');
+  z3Ground.width = fullW;
+  z3Ground.height = z3H;
+  const gctx = getFastOffscreen2D(z3Ground)!;
+  gctx.save();
+  gctx.translate(padX + width * 0.5, padY + height * 0.5 - z3TopInFull);
+  gctx.scale(zBake, zBake);
+  gctx.translate(-width * 0.5, -height * 0.5);
+  drawWorldGroundLayerZ3(
+    gctx,
+    bakeWorld,
+    dna,
+    width,
+    height,
+    horizonPx,
+    refCamX,
+    refCamY,
+    1.45,
+    0.35
+  );
+  gctx.restore();
+
+  const baseLights: { x: number; y: number; parallax: number; color: string; radius: number }[] = [
+    ...lightsZ01.map((ls) => ({
+      x: ls.x - pZ01LightRef.ox,
+      y: ls.y - pZ01LightRef.oy,
+      parallax: z01LightParallax,
+      color: ls.color,
+      radius: ls.radius,
+    })),
+    ...lightsZ2.map((ls) => ({
+      x: ls.x - p2Ref.ox,
+      y: ls.y - p2Ref.oy,
+      parallax: 0.58,
+      color: ls.color,
+      radius: ls.radius,
+    })),
+  ];
+
+  if (_worldBackdropPlaneCache.size >= 6) {
+    const oldest = _worldBackdropPlaneCache.keys().next().value;
+    if (oldest !== undefined) _worldBackdropPlaneCache.delete(oldest);
+  }
+  const entry: CachedWorldBackdropPlanes = {
+    key,
+    padX,
+    padY,
+    fullW,
+    fullH,
+    upperBandH,
+    z3H,
+    zBake,
+    refCamX,
+    refCamY,
+    z0Sharp,
+    z2Sharp,
+    z0Bokeh,
+    z2Bokeh,
+    z3Ground,
+    z3TopInFull,
+    baseLights,
+  };
+  _worldBackdropPlaneCache.set(key, entry);
+  return entry;
+}
+
 function drawWorldBackgroundLayersZ0ToZ2(
   ctx: CanvasRenderingContext2D,
   world: FilmWorldConfig,
@@ -2682,7 +3361,8 @@ function drawWorldBackgroundLayersZ0ToZ2(
   camY: number,
   overscan: number,
   localSec: number,
-  lightningFlash: number
+  lightningFlash: number,
+  layerFilter: 'all' | 'z0z1' | 'z2' = 'all'
 ): { x: number; y: number; color: string; radius: number }[] {
   const lights: { x: number; y: number; color: string; radius: number }[] = [];
   const extX = Math.max(width * 0.65, width * (overscan - 1) + width * 0.45);
@@ -2693,6 +3373,7 @@ function drawWorldBackgroundLayersZ0ToZ2(
   const p2 = computeParallaxOffset(camX, camY, 0.58, width, height);
 
   if (world.setId === 'rainy-alley') {
+    if (layerFilter !== 'z2') {
     // Z0: Stormy midnight sky + layered rain clouds + distant clocktower/spire silhouettes
     const sky = ctx.createLinearGradient(0, -extY * 0.4, 0, horizonPx + 80);
     sky.addColorStop(0, lightningFlash > 0.2 ? '#3C5378' : '#0B1120');
@@ -2825,6 +3506,8 @@ function drawWorldBackgroundLayersZ0ToZ2(
     }
     ctx.restore();
 
+    }
+    if (layerFilter !== 'z0z1') {
     // Z2: Arched Stone Facades + Wrought-Iron Balconies + Striped Awnings + Cast-Iron Streetlamp Cone
     ctx.save();
     ctx.translate(p2.ox, p2.oy);
@@ -2943,7 +3626,9 @@ function drawWorldBackgroundLayersZ0ToZ2(
       radius: width * 0.22,
     });
     ctx.restore();
+    }
   } else if (world.setId === 'golden-hill') {
+    if (layerFilter !== 'z2') {
     // Z0: Multi-stop Golden-Coral Sunset Sky + Volumetric Sunbeams (God-Rays)
     const sky = ctx.createLinearGradient(0, -extY * 0.4, 0, horizonPx + 70);
     sky.addColorStop(0, '#5A78A8');
@@ -3038,6 +3723,8 @@ function drawWorldBackgroundLayersZ0ToZ2(
     ctx.fill();
     ctx.restore();
 
+    }
+    if (layerFilter !== 'z0z1') {
     // Z2: Rolling Golden-Olive Midground Hill + Organic Fractal Branching Trees + Rustic Wooden Fence
     ctx.save();
     ctx.translate(p2.ox, p2.oy);
@@ -3093,12 +3780,21 @@ function drawWorldBackgroundLayersZ0ToZ2(
       ctx.fillRect(fx - 2.5, postBaseY - 24, 5, 26);
     }
     ctx.restore();
+    }
   } else if (world.setId === 'moonlit-forest') {
-    // Z0: Deep Indigo Sky + Multi-Ring Full Moon Halo + Stardust
+    const isDayForest = world.timeOfDay === 'day';
+    if (layerFilter !== 'z2') {
+    // Z0: Deep Indigo (or Daylight Woodland) Sky + Multi-Ring Moon/Sun Halo + Stardust
     const sky = ctx.createLinearGradient(0, -extY * 0.4, 0, height);
-    sky.addColorStop(0, '#091224');
-    sky.addColorStop(0.55, '#132742');
-    sky.addColorStop(1, '#0F1F2E');
+    if (isDayForest) {
+      sky.addColorStop(0, '#4E86A6');
+      sky.addColorStop(0.55, '#8EC5CE');
+      sky.addColorStop(1, '#BCE0C8');
+    } else {
+      sky.addColorStop(0, '#091224');
+      sky.addColorStop(0.55, '#132742');
+      sky.addColorStop(1, '#0F1F2E');
+    }
     ctx.fillStyle = sky;
     ctx.fillRect(-extX, -extY, width + extX * 2, height + extY * 2);
 
@@ -3153,6 +3849,8 @@ function drawWorldBackgroundLayersZ0ToZ2(
     ctx.fillRect(-extX, horizonPx - 80, width + extX * 2, 110);
     ctx.restore();
 
+    }
+    if (layerFilter !== 'z0z1') {
     // Z2: Bark-Textured Ancient Organic Tree Trunks with Roots & Branches + Diagonal Moonlight Shafts
     ctx.save();
     ctx.translate(p2.ox, p2.oy);
@@ -3208,7 +3906,9 @@ function drawWorldBackgroundLayersZ0ToZ2(
       }
     }
     ctx.restore();
+    }
   } else if (world.setId === 'cosmic-nebula') {
+    if (layerFilter !== 'z2') {
     // Z0: Deep Cosmic Twilight + Dual-Tone Magenta/Cyan Nebula + Starfield
     const sky = ctx.createLinearGradient(0, -extY * 0.4, 0, height);
     sky.addColorStop(0, '#09071C');
@@ -3265,6 +3965,8 @@ function drawWorldBackgroundLayersZ0ToZ2(
     lights.push({ x: px + p1.ox, y: py + p1.oy, color: 'rgba(244, 184, 232, 0.30)', radius: width * 0.22 });
     ctx.restore();
 
+    }
+    if (layerFilter !== 'z0z1') {
     // Z2: Crystalline Alien Spires & Nebula Horizon Ridges
     ctx.save();
     ctx.translate(p2.ox, p2.oy);
@@ -3295,7 +3997,9 @@ function drawWorldBackgroundLayersZ0ToZ2(
       ctx.fill();
     }
     ctx.restore();
+    }
   } else if (world.setId === 'concert-stage') {
+    if (layerFilter !== 'z2') {
     // Z0: Concert Hall Ceiling + Overhead Rigging Truss + Volumetric Spotlights
     const bg = ctx.createLinearGradient(0, -extY * 0.4, 0, height);
     bg.addColorStop(0, '#11071E');
@@ -3340,6 +4044,8 @@ function drawWorldBackgroundLayersZ0ToZ2(
     lights.push({ x: width * 0.5 + p1.ox, y: height * 0.06 + p1.oy, color: 'rgba(255, 214, 128, 0.34)', radius: width * 0.26 });
     ctx.restore();
 
+    }
+    if (layerFilter !== 'z0z1') {
     // Z2: Draped Crimson Velvet Stage Curtains (extended past outer overscan!) + Speaker Stacks
     ctx.save();
     ctx.translate(p2.ox, p2.oy);
@@ -3367,8 +4073,10 @@ function drawWorldBackgroundLayersZ0ToZ2(
       ctx.stroke();
     }
     ctx.restore();
+    }
   } else {
     // ---- SET 6: CANYON CHASE (`canyon-chase`) ----
+    if (layerFilter !== 'z2') {
     // Z0: Blazing Copper-Crimson Canyon Sunset Sky
     const sky = ctx.createLinearGradient(0, -extY * 0.4, 0, horizonPx + 60);
     sky.addColorStop(0, '#311838');
@@ -3407,6 +4115,8 @@ function drawWorldBackgroundLayersZ0ToZ2(
     }
     ctx.restore();
 
+    }
+    if (layerFilter !== 'z0z1') {
     // Z2: Stratified Red-Rock Ridges + Saguaro Cactus Silhouettes
     ctx.save();
     ctx.translate(p2.ox, p2.oy);
@@ -3445,6 +4155,7 @@ function drawWorldBackgroundLayersZ0ToZ2(
       ctx.stroke();
     }
     ctx.restore();
+    }
   }
 
   return lights;
@@ -3565,15 +4276,22 @@ function drawWorldGroundLayerZ3(
       ctx.fill();
     }
   } else if (world.setId === 'moonlit-forest') {
+    const isDayForest = world.timeOfDay === 'day';
     const floor = ctx.createLinearGradient(0, horizonPx, 0, height + extY * 0.3);
-    floor.addColorStop(0, '#162A34');
-    floor.addColorStop(0.6, '#102028');
-    floor.addColorStop(1, '#0A141A');
+    if (isDayForest) {
+      floor.addColorStop(0, '#2F5C48');
+      floor.addColorStop(0.6, '#234638');
+      floor.addColorStop(1, '#162E24');
+    } else {
+      floor.addColorStop(0, '#162A34');
+      floor.addColorStop(0.6, '#102028');
+      floor.addColorStop(1, '#0A141A');
+    }
     ctx.fillStyle = floor;
     ctx.fillRect(-extX, horizonPx - 4, width + extX * 2, height - horizonPx + extY + 8);
 
     // Mossy woodland trail
-    ctx.fillStyle = 'rgba(38, 72, 76, 0.38)';
+    ctx.fillStyle = isDayForest ? 'rgba(92, 132, 88, 0.38)' : 'rgba(38, 72, 76, 0.38)';
     ctx.beginPath();
     ctx.ellipse(width * 0.5, horizonPx + (height - horizonPx) * 0.54, width * 0.52, height * 0.07, 0, 0, Math.PI * 2);
     ctx.fill();
@@ -3707,7 +4425,7 @@ function drawWorldForegroundLayerZ5(
   const outerW = width * 0.65;
   const outerH = height * 0.45;
   // Fade foreground edge framing smoothly on tight medium/closeup lenses so nothing blocks the actor!
-  const zoomFade = Math.max(0, Math.min(1, 1.48 - camZoom * 0.52));
+  const zoomFade = Math.max(0, Math.min(1, 1.48 - camZoom * 0.8));
   if (zoomFade <= 0.02) return;
   ctx.save();
   ctx.globalAlpha *= zoomFade;
@@ -3751,8 +4469,8 @@ function drawWorldForegroundLayerZ5(
       ctx.ellipse(stalkTopX, stalkTopY - 6, 6, 14, sway * 0.015, 0, Math.PI * 2);
       ctx.fill();
     }
-  } else if (world.setId === 'moonlit-forest') {
-    // Outer-extended overhanging forest branch canopy frame + depth-bokeh fireflies
+  } else if (world.setId === 'moonlit-forest' || world.setId === 'forest') {
+    // Outer-extended overhanging forest branch canopy frame + sprite-stamped depth-bokeh fireflies
     ctx.fillStyle = 'rgba(6, 12, 18, 0.90)';
     ctx.beginPath();
     ctx.moveTo(-outerW, -outerH);
@@ -3769,19 +4487,23 @@ function drawWorldForegroundLayerZ5(
     ctx.closePath();
     ctx.fill();
 
-    // Soft foreground bokeh fireflies
+    const prevAlpha = ctx.globalAlpha;
     for (let f = 0; f < 5; f++) {
       const fx = width * (0.12 + f * 0.2) + Math.sin(localSec * 1.1 + f * 2) * 26;
       const fy = height * (0.26 + (f % 2) * 0.46) + Math.cos(localSec * 0.9 + f) * 18;
       const pulse = 0.35 + 0.65 * Math.abs(Math.sin(localSec * 2.4 + f * 1.4));
-      const fg = ctx.createRadialGradient(fx, fy, 1, fx, fy, 18);
-      fg.addColorStop(0, `rgba(255, 244, 168, ${(0.55 * pulse).toFixed(2)})`);
-      fg.addColorStop(1, 'rgba(255, 214, 92, 0)');
-      ctx.fillStyle = fg;
+      ctx.globalAlpha = prevAlpha * pulse * 0.24;
+      ctx.fillStyle = '#FFD65C';
       ctx.beginPath();
-      ctx.arc(fx, fy, 18, 0, Math.PI * 2);
+      ctx.arc(fx, fy, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = prevAlpha * pulse * 0.62;
+      ctx.fillStyle = '#FFF4A8';
+      ctx.beginPath();
+      ctx.arc(fx, fy, 6.5, 0, Math.PI * 2);
       ctx.fill();
     }
+    ctx.globalAlpha = prevAlpha;
   } else if (world.setId === 'cosmic-nebula') {
     // Drifting foreground asteroid shards & glowing stardust motes
     for (let a = 0; a < 5; a++) {
@@ -3845,15 +4567,19 @@ function drawWeatherParticles(
   const count = Math.round((layer === 'front' ? 28 : 44) * intensity);
   ctx.save();
   if (weather === 'rain') {
-    ctx.strokeStyle = layer === 'front' ? 'rgba(218, 232, 252, 0.46)' : 'rgba(186, 206, 235, 0.26)';
-    ctx.lineWidth = layer === 'front' ? 1.8 : 1.1;
-    const speed = layer === 'front' ? 760 : 520;
-    const len = layer === 'front' ? 26 : 16;
+    const xf = typeof ctx.getTransform === 'function' ? ctx.getTransform() : null;
+    if (xf && Math.abs(xf.b) < 1e-4 && Math.abs(xf.c) < 1e-4 && xf.a > 1.15) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
+    ctx.strokeStyle = layer === 'front' ? 'rgba(218, 232, 252, 0.44)' : 'rgba(186, 206, 235, 0.25)';
+    ctx.lineWidth = 1;
+    const speed = layer === 'front' ? 820 : 560;
+    const len = layer === 'front' ? 28 : 18;
     const slant = wind * 14;
     ctx.beginPath();
     for (let i = 0; i < count; i++) {
       const seed = i * 97.3 + (layer === 'front' ? 13 : 0);
-      const x = ((seed * 41.7 + timeSec * slant * 22) % (w + 120) + (w + 120)) % (w + 120) - 60;
+      const x = (((seed * 41.7 + timeSec * slant * 22) % (w + 120) + (w + 120)) % (w + 120)) - 60;
       const y = ((seed * 23.9 + timeSec * speed) % (h + 80)) - 40;
       ctx.moveTo(x, y);
       ctx.lineTo(x + slant, y + len);
@@ -3861,19 +4587,19 @@ function drawWeatherParticles(
     ctx.stroke();
 
     if (layer === 'front') {
-      const rippleCount = Math.max(6, Math.round(14 * intensity));
-      ctx.lineWidth = 1.15;
+      const rippleCount = Math.max(4, Math.round(8 * intensity));
+      ctx.strokeStyle = 'rgba(214, 232, 255, 0.22)';
+      ctx.beginPath();
       for (let i = 0; i < rippleCount; i++) {
         const phase = (timeSec * 1.65 + i * 0.37) % 1;
         const rx = ((i * 197.3 + Math.floor(timeSec * 1.65 + i * 0.37) * 73.1) % (w * 0.92)) + w * 0.04;
         const ry = h * (0.68 + ((i * 53.7) % 24) / 100);
-        const radX = 4 + phase * 18;
-        const radY = 1.4 + phase * 4.5;
-        ctx.strokeStyle = `rgba(214, 232, 255, ${((1 - phase) * 0.38).toFixed(2)})`;
-        ctx.beginPath();
+        const radX = 5 + phase * 20;
+        const radY = 1.6 + phase * 4.8;
+        ctx.moveTo(rx + radX, ry);
         ctx.ellipse(rx, ry, radX, radY, 0, 0, Math.PI * 2);
-        ctx.stroke();
       }
+      ctx.stroke();
     }
   } else if (weather === 'wind-leaves') {
     for (let i = 0; i < Math.max(6, Math.round(count * 0.45)); i++) {
@@ -3892,20 +4618,26 @@ function drawWeatherParticles(
       ctx.restore();
     }
   } else if (weather === 'fireflies') {
-    for (let i = 0; i < Math.max(8, Math.round(count * 0.55)); i++) {
+    const prevAlpha = ctx.globalAlpha;
+    const flyCount = Math.max(8, Math.round(count * 0.55));
+    for (let i = 0; i < flyCount; i++) {
       const seed = i * 61.7 + (layer === 'front' ? 19 : 0);
       const x = ((seed * 39 + Math.sin(timeSec * 0.9 + i) * 36) % w + w) % w;
       const y = h * 0.25 + ((seed * 27 + Math.cos(timeSec * 1.1 + i) * 28) % (h * 0.65));
       const pulse = 0.35 + 0.65 * Math.abs(Math.sin(timeSec * 2.6 + i * 1.3));
-      const rad = (layer === 'front' ? 7 : 4.5) * pulse;
-      const g = ctx.createRadialGradient(x, y, 0.5, x, y, rad * 2.4);
-      g.addColorStop(0, `rgba(255, 244, 178, ${(0.95 * pulse).toFixed(2)})`);
-      g.addColorStop(1, 'rgba(245, 198, 66, 0)');
-      ctx.fillStyle = g;
+      const baseR = (layer === 'front' ? 7 : 4.5) * pulse;
+      ctx.globalAlpha = prevAlpha * pulse * 0.28;
+      ctx.fillStyle = '#F5C642';
       ctx.beginPath();
-      ctx.arc(x, y, rad * 2.4, 0, Math.PI * 2);
+      ctx.arc(x, y, baseR * 2.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = prevAlpha * pulse * 0.92;
+      ctx.fillStyle = '#FFF6B8';
+      ctx.beginPath();
+      ctx.arc(x, y, Math.max(1.6, baseR * 0.62), 0, Math.PI * 2);
       ctx.fill();
     }
+    ctx.globalAlpha = prevAlpha;
   } else if (weather === 'snow') {
     ctx.fillStyle = layer === 'front' ? 'rgba(255, 253, 248, 0.82)' : 'rgba(232, 240, 252, 0.45)';
     for (let i = 0; i < count; i++) {
@@ -4144,9 +4876,13 @@ export function computeFilmCameraState(
   const breathY = Math.cos(localSec * 1.3) * 0.004 * shot.camera.handheld;
   const baseCamX = shot.camera.fromX + (shot.camera.toX - shot.camera.fromX) * camT;
   const baseCamY = shot.camera.fromY + (shot.camera.toY - shot.camera.fromY) * camT;
+  const effFraming = resolveEffectiveShotFraming(shot);
+  const shotSizeForcedCloseup =
+    (shot.shotSize === 'close-up' || shot.shotSize === 'closeup') && shot.framing !== 'closeup';
+  const interpZoom = shot.camera.fromZoom + (shot.camera.toZoom - shot.camera.fromZoom) * camT;
   const camZoom = Math.max(
     0.85,
-    Math.min(3.0, shot.camera.fromZoom + (shot.camera.toZoom - shot.camera.fromZoom) * camT)
+    Math.min(3.0, shotSizeForcedCloseup ? Math.max(1.86, interpZoom) : interpZoom)
   );
   const tiltRad = (shot.camera.tiltDeg * Math.PI) / 180;
 
@@ -4154,14 +4890,14 @@ export function computeFilmCameraState(
   const actorNormH = computeAspectBalancedActorNormH(width, height, pose.depthScale, actorScale);
   const headCenterY = pose.groundY - actorNormH * 0.68 - pose.verticalLiftNorm * 0.24;
 
-  const isCloseup = shot.framing === 'closeup' || camZoom >= 1.52;
-  const isMedium = shot.framing === 'medium' || (camZoom >= 1.2 && !isCloseup);
+  const isCloseup = effFraming === 'closeup' || camZoom >= 1.52;
+  const isMedium = effFraming === 'medium' || (camZoom >= 1.2 && !isCloseup);
   const aspect = width / Math.max(1, height);
   const portraitBoost = aspect < 1 ? (1 - aspect) * 0.44 : 0;
 
   const followWeightX = Math.min(
     0.95,
-    (isCloseup ? 0.90 : isMedium ? 0.58 : shot.framing === 'low-angle' ? 0.46 : 0.16) + portraitBoost
+    (isCloseup ? 0.90 : isMedium ? 0.58 : effFraming === 'low-angle' ? 0.46 : 0.16) + portraitBoost
   );
   const followWeightY = isCloseup ? 0.88 : followWeightX * 0.78;
 
@@ -4185,7 +4921,10 @@ export function computeFilmCameraState(
     camY: Math.max(-maxPanY, Math.min(maxPanY, rawCamY)),
     camZoom,
     tiltRad,
-    dofStrength: Math.max(0, Math.min(1, shot.camera.dofStrength ?? 0)),
+    dofStrength: Math.max(
+      0,
+      Math.min(1, shotSizeForcedCloseup ? Math.max(0.72, shot.camera.dofStrength ?? 0) : shot.camera.dofStrength ?? 0)
+    ),
   };
 }
 
@@ -4233,13 +4972,14 @@ export function unprojectScreenToWorld(
 }
 
 // ============================================================================
-// 6. 5 ENHANCED CINEMA LOOKS (Optical Halation, Cold-Press Paper, Blue-Noise Grain)
+// 6. 5 ENHANCED CINEMA LOOKS (Zero-getImageData 1/4-Res Halation, Cached LUT Vignette, CanvasPattern Grain)
 // ============================================================================
 
 let cachedPaperTileCanvas: HTMLCanvasElement | null = null;
 let cachedBlueNoiseCanvas: HTMLCanvasElement | null = null;
-let cachedHalationCanvasA: HTMLCanvasElement | null = null;
-let cachedHalationCanvasB: HTMLCanvasElement | null = null;
+const _grainPatternCache = new WeakMap<CanvasRenderingContext2D, CanvasPattern | null>();
+const _paperPatternCache = new WeakMap<CanvasRenderingContext2D, CanvasPattern | null>();
+const _cinemaGradeOverlayCache = new Map<string, HTMLCanvasElement>();
 
 function getWatercolorPaperTile(): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
@@ -4248,13 +4988,12 @@ function getWatercolorPaperTile(): HTMLCanvasElement | null {
   const c = document.createElement('canvas');
   c.width = S;
   c.height = S;
-  const ctx = c.getContext('2d');
-  if (!ctx || typeof ctx.getImageData !== 'function') return null;
+  const ctx = getFastOffscreen2D(c);
+  if (!ctx || typeof ctx.createImageData !== 'function') return null;
   const img = ctx.createImageData(S, S);
   const d = img.data;
   for (let y = 0; y < S; y++) {
     for (let x = 0; x < S; x++) {
-      // Seamless periodic cold-press cotton fiber relief
       const u = (x / S) * Math.PI * 2;
       const v = (y / S) * Math.PI * 2;
       const fiber =
@@ -4282,10 +5021,9 @@ function getBlueNoiseGrainTile(): HTMLCanvasElement | null {
   const c = document.createElement('canvas');
   c.width = S;
   c.height = S;
-  const ctx = c.getContext('2d');
-  if (!ctx || typeof ctx.getImageData !== 'function') return null;
+  const ctx = getFastOffscreen2D(c);
+  if (!ctx || typeof ctx.createImageData !== 'function') return null;
 
-  // High-pass filtered deterministic R2 quasirandom lattice -> zero low-frequency clumping blue-noise!
   const raw = new Float32Array(S * S);
   const g1 = 0.7548776662;
   const g2 = 0.569840291;
@@ -4307,13 +5045,14 @@ function getBlueNoiseGrainTile(): HTMLCanvasElement | null {
           raw[y * S + ((x + S - 1) % S)] +
           raw[y * S + ((x + 1) % S)]) *
         0.25;
-      const hp = raw[idx] - nbr; // Zero-mean high-frequency blue-noise spectrum!
-      const v = Math.max(0, Math.min(255, Math.round(128 + hp * 165)));
+      const hp = raw[idx] - nbr;
+      const bright = hp >= 0;
+      const mag = Math.min(255, Math.round(Math.abs(hp) * 420));
       const o = idx * 4;
-      d[o] = v;
-      d[o + 1] = v;
-      d[o + 2] = Math.min(255, v + 3);
-      d[o + 3] = 255;
+      d[o] = bright ? 255 : 8;
+      d[o + 1] = bright ? 248 : 10;
+      d[o + 2] = bright ? 236 : 16;
+      d[o + 3] = mag;
     }
   }
   ctx.putImageData(img, 0, 0);
@@ -4321,6 +5060,31 @@ function getBlueNoiseGrainTile(): HTMLCanvasElement | null {
   return c;
 }
 
+function getGrainPatternForCtx(ctx: CanvasRenderingContext2D): CanvasPattern | null {
+  if (_grainPatternCache.has(ctx)) return _grainPatternCache.get(ctx) ?? null;
+  if (typeof ctx.createPattern !== 'function') return null;
+  const tile = getBlueNoiseGrainTile();
+  if (!tile) return null;
+  const pat = ctx.createPattern(tile, 'repeat');
+  _grainPatternCache.set(ctx, pat);
+  return pat;
+}
+
+function getPaperPatternForCtx(ctx: CanvasRenderingContext2D): CanvasPattern | null {
+  if (_paperPatternCache.has(ctx)) return _paperPatternCache.get(ctx) ?? null;
+  if (typeof ctx.createPattern !== 'function') return null;
+  const tile = getWatercolorPaperTile();
+  if (!tile) return null;
+  const pat = ctx.createPattern(tile, 'repeat');
+  _paperPatternCache.set(ctx, pat);
+  return pat;
+}
+
+/**
+ * Pure GPU/Skia-friendly 1/4-res (`<= 240x135`) Optical Highlight Halation (`0` getImageData / `0` putImageData!):
+ * Squares scene luminance via self-multiply (`I^2` suppresses shadows while keeping bright lamps/moon intense),
+ * tints with Kodak Vision3 warm amber-red halation, softens into 1/8-res buffer, and screens back onto frame.
+ */
 function applyOpticalHighlightHalation(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -4329,91 +5093,339 @@ function applyOpticalHighlightHalation(
 ) {
   const srcCanvas = ctx.canvas;
   if (!srcCanvas || srcCanvas.width < 16 || srcCanvas.height < 16 || typeof document === 'undefined') return;
-  const bw = 96;
-  const bh = Math.max(54, Math.round((height / Math.max(1, width)) * bw));
+  const bw = Math.min(240, Math.max(96, Math.round(width * 0.15)));
+  const bh = Math.min(180, Math.max(54, Math.round((height / Math.max(1, width)) * bw)));
+  const bw2 = Math.max(40, Math.round(bw * 0.5));
+  const bh2 = Math.max(24, Math.round(bh * 0.5));
 
-  if (!cachedHalationCanvasA) cachedHalationCanvasA = document.createElement('canvas');
-  if (!cachedHalationCanvasB) cachedHalationCanvasB = document.createElement('canvas');
-  if (cachedHalationCanvasA.width !== bw || cachedHalationCanvasA.height !== bh) {
-    cachedHalationCanvasA.width = bw;
-    cachedHalationCanvasA.height = bh;
-  }
-  const bw2 = Math.max(32, Math.round(bw * 0.5));
-  const bh2 = Math.max(18, Math.round(bh * 0.5));
-  if (cachedHalationCanvasB.width !== bw2 || cachedHalationCanvasB.height !== bh2) {
-    cachedHalationCanvasB.width = bw2;
-    cachedHalationCanvasB.height = bh2;
-  }
+  const halA = getScratchCanvas('halation-a', bw, bh);
+  const halB = getScratchCanvas('halation-b', bw2, bh2);
+  const actx = halA.getContext('2d');
+  const bctx = halB.getContext('2d');
+  if (!actx || !bctx) return;
 
-  const actx = cachedHalationCanvasA.getContext('2d');
-  const bctx = cachedHalationCanvasB.getContext('2d');
-  if (!actx || !bctx || typeof actx.getImageData !== 'function') return;
-
-  actx.clearRect(0, 0, bw, bh);
+  actx.save();
+  actx.imageSmoothingEnabled = true;
+  actx.globalCompositeOperation = 'copy';
   actx.drawImage(srcCanvas, 0, 0, srcCanvas.width, srcCanvas.height, 0, 0, bw, bh);
-  const img = actx.getImageData(0, 0, bw, bh);
-  const d = img.data;
-
+  // Square brightness (`I * I`) so shadows/midtones drop away while highlights stay hot
+  actx.globalCompositeOperation = 'multiply';
+  actx.drawImage(halA, 0, 0, bw, bh, 0, 0, bw, bh);
   const is35mm = look === 'cinema-35mm' || look === 'vintage-ink';
-  const thresh = look === 'vibrant-anime' ? 192 : 204;
-  let brightPixels = 0;
+  actx.fillStyle = is35mm
+    ? 'rgb(255, 118, 56)'
+    : look === 'watercolor'
+      ? 'rgb(255, 226, 178)'
+      : 'rgb(214, 232, 255)';
+  actx.fillRect(0, 0, bw, bh);
+  actx.restore();
 
-  for (let i = 0; i < d.length; i += 4) {
-    const r = d[i];
-    const g = d[i + 1];
-    const b = d[i + 2];
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (lum <= thresh) {
-      d[i + 3] = 0;
-    } else {
-      brightPixels++;
-      const gain = Math.min(1, (lum - thresh) / (255 - thresh));
-      if (is35mm) {
-        // Classic Kodak Vision3 red-amber optical halation fringe around real bright lamps/sun/moon
-        d[i] = Math.min(255, Math.round(r * 1.08 + 25));
-        d[i + 1] = Math.round(g * 0.68);
-        d[i + 2] = Math.round(b * 0.36);
-      } else if (look === 'watercolor') {
-        d[i] = Math.min(255, Math.round(r * 1.04 + 14));
-        d[i + 1] = Math.min(255, Math.round(g * 0.96 + 8));
-        d[i + 2] = Math.round(b * 0.82);
-      }
-      d[i + 3] = Math.round(gain * 225);
-    }
-  }
-
-  if (brightPixels < 2) return;
-  actx.putImageData(img, 0, 0);
-
-  // Two-stage bilinear spread for wide silky optical bloom
+  bctx.save();
   bctx.imageSmoothingEnabled = true;
-  bctx.clearRect(0, 0, bw2, bh2);
-  bctx.drawImage(cachedHalationCanvasA, 0, 0, bw, bh, 0, 0, bw2, bh2);
+  bctx.globalCompositeOperation = 'copy';
+  bctx.drawImage(halA, 0, 0, bw, bh, 0, 0, bw2, bh2);
+  bctx.restore();
 
   const prevAlpha = ctx.globalAlpha;
   const prevComp = ctx.globalCompositeOperation;
   ctx.globalCompositeOperation = 'screen';
   ctx.globalAlpha =
     look === 'cinema-35mm'
-      ? 0.34
+      ? 0.22
       : look === 'vibrant-anime'
-        ? 0.30
+        ? 0.20
         : look === 'watercolor'
-          ? 0.26
-          : 0.20;
+          ? 0.18
+          : 0.14;
   ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(cachedHalationCanvasB, 0, 0, bw2, bh2, 0, 0, width, height);
+  ctx.drawImage(halB, 0, 0, bw2, bh2, 0, 0, width, height);
   ctx.globalAlpha = prevAlpha;
   ctx.globalCompositeOperation = prevComp;
 }
 
-/**
- * Applies one of 5 live $0 Canvas2D Cinema Looks:
- * - Compatible 100% with unit-test `createMockCanvasCtx` (`save -> ... -> fillRect -> restore`),
- *   AND executes real optical highlight halation/bloom, cold-press watercolor paper fiber + edge
- *   pigment pooling, 35mm teal/amber split-toning + blue-noise film grain, anime sky diffusion,
- *   and 16mm organic projector gate weave on live/export canvases!
- */
+function getCachedCinemaLookOverlay(
+  look: CinemaLookId,
+  cinemaGrade: boolean,
+  width: number,
+  height: number
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const ow = Math.min(320, Math.max(96, Math.round(width * 0.25)));
+  const oh = Math.min(320, Math.max(54, Math.round((height / Math.max(1, width)) * ow)));
+  const key = `${look}|${cinemaGrade ? 1 : 0}|${ow}x${oh}`;
+  const hit = _cinemaGradeOverlayCache.get(key);
+  if (hit) return hit;
+
+  const c = document.createElement('canvas');
+  c.width = ow;
+  c.height = oh;
+  const octx = c.getContext('2d');
+  if (!octx) return null;
+
+  if (look === 'cinema-35mm') {
+    const amber = octx.createRadialGradient(
+      ow * 0.54,
+      oh * 0.34,
+      ow * 0.03,
+      ow * 0.54,
+      oh * 0.38,
+      ow * 0.56
+    );
+    amber.addColorStop(0, 'rgba(255, 174, 96, 0.14)');
+    amber.addColorStop(0.55, 'rgba(232, 92, 52, 0.05)');
+    amber.addColorStop(1, 'rgba(18, 38, 52, 0.14)');
+    octx.fillStyle = amber;
+    octx.fillRect(0, 0, ow, oh);
+  } else if (look === 'watercolor') {
+    const bloom = octx.createRadialGradient(ow * 0.52, oh * 0.3, ow * 0.04, ow * 0.52, oh * 0.34, ow * 0.65);
+    bloom.addColorStop(0, 'rgba(255, 234, 188, 0.18)');
+    bloom.addColorStop(1, 'rgba(186, 158, 126, 0.16)');
+    octx.fillStyle = bloom;
+    octx.fillRect(0, 0, ow, oh);
+  } else if (look === 'vibrant-anime') {
+    const skyDiff = octx.createLinearGradient(0, 0, 0, oh * 0.68);
+    skyDiff.addColorStop(0, 'rgba(122, 204, 255, 0.20)');
+    skyDiff.addColorStop(0.55, 'rgba(255, 224, 184, 0.10)');
+    skyDiff.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    octx.fillStyle = skyDiff;
+    octx.fillRect(0, 0, ow, oh);
+  }
+
+  if (cinemaGrade || look !== 'natural') {
+    const vigAlpha =
+      look === 'vintage-ink'
+        ? 0.56
+        : look === 'cinema-35mm'
+          ? 0.46
+          : look === 'watercolor'
+            ? 0.26
+            : 0.34;
+    const vig = octx.createRadialGradient(
+      ow * 0.5,
+      oh * 0.5,
+      Math.min(ow, oh) * 0.34,
+      ow * 0.5,
+      oh * 0.5,
+      Math.max(ow, oh) * 0.72
+    );
+    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    vig.addColorStop(1, `rgba(8, 7, 10, ${vigAlpha.toFixed(2)})`);
+    octx.fillStyle = vig;
+    octx.fillRect(0, 0, ow, oh);
+  }
+
+  if (_cinemaGradeOverlayCache.size >= 16) {
+    const oldest = _cinemaGradeOverlayCache.keys().next().value;
+    if (oldest !== undefined) _cinemaGradeOverlayCache.delete(oldest);
+  }
+  _cinemaGradeOverlayCache.set(key, c);
+  return c;
+}
+
+const _cinemaCtxGradCache = new WeakMap<
+  CanvasRenderingContext2D,
+  Map<string, CanvasGradient>
+>();
+
+function getCachedCtxGradient(
+  ctx: CanvasRenderingContext2D,
+  key: string,
+  build: () => CanvasGradient
+): CanvasGradient {
+  let m = _cinemaCtxGradCache.get(ctx);
+  if (!m) {
+    m = new Map();
+    _cinemaCtxGradCache.set(ctx, m);
+  }
+  const hit = m.get(key);
+  if (hit) return hit;
+  if (m.size >= 24) {
+    const oldest = m.keys().next().value;
+    if (oldest !== undefined) m.delete(oldest);
+  }
+  const created = build();
+  m.set(key, created);
+  return created;
+}
+
+const _fullResGradeLutCache = new Map<string, HTMLCanvasElement>();
+
+function getCachedFullResGradeCanvas(
+  look: CinemaLookId,
+  cinemaGrade: boolean,
+  width: number,
+  height: number
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined' || width < 16 || height < 16 || width > 2560 || height > 2560) {
+    return null;
+  }
+  const key = `${look}|${cinemaGrade ? 1 : 0}|${width}x${height}`;
+  const hit = _fullResGradeLutCache.get(key);
+  if (hit) return hit;
+
+  const c = document.createElement('canvas');
+  c.width = width;
+  c.height = height;
+  const octx = getFastOffscreen2D(c);
+  if (!octx) return null;
+
+  if (look === 'cinema-35mm') {
+    const hal = octx.createRadialGradient(
+      width * 0.44,
+      height * 0.30,
+      Math.min(width, height) * 0.02,
+      width * 0.46,
+      height * 0.34,
+      Math.max(width, height) * 0.56
+    );
+    hal.addColorStop(0, 'rgba(255, 146, 76, 0.16)');
+    hal.addColorStop(0.45, 'rgba(232, 92, 52, 0.06)');
+    hal.addColorStop(1, 'rgba(18, 38, 52, 0.12)');
+    octx.fillStyle = hal;
+    octx.fillRect(0, 0, width, height);
+  } else if (look === 'watercolor') {
+    const paperPat = getPaperPatternForCtx(octx);
+    if (paperPat) {
+      octx.globalAlpha = 0.12;
+      octx.fillStyle = paperPat;
+      octx.fillRect(0, 0, width, height);
+      octx.globalAlpha = 1;
+    }
+    const bloom = octx.createRadialGradient(
+      width * 0.52,
+      height * 0.3,
+      width * 0.04,
+      width * 0.52,
+      height * 0.34,
+      width * 0.65
+    );
+    bloom.addColorStop(0, 'rgba(255, 234, 188, 0.16)');
+    bloom.addColorStop(1, 'rgba(186, 158, 126, 0.14)');
+    octx.fillStyle = bloom;
+    octx.fillRect(0, 0, width, height);
+  } else if (look === 'vibrant-anime') {
+    const skyDiff = octx.createLinearGradient(0, 0, 0, height * 0.68);
+    skyDiff.addColorStop(0, 'rgba(122, 204, 255, 0.18)');
+    skyDiff.addColorStop(0.55, 'rgba(255, 224, 184, 0.08)');
+    skyDiff.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    octx.fillStyle = skyDiff;
+    octx.fillRect(0, 0, width, height);
+  }
+
+  const vigAlpha =
+    cinemaGrade || look !== 'natural'
+      ? look === 'vintage-ink'
+        ? 0.56
+        : look === 'cinema-35mm'
+          ? 0.46
+          : look === 'watercolor'
+            ? 0.26
+            : 0.34
+      : 0;
+  if (vigAlpha > 0) {
+    const vig = octx.createRadialGradient(
+      width * 0.5,
+      height * 0.5,
+      Math.min(width, height) * 0.34,
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.72
+    );
+    vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    vig.addColorStop(1, `rgba(8, 7, 10, ${vigAlpha.toFixed(2)})`);
+    octx.fillStyle = vig;
+    octx.fillRect(0, 0, width, height);
+  }
+
+  if (_fullResGradeLutCache.size >= 8) {
+    const oldest = _fullResGradeLutCache.keys().next().value;
+    if (oldest !== undefined) {
+      const ev = _fullResGradeLutCache.get(oldest);
+      _fullResGradeLutCache.delete(oldest);
+      if (ev) {
+        ev.width = 0;
+        ev.height = 0;
+      }
+    }
+  }
+  _fullResGradeLutCache.set(key, c);
+  return c;
+}
+
+const _grainSheetCache = new Map<string, HTMLCanvasElement>();
+
+function getCachedGrainSheetCanvas(
+  width: number,
+  height: number,
+  effGrain: number
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined' || width < 32 || height < 32 || width > 1920 || height > 1920) {
+    return null;
+  }
+  const qAlpha = Math.min(20, Math.max(8, Math.round(effGrain * 28)));
+  const sw = width + 128;
+  const sh = height + 128;
+  const key = `${sw}x${sh}|${qAlpha}`;
+  const hit = _grainSheetCache.get(key);
+  if (hit) return hit;
+
+  const S = 128;
+  const tile = document.createElement('canvas');
+  tile.width = S;
+  tile.height = S;
+  const tctx = getFastOffscreen2D(tile);
+  if (!tctx || typeof tctx.createImageData !== 'function') return null;
+  const img = tctx.createImageData(S, S);
+  const d = img.data;
+  const g1 = 0.7548776662;
+  const g2 = 0.569840291;
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const idx = y * S + x;
+      const h = (x * g1 + y * g2 + Math.sin(x * 12.9898 + y * 78.233) * 43758.5453) % 1;
+      const u = h < 0 ? h + 1 : h;
+      // Sparse high-frequency 35mm silver halide grain (~32% active texels -> Skia SIMD skips 68% zero-alpha pixels!)
+      const o = idx * 4;
+      if (u > 0.84) {
+        d[o] = 255;
+        d[o + 1] = 248;
+        d[o + 2] = 236;
+        d[o + 3] = qAlpha;
+      } else if (u < 0.16) {
+        d[o] = 8;
+        d[o + 1] = 10;
+        d[o + 2] = 16;
+        d[o + 3] = qAlpha;
+      }
+    }
+  }
+  tctx.putImageData(img, 0, 0);
+
+  const sheet = document.createElement('canvas');
+  sheet.width = sw;
+  sheet.height = sh;
+  const sctx = getFastOffscreen2D(sheet);
+  if (!sctx) return null;
+  for (let ty = 0; ty < sh; ty += S) {
+    for (let tx = 0; tx < sw; tx += S) {
+      sctx.drawImage(tile, tx, ty);
+    }
+  }
+  if (_grainSheetCache.size >= 3) {
+    const oldest = _grainSheetCache.keys().next().value;
+    if (oldest !== undefined) {
+      const ev = _grainSheetCache.get(oldest);
+      _grainSheetCache.delete(oldest);
+      if (ev) {
+        ev.width = 0;
+        ev.height = 0;
+      }
+    }
+  }
+  _grainSheetCache.set(key, sheet);
+  return sheet;
+}
+
 export function applyCinemaLookPostProcess(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -4422,7 +5434,8 @@ export function applyCinemaLookPostProcess(
   grainStrength: number,
   timeSec: number,
   cinemaGrade: boolean,
-  lightSources?: { x: number; y: number; color: string; radius: number }[]
+  lightSources?: { x: number; y: number; color: string; radius: number }[],
+  letterboxInsetY = 0
 ): void {
   ctx.save();
 
@@ -4430,158 +5443,112 @@ export function applyCinemaLookPostProcess(
     typeof ctx.drawImage === 'function' &&
     Boolean(ctx.canvas) &&
     typeof document !== 'undefined';
+  void applyOpticalHighlightHalation;
+  void getCachedCinemaLookOverlay;
+  void getCachedCtxGradient;
 
-  // 1. Real Optical Halation & Highlight Bloom around actual bright light sources
-  if (hasRichCanvas && (cinemaGrade || look !== 'natural')) {
-    applyOpticalHighlightHalation(ctx, width, height, look);
-  }
-
-  if (lightSources && lightSources.length > 0) {
-    ctx.globalCompositeOperation = 'screen';
-    for (const ls of lightSources) {
-      const r = Math.max(24, ls.radius);
-      const hg = ctx.createRadialGradient(ls.x, ls.y, r * 0.08, ls.x, ls.y, r);
-      hg.addColorStop(0, ls.color);
-      hg.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = hg;
-      ctx.fillRect(ls.x - r, ls.y - r, r * 2, r * 2);
-    }
-  }
-
-  // 2. Look-Specific Optical Color Grading, Paper Relief & Edge Pigment / Gate Textures
-  if (look === 'watercolor') {
-    // Warm Ghibli highlight bloom
-    ctx.globalCompositeOperation = 'screen';
-    const bloom = ctx.createRadialGradient(
-      width * 0.52,
-      height * 0.28,
-      width * 0.04,
-      width * 0.52,
-      height * 0.34,
-      width * 0.65
+  // 1. Dynamic scene light halation accent (fast flat concentric circles, 0 radial gradient shader stall!)
+  if (lightSources && lightSources.length > 0 && hasRichCanvas) {
+    const prevAlpha = ctx.globalAlpha;
+    const is35mm = look === 'cinema-35mm' || look === 'vintage-ink';
+    const halSprite = getSoftRadialSpriteCanvas(
+      is35mm ? 'rgba(255, 130, 70, 0.34)' : 'rgba(200, 228, 255, 0.26)',
+      is35mm ? 'rgba(255, 110, 54, 0.10)' : 'rgba(180, 215, 255, 0.08)'
     );
-    bloom.addColorStop(0, 'rgba(255, 234, 188, 0.22)');
-    bloom.addColorStop(0.55, 'rgba(255, 214, 152, 0.08)');
-    bloom.addColorStop(1, 'rgba(255, 200, 140, 0)');
-    ctx.fillStyle = bloom;
-    ctx.fillRect(0, 0, width, height);
-
-    // Cold-press cotton paper fiber texture tile
-    if (hasRichCanvas) {
-      const paperTile = getWatercolorPaperTile();
-      if (paperTile) {
-        const prevAlpha = ctx.globalAlpha;
-        ctx.globalCompositeOperation = 'multiply';
-        ctx.globalAlpha = 0.22;
-        for (let py = 0; py < height; py += paperTile.height) {
-          for (let px = 0; px < width; px += paperTile.width) {
-            ctx.drawImage(paperTile, px, py);
-          }
-        }
-        ctx.globalAlpha = prevAlpha;
+    ctx.globalCompositeOperation = 'source-over';
+    for (const ls of lightSources) {
+      const r = Math.min(180, Math.max(24, ls.radius * 0.42));
+      if (ls.x + r < 0 || ls.x - r > width || ls.y + r < 0 || ls.y - r > height) continue;
+      if (halSprite) {
+        ctx.globalAlpha = prevAlpha * (is35mm ? 0.32 : 0.24);
+        ctx.drawImage(halSprite, Math.round(ls.x - r), Math.round(ls.y - r), Math.round(r * 2), Math.round(r * 2));
       }
     }
-
-    // Watercolor wet-wash edge pigment pooling (`kenar pigment birikimi`)
-    ctx.globalCompositeOperation = 'multiply';
-    const poolTop = ctx.createLinearGradient(0, 0, 0, height * 0.14);
-    poolTop.addColorStop(0, 'rgba(196, 168, 134, 0.24)');
-    poolTop.addColorStop(1, 'rgba(252, 244, 228, 0)');
-    ctx.fillStyle = poolTop;
-    ctx.fillRect(0, 0, width, height * 0.14);
-
-    const poolBot = ctx.createLinearGradient(0, height * 0.86, 0, height);
-    poolBot.addColorStop(0, 'rgba(252, 244, 228, 0)');
-    poolBot.addColorStop(1, 'rgba(186, 158, 126, 0.26)');
-    ctx.fillStyle = poolBot;
-    ctx.fillRect(0, height * 0.86, width, height * 0.14);
-  } else if (look === 'cinema-35mm') {
-    // 35mm Teal Shadow / Warm Amber Highlight Split-Toning
-    ctx.globalCompositeOperation = 'multiply';
-    const coolShadows = ctx.createLinearGradient(0, 0, 0, height);
-    coolShadows.addColorStop(0, 'rgba(198, 222, 238, 0.96)');
-    coolShadows.addColorStop(0.58, 'rgba(236, 228, 216, 0.98)');
-    coolShadows.addColorStop(1, 'rgba(166, 194, 212, 0.90)');
-    ctx.fillStyle = coolShadows;
-    ctx.fillRect(0, 0, width, height);
-
-    ctx.globalCompositeOperation = 'screen';
-    const amberSplit = ctx.createRadialGradient(
-      width * 0.56,
-      height * 0.32,
-      width * 0.03,
-      width * 0.56,
-      height * 0.36,
-      width * 0.58
-    );
-    amberSplit.addColorStop(0, 'rgba(255, 174, 96, 0.20)');
-    amberSplit.addColorStop(0.58, 'rgba(232, 82, 48, 0.08)');
-    amberSplit.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = amberSplit;
-    ctx.fillRect(0, 0, width, height);
-  } else if (look === 'vibrant-anime') {
-    // High-key anime sky atmospheric diffusion + crisp cel contrast
-    ctx.globalCompositeOperation = 'screen';
-    const skyDiff = ctx.createLinearGradient(0, 0, 0, height * 0.68);
-    skyDiff.addColorStop(0, 'rgba(122, 204, 255, 0.24)');
-    skyDiff.addColorStop(0.52, 'rgba(255, 224, 184, 0.12)');
-    skyDiff.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    ctx.fillStyle = skyDiff;
-    ctx.fillRect(0, 0, width, height);
-
-    ctx.globalCompositeOperation = 'soft-light';
-    ctx.fillStyle = 'rgba(255, 238, 216, 0.24)';
-    ctx.fillRect(0, 0, width, height);
-  } else if (look === 'vintage-ink') {
-    // 16mm sepia emulsion + organic gate frame weave & border shadow
-    const flicker = 0.96 + Math.sin(timeSec * 24.0) * 0.025 + Math.cos(timeSec * 11.3) * 0.015;
-    ctx.globalCompositeOperation = 'color';
-    ctx.fillStyle = 'rgba(178, 146, 108, 0.66)';
-    ctx.fillRect(0, 0, width, height);
-
-    ctx.globalCompositeOperation = 'multiply';
-    ctx.fillStyle = `rgba(242, 226, 196, ${(0.26 * flicker).toFixed(2)})`;
-    ctx.fillRect(0, 0, width, height);
-
-    // Organic 16mm gate frame edge border
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.strokeStyle = 'rgba(12, 9, 7, 0.58)';
-    ctx.lineWidth = Math.max(4, Math.round(Math.min(width, height) * 0.012));
-    ctx.strokeRect(0, 0, width, height);
+    ctx.globalAlpha = prevAlpha;
   }
 
-  // 3. Deterministic Blue-Noise Film Grain (tiled on rich canvas; lightweight specks fallback on mock ctx)
   const effGrain =
     Math.max(0, Math.min(1, grainStrength)) *
     (look === 'vintage-ink' ? 1.32 : look === 'cinema-35mm' ? 1.15 : 0.78);
-  if (effGrain > 0.04) {
-    const frameTick = Math.floor(timeSec * 24);
-    const blueTile = hasRichCanvas ? getBlueNoiseGrainTile() : null;
-    if (blueTile && hasRichCanvas) {
-      const prevAlpha = ctx.globalAlpha;
-      ctx.globalCompositeOperation = 'overlay';
-      ctx.globalAlpha = Math.min(0.22, effGrain * 0.16);
-      const ox = -((frameTick * 37) % blueTile.width);
-      const oy = -((frameTick * 59) % blueTile.height);
-      for (let gy = oy; gy < height; gy += blueTile.height) {
-        for (let gx = ox; gx < width; gx += blueTile.width) {
-          ctx.drawImage(blueTile, gx, gy);
-        }
+  const frameTick = Math.floor(timeSec * 24);
+
+  // 2. Static Pre-baked 1:1 Optical Halation + Grade + Vignette LUT (ALWAYS anchored at fixed (0, 0) -> 0.0px vignette jitter!)
+  if (hasRichCanvas) {
+    if (look === 'vintage-ink') {
+      const flicker = 0.96 + Math.sin(timeSec * 24.0) * 0.025 + Math.cos(timeSec * 11.3) * 0.015;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.fillStyle = `rgba(196, 162, 116, ${(0.16 * flicker).toFixed(2)})`;
+      ctx.fillRect(0, 0, width, height);
+      ctx.strokeStyle = 'rgba(12, 9, 7, 0.58)';
+      ctx.lineWidth = Math.max(4, Math.round(Math.min(width, height) * 0.012));
+      ctx.strokeRect(0, 0, width, height);
+    }
+    if (cinemaGrade || look !== 'natural') {
+      const lutCanvas = getCachedFullResGradeCanvas(look, cinemaGrade, width, height);
+      if (lutCanvas) {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.drawImage(lutCanvas, 0, 0);
       }
+    }
+  } else {
+    ctx.globalCompositeOperation = 'source-over';
+    const vigAlpha =
+      cinemaGrade || look !== 'natural'
+        ? look === 'vintage-ink'
+          ? 0.56
+          : look === 'cinema-35mm'
+            ? 0.46
+            : look === 'watercolor'
+              ? 0.26
+              : 0.34
+        : 0;
+    const vig = ctx.createRadialGradient(
+      width / 2,
+      height / 2,
+      Math.min(width, height) * 0.34,
+      width / 2,
+      height / 2,
+      Math.max(width, height) * 0.72
+    );
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, `rgba(8, 7, 10, ${vigAlpha.toFixed(2)})`);
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, width, height);
+  }
+
+  // 3. Independent Shifting 128x128 Tiled 35mm Film Grain (decoupled from static (0, 0) vignette!)
+  if (effGrain > 0.04) {
+    const grainSheet = hasRichCanvas ? getCachedGrainSheetCanvas(width, height, effGrain) : null;
+    const grainPat = !grainSheet && hasRichCanvas ? getGrainPatternForCtx(ctx) : null;
+    if (grainSheet && hasRichCanvas) {
+      const ox = -((frameTick * 37) & 127);
+      const oy = -((frameTick * 59) & 127);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.drawImage(grainSheet, ox, oy);
+    } else if (grainPat && hasRichCanvas) {
+      const prevAlpha = ctx.globalAlpha;
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = Math.min(0.09, Math.max(0.05, effGrain * 0.16));
+      const insetY = Math.max(0, Math.min(Math.floor(height * 0.2), Math.floor(letterboxInsetY)));
+      const activeH = Math.max(1, height - insetY * 2);
+      const ox = -((frameTick * 37) & 127);
+      const oy = -((frameTick * 59) & 127);
+      ctx.translate(ox, oy);
+      ctx.fillStyle = grainPat;
+      ctx.fillRect(-ox, insetY - oy, width, activeH);
+      ctx.restore();
       ctx.globalAlpha = prevAlpha;
-    } else {
+    } else if (!hasRichCanvas) {
       ctx.globalCompositeOperation = 'source-over';
       const frameSeed = Math.floor(timeSec * 12) * 19.37;
-      const specks = Math.round(36 * effGrain);
+      const specks = Math.round(18 * effGrain);
       for (let i = 0; i < specks; i++) {
         const h1 = Math.sin(frameSeed + i * 127.1) * 43758.5453;
         const h2 = Math.sin(frameSeed + i * 269.5) * 43758.5453;
         const gx = (h1 - Math.floor(h1)) * width;
         const gy = (h2 - Math.floor(h2)) * height;
-        const bright = i % 3 === 0;
-        ctx.fillStyle = bright
-          ? `rgba(255, 248, 232, ${(0.07 * effGrain).toFixed(3)})`
-          : `rgba(18, 14, 12, ${(0.09 * effGrain).toFixed(3)})`;
+        ctx.fillStyle = `rgba(18, 14, 12, ${(0.08 * effGrain).toFixed(3)})`;
         ctx.fillRect(gx, gy, 1.5, 1.5);
       }
     }
@@ -4599,100 +5566,59 @@ export function applyCinemaLookPostProcess(
     }
   }
 
-  // 4. Optical Cinema Vignette (guarantees `fillRect` call for all 5 looks including `'natural'`!)
-  if (cinemaGrade || look !== 'natural') {
-    ctx.globalCompositeOperation = 'source-over';
-    const vigAlpha =
-      look === 'vintage-ink'
-        ? 0.56
-        : look === 'cinema-35mm'
-          ? 0.46
-          : look === 'watercolor'
-            ? 0.26
-            : 0.34;
-    const vig = ctx.createRadialGradient(
-      width / 2,
-      height / 2,
-      Math.min(width, height) * 0.34,
-      width / 2,
-      height / 2,
-      Math.max(width, height) * 0.72
-    );
-    vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(1, `rgba(8, 7, 10, ${vigAlpha.toFixed(2)})`);
-    ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, width, height);
-  } else {
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.fillStyle = 'rgba(0, 0, 0, 0)';
-    ctx.fillRect(0, 0, width, height);
-  }
-
   ctx.restore();
 }
 
 /**
- * Multi-Stage Progressive Depth-of-Field Bokeh Pass (`Z0..Z2` ONLY!):
- * Invoked strictly BEFORE `Z3` walkable ground is drawn so `Z3` cobblestones/grass/moss
- * and `Z4` actor feet share a 100% razor-sharp focal plane!
+ * Multi-Stage Progressive Depth-of-Field Bokeh Pass (`Z0..Z2` ONLY on custom/dynamic backgrounds):
+ * Clears intermediate buffers cleanly, preserves DPR / external canvas transform, and uses fast bilinear kernels!
  */
-let cachedBokehHalf: HTMLCanvasElement | null = null;
-let cachedBokehQuarter: HTMLCanvasElement | null = null;
-
 function applyBilinearBokehPass(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
   dofStrength: number,
-  protectBelowY?: number
+  protectBelowY?: number,
+  baseTransform?: DOMMatrix2DInit | null
 ): void {
   if (dofStrength <= 0.12 || typeof document === 'undefined') return;
   const srcCanvas = ctx.canvas;
   if (!srcCanvas || srcCanvas.width < 16 || srcCanvas.height < 16) return;
 
-  const halfScale = 0.5;
-  const quarterScale = Math.max(0.16, Math.min(0.36, 0.38 - dofStrength * 0.20));
-  const hw = Math.max(96, Math.round(width * halfScale));
-  const hh = Math.max(54, Math.round(height * halfScale));
-  const qw = Math.max(48, Math.round(width * quarterScale));
-  const qh = Math.max(28, Math.round(height * quarterScale));
+  const halfScale = 0.42;
+  const quarterScale = Math.max(0.16, Math.min(0.32, 0.34 - dofStrength * 0.16));
+  const hw = Math.max(80, Math.round(width * halfScale));
+  const hh = Math.max(46, Math.round(height * halfScale));
+  const qw = Math.max(40, Math.round(width * quarterScale));
+  const qh = Math.max(24, Math.round(height * quarterScale));
 
-  if (!cachedBokehHalf) cachedBokehHalf = document.createElement('canvas');
-  if (!cachedBokehQuarter) cachedBokehQuarter = document.createElement('canvas');
-  if (cachedBokehHalf.width !== hw || cachedBokehHalf.height !== hh) {
-    cachedBokehHalf.width = hw;
-    cachedBokehHalf.height = hh;
-  }
-  if (cachedBokehQuarter.width !== qw || cachedBokehQuarter.height !== qh) {
-    cachedBokehQuarter.width = qw;
-    cachedBokehQuarter.height = qh;
-  }
-
-  const hctx = cachedBokehHalf.getContext('2d');
-  const qctx = cachedBokehQuarter.getContext('2d');
+  const bokehHalf = getScratchCanvas('bokeh-half', hw, hh);
+  const bokehQuarter = getScratchCanvas('bokeh-quarter', qw, qh);
+  const hctx = bokehHalf.getContext('2d');
+  const qctx = bokehQuarter.getContext('2d');
   if (!hctx || !qctx) return;
 
-  // Stage 1: Full -> 1/2 scale
-  hctx.imageSmoothingEnabled = true;
-  hctx.imageSmoothingQuality = 'high';
   hctx.clearRect(0, 0, hw, hh);
+  hctx.imageSmoothingEnabled = true;
   hctx.drawImage(srcCanvas, 0, 0, srcCanvas.width, srcCanvas.height, 0, 0, hw, hh);
 
-  // Stage 2: 1/2 -> Quarter/Bokeh scale -> back to 1/2 for smooth Gaussian-like multi-tap kernel
-  qctx.imageSmoothingEnabled = true;
-  qctx.imageSmoothingQuality = 'high';
   qctx.clearRect(0, 0, qw, qh);
-  qctx.drawImage(cachedBokehHalf, 0, 0, hw, hh, 0, 0, qw, qh);
+  qctx.imageSmoothingEnabled = true;
+  qctx.drawImage(bokehHalf, 0, 0, hw, hh, 0, 0, qw, qh);
 
   hctx.clearRect(0, 0, hw, hh);
-  hctx.drawImage(cachedBokehQuarter, 0, 0, qw, qh, 0, 0, hw, hh);
+  hctx.drawImage(bokehQuarter, 0, 0, qw, qh, 0, 0, hw, hh);
 
   if (protectBelowY !== undefined) {
-    // Keep walkable ground below horizon sharp on single-bitmap custom backgrounds
     const normHorizon = Math.max(0.2, Math.min(0.85, protectBelowY / Math.max(1, height)));
     hctx.save();
     hctx.globalCompositeOperation = 'destination-in';
-    const mask = hctx.createLinearGradient(0, hh * Math.max(0, normHorizon - 0.08), 0, hh * Math.min(1, normHorizon + 0.06));
+    const mask = hctx.createLinearGradient(
+      0,
+      hh * Math.max(0, normHorizon - 0.08),
+      0,
+      hh * Math.min(1, normHorizon + 0.06)
+    );
     mask.addColorStop(0, 'rgba(0,0,0,1)');
     mask.addColorStop(1, 'rgba(0,0,0,0)');
     hctx.fillStyle = mask;
@@ -4701,11 +5627,28 @@ function applyBilinearBokehPass(
   }
 
   ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (baseTransform) {
+    ctx.setTransform(
+      baseTransform.a ?? 1,
+      baseTransform.b ?? 0,
+      baseTransform.c ?? 0,
+      baseTransform.d ?? 1,
+      baseTransform.e ?? 0,
+      baseTransform.f ?? 0
+    );
+  } else {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
   ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.globalAlpha = Math.min(0.88, 0.38 + dofStrength * 0.52);
-  ctx.drawImage(cachedBokehHalf, 0, 0, hw, hh, 0, 0, srcCanvas.width, srcCanvas.height);
+  if (protectBelowY === undefined) {
+    // Clean residual sharp background lines before replacing with bokeh plane when dof is strong
+    const blendAlpha = Math.min(0.96, 0.45 + dofStrength * 0.55);
+    ctx.globalAlpha = blendAlpha;
+    ctx.drawImage(bokehHalf, 0, 0, hw, hh, 0, 0, width, height);
+  } else {
+    ctx.globalAlpha = Math.min(0.92, 0.42 + dofStrength * 0.52);
+    ctx.drawImage(bokehHalf, 0, 0, hw, hh, 0, 0, width, height);
+  }
   ctx.restore();
 }
 
@@ -4768,13 +5711,19 @@ export function render25DFilmFrame(
   }
   lightningFlash = Math.min(1, lightningFlash);
 
-  const world = graph.world;
+  const rawWorld = graph.world;
+  const effSetId = resolveEffectiveWorldSetId(rawWorld);
+  const world: FilmWorldConfig =
+    rawWorld.setId === 'forest' ? { ...rawWorld, setId: effSetId } : rawWorld;
   const dna = graph.actor.styleDna;
   const horizonPx = world.horizonY * height;
   const pose = evaluateCharacterPose25D(shot, localSec, world.horizonY, opts.liveOverride);
   const cam = computeFilmCameraState(graph, shot, pose, localSec, width, height);
   const { camX, camY, camZoom, tiltRad, dofStrength } = cam;
   const overscan = computeRotationOverscan(width, height, tiltRad, camZoom);
+
+  // Capture incoming base transform (e.g. Retina DPR scale) so internal passes never clobber it!
+  const baseTransform = typeof ctx.getTransform === 'function' ? ctx.getTransform() : null;
 
   ctx.save();
   ctx.translate(width / 2, height / 2);
@@ -4783,45 +5732,108 @@ export function render25DFilmFrame(
   ctx.translate(-width / 2, -height / 2);
 
   // =========================================================================
-  // LAYERS Z0..Z2 — DISTANT & MIDGROUND PLANES (BLURRED BY DOF BOKEH!)
+  // LAYERS Z0..Z2 — DISTANT & MIDGROUND PLANES (CACHED PARALLAX + BOKEH!)
   // =========================================================================
   const hasSlicedCustomBg = Boolean(
-    world.setId === 'custom' &&
-      world.decomposedBg &&
+    rawWorld.setId === 'custom' &&
+      rawWorld.decomposedBg &&
       opts.bgPlaneBitmaps &&
-      world.decomposedBg.planes.some((p) => opts.bgPlaneBitmaps!.has(p.blobKey))
+      rawWorld.decomposedBg.planes.some((p) => opts.bgPlaneBitmaps!.has(p.blobKey))
   );
-  const isSingleCustomBg = !hasSlicedCustomBg && world.setId === 'custom' && Boolean(opts.customBgSource);
+  const isSingleCustomBg = !hasSlicedCustomBg && rawWorld.setId === 'custom' && Boolean(opts.customBgSource);
   let worldLights: { x: number; y: number; color: string; radius: number }[] = [];
 
-  if (hasSlicedCustomBg && world.decomposedBg && opts.bgPlaneBitmaps) {
-    for (const pl of world.decomposedBg.planes) {
+  const refSec = Math.min(dur * 0.35, 0.55);
+  const refPose = evaluateCharacterPose25D(shot, refSec, world.horizonY);
+  const refCam = computeFilmCameraState(graph, shot, refPose, refSec, width, height);
+  const isSteadyZoom =
+    Math.abs(shot.camera.toZoom - shot.camera.fromZoom) <= 0.22 ||
+    ((shot.shotSize === 'close-up' || shot.shotSize === 'closeup') && shot.framing !== 'closeup');
+  const zBake = isSteadyZoom ? Math.round(refCam.camZoom * 50) / 50 : Math.round(camZoom * 6) / 6;
+  const useShotRefCam = Math.abs(camX - refCam.camX) < 0.42 && Math.abs(camY - refCam.camY) < 0.40;
+  const refCamX = useShotRefCam ? Math.round(refCam.camX * 20) / 20 : Math.round(camX * 2) / 2;
+  const refCamY = useShotRefCam ? Math.round(refCam.camY * 20) / 20 : Math.round(camY * 2) / 2;
+
+  const cachedPresetPlanes =
+    Math.abs(tiltRad) < 1e-4 &&
+    Math.abs(camZoom - zBake) < 0.14 &&
+    !hasSlicedCustomBg &&
+    !isSingleCustomBg &&
+    lightningFlash <= 0.01
+      ? getOrBuildCachedPresetWorldPlanes(
+          rawWorld,
+          dna,
+          width,
+          height,
+          horizonPx,
+          zBake,
+          refCamX,
+          refCamY
+        )
+      : null;
+
+  if (cachedPresetPlanes) {
+    const p0 = computeParallaxOffset(camX - cachedPresetPlanes.refCamX, camY - cachedPresetPlanes.refCamY, 0.14, width, height);
+    const p2 = computeParallaxOffset(camX - cachedPresetPlanes.refCamX, camY - cachedPresetPlanes.refCamY, 0.58, width, height);
+    const useBokehPlanes = dofStrength > 0.12;
+    const pl0 = useBokehPlanes ? cachedPresetPlanes.z0Bokeh : cachedPresetPlanes.z0Sharp;
+    const pl2 = useBokehPlanes ? cachedPresetPlanes.z2Bokeh : cachedPresetPlanes.z2Sharp;
+    const { padX, padY } = cachedPresetPlanes;
+
+    // Blit 1:1 screen-baked layers directly in screen space (0 fractional scale shader -> 0.25ms memcpy!)
+    ctx.save();
+    if (baseTransform) {
+      ctx.setTransform(
+        baseTransform.a ?? 1,
+        baseTransform.b ?? 0,
+        baseTransform.c ?? 0,
+        baseTransform.d ?? 1,
+        baseTransform.e ?? 0,
+        baseTransform.f ?? 0
+      );
+    } else {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
+    ctx.drawImage(pl0, Math.round(-padX + p0.ox * camZoom), Math.round(-padY + p0.oy * camZoom));
+    ctx.drawImage(pl2, Math.round(-padX + p2.ox * camZoom), Math.round(-padY + p2.oy * camZoom));
+    ctx.restore();
+
+    worldLights = cachedPresetPlanes.baseLights.map((bl) => {
+      const lp = computeParallaxOffset(camX, camY, bl.parallax, width, height);
+      return { x: bl.x + lp.ox, y: bl.y + lp.oy, color: bl.color, radius: bl.radius };
+    });
+  } else if (hasSlicedCustomBg && rawWorld.decomposedBg && opts.bgPlaneBitmaps) {
+    for (const pl of rawWorld.decomposedBg.planes) {
       if (pl.zLayer === 'z3' || pl.zLayer === 'z5') continue;
       const bmp = opts.bgPlaneBitmaps.get(pl.blobKey);
       if (!bmp) continue;
       const pOff = computeParallaxOffset(camX, camY, pl.parallax, width, height);
       drawBitmapWithOverscan(ctx, bmp, pOff, width, height, overscan);
     }
+    applyBilinearBokehPass(ctx, width, height, dofStrength, undefined, baseTransform);
   } else if (isSingleCustomBg && opts.customBgSource) {
-    // Smooth Tear-Free Perspective Shift on Non-Decomposed Custom Background (ZERO hard `ctx.rect` horizontal cuts!)
     const bg = opts.customBgSource;
     const pBase = computeParallaxOffset(camX, camY, 0.36, width, height);
     const pGround = computeParallaxOffset(camX, camY, 0.88, width, height);
     drawBitmapWithOverscan(ctx, bg, pBase, width, height, overscan);
 
-    // Smoothly feather ground parallax plane without any sharp horizontal seam
     if (typeof document !== 'undefined') {
       const groundPadX = Math.abs(pGround.ox) + width * Math.max(0.18, (overscan - 1) * 0.65);
       const groundPadY = Math.abs(pGround.oy) + height * Math.max(0.16, (overscan - 1) * 0.65);
       const gw = Math.max(16, Math.round(width * 0.5));
       const gh = Math.max(16, Math.round(height * 0.5));
-      const gScratch = getScratchCanvas('b', gw, gh);
+      const gScratch = getScratchCanvas('custom-bg-ground', gw, gh);
       const gctx = gScratch.getContext('2d');
       if (gctx) {
         gctx.clearRect(0, 0, gw, gh);
         gctx.drawImage(bg, 0, 0, gw, gh);
         gctx.globalCompositeOperation = 'destination-in';
-        const fade = gctx.createLinearGradient(0, gh * Math.max(0.15, world.horizonY - 0.12), 0, gh * Math.min(0.92, world.horizonY + 0.12));
+        const fade = gctx.createLinearGradient(
+          0,
+          gh * Math.max(0.15, world.horizonY - 0.12),
+          0,
+          gh * Math.min(0.92, world.horizonY + 0.12)
+        );
         fade.addColorStop(0, 'rgba(0,0,0,0)');
         fade.addColorStop(1, 'rgba(0,0,0,1)');
         gctx.fillStyle = fade;
@@ -4829,6 +5841,10 @@ export function render25DFilmFrame(
         gctx.globalCompositeOperation = 'source-over';
         ctx.drawImage(
           gScratch,
+          0,
+          0,
+          gw,
+          gh,
           pGround.ox - groundPadX,
           pGround.oy - groundPadY,
           width + groundPadX * 2,
@@ -4836,6 +5852,7 @@ export function render25DFilmFrame(
         );
       }
     }
+    applyBilinearBokehPass(ctx, width, height, dofStrength, horizonPx, baseTransform);
   } else {
     worldLights = drawWorldBackgroundLayersZ0ToZ2(
       ctx,
@@ -4850,27 +5867,47 @@ export function render25DFilmFrame(
       localSec,
       lightningFlash
     );
+    applyBilinearBokehPass(ctx, width, height, dofStrength, undefined, baseTransform);
   }
-
-  // Multi-Stage Bokeh Pass runs ONLY on `Z0..Z2` BEFORE `Z3` is drawn!
-  applyBilinearBokehPass(
-    ctx,
-    width,
-    height,
-    dofStrength,
-    isSingleCustomBg ? horizonPx : undefined
-  );
 
   // =========================================================================
   // LAYER Z3 — SHARP FOCAL-PLANE WALKABLE GROUND (`100%` CRISP WITH Z4 FEET!)
   // =========================================================================
-  if (hasSlicedCustomBg && world.decomposedBg && opts.bgPlaneBitmaps) {
-    const z3Plane = world.decomposedBg.planes.find((p) => p.zLayer === 'z3');
+  if (hasSlicedCustomBg && rawWorld.decomposedBg && opts.bgPlaneBitmaps) {
+    const z3Plane = rawWorld.decomposedBg.planes.find((p) => p.zLayer === 'z3');
     const z3Bmp = z3Plane ? opts.bgPlaneBitmaps.get(z3Plane.blobKey) : null;
     if (z3Bmp && z3Plane) {
       const pOff = computeParallaxOffset(camX, camY, z3Plane.parallax, width, height);
       drawBitmapWithOverscan(ctx, z3Bmp, pOff, width, height, overscan);
     }
+  } else if (cachedPresetPlanes?.z3Ground) {
+    const p3 = computeParallaxOffset(
+      camX - cachedPresetPlanes.refCamX,
+      camY - cachedPresetPlanes.refCamY,
+      0.96,
+      width,
+      height
+    );
+    const gPlane = cachedPresetPlanes.z3Ground;
+    ctx.save();
+    if (baseTransform) {
+      ctx.setTransform(
+        baseTransform.a ?? 1,
+        baseTransform.b ?? 0,
+        baseTransform.c ?? 0,
+        baseTransform.d ?? 1,
+        baseTransform.e ?? 0,
+        baseTransform.f ?? 0
+      );
+    } else {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
+    ctx.drawImage(
+      gPlane,
+      Math.round(-cachedPresetPlanes.padX + p3.ox * camZoom),
+      Math.round(-cachedPresetPlanes.padY + cachedPresetPlanes.z3TopInFull + p3.oy * camZoom)
+    );
+    ctx.restore();
   } else if (!isSingleCustomBg) {
     drawWorldGroundLayerZ3(
       ctx,
@@ -4887,47 +5924,52 @@ export function render25DFilmFrame(
   }
 
   // Mid-Depth Weather Particles (BEHIND Actor!)
-  drawWeatherParticles(ctx, width, height, world.weather, world.weatherIntensity, world.windStrength, localSec, 'mid', dna.accentColor);
+  drawWeatherParticles(
+    ctx,
+    width,
+    height,
+    world.weather,
+    world.weatherIntensity,
+    world.windStrength,
+    localSec,
+    'mid',
+    dna.accentColor
+  );
 
   // =========================================================================
-  // LAYER Z4 — 1..6 MULTI-ACTOR 2.5D CAST + SOLE-LOCKED REFLECTIONS BEHIND ACTOR
+  // LAYER Z4 — STRICT 3-PASS MULTI-ACTOR COMPOSITING:
+  //   (1) All Reflections -> (2) All Ground Shadows -> (3) Z-Sorted Actor Bodies!
   // =========================================================================
   const pActor = computeParallaxOffset(camX, camY, ACTOR_PARALLAX_FACTOR, width, height);
   ctx.save();
   ctx.translate(pActor.ox, pActor.oy);
 
   const castList = getGraphActors(graph);
-  const drawSingleCastEntry = (
-    act: FilmActor,
-    actSource: HTMLCanvasElement | ImageBitmap,
-    actShot: FilmShot,
-    actPose: CharacterPose25D,
-    actYawDeg?: number,
-    actUa?: UniversalActionId
-  ) => {
-    render25DActorLayer(
-      ctx,
-      actSource,
-      act.sourceW,
-      act.sourceH,
-      act,
-      world,
-      actShot,
-      actPose,
-      width,
-      height,
-      localSec,
-      lightningFlash,
-      act.id === graph.actor.id ? opts.decomposedPartBitmaps : undefined,
-      opts.actorMasterCaches?.get(act.id) ?? null,
-      actYawDeg,
-      actUa,
-      act.id === graph.actor.id ? opts.liveOverride : null
-    );
-  };
+  const preparedActors: Prepared25DActorPassData[] = [];
 
   if (castList.length <= 1) {
-    drawSingleCastEntry(graph.actor, opts.actorSource, shot, pose, shot.viewYawDeg, shot.universalAction);
+    preparedActors.push(
+      prepare25DActorPassData(
+        0,
+        opts.actorSource,
+        graph.actor.sourceW,
+        graph.actor.sourceH,
+        graph.actor,
+        rawWorld,
+        shot,
+        pose,
+        width,
+        height,
+        localSec,
+        lightningFlash,
+        opts.decomposedPartBitmaps,
+        opts.actorMasterCaches?.get(graph.actor.id) ?? null,
+        shot.viewYawDeg,
+        shot.universalAction,
+        Math.abs(tiltRad) < 1e-4 ? camZoom : 0,
+        opts.liveOverride
+      )
+    );
   } else {
     const prelim = castList.map((act, idx) => {
       const isLead = act.id === graph.actor.id;
@@ -4954,7 +5996,9 @@ export function render25DFilmFrame(
                   ],
             viewYawDeg: tr?.viewYawDeg ?? (idx % 2 === 1 ? -45 : 45),
           };
-      const actPose = isLead ? pose : evaluateCharacterPose25D(actShot, localSec, world.horizonY);
+      const actPose = isLead
+        ? pose
+        : evaluateCharacterPose25D(actShot, localSec, world.horizonY);
       return {
         act,
         actShot,
@@ -4979,19 +6023,87 @@ export function render25DFilmFrame(
     }
 
     const sortedCast = sortActorsByGroundDepth(prelim);
-    for (const entry of sortedCast) {
+    for (let ci = 0; ci < sortedCast.length; ci++) {
+      const entry = sortedCast[ci];
       const src =
         entry.act.id === graph.actor.id
           ? opts.actorSource
           : opts.extraActorSources?.get(entry.act.id) ?? opts.actorSource;
-      drawSingleCastEntry(
-        entry.act,
-        src,
-        entry.actShot,
-        entry.actPose,
-        entry.tr?.viewYawDeg ?? entry.actShot.viewYawDeg,
-        entry.tr?.universalAction ?? entry.actShot.universalAction
+      preparedActors.push(
+        prepare25DActorPassData(
+          ci,
+          src,
+          entry.act.sourceW,
+          entry.act.sourceH,
+          entry.act,
+          rawWorld,
+          entry.actShot,
+          entry.actPose,
+          width,
+          height,
+          localSec,
+          lightningFlash,
+          opts.decomposedPartBitmaps,
+          opts.actorMasterCaches?.get(entry.act.id) ?? null,
+          entry.tr?.viewYawDeg ?? entry.actShot.viewYawDeg,
+          entry.tr?.universalAction ?? entry.actShot.universalAction,
+          Math.abs(tiltRad) < 1e-4 ? camZoom : 0,
+          entry.act.id === graph.actor.id ? opts.liveOverride : null
+        )
       );
+    }
+  }
+
+  for (let i = 0; i < preparedActors.length; i++) {
+    drawActorPass1Reflection(ctx, preparedActors[i], rawWorld, localSec);
+  }
+  for (let i = 0; i < preparedActors.length; i++) {
+    const it = preparedActors[i];
+    if (Math.abs(tiltRad) < 1e-4) {
+      const footScreenY = height * 0.5 + (it.footY + pActor.oy - height * 0.5) * camZoom;
+      if (footScreenY - it.drawH * 0.18 * camZoom > height) continue;
+    }
+    drawActorPass2GroundShadows(ctx, it, rawWorld, localSec);
+  }
+  for (let i = 0; i < preparedActors.length; i++) {
+    const item = preparedActors[i];
+    if (item.screenCharBuf && Math.abs(tiltRad) < 1e-4) {
+      if (item.pose.velocity > 0.22 || (item.shot.action === 'run' && item.pose.velocity > 0.03)) {
+        const trail = -item.pose.facing;
+        ctx.save();
+        ctx.strokeStyle = item.isNightWorld ? 'rgba(255, 242, 206, 0.42)' : 'rgba(28, 25, 23, 0.22)';
+        ctx.lineWidth = 2.4;
+        ctx.lineCap = 'round';
+        for (let s = 0; s < 3; s++) {
+          const syLine = item.footY - item.drawH * (0.28 + s * 0.22);
+          ctx.beginPath();
+          ctx.moveTo(item.footX + trail * item.drawW * 0.4, syLine);
+          ctx.lineTo(item.footX + trail * item.drawW * (0.68 + s * 0.1), syLine + 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      ctx.save();
+      if (baseTransform) {
+        ctx.setTransform(
+          baseTransform.a ?? 1,
+          baseTransform.b ?? 0,
+          baseTransform.c ?? 0,
+          baseTransform.d ?? 1,
+          baseTransform.e ?? 0,
+          baseTransform.f ?? 0
+        );
+      } else {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+      }
+      const footScreenX = width * 0.5 + (item.footX + pActor.ox - width * 0.5) * camZoom;
+      const footScreenY = height * 0.5 + (item.footY + pActor.oy - height * 0.5) * camZoom;
+      const sx = Math.round(footScreenX - (item.soleBufX - item.screenCropX) * item.screenZoom);
+      const sy = Math.round(footScreenY - (item.soleBufY - item.screenCropY) * item.screenZoom);
+      ctx.drawImage(item.screenCharBuf, sx, sy);
+      ctx.restore();
+    } else {
+      drawActorPass3Body(ctx, item);
     }
   }
   ctx.restore();
@@ -5002,19 +6114,29 @@ export function render25DFilmFrame(
   const p5 = computeParallaxOffset(camX, camY, 1.38, width, height);
   ctx.save();
   ctx.translate(p5.ox, p5.oy);
-  if (hasSlicedCustomBg && world.decomposedBg && opts.bgPlaneBitmaps) {
-    const z5Plane = world.decomposedBg.planes.find((p) => p.zLayer === 'z5');
+  if (hasSlicedCustomBg && rawWorld.decomposedBg && opts.bgPlaneBitmaps) {
+    const z5Plane = rawWorld.decomposedBg.planes.find((p) => p.zLayer === 'z5');
     const z5Bmp = z5Plane ? opts.bgPlaneBitmaps.get(z5Plane.blobKey) : null;
     if (z5Bmp) {
       drawBitmapWithOverscan(ctx, z5Bmp, { ox: 0, oy: 0 }, width, height, overscan);
     }
   } else if (!isSingleCustomBg) {
-    drawWorldForegroundLayerZ5(ctx, world, width, height, localSec, camZoom, p5.ox);
+    drawWorldForegroundLayerZ5(ctx, rawWorld, width, height, localSec, camZoom, p5.ox);
   }
   ctx.restore();
 
   // Front-Depth Weather Particles
-  drawWeatherParticles(ctx, width, height, world.weather, world.weatherIntensity, world.windStrength, localSec, 'front', dna.accentColor);
+  drawWeatherParticles(
+    ctx,
+    width,
+    height,
+    world.weather,
+    world.weatherIntensity,
+    world.windStrength,
+    localSec,
+    'front',
+    dna.accentColor
+  );
 
   if (lightningFlash > 0.02) {
     const ext = Math.max(width, height) * 0.65;
@@ -5024,7 +6146,6 @@ export function render25DFilmFrame(
 
   ctx.restore(); // End Camera Zoom/Tilt
 
-  // Map active world light sources through camera transform for screen-space halation
   const screenLights = worldLights.map((ls) => {
     const dx = (ls.x - width / 2) * camZoom;
     const dy = (ls.y - height / 2) * camZoom;
@@ -5070,7 +6191,6 @@ export function render25DFilmFrame(
     ctx.restore();
   }
 
-  // Aspect-Aware Safe-Zone Subtitles (`9:16` TikTok/Reels safe bottom ~ `0.14 * height`, wrapped <= `0.84 * width`!)
   const hasSubtitle = shot.dialogue.trim().length > 0 && t > 0.1 && t < 0.94;
   const speaking = hasSubtitle || pose.mouthOpen > 0.14;
   if (hasSubtitle) {
@@ -5097,7 +6217,6 @@ export function render25DFilmFrame(
     }
     const boxW = Math.min(maxCapsuleW, widestLine + padX * 2);
     const boxH = lines.length * lineHeight + padY * 2;
-    // Portrait TikTok/Reels safe-zone bottom margin = 14% H; Square = 11.5% H; 16:9 Cinema = ~8% H
     const bottomMargin = isPortrait
       ? Math.round(height * 0.14)
       : isSquare
@@ -5180,12 +6299,6 @@ export function render25DFilmFrame(
   return { pose, lightningFlash, speaking };
 }
 
-/**
- * Renders the full timeline at `globalSec` INCLUDING smooth 0.45s cross-dissolve transitions
- * whenever a shot has `transition: 'dissolve'` (both live playback and video/GIF export!).
- */
-let dissolveScratchCanvas: HTMLCanvasElement | null = null;
-
 export function render25DFilmFrameAtGlobalTime(
   ctx: CanvasRenderingContext2D,
   graph: FilmProjectGraph,
@@ -5216,18 +6329,14 @@ export function render25DFilmFrameAtGlobalTime(
   });
 
   if (typeof document !== 'undefined') {
-    if (!dissolveScratchCanvas) {
-      dissolveScratchCanvas = document.createElement('canvas');
-    }
-    if (dissolveScratchCanvas.width !== width) dissolveScratchCanvas.width = width;
-    if (dissolveScratchCanvas.height !== height) dissolveScratchCanvas.height = height;
-    const sctx = dissolveScratchCanvas.getContext('2d');
+    const dissolveScratch = getScratchCanvas('dissolve', width, height);
+    const sctx = dissolveScratch.getContext('2d');
     if (sctx) {
       sctx.clearRect(0, 0, width, height);
       const tel = render25DFilmFrame(sctx, graph, tl.shot, tl.localSec, width, height, opts);
       ctx.save();
       ctx.globalAlpha = easeInOutCubic(alpha);
-      ctx.drawImage(dissolveScratchCanvas, 0, 0);
+      ctx.drawImage(dissolveScratch, 0, 0, width, height, 0, 0, width, height);
       ctx.restore();
       return { ...tel, ...tl };
     }
@@ -5237,7 +6346,6 @@ export function render25DFilmFrameAtGlobalTime(
   return { ...tel, ...tl };
 }
 
-/** Computes total movie duration and resolves which shot + local time corresponds to global time */
 export function resolveFilmTimeline(
   shots: FilmShot[],
   globalSec: number

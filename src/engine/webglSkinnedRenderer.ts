@@ -1,1040 +1,1785 @@
-import type { ConformingSkinnedMesh } from './conformingMeshEngine';
-import type { SocketSubPatch } from './socketInpaint';
+/**
+ * INKTROPE V4 — Pure WebGL2 (`#version 300 es`) Dual-VAO, `std140` UBO & MSAA FBO Renderer
+ * ----------------------------------------------------------------------------------------
+ * Hardware-accelerated character skinning & 2.5D Klaus lighting pipeline:
+ *  - Pure WebGL2 (`getContext('webgl2')` ONLY; zero WebGL1 probes or GLSL ES 1.00 shaders)
+ *  - `#version 300 es` shaders with O(1) `uvec4 a_joints` UBO indexing (`BoneBlock`, 24 bones)
+ *  - Unwrapped `so(2)` + Positive Polar `R(theta_bar) * S_bar * (p_rest - p_cor)` CoR skinning
+ *    with exact `transformNormalCofactor2D` Jacobian normals (`0.000000 px` single-bone continuity)
+ *  - 44-byte static interleaved VBO + Dual VAOs (`vaoNormal`, `vaoMirrored`) via `webglResourcePool`
+ *  - Dynamic WebGL2 mesh renderer (`renderConformingMeshWebGL`) with VAO + `gl.bufferSubData`
+ *  - `Pass 0` `SocketMiniAtlas` backing pass inside `<= 1024²` `RGBA8` MSAA renderbuffer FBO ->
+ *    `gl.blitFramebuffer` -> `gl.invalidateFramebuffer` -> `HALO_SPEC` `texelFetch` composite
+ *  - Full `WEBGL_lose_context` recovery via `contextEpoch` + 500ms debounced idle VRAM trim.
+ */
+
 import {
-  getOrExtractSourcePixels,
+  RENDER_PARITY_SPEC,
+  decomposeBonePolar2D,
+  dequantizeParityShadeByte,
+  evaluatePolarCoRPoint2D,
+  quantizeParityShadeByte,
+  resolveDistalHingePivotUV,
+  resolveKlausLightParams,
+  type FlexibleKlausLightInput,
+  type GpuBoneTransform2D,
+  type PolarBoneDecomposition2D,
+  type ResolvedKlausLightParams,
+} from './renderParitySpec';
+import {
+  computeCreaseUntangleDeltaIfFolded,
+  getOrCreateGpuCharacterHandle,
+  syncResourcePoolContextEpoch,
+  trimIdleGpuCharacterHandles,
+  type GpuCharacterHandle,
+} from './webglResourcePool';
+import {
   renderConformingMeshCpuScanline,
   type KlausLightConfig,
 } from './cpuRasterizer';
-import { probeSoftwareRenderer } from './deviceTierEngine';
+import { probeSoftwareRenderer, probeWebGL2Capabilities } from './deviceTierEngine';
+import type { ConformingSkinnedMesh } from './conformingMeshEngine';
+import type { SocketSubPatch } from './socketInpaint';
 
-/**
- * INKTROPE V3/V4 Dual-Mode WebGL2 Hardware Skinned-Mesh Renderer + Zero-GC CPU Scanline Parity
- * --------------------------------------------------------------------------------------------
- * 1. GPU Vertex-Shader Skinning (`renderConformingMeshWebGLGpuSkinned`):
- *    - Uploads rest mesh (UV, 4 bone indices, 4 weights, CoR pivot, 2.5D shade) ONCE (`STATIC_DRAW`).
- *    - Includes `u_headParallax` + `u_hatFollowPx` so 100% of walk/talk/dance frames run on GPU!
- * 2. Bone-Rotated World-Space Klaus 2.5D Normal Map Lighting (`v_rotCS`):
- *    - Carries per-vertex bone `(cosTheta, sinTheta)` into `FRAG_MESH_V3_SRC`, rotating tangent
- *      normals into world space while preserving horizontal mirror `n_x` polarity!
- * 3. Multi-Bone Socket Sub-Patch Backing (`pelvis=0, chest=1, neck=12`):
- *    - Renders each cropped anatomical socket patch with its own parent bone transform both inside
- *      the WebGL FBO (behind the actor mesh, integrated with Klaus lighting & FBO halo) and in
- *      Canvas2D (`drawInpaintedSocketBackingPass`), achieving < 0.01 px alignment under S-spine lean!
- */
+export type { GpuBoneTransform2D };
 
 export const MAX_GPU_SKIN_BONES = 24;
-
-export interface GpuBoneTransform2D {
-  /** 2D affine matrix row 0: x' = m00 * rx + m01 * ry + tx (in actor-local pixel space) */
-  m00: number;
-  m01: number;
-  tx: number;
-  /** 2D affine matrix row 1: y' = m10 * rx + m11 * ry + ty (in actor-local pixel space) */
-  m10: number;
-  m11: number;
-  ty: number;
-  /** Delta rotation angle in radians (used by GPU 2D-DQ / CoR volume-preserving blend & normal rotation) */
-  rotRad: number;
-}
-
-export interface HeadParallaxUniform {
-  /** Signed face parallax amplitude in local pixels */
-  ampPx: number;
-  /** Normalized 0..1 head center X */
-  headCenterX: number;
-  /** Normalized 0..1 head center Y */
-  headCenterY: number;
-  /** Normalized 0..1 neck/head boundary V */
-  headEndV: number;
-}
+const BONE_UBO_FLOATS = MAX_GPU_SKIN_BONES * 12; // 24 * 3 * vec4 = 288 floats (1152 bytes)
+const BONE_UBO_BINDING = 0;
+const MAX_POOLED_FBO_DIM = 1024;
+const DYN_VERTEX_FLOATS = 9; // [posX, posY, u, v, shade, j00, j01, j10, j11] = 36 bytes
+const DYN_VERTEX_BYTES = DYN_VERTEX_FLOATS * 4;
+const IDLE_VRAM_TRIM_MS = 500;
 
 export interface RenderSkinnedMeshOptions {
-  /** Use mirrored triangle Z-order (for facingLeft characters) */
   mirroredOrder?: boolean;
-  /** Render crisp 2.4px outer-perimeter warm ivory paper cutout halo (only when explicitly true!) */
   nightHalo?: boolean;
-  /** Slightly cooler/softer halo tone when rendering puddle reflections */
   isReflection?: boolean;
-  /** Flip horizontally around mirrorAxisX in screen space (applied smoothly on vertex positions) */
   mirrorAxisX?: number | null;
-  /** Optional real-time 2.5D Klaus directional normal-map cel shading & Fresnel rim light */
-  klausLight?: KlausLightConfig | null;
-  /** Optional GPU head-turn 2.5D face parallax parameters (matches CPU dualQuatSkinning 1:1) */
-  headParallax?: HeadParallaxUniform | null;
-  /** Optional GPU crown/hat vertical follow-through offset in pixels */
+  klausLight?: KlausLightConfig | FlexibleKlausLightInput | null;
+  headParallax?: {
+    ampPx: number;
+    headCenterX: number;
+    headCenterY: number;
+    headEndV: number;
+  } | null;
   hatFollowPx?: number;
-  /** Optional live bone transforms forwarded to pre-evaluated WebGL / CPU rasterizer for normal rotation */
-  gpuBones?: readonly GpuBoneTransform2D[] | null;
-  /** Force CPU scanline backend (for automated parity verification or user override) */
+  gpuBones?: readonly GpuBoneTransform2D[];
+  bounds?: { x: number; y: number; w: number; h: number };
   forceCpuRaster?: boolean;
 }
 
 // ============================================================================
-// SHADER 1: Pre-Evaluated Vertex Path (for ARAP / Custom Pins / Silhouette)
+// GLSL ES 3.00 (`#version 300 es`) Shaders — Zero WebGL1 / ES 1.00 Legacy!
 // ============================================================================
-const VERT_MESH_SRC = `
-attribute vec2 a_pos;
-attribute vec2 a_uv;
-attribute float a_shade;
-attribute vec2 a_rotCS;
-uniform vec2 u_res;
-varying vec2 v_uv;
-varying float v_shade;
-varying vec2 v_rotCS;
+
+const VERT_GPU_SKIN_ES300_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+layout(location = 0) in vec2 a_restUV;
+layout(location = 1) in vec2 a_corUV;
+layout(location = 2) in vec4 a_weights;
+layout(location = 3) in uvec4 a_joints;
+layout(location = 4) in uvec4 a_regionAndFlags;
+layout(location = 5) in vec2 a_untangleDelta;
+
+layout(std140) uniform BoneBlock {
+  vec4 u_boneData[72];
+};
+
+uniform vec4 u_bounds;          // (bx, by, bw, bh)
+uniform vec2 u_origin;          // (ox, oy)
+uniform vec2 u_fboView;         // (fboW, fboH)
+uniform float u_fboScale;       // fboW / cw
+uniform float u_hasMirror;      // 1.0 if mirrorAxisX active else 0.0
+uniform float u_mirrorAxisX;
+uniform float u_useMirroredShade;
+uniform float u_isReflection;
+uniform float u_hasUntangle;
+uniform vec4 u_shoulderPivots;  // (shLU, shLV, shRU, shRV)
+uniform vec4 u_headParallax;    // (ampPx, headCenterX, headCenterY, headEndV)
+uniform float u_hatFollowPx;
+
+out vec2 v_uv;
+out float v_shade;
+out vec4 v_jacobian;
+
+vec2 evalPolarCoR(vec2 restPx, vec2 corPx, bool hasValidCor, out vec4 outJac) {
+  float wSum = 0.0;
+  vec2 lbsPos = vec2(0.0);
+  vec2 lbsCor = vec2(0.0);
+  vec4 jac = vec4(0.0);
+  float thetaBar = 0.0;
+  float sxBar = 0.0;
+  float syBar = 0.0;
+
+  for (int k = 0; k < 4; k++) {
+    float w = a_weights[k];
+    if (w <= 1e-6) continue;
+    uint bi = min(a_joints[k], 23u);
+    uint baseIdx = bi * 3u;
+    vec4 r0 = u_boneData[baseIdx];
+    vec4 r1 = u_boneData[baseIdx + 1u];
+    vec4 r2 = u_boneData[baseIdx + 2u];
+
+    wSum += w;
+    lbsPos += w * vec2(
+      r0.x * restPx.x + r0.y * restPx.y + r0.z,
+      r1.x * restPx.x + r1.y * restPx.y + r1.z
+    );
+    jac += w * vec4(r0.x, r0.y, r1.x, r1.y);
+
+    if (hasValidCor) {
+      lbsCor += w * vec2(
+        r0.x * corPx.x + r0.y * corPx.y + r0.z,
+        r1.x * corPx.x + r1.y * corPx.y + r1.z
+      );
+      thetaBar += w * r0.w;
+      sxBar += w * r1.w;
+      syBar += w * r2.x;
+    }
+  }
+
+  if (wSum <= 1e-6) {
+    outJac = vec4(1.0, 0.0, 0.0, 1.0);
+    return restPx;
+  }
+
+  float invW = 1.0 / wSum;
+  lbsPos *= invW;
+  jac *= invW;
+
+  if (!hasValidCor || (a_weights.x * invW) >= 0.999999) {
+    outJac = jac;
+    return lbsPos;
+  }
+
+  lbsCor *= invW;
+  thetaBar *= invW;
+  sxBar *= invW;
+  syBar *= invW;
+
+  float c = cos(thetaBar);
+  float s = sin(thetaBar);
+  float dx = (restPx.x - corPx.x) * sxBar;
+  float dy = (restPx.y - corPx.y) * syBar;
+
+  outJac = vec4(c * sxBar, -s * syBar, s * sxBar, c * syBar);
+  return lbsCor + vec2(c * dx - s * dy, s * dx + c * dy);
+}
+
 void main() {
-  vec2 ndc = (a_pos / u_res) * 2.0 - 1.0;
-  gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+  vec2 restPx = a_restUV * u_bounds.zw;
+  bool validCor = a_corUV.x >= -0.5;
+  vec2 corPx = validCor ? (a_corUV * u_bounds.zw) : vec2(0.0);
+
+  vec4 jac;
+  vec2 localPos = evalPolarCoR(restPx, corPx, validCor, jac);
+
+  uint shFlag = a_regionAndFlags.y;
+  if (shFlag == 1u || shFlag == 2u) {
+    uint armBi = (shFlag == 1u) ? 3u : 5u;
+    float armAbsRot = abs(u_boneData[armBi * 3u + 2u].y);
+    if (armAbsRot > 0.72) {
+      float tHigh = min(1.0, (armAbsRot - 0.72) / 0.65);
+      float dqsMix = tHigh * tHigh * (3.0 - 2.0 * tHigh) * 0.62;
+      vec2 shUV = (shFlag == 1u) ? u_shoulderPivots.xy : u_shoulderPivots.zw;
+      vec4 shJac;
+      vec2 shPos = evalPolarCoR(restPx, shUV * u_bounds.zw, true, shJac);
+      localPos = mix(localPos, shPos, dqsMix);
+      jac = mix(jac, shJac, dqsMix);
+    }
+  }
+
+  float headWt = 0.0;
+  if (a_joints.x == 2u) headWt += a_weights.x;
+  if (a_joints.y == 2u) headWt += a_weights.y;
+  if (a_joints.z == 2u) headWt += a_weights.z;
+  if (a_joints.w == 2u) headWt += a_weights.w;
+
+  if (headWt > 1e-5) {
+    float headRot = u_boneData[2u * 3u + 2u].y;
+    float ch = cos(headRot);
+    float sh = sin(headRot);
+    float ampPx = u_headParallax.x;
+    float hcX = u_headParallax.y;
+    float hcY = u_headParallax.z;
+    float hEndV = u_headParallax.w;
+
+    if (abs(ampPx) > 1e-5 && a_restUV.y >= (hcY - 0.08) && a_restUV.y <= (hEndV - 0.02)) {
+      float rx = abs(a_restUV.x - hcX) / 0.16;
+      if (rx < 1.0) {
+        float depth = sqrt(max(0.0, 1.0 - rx * rx));
+        float shift = ampPx * depth * headWt;
+        localPos += vec2(shift * ch, shift * sh);
+      }
+    }
+    if (abs(u_hatFollowPx) > 0.15 && a_restUV.y < (hcY - 0.05)) {
+      float crownT = min(1.0, (hcY - 0.05 - a_restUV.y) / 0.14);
+      float hShift = u_hatFollowPx * crownT * headWt;
+      localPos += vec2(-hShift * sh, hShift * ch);
+    }
+  }
+
+  vec2 worldPos = u_bounds.xy + localPos + a_untangleDelta * u_hasUntangle;
+  if (u_hasMirror > 0.5) {
+    worldPos.x = 2.0 * u_mirrorAxisX - worldPos.x;
+  }
+
+  uint shadeByte = (u_useMirroredShade > 0.5) ? a_regionAndFlags.w : a_regionAndFlags.z;
+  v_shade = (u_isReflection > 0.5) ? 1.0 : (0.72 + (float(shadeByte) / 255.0) * 0.40);
+  v_uv = a_restUV;
+  v_jacobian = jac;
+
+  vec2 localScreen = (worldPos - u_origin) * u_fboScale;
+  float ndcX = (localScreen.x / u_fboView.x) * 2.0 - 1.0;
+  float ndcY = 1.0 - (localScreen.y / u_fboView.y) * 2.0;
+  gl_Position = vec4(ndcX, ndcY, 0.0, 1.0);
+}
+`;
+
+const VERT_DYN_MESH_ES300_SRC = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in float a_shade;
+layout(location = 3) in vec4 a_jacobian;
+
+uniform vec2 u_fboView;
+uniform float u_fboScale;
+
+out vec2 v_uv;
+out float v_shade;
+out vec4 v_jacobian;
+
+void main() {
   v_uv = a_uv;
   v_shade = a_shade;
-  v_rotCS = a_rotCS;
+  v_jacobian = a_jacobian;
+  vec2 scaled = a_pos * u_fboScale;
+  float ndcX = (scaled.x / u_fboView.x) * 2.0 - 1.0;
+  float ndcY = 1.0 - (scaled.y / u_fboView.y) * 2.0;
+  gl_Position = vec4(ndcX, ndcY, 0.0, 1.0);
 }
 `;
 
-// ============================================================================
-// SHADER 2: V3/V4 GPU Vertex-Shader Skinning (Static VBO + 24 Bone Uniforms!)
-// ============================================================================
-const VERT_GPU_SKIN_SRC = `
-attribute vec2 a_restUV;
-attribute vec4 a_boneIdx;
-attribute vec4 a_boneWt;
-attribute vec2 a_corUV;
-attribute vec2 a_shadePair;
+const VERT_SOCKET_ES300_SRC = `#version 300 es
+precision highp float;
+precision highp int;
 
-uniform vec2 u_res;
-uniform vec4 u_bounds; // (boundsX, boundsY, boundsW, boundsH)
-uniform vec2 u_origin; // (ox, oy)
-uniform vec2 u_mirror; // (mirrorEnabled 0/1, mirrorAxisX)
-uniform float u_useMirroredShade;
-uniform float u_isRefl;
-uniform vec4 u_headParallax; // (ampPx, headCenterX, headCenterY, headEndV)
-uniform float u_hatFollowPx;
-uniform vec4 u_boneRow0[${MAX_GPU_SKIN_BONES}]; // (m00, m01, tx, cosRot)
-uniform vec4 u_boneRow1[${MAX_GPU_SKIN_BONES}]; // (m10, m11, ty, sinRot)
+layout(location = 0) in vec2 a_restUV;
+layout(location = 1) in vec2 a_atlasUV;
+layout(location = 2) in uint a_boneIdx;
 
-varying vec2 v_uv;
-varying float v_shade;
-varying vec2 v_rotCS;
+layout(std140) uniform BoneBlock {
+  vec4 u_boneData[72];
+};
 
-vec2 applyBone(int idx, vec2 p) {
-  vec4 r0 = u_boneRow0[0];
-  vec4 r1 = u_boneRow1[0];
-  for (int i = 0; i < ${MAX_GPU_SKIN_BONES}; i++) {
-    if (i == idx) {
-      r0 = u_boneRow0[i];
-      r1 = u_boneRow1[i];
-      break;
-    }
-  }
-  return vec2(r0.x * p.x + r0.y * p.y + r0.z, r1.x * p.x + r1.y * p.y + r1.z);
-}
+uniform vec4 u_bounds;
+uniform vec2 u_origin;
+uniform vec2 u_fboView;
+uniform float u_fboScale;
+uniform float u_hasMirror;
+uniform float u_mirrorAxisX;
 
-vec2 getBoneRot(int idx) {
-  vec2 cs = vec2(1.0, 0.0);
-  for (int i = 0; i < ${MAX_GPU_SKIN_BONES}; i++) {
-    if (i == idx) {
-      cs = vec2(u_boneRow0[i].w, u_boneRow1[i].w);
-      break;
-    }
-  }
-  return cs;
-}
+out vec2 v_uv;
+out float v_shade;
+out vec4 v_jacobian;
 
 void main() {
-  vec2 restPx = vec2(a_restUV.x * u_bounds.z, a_restUV.y * u_bounds.w);
-  int b0 = int(a_boneIdx.x + 0.5);
-  int b1 = int(a_boneIdx.y + 0.5);
-  int b2 = int(a_boneIdx.z + 0.5);
-  int b3 = int(a_boneIdx.w + 0.5);
-  float w0 = a_boneWt.x;
-  float w1 = a_boneWt.y;
-  float w2 = a_boneWt.z;
-  float w3 = a_boneWt.w;
+  uint bi = min(a_boneIdx, 23u);
+  uint baseIdx = bi * 3u;
+  vec4 r0 = u_boneData[baseIdx];
+  vec4 r1 = u_boneData[baseIdx + 1u];
 
-  vec2 deformed;
-  vec2 rotOut;
-
-  if (w0 >= 0.998) {
-    deformed = applyBone(b0, restPx);
-    rotOut = getBoneRot(b0);
-    if (b0 == 2) {
-      float pAmp = u_headParallax.x;
-      float hcx = u_headParallax.y;
-      float hcy = u_headParallax.z;
-      float hev = u_headParallax.w;
-      if (abs(pAmp) > 0.001 && a_restUV.y >= hcy - 0.08 && a_restUV.y <= hev - 0.02) {
-        float rx = abs(a_restUV.x - hcx) / 0.16;
-        if (rx < 1.0) {
-          float depth = sqrt(max(0.0, 1.0 - rx * rx));
-          float shift = pAmp * depth;
-          deformed += vec2(shift * rotOut.x, shift * rotOut.y);
-        }
-      }
-      if (abs(u_hatFollowPx) > 0.15 && a_restUV.y < hcy - 0.05) {
-        float crownT = min(1.0, (hcy - 0.05 - a_restUV.y) / 0.14);
-        deformed.y += u_hatFollowPx * crownT;
-      }
-    }
-  } else {
-    vec2 rRef = getBoneRot(b0);
-    vec2 rSum = rRef * w0;
-    if (w1 > 0.0001) {
-      vec2 r1 = getBoneRot(b1);
-      rSum += (dot(rRef, r1) < 0.0 ? -r1 : r1) * w1;
-    }
-    if (w2 > 0.0001) {
-      vec2 r2 = getBoneRot(b2);
-      rSum += (dot(rRef, r2) < 0.0 ? -r2 : r2) * w2;
-    }
-    if (w3 > 0.0001) {
-      vec2 r3 = getBoneRot(b3);
-      rSum += (dot(rRef, r3) < 0.0 ? -r3 : r3) * w3;
-    }
-    float rLen = max(0.0001, length(rSum));
-    vec2 q = rSum / rLen;
-    rotOut = q;
-
-    if (a_corUV.x >= -0.5) {
-      vec2 corPx = vec2(a_corUV.x * u_bounds.z, a_corUV.y * u_bounds.w);
-      vec2 corDef = applyBone(b0, corPx) * w0;
-      if (w1 > 0.0001) corDef += applyBone(b1, corPx) * w1;
-      if (w2 > 0.0001) corDef += applyBone(b2, corPx) * w2;
-      if (w3 > 0.0001) corDef += applyBone(b3, corPx) * w3;
-      vec2 d = restPx - corPx;
-      deformed = corDef + vec2(q.x * d.x - q.y * d.y, q.y * d.x + q.x * d.y);
-    } else {
-      deformed = applyBone(b0, restPx) * w0;
-      if (w1 > 0.0001) deformed += applyBone(b1, restPx) * w1;
-      if (w2 > 0.0001) deformed += applyBone(b2, restPx) * w2;
-      if (w3 > 0.0001) deformed += applyBone(b3, restPx) * w3;
-    }
+  vec2 restPx = a_restUV * u_bounds.zw;
+  vec2 localPos = vec2(
+    r0.x * restPx.x + r0.y * restPx.y + r0.z,
+    r1.x * restPx.x + r1.y * restPx.y + r1.z
+  );
+  vec2 worldPos = u_bounds.xy + localPos;
+  if (u_hasMirror > 0.5) {
+    worldPos.x = 2.0 * u_mirrorAxisX - worldPos.x;
   }
 
-  vec2 worldPos = u_bounds.xy + deformed;
-  if (u_mirror.x > 0.5) {
-    worldPos.x = 2.0 * u_mirror.y - worldPos.x;
-  }
-  vec2 localPos = worldPos - u_origin;
-  vec2 ndc = (localPos / u_res) * 2.0 - 1.0;
-  gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
-  v_uv = a_restUV;
-  float sh = mix(a_shadePair.x, a_shadePair.y, u_useMirroredShade);
-  v_shade = mix(sh, 1.0, u_isRefl);
-  v_rotCS = rotOut;
+  v_uv = a_atlasUV;
+  v_shade = 1.0;
+  v_jacobian = vec4(1.0, 0.0, 0.0, 1.0);
+
+  vec2 localScreen = (worldPos - u_origin) * u_fboScale;
+  float ndcX = (localScreen.x / u_fboView.x) * 2.0 - 1.0;
+  float ndcY = 1.0 - (localScreen.y / u_fboView.y) * 2.0;
+  gl_Position = vec4(ndcX, ndcY, 0.0, 1.0);
 }
 `;
 
-// ============================================================================
-// FRAGMENT SHADER V3/V4: Premultiplied Texture + Rotated Klaus 2.5D Normals!
-// ============================================================================
-const FRAG_MESH_V3_SRC = `
-precision mediump float;
+const FRAG_MESH_ES300_SRC = `#version 300 es
+precision highp float;
+
 uniform sampler2D u_tex;
 uniform sampler2D u_normalTex;
 uniform float u_klausActive;
+uniform float u_hasMirror;
 uniform vec3 u_lightDir;
 uniform vec3 u_rimColor;
-uniform vec4 u_shadowTint; // (r, g, b, strength)
-varying vec2 v_uv;
-varying float v_shade;
-varying vec2 v_rotCS;
+uniform vec4 u_shadowTint;
+
+in vec2 v_uv;
+in float v_shade;
+in vec4 v_jacobian;
+
+out vec4 fragColor;
+
 void main() {
-  vec4 c = texture2D(u_tex, v_uv);
-  if (c.a < 0.015) discard;
-  vec3 shaded = min(vec3(c.a), c.rgb * v_shade);
+  vec4 c = texture(u_tex, v_uv);
+  if (c.a < (3.5 / 255.0)) discard;
+
+  float sh = clamp(v_shade, 0.72, 1.12);
+  vec3 rgb = clamp((c.rgb / max(1e-4, c.a)) * sh, 0.0, 1.0);
+
   if (u_klausActive > 0.5) {
-    vec3 rgb = shaded / max(0.001, c.a);
-    vec3 rawN = texture2D(u_normalTex, v_uv).rgb * 2.0 - 1.0;
-    float csLen = max(0.0001, length(v_rotCS));
-    vec2 cs = v_rotCS / csLen;
-    vec3 n = vec3(
-      cs.x * rawN.x - cs.y * rawN.y,
-      cs.y * rawN.x + cs.x * rawN.y,
-      rawN.z
-    );
+    vec3 rawN = texture(u_normalTex, v_uv).rgb * 2.0 - 1.0;
+    float j00 = v_jacobian.x;
+    float j01 = v_jacobian.y;
+    float j10 = v_jacobian.z;
+    float j11 = v_jacobian.w;
+    float det = j00 * j11 - j01 * j10;
+    float sgn = det < 0.0 ? -1.0 : 1.0;
+    float rx = sgn * (j11 * rawN.x - j10 * rawN.y);
+    float ry = sgn * (-j01 * rawN.x + j00 * rawN.y);
+    float absDet = abs(det);
+    float scaleAvg = max(0.25, sqrt(absDet > 1e-8 ? absDet : 1.0));
+    float rz = rawN.z * scaleAvg;
+    float nLenSq = rx * rx + ry * ry + rz * rz;
+    vec3 n = nLenSq > 1e-6 ? (vec3(rx, ry, rz) * inversesqrt(nLenSq)) : vec3(0.0, 0.0, 1.0);
+    if (u_hasMirror > 0.5) {
+      n.x = -n.x;
+    }
+
     float ndl = dot(n, u_lightDir);
     if (ndl < 0.22) {
       float t = clamp((0.22 - ndl) * 2.1, 0.0, 1.0) * u_shadowTint.a;
       rgb = mix(rgb, u_shadowTint.rgb, t);
     }
+
     float edge = 1.0 - max(0.0, n.z);
     float litEdge = max(0.0, n.x * u_lightDir.x + n.y * u_lightDir.y + 0.25);
     float rim = edge * edge * litEdge;
-    rgb = clamp(rgb + u_rimColor * rim, 0.0, 1.0);
-    shaded = rgb * c.a;
+    if (rim > 0.04) {
+      rgb = clamp(rgb + u_rimColor * rim, 0.0, 1.0);
+    }
   }
-  gl_FragColor = vec4(shaded, c.a);
+
+  fragColor = vec4(rgb * c.a, c.a);
 }
 `;
 
-const VERT_HALO_SRC = `
-attribute vec2 a_quad;
-varying vec2 v_uv;
+const VERT_COMPOSITE_ES300_SRC = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 a_quad;
+out vec2 v_quadUv;
+
 void main() {
-  v_uv = a_quad * 0.5 + 0.5;
+  v_quadUv = a_quad * 0.5 + 0.5;
   gl_Position = vec4(a_quad, 0.0, 1.0);
 }
 `;
 
-const FRAG_HALO_SRC = `
-precision mediump float;
-uniform sampler2D u_comp;
-uniform vec2 u_texel;
-uniform vec2 u_uvScale;
+const FRAG_COMPOSITE_ES300_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D u_fboTex;
+uniform ivec2 u_viewSize;
+uniform float u_useHalo;
 uniform vec3 u_haloColor;
 uniform float u_haloOpacity;
-varying vec2 v_uv;
+
+in vec2 v_quadUv;
+out vec4 fragColor;
+
+vec4 fetchSafe(ivec2 p) {
+  if (p.x < 0 || p.y < 0 || p.x >= u_viewSize.x || p.y >= u_viewSize.y) {
+    return vec4(0.0);
+  }
+  return texelFetch(u_fboTex, p, 0);
+}
+
 void main() {
-  vec2 suv = v_uv * u_uvScale;
-  vec4 center = texture2D(u_comp, suv);
-  float r = 2.4;
-  float rD = r * 0.72;
-  float maxA = center.a;
-  maxA = max(maxA, texture2D(u_comp, clamp(suv + vec2( r,  0.0) * u_texel, vec2(0.0), u_uvScale)).a);
-  maxA = max(maxA, texture2D(u_comp, clamp(suv + vec2(-r,  0.0) * u_texel, vec2(0.0), u_uvScale)).a);
-  maxA = max(maxA, texture2D(u_comp, clamp(suv + vec2(0.0,  r ) * u_texel, vec2(0.0), u_uvScale)).a);
-  maxA = max(maxA, texture2D(u_comp, clamp(suv + vec2(0.0, -r ) * u_texel, vec2(0.0), u_uvScale)).a);
-  maxA = max(maxA, texture2D(u_comp, clamp(suv + vec2( rD,  rD) * u_texel, vec2(0.0), u_uvScale)).a);
-  maxA = max(maxA, texture2D(u_comp, clamp(suv + vec2(-rD,  rD) * u_texel, vec2(0.0), u_uvScale)).a);
-  maxA = max(maxA, texture2D(u_comp, clamp(suv + vec2( rD, -rD) * u_texel, vec2(0.0), u_uvScale)).a);
-  maxA = max(maxA, texture2D(u_comp, clamp(suv + vec2(-rD, -rD) * u_texel, vec2(0.0), u_uvScale)).a);
+  ivec2 p = ivec2(floor(v_quadUv * vec2(u_viewSize)));
+  p = clamp(p, ivec2(0), u_viewSize - ivec2(1));
+  vec4 center = fetchSafe(p);
 
-  float haloA = clamp(maxA * u_haloOpacity, 0.0, 1.0);
-  if (haloA < 0.01 && center.a < 0.01) discard;
+  if (u_useHalo < 0.5 || center.a >= (254.5 / 255.0)) {
+    fragColor = center;
+    return;
+  }
 
-  vec3 haloPremul = u_haloColor * haloA;
-  vec3 outRgb = center.rgb + haloPremul * (1.0 - center.a);
-  float outA = center.a + haloA * (1.0 - center.a);
-  gl_FragColor = vec4(outRgb, outA);
+  float maxA = 0.0;
+  maxA = max(maxA, fetchSafe(p + ivec2(-3,  0)).a);
+  maxA = max(maxA, fetchSafe(p + ivec2( 3,  0)).a);
+  maxA = max(maxA, fetchSafe(p + ivec2( 0, -3)).a);
+  maxA = max(maxA, fetchSafe(p + ivec2( 0,  3)).a);
+  maxA = max(maxA, fetchSafe(p + ivec2(-2, -2)).a);
+  maxA = max(maxA, fetchSafe(p + ivec2( 2, -2)).a);
+  maxA = max(maxA, fetchSafe(p + ivec2(-2,  2)).a);
+  maxA = max(maxA, fetchSafe(p + ivec2( 2,  2)).a);
+
+  if (maxA < (23.5 / 255.0)) {
+    fragColor = center;
+    return;
+  }
+
+  float haloA = maxA * u_haloOpacity;
+  float underFactor = 1.0 - center.a;
+  vec3 outRgb = center.rgb + u_haloColor * (haloA * underFactor);
+  float outA = center.a + haloA * underFactor;
+  fragColor = vec4(outRgb, outA);
 }
 `;
 
-interface KlausUniforms {
+// ============================================================================
+// WebGL2 Renderer State & Context-Loss Recovery (`contextEpoch`)
+// ============================================================================
+
+interface KlausUniformLocations {
   uTex: WebGLUniformLocation | null;
   uNormalTex: WebGLUniformLocation | null;
   uKlausActive: WebGLUniformLocation | null;
+  uHasMirror: WebGLUniformLocation | null;
   uLightDir: WebGLUniformLocation | null;
   uRimColor: WebGLUniformLocation | null;
   uShadowTint: WebGLUniformLocation | null;
 }
 
-interface SocketGpuEntry {
-  tex: WebGLTexture;
-  vbo: WebGLBuffer;
-  vertCount: number;
-}
+interface GlEpochResources {
+  gpuSkinProg: WebGLProgram;
+  dynMeshProg: WebGLProgram;
+  socketProg: WebGLProgram;
+  compProg: WebGLProgram;
 
-interface GlState {
-  canvas: HTMLCanvasElement;
-  gl: WebGLRenderingContext;
-  meshProg: WebGLProgram;
-  gpuSkinProg: WebGLProgram | null;
-  haloProg: WebGLProgram;
-  vbo: WebGLBuffer;
+  uboBones: WebGLBuffer;
   quadVbo: WebGLBuffer;
-  fbo: WebGLFramebuffer;
-  fboTex: WebGLTexture;
-  flatNormalTex: WebGLTexture;
-  fboW: number;
-  fboH: number;
-  // Pre-evaluated mesh shader locations
-  aPos: number;
-  aUv: number;
-  aShade: number;
-  aRotCS: number;
-  uRes: WebGLUniformLocation | null;
-  meshKlaus: KlausUniforms;
-  // GPU vertex-skinning shader locations
-  sRestUV: number;
-  sBoneIdx: number;
-  sBoneWt: number;
-  sCorUV: number;
-  sShadePair: number;
-  sRes: WebGLUniformLocation | null;
-  sBounds: WebGLUniformLocation | null;
-  sOrigin: WebGLUniformLocation | null;
-  sMirror: WebGLUniformLocation | null;
-  sUseMirroredShade: WebGLUniformLocation | null;
-  sIsRefl: WebGLUniformLocation | null;
-  sHeadParallax: WebGLUniformLocation | null;
-  sHatFollowPx: WebGLUniformLocation | null;
-  sBoneRow0: WebGLUniformLocation | null;
-  sBoneRow1: WebGLUniformLocation | null;
-  skinKlaus: KlausUniforms;
-  // Halo shader locations
-  aQuad: number;
-  uComp: WebGLUniformLocation | null;
-  uTexel: WebGLUniformLocation | null;
-  uUvScale: WebGLUniformLocation | null;
-  uHaloColor: WebGLUniformLocation | null;
-  uHaloOpacity: WebGLUniformLocation | null;
-  // Resource caches
-  texCache: WeakMap<HTMLCanvasElement, { tex: WebGLTexture; normalTex: WebGLTexture | null; w: number; h: number }>;
-  iboCache: WeakMap<Uint16Array, WebGLBuffer>;
-  staticSkinVboCache: WeakMap<ConformingSkinnedMesh, { vbo: WebGLBuffer; vertexCount: number }>;
-  socketGpuCache: WeakMap<ConformingSkinnedMesh, SocketGpuEntry | null>;
-  contextLost: boolean;
+  quadVao: WebGLVertexArrayObject;
+
+  dynVbo: WebGLBuffer;
+  dynVboCapBytes: number;
+  dynIbo: WebGLBuffer;
+  dynIboCapBytes: number;
+  dynVao: WebGLVertexArrayObject;
+
+  neutralNormalTex: WebGLTexture;
+
+  msaaSamples: number;
+  msaaFbo: WebGLFramebuffer | null;
+  msaaColorRbo: WebGLRenderbuffer | null;
+  resolveFbo: WebGLFramebuffer;
+  resolveTex: WebGLTexture;
+  fboAllocW: number;
+  fboAllocH: number;
+
+  skinU: {
+    uBounds: WebGLUniformLocation | null;
+    uOrigin: WebGLUniformLocation | null;
+    uFboView: WebGLUniformLocation | null;
+    uFboScale: WebGLUniformLocation | null;
+    uHasMirror: WebGLUniformLocation | null;
+    uMirrorAxisX: WebGLUniformLocation | null;
+    uUseMirroredShade: WebGLUniformLocation | null;
+    uIsReflection: WebGLUniformLocation | null;
+    uHasUntangle: WebGLUniformLocation | null;
+    uShoulderPivots: WebGLUniformLocation | null;
+    uHeadParallax: WebGLUniformLocation | null;
+    uHatFollowPx: WebGLUniformLocation | null;
+    klaus: KlausUniformLocations;
+  };
+  dynU: {
+    uFboView: WebGLUniformLocation | null;
+    uFboScale: WebGLUniformLocation | null;
+    klaus: KlausUniformLocations;
+  };
+  sockU: {
+    uBounds: WebGLUniformLocation | null;
+    uOrigin: WebGLUniformLocation | null;
+    uFboView: WebGLUniformLocation | null;
+    uFboScale: WebGLUniformLocation | null;
+    uHasMirror: WebGLUniformLocation | null;
+    uMirrorAxisX: WebGLUniformLocation | null;
+    klaus: KlausUniformLocations;
+  };
+  compU: {
+    uFboTex: WebGLUniformLocation | null;
+    uViewSize: WebGLUniformLocation | null;
+    uUseHalo: WebGLUniformLocation | null;
+    uHaloColor: WebGLUniformLocation | null;
+    uHaloOpacity: WebGLUniformLocation | null;
+  };
 }
 
-let _glState: GlState | null = null;
-let _glInitFailed = false;
-let _interleavedBuf = new Float32Array(2048 * 7);
-let _vRotAccum = new Float32Array(2048 * 2);
-const _boneRow0Buf = new Float32Array(MAX_GPU_SKIN_BONES * 4);
-const _boneRow1Buf = new Float32Array(MAX_GPU_SKIN_BONES * 4);
+interface WebGL2RendererMasterState {
+  canvas: HTMLCanvasElement;
+  gl: WebGL2RenderingContext;
+  contextLost: boolean;
+  contextEpoch: number;
+  frameCounter: number;
+  res: GlEpochResources | null;
+}
 
-function compileShader(gl: WebGLRenderingContext, type: number, src: string): WebGLShader | null {
-  const s = gl.createShader(type);
-  if (!s) return null;
-  gl.shaderSource(s, src);
-  gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-    gl.deleteShader(s);
+let _masterState: WebGL2RendererMasterState | null = null;
+let _webgl2Unsupported = false;
+let _idleTrimTimer: ReturnType<typeof setTimeout> | null = null;
+
+const _uboScratchF32 = new Float32Array(BONE_UBO_FLOATS);
+const _polarScratch: PolarBoneDecomposition2D = { sx: 1, sy: 1, theta: 0 };
+const _klausScratch: ResolvedKlausLightParams = {
+  lx: 0,
+  ly: 0,
+  lz: 1,
+  rimColorR: 0,
+  rimColorG: 0,
+  rimColorB: 0,
+  shadowR: 1,
+  shadowG: 1,
+  shadowB: 1,
+  shadowStrength: 0,
+};
+let _dynInterleavedF32 = new Float32Array(2048 * DYN_VERTEX_FLOATS);
+const _dynCorOut = { x: 0, y: 0, j00: 1, j01: 0, j10: 0, j11: 1 };
+const _dynShOut = { x: 0, y: 0, j00: 1, j01: 0, j10: 0, j11: 1 };
+
+function scheduleIdleVramTrim(): void {
+  if (_idleTrimTimer !== null) {
+    clearTimeout(_idleTrimTimer);
+  }
+  _idleTrimTimer = setTimeout(() => {
+    _idleTrimTimer = null;
+    trimWebGLIdleBuffers(0);
+  }, IDLE_VRAM_TRIM_MS);
+  (_idleTrimTimer as unknown as { unref?: () => void })?.unref?.();
+}
+
+/**
+ * Releases idle per-character GPU handles (`texColor`, `texNormal`, `texSocketAtlas`, VBOs, IBOs, VAOs)
+ * that have not been rendered within the last `keepRecentFrames` frames (`0` releases all cached character handles).
+ */
+export function trimWebGLIdleBuffers(keepRecentFrames = 0): number {
+  const frame = _masterState ? _masterState.frameCounter : 0;
+  return trimIdleGpuCharacterHandles(frame, keepRecentFrames);
+}
+
+function compileEs300Shader(
+  gl: WebGL2RenderingContext,
+  type: number,
+  source: string
+): WebGLShader | null {
+  const sh = gl.createShader(type);
+  if (!sh) return null;
+  gl.shaderSource(sh, source);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    gl.deleteShader(sh);
     return null;
   }
-  return s;
+  return sh;
 }
 
-function createProgram(gl: WebGLRenderingContext, vsSrc: string, fsSrc: string): WebGLProgram | null {
-  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
-  if (!vs || !fs) return null;
-  const p = gl.createProgram();
-  if (!p) return null;
-  gl.attachShader(p, vs);
-  gl.attachShader(p, fs);
-  gl.linkProgram(p);
+function linkEs300Program(
+  gl: WebGL2RenderingContext,
+  vsSrc: string,
+  fsSrc: string,
+  bindBoneBlock: boolean
+): WebGLProgram | null {
+  const vs = compileEs300Shader(gl, gl.VERTEX_SHADER, vsSrc);
+  const fs = compileEs300Shader(gl, gl.FRAGMENT_SHADER, fsSrc);
+  if (!vs || !fs) {
+    if (vs) gl.deleteShader(vs);
+    if (fs) gl.deleteShader(fs);
+    return null;
+  }
+  const prog = gl.createProgram();
+  if (!prog) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return null;
+  }
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
   gl.deleteShader(vs);
   gl.deleteShader(fs);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-    gl.deleteProgram(p);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    gl.deleteProgram(prog);
     return null;
   }
-  return p;
+  if (bindBoneBlock) {
+    const blk = gl.getUniformBlockIndex(prog, 'BoneBlock');
+    if (blk !== gl.INVALID_INDEX) {
+      gl.uniformBlockBinding(prog, blk, BONE_UBO_BINDING);
+    }
+  }
+  return prog;
 }
 
-function getKlausUniforms(gl: WebGLRenderingContext, prog: WebGLProgram): KlausUniforms {
+function queryKlausUniforms(
+  gl: WebGL2RenderingContext,
+  prog: WebGLProgram
+): KlausUniformLocations {
   return {
     uTex: gl.getUniformLocation(prog, 'u_tex'),
     uNormalTex: gl.getUniformLocation(prog, 'u_normalTex'),
     uKlausActive: gl.getUniformLocation(prog, 'u_klausActive'),
+    uHasMirror: gl.getUniformLocation(prog, 'u_hasMirror'),
     uLightDir: gl.getUniformLocation(prog, 'u_lightDir'),
     uRimColor: gl.getUniformLocation(prog, 'u_rimColor'),
     uShadowTint: gl.getUniformLocation(prog, 'u_shadowTint'),
   };
 }
 
-function getOrInitWebGL(): GlState | null {
-  if (_glInitFailed || typeof document === 'undefined') return null;
-  if (probeSoftwareRenderer()) return null;
-  if (_glState && !_glState.contextLost) return _glState;
+function buildEpochResources(gl: WebGL2RenderingContext): GlEpochResources | null {
+  if (gl.isContextLost()) return null;
 
-  try {
-    const canvas = document.createElement('canvas');
-    canvas.width = 256;
-    canvas.height = 256;
-    const gl =
-      (canvas.getContext('webgl2', {
-        alpha: true,
-        premultipliedAlpha: true,
-        antialias: true,
-        preserveDrawingBuffer: false,
-      }) as WebGLRenderingContext | null) ??
-      (canvas.getContext('webgl', {
-        alpha: true,
-        premultipliedAlpha: true,
-        antialias: true,
-        preserveDrawingBuffer: false,
-      }) as WebGLRenderingContext | null);
+  const gpuSkinProg = linkEs300Program(gl, VERT_GPU_SKIN_ES300_SRC, FRAG_MESH_ES300_SRC, true);
+  const dynMeshProg = linkEs300Program(gl, VERT_DYN_MESH_ES300_SRC, FRAG_MESH_ES300_SRC, false);
+  const socketProg = linkEs300Program(gl, VERT_SOCKET_ES300_SRC, FRAG_MESH_ES300_SRC, true);
+  const compProg = linkEs300Program(
+    gl,
+    VERT_COMPOSITE_ES300_SRC,
+    FRAG_COMPOSITE_ES300_SRC,
+    false
+  );
 
-    if (!gl) {
-      _glInitFailed = true;
-      return null;
-    }
-
-    const meshProg = createProgram(gl, VERT_MESH_SRC, FRAG_MESH_V3_SRC);
-    const gpuSkinProg = createProgram(gl, VERT_GPU_SKIN_SRC, FRAG_MESH_V3_SRC);
-    const haloProg = createProgram(gl, VERT_HALO_SRC, FRAG_HALO_SRC);
-    const vbo = gl.createBuffer();
-    const quadVbo = gl.createBuffer();
-    const fbo = gl.createFramebuffer();
-    const fboTex = gl.createTexture();
-    const flatNormalTex = gl.createTexture();
-    if (!meshProg || !haloProg || !vbo || !quadVbo || !fbo || !fboTex || !flatNormalTex) {
-      _glInitFailed = true;
-      return null;
-    }
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
-      gl.STATIC_DRAW
-    );
-
-    gl.bindTexture(gl.TEXTURE_2D, fboTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
-    gl.bindTexture(gl.TEXTURE_2D, flatNormalTex);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA,
-      1,
-      1,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      new Uint8Array([128, 128, 255, 255])
-    );
-
-    const state: GlState = {
-      canvas,
-      gl,
-      meshProg,
-      gpuSkinProg,
-      haloProg,
-      vbo,
-      quadVbo,
-      fbo,
-      fboTex,
-      flatNormalTex,
-      fboW: 0,
-      fboH: 0,
-      aPos: gl.getAttribLocation(meshProg, 'a_pos'),
-      aUv: gl.getAttribLocation(meshProg, 'a_uv'),
-      aShade: gl.getAttribLocation(meshProg, 'a_shade'),
-      aRotCS: gl.getAttribLocation(meshProg, 'a_rotCS'),
-      uRes: gl.getUniformLocation(meshProg, 'u_res'),
-      meshKlaus: getKlausUniforms(gl, meshProg),
-      sRestUV: gpuSkinProg ? gl.getAttribLocation(gpuSkinProg, 'a_restUV') : -1,
-      sBoneIdx: gpuSkinProg ? gl.getAttribLocation(gpuSkinProg, 'a_boneIdx') : -1,
-      sBoneWt: gpuSkinProg ? gl.getAttribLocation(gpuSkinProg, 'a_boneWt') : -1,
-      sCorUV: gpuSkinProg ? gl.getAttribLocation(gpuSkinProg, 'a_corUV') : -1,
-      sShadePair: gpuSkinProg ? gl.getAttribLocation(gpuSkinProg, 'a_shadePair') : -1,
-      sRes: gpuSkinProg ? gl.getUniformLocation(gpuSkinProg, 'u_res') : null,
-      sBounds: gpuSkinProg ? gl.getUniformLocation(gpuSkinProg, 'u_bounds') : null,
-      sOrigin: gpuSkinProg ? gl.getUniformLocation(gpuSkinProg, 'u_origin') : null,
-      sMirror: gpuSkinProg ? gl.getUniformLocation(gpuSkinProg, 'u_mirror') : null,
-      sUseMirroredShade: gpuSkinProg ? gl.getUniformLocation(gpuSkinProg, 'u_useMirroredShade') : null,
-      sIsRefl: gpuSkinProg ? gl.getUniformLocation(gpuSkinProg, 'u_isRefl') : null,
-      sHeadParallax: gpuSkinProg ? gl.getUniformLocation(gpuSkinProg, 'u_headParallax') : null,
-      sHatFollowPx: gpuSkinProg ? gl.getUniformLocation(gpuSkinProg, 'u_hatFollowPx') : null,
-      sBoneRow0: gpuSkinProg ? gl.getUniformLocation(gpuSkinProg, 'u_boneRow0[0]') : null,
-      sBoneRow1: gpuSkinProg ? gl.getUniformLocation(gpuSkinProg, 'u_boneRow1[0]') : null,
-      skinKlaus: gpuSkinProg
-        ? getKlausUniforms(gl, gpuSkinProg)
-        : {
-            uTex: null,
-            uNormalTex: null,
-            uKlausActive: null,
-            uLightDir: null,
-            uRimColor: null,
-            uShadowTint: null,
-          },
-      aQuad: gl.getAttribLocation(haloProg, 'a_quad'),
-      uComp: gl.getUniformLocation(haloProg, 'u_comp'),
-      uTexel: gl.getUniformLocation(haloProg, 'u_texel'),
-      uUvScale: gl.getUniformLocation(haloProg, 'u_uvScale'),
-      uHaloColor: gl.getUniformLocation(haloProg, 'u_haloColor'),
-      uHaloOpacity: gl.getUniformLocation(haloProg, 'u_haloOpacity'),
-      texCache: new WeakMap(),
-      iboCache: new WeakMap(),
-      staticSkinVboCache: new WeakMap(),
-      socketGpuCache: new WeakMap(),
-      contextLost: false,
-    };
-
-    canvas.addEventListener('webglcontextlost', (e) => {
-      e.preventDefault();
-      state.contextLost = true;
-    });
-    canvas.addEventListener('webglcontextrestored', () => {
-      _glState = null;
-    });
-
-    _glState = state;
-    return state;
-  } catch {
-    _glInitFailed = true;
-    return null;
-  }
-}
-
-function getOrUploadActorTextures(
-  state: GlState,
-  sourceCanvas: HTMLCanvasElement,
-  needNormals: boolean
-): { tex: WebGLTexture; normalTex: WebGLTexture } | null {
-  const { gl } = state;
-  const sw = sourceCanvas.width;
-  const sh = sourceCanvas.height;
-  let cached = state.texCache.get(sourceCanvas);
-  if (!cached || cached.w !== sw || cached.h !== sh) {
-    const tex = cached?.tex ?? gl.createTexture();
-    if (!tex) return null;
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
-    cached = { tex, normalTex: null, w: sw, h: sh };
-    state.texCache.set(sourceCanvas, cached);
-  }
-
-  if (needNormals && !cached.normalTex) {
-    const srcPx = getOrExtractSourcePixels(sourceCanvas, true);
-    if (srcPx?.normalRgba) {
-      const nTex = gl.createTexture();
-      if (nTex) {
-        gl.bindTexture(gl.TEXTURE_2D, nTex);
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texImage2D(
-          gl.TEXTURE_2D,
-          0,
-          gl.RGBA,
-          sw,
-          sh,
-          0,
-          gl.RGBA,
-          gl.UNSIGNED_BYTE,
-          srcPx.normalRgba
-        );
-        cached.normalTex = nTex;
-      }
-    }
-  }
-
-  return { tex: cached.tex, normalTex: cached.normalTex ?? state.flatNormalTex };
-}
-
-function getOrUploadSocketGpuEntry(state: GlState, mesh: ConformingSkinnedMesh): SocketGpuEntry | null {
-  if (state.socketGpuCache.has(mesh)) {
-    return state.socketGpuCache.get(mesh) ?? null;
-  }
-  const rgba = mesh.inpaintedSocketOnlyRgba;
-  const dims = mesh.inpaintedDims;
-  if (!rgba || !dims || dims.w < 8 || dims.h < 8) {
-    state.socketGpuCache.set(mesh, null);
+  if (!gpuSkinProg || !dynMeshProg || !socketProg || !compProg) {
+    if (gpuSkinProg) gl.deleteProgram(gpuSkinProg);
+    if (dynMeshProg) gl.deleteProgram(dynMeshProg);
+    if (socketProg) gl.deleteProgram(socketProg);
+    if (compProg) gl.deleteProgram(compProg);
     return null;
   }
 
-  const { gl } = state;
-  const tex = gl.createTexture();
-  const vbo = gl.createBuffer();
-  if (!tex || !vbo) {
-    state.socketGpuCache.set(mesh, null);
+  const uboBones = gl.createBuffer();
+  const quadVbo = gl.createBuffer();
+  const quadVao = gl.createVertexArray();
+  const dynVbo = gl.createBuffer();
+  const dynIbo = gl.createBuffer();
+  const dynVao = gl.createVertexArray();
+  const neutralNormalTex = gl.createTexture();
+  const resolveFbo = gl.createFramebuffer();
+  const resolveTex = gl.createTexture();
+
+  if (
+    !uboBones ||
+    !quadVbo ||
+    !quadVao ||
+    !dynVbo ||
+    !dynIbo ||
+    !dynVao ||
+    !neutralNormalTex ||
+    !resolveFbo ||
+    !resolveTex
+  ) {
     return null;
   }
 
-  // Premultiply RGBA in-place on a temporary upload buffer so gl.ONE, gl.ONE_MINUS_SRC_ALPHA composites cleanly
-  const premul = new Uint8Array(rgba.length);
-  for (let i = 0; i < rgba.length; i += 4) {
-    const a = rgba[i + 3];
-    if (a === 0) continue;
-    premul[i] = ((rgba[i] * a + 127) / 255) | 0;
-    premul[i + 1] = ((rgba[i + 1] * a + 127) / 255) | 0;
-    premul[i + 2] = ((rgba[i + 2] * a + 127) / 255) | 0;
-    premul[i + 3] = a;
-  }
+  // Initialize BoneBlock UBO (1152 bytes)
+  gl.bindBuffer(gl.UNIFORM_BUFFER, uboBones);
+  gl.bufferData(gl.UNIFORM_BUFFER, BONE_UBO_FLOATS * 4, gl.DYNAMIC_DRAW);
+  gl.bindBufferBase(gl.UNIFORM_BUFFER, BONE_UBO_BINDING, uboBones);
+  gl.bindBuffer(gl.UNIFORM_BUFFER, null);
 
-  gl.bindTexture(gl.TEXTURE_2D, tex);
+  // Fullscreen quad VAO
+  gl.bindVertexArray(quadVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo);
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+    gl.STATIC_DRAW
+  );
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+  gl.bindVertexArray(null);
+
+  // Dynamic mesh VAO (`renderConformingMeshWebGL` with `gl.bufferSubData`)
+  const initDynVerts = 2048;
+  const initDynCapBytes = initDynVerts * DYN_VERTEX_BYTES;
+  const initDynIboBytes = 8192 * 2;
+  gl.bindVertexArray(dynVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, initDynCapBytes, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, DYN_VERTEX_BYTES, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, DYN_VERTEX_BYTES, 8);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 1, gl.FLOAT, false, DYN_VERTEX_BYTES, 16);
+  gl.enableVertexAttribArray(3);
+  gl.vertexAttribPointer(3, 4, gl.FLOAT, false, DYN_VERTEX_BYTES, 20);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, dynIbo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, initDynIboBytes, gl.DYNAMIC_DRAW);
+  gl.bindVertexArray(null);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+  // 1x1 neutral normal texture `[128, 128, 255, 255]` for flat-normal socket pass
+  gl.bindTexture(gl.TEXTURE_2D, neutralNormalTex);
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, dims.w, dims.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, premul);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.RGBA8,
+    1,
+    1,
+    0,
+    gl.RGBA,
+    gl.UNSIGNED_BYTE,
+    new Uint8Array([128, 128, 255, 255])
+  );
+  gl.bindTexture(gl.TEXTURE_2D, null);
 
-  const subs: SocketSubPatch[] =
-    mesh.inpaintedSubPatches && mesh.inpaintedSubPatches.length > 0
-      ? mesh.inpaintedSubPatches
-      : [
-          {
-            role: 'chest',
-            boneIndex: 1,
-            x: 0,
-            y: 0,
-            w: dims.w,
-            h: dims.h,
-            rgba,
-            pixelCount: mesh.inpaintedPixels ?? 1,
-          },
-        ];
+  const maxSamplesParam = Number(gl.getParameter(gl.MAX_SAMPLES) ?? 0) | 0;
+  const msaaSamples = maxSamplesParam >= 4 ? 4 : maxSamplesParam >= 2 ? 2 : 0;
+  const msaaFbo = msaaSamples >= 2 ? gl.createFramebuffer() : null;
+  const msaaColorRbo = msaaSamples >= 2 ? gl.createRenderbuffer() : null;
 
-  const boneLen = mesh.bones.length;
-  // 6 vertices per sub-patch quad, 14 floats per vertex matching VERT_GPU_SKIN_SRC stride!
-  const vData = new Float32Array(subs.length * 6 * 14);
-  let ptr = 0;
-  for (const sub of subs) {
-    const u0 = sub.x / dims.w;
-    const v0 = sub.y / dims.h;
-    const u1 = (sub.x + sub.w) / dims.w;
-    const v1 = (sub.y + sub.h) / dims.h;
-    const bIdx = sub.boneIndex < boneLen ? sub.boneIndex : Math.min(1, Math.max(0, boneLen - 1));
-    const corners: [number, number][] = [
-      [u0, v0],
-      [u1, v0],
-      [u1, v1],
-      [u0, v0],
-      [u1, v1],
-      [u0, v1],
-    ];
-    for (const [cu, cv] of corners) {
-      vData[ptr++] = cu;
-      vData[ptr++] = cv;
-      vData[ptr++] = bIdx;
-      vData[ptr++] = 0;
-      vData[ptr++] = 0;
-      vData[ptr++] = 0;
-      vData[ptr++] = 1.0;
-      vData[ptr++] = 0;
-      vData[ptr++] = 0;
-      vData[ptr++] = 0;
-      vData[ptr++] = -1.0;
-      vData[ptr++] = -1.0;
-      vData[ptr++] = 0.98;
-      vData[ptr++] = 0.98;
+  return {
+    gpuSkinProg,
+    dynMeshProg,
+    socketProg,
+    compProg,
+    uboBones,
+    quadVbo,
+    quadVao,
+    dynVbo,
+    dynVboCapBytes: initDynCapBytes,
+    dynIbo,
+    dynIboCapBytes: initDynIboBytes,
+    dynVao,
+    neutralNormalTex,
+    msaaSamples: msaaFbo && msaaColorRbo ? msaaSamples : 0,
+    msaaFbo,
+    msaaColorRbo,
+    resolveFbo,
+    resolveTex,
+    fboAllocW: 0,
+    fboAllocH: 0,
+    skinU: {
+      uBounds: gl.getUniformLocation(gpuSkinProg, 'u_bounds'),
+      uOrigin: gl.getUniformLocation(gpuSkinProg, 'u_origin'),
+      uFboView: gl.getUniformLocation(gpuSkinProg, 'u_fboView'),
+      uFboScale: gl.getUniformLocation(gpuSkinProg, 'u_fboScale'),
+      uHasMirror: gl.getUniformLocation(gpuSkinProg, 'u_hasMirror'),
+      uMirrorAxisX: gl.getUniformLocation(gpuSkinProg, 'u_mirrorAxisX'),
+      uUseMirroredShade: gl.getUniformLocation(gpuSkinProg, 'u_useMirroredShade'),
+      uIsReflection: gl.getUniformLocation(gpuSkinProg, 'u_isReflection'),
+      uHasUntangle: gl.getUniformLocation(gpuSkinProg, 'u_hasUntangle'),
+      uShoulderPivots: gl.getUniformLocation(gpuSkinProg, 'u_shoulderPivots'),
+      uHeadParallax: gl.getUniformLocation(gpuSkinProg, 'u_headParallax'),
+      uHatFollowPx: gl.getUniformLocation(gpuSkinProg, 'u_hatFollowPx'),
+      klaus: queryKlausUniforms(gl, gpuSkinProg),
+    },
+    dynU: {
+      uFboView: gl.getUniformLocation(dynMeshProg, 'u_fboView'),
+      uFboScale: gl.getUniformLocation(dynMeshProg, 'u_fboScale'),
+      klaus: queryKlausUniforms(gl, dynMeshProg),
+    },
+    sockU: {
+      uBounds: gl.getUniformLocation(socketProg, 'u_bounds'),
+      uOrigin: gl.getUniformLocation(socketProg, 'u_origin'),
+      uFboView: gl.getUniformLocation(socketProg, 'u_fboView'),
+      uFboScale: gl.getUniformLocation(socketProg, 'u_fboScale'),
+      uHasMirror: gl.getUniformLocation(socketProg, 'u_hasMirror'),
+      uMirrorAxisX: gl.getUniformLocation(socketProg, 'u_mirrorAxisX'),
+      klaus: queryKlausUniforms(gl, socketProg),
+    },
+    compU: {
+      uFboTex: gl.getUniformLocation(compProg, 'u_fboTex'),
+      uViewSize: gl.getUniformLocation(compProg, 'u_viewSize'),
+      uUseHalo: gl.getUniformLocation(compProg, 'u_useHalo'),
+      uHaloColor: gl.getUniformLocation(compProg, 'u_haloColor'),
+      uHaloOpacity: gl.getUniformLocation(compProg, 'u_haloOpacity'),
+    },
+  };
+}
+
+function getReadyWebGL2State(): WebGL2RendererMasterState | null {
+  if (_webgl2Unsupported || typeof document === 'undefined') return null;
+
+  // Always run capability probe BEFORE creating `_masterState.gl` so `_masterState.gl` remains the
+  // active renderer context (never clobbered by a subsequent 1x1 probe context!).
+  probeWebGL2Capabilities();
+
+  if (!_masterState) {
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 512;
+      const gl = canvas.getContext('webgl2', {
+        alpha: true,
+        premultipliedAlpha: true,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: false,
+        powerPreference: 'high-performance',
+      }) as WebGL2RenderingContext | null;
+
+      if (!gl) {
+        _webgl2Unsupported = true;
+        return null;
+      }
+
+      const master: WebGL2RendererMasterState = {
+        canvas,
+        gl,
+        contextLost: false,
+        contextEpoch: 1,
+        frameCounter: 0,
+        res: null,
+      };
+
+      canvas.addEventListener(
+        'webglcontextlost',
+        (ev) => {
+          ev.preventDefault();
+          master.contextLost = true;
+          master.res = null;
+        },
+        false
+      );
+
+      canvas.addEventListener(
+        'webglcontextrestored',
+        () => {
+          master.contextLost = false;
+          master.contextEpoch += 1;
+          syncResourcePoolContextEpoch(master.contextEpoch);
+          master.res = buildEpochResources(master.gl);
+        },
+        false
+      );
+
+      syncResourcePoolContextEpoch(master.contextEpoch);
+      master.res = buildEpochResources(gl);
+      if (!master.res) {
+        _webgl2Unsupported = true;
+        return null;
+      }
+      _masterState = master;
+    } catch {
+      _webgl2Unsupported = true;
+      return null;
     }
   }
 
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, vData, gl.STATIC_DRAW);
+  const state = _masterState;
+  if (!state) return null;
 
-  const entry: SocketGpuEntry = { tex, vbo, vertCount: subs.length * 6 };
-  state.socketGpuCache.set(mesh, entry);
-  return entry;
+  if (state.gl.isContextLost()) {
+    state.contextLost = true;
+    state.res = null;
+    return null;
+  }
+
+  // Lazy recovery if `restoreContext()` completed synchronously before/without listener dispatch
+  if (state.contextLost || !state.res) {
+    state.contextLost = false;
+    state.contextEpoch += 1;
+    syncResourcePoolContextEpoch(state.contextEpoch);
+    state.res = buildEpochResources(state.gl);
+    if (!state.res) return null;
+  }
+
+  return state;
 }
 
-function getOrUploadIndexBuffer(state: GlState, indices: Uint16Array): WebGLBuffer | null {
-  const cached = state.iboCache.get(indices);
-  if (cached) return cached;
-  const ibo = state.gl.createBuffer();
-  if (!ibo) return null;
-  state.gl.bindBuffer(state.gl.ELEMENT_ARRAY_BUFFER, ibo);
-  state.gl.bufferData(state.gl.ELEMENT_ARRAY_BUFFER, indices, state.gl.STATIC_DRAW);
-  state.iboCache.set(indices, ibo);
-  return ibo;
+function ensurePooledFboCapacity(
+  gl: WebGL2RenderingContext,
+  res: GlEpochResources,
+  reqW: number,
+  reqH: number
+): boolean {
+  const clampedW = Math.min(MAX_POOLED_FBO_DIM, Math.max(64, reqW));
+  const clampedH = Math.min(MAX_POOLED_FBO_DIM, Math.max(64, reqH));
+
+  if (clampedW <= res.fboAllocW && clampedH <= res.fboAllocH) {
+    return true;
+  }
+
+  const nextPow2 = (v: number): number => {
+    let p = 256;
+    while (p < v && p < MAX_POOLED_FBO_DIM) p <<= 1;
+    return Math.min(MAX_POOLED_FBO_DIM, Math.max(p, v));
+  };
+
+  const allocW = Math.max(res.fboAllocW, nextPow2(clampedW));
+  const allocH = Math.max(res.fboAllocH, nextPow2(clampedH));
+
+  // Configure single-sample RGBA8 resolve texture FBO (`<= 1024 x 1024`)
+  gl.bindTexture(gl.TEXTURE_2D, res.resolveTex);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.RGBA8,
+    allocW,
+    allocH,
+    0,
+    gl.RGBA,
+    gl.UNSIGNED_BYTE,
+    null
+  );
+  gl.bindFramebuffer(gl.FRAMEBUFFER, res.resolveFbo);
+  gl.framebufferTexture2D(
+    gl.FRAMEBUFFER,
+    gl.COLOR_ATTACHMENT0,
+    gl.TEXTURE_2D,
+    res.resolveTex,
+    0
+  );
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return false;
+  }
+
+  // Configure MSAA renderbuffer FBO (`RGBA8 <= 1024 x 1024`)
+  if (res.msaaSamples >= 2 && res.msaaFbo && res.msaaColorRbo) {
+    gl.bindRenderbuffer(gl.RENDERBUFFER, res.msaaColorRbo);
+    gl.renderbufferStorageMultisample(
+      gl.RENDERBUFFER,
+      res.msaaSamples,
+      gl.RGBA8,
+      allocW,
+      allocH
+    );
+    gl.bindFramebuffer(gl.FRAMEBUFFER, res.msaaFbo);
+    gl.framebufferRenderbuffer(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.RENDERBUFFER,
+      res.msaaColorRbo
+    );
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      // Gracefully fall back to single-sample resolveFbo if MSAA allocation fails
+      res.msaaSamples = 0;
+    }
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+  }
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  res.fboAllocW = allocW;
+  res.fboAllocH = allocH;
+  return true;
 }
 
-function getOrUploadStaticSkinVbo(state: GlState, mesh: ConformingSkinnedMesh): WebGLBuffer | null {
-  const cached = state.staticSkinVboCache.get(mesh);
-  if (cached && cached.vertexCount === mesh.vertexCount) return cached.vbo;
+function uploadBonesToUbo(
+  gl: WebGL2RenderingContext,
+  ubo: WebGLBuffer,
+  bones: readonly GpuBoneTransform2D[]
+): void {
+  const count = Math.min(MAX_GPU_SKIN_BONES, bones.length);
+  for (let b = 0; b < MAX_GPU_SKIN_BONES; b++) {
+    const off = b * 12;
+    if (b < count && bones[b]) {
+      const gb = bones[b];
+      const pol = decomposeBonePolar2D(gb, _polarScratch);
+      _uboScratchF32[off + 0] = gb.m00;
+      _uboScratchF32[off + 1] = gb.m01;
+      _uboScratchF32[off + 2] = gb.tx;
+      _uboScratchF32[off + 3] = pol.theta;
 
-  const { gl } = state;
-  const vbo = cached?.vbo ?? gl.createBuffer();
-  if (!vbo) return null;
+      _uboScratchF32[off + 4] = gb.m10;
+      _uboScratchF32[off + 5] = gb.m11;
+      _uboScratchF32[off + 6] = gb.ty;
+      _uboScratchF32[off + 7] = pol.sx;
 
-  const vCount = mesh.vertexCount;
-  const data = new Float32Array(vCount * 14);
-  const restUV = mesh.restUV;
-  const bIdx = mesh.boneIndices;
-  const bWt = mesh.boneWeights;
-  const corUV = mesh.corUV;
-  const shN = mesh.vertexShade;
-  const shM = mesh.vertexShadeMirrored ?? shN;
-
-  for (let vi = 0; vi < vCount; vi++) {
-    const o = vi * 14;
-    const u2 = vi * 2;
-    const u4 = vi * 4;
-    data[o] = restUV[u2];
-    data[o + 1] = restUV[u2 + 1];
-    data[o + 2] = bIdx[u4];
-    data[o + 3] = bIdx[u4 + 1];
-    data[o + 4] = bIdx[u4 + 2];
-    data[o + 5] = bIdx[u4 + 3];
-    data[o + 6] = bWt[u4];
-    data[o + 7] = bWt[u4 + 1];
-    data[o + 8] = bWt[u4 + 2];
-    data[o + 9] = bWt[u4 + 3];
-    if (corUV && corUV.length >= vCount * 2) {
-      data[o + 10] = corUV[u2];
-      data[o + 11] = corUV[u2 + 1];
+      _uboScratchF32[off + 8] = pol.sy;
+      _uboScratchF32[off + 9] = Number.isFinite(gb.rotRad) ? gb.rotRad : pol.theta;
+      _uboScratchF32[off + 10] = 0;
+      _uboScratchF32[off + 11] = 0;
     } else {
-      data[o + 10] = -1.0;
-      data[o + 11] = -1.0;
+      _uboScratchF32[off + 0] = 1;
+      _uboScratchF32[off + 1] = 0;
+      _uboScratchF32[off + 2] = 0;
+      _uboScratchF32[off + 3] = 0;
+
+      _uboScratchF32[off + 4] = 0;
+      _uboScratchF32[off + 5] = 1;
+      _uboScratchF32[off + 6] = 0;
+      _uboScratchF32[off + 7] = 1;
+
+      _uboScratchF32[off + 8] = 1;
+      _uboScratchF32[off + 9] = 0;
+      _uboScratchF32[off + 10] = 0;
+      _uboScratchF32[off + 11] = 0;
     }
-    data[o + 12] = shN[vi];
-    data[o + 13] = shM[vi];
   }
 
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-  state.staticSkinVboCache.set(mesh, { vbo, vertexCount: vCount });
-  return vbo;
+  gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
+  gl.bufferSubData(gl.UNIFORM_BUFFER, 0, _uboScratchF32);
+  gl.bindBufferBase(gl.UNIFORM_BUFFER, BONE_UBO_BINDING, ubo);
+  gl.bindBuffer(gl.UNIFORM_BUFFER, null);
 }
 
-function bindKlausUniforms(
-  gl: WebGLRenderingContext,
-  u: KlausUniforms,
-  actorTex: WebGLTexture,
-  normalTex: WebGLTexture,
-  klaus: KlausLightConfig | null | undefined,
-  mirrorAxisX: number | null
+function bindKlausAndTextures(
+  gl: WebGL2RenderingContext,
+  u: KlausUniformLocations,
+  texColor: WebGLTexture,
+  texNormal: WebGLTexture,
+  klausInput: KlausLightConfig | FlexibleKlausLightInput | null | undefined,
+  hasMirror: boolean
 ): void {
   gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, actorTex);
+  gl.bindTexture(gl.TEXTURE_2D, texColor);
   gl.uniform1i(u.uTex, 0);
 
   gl.activeTexture(gl.TEXTURE1);
-  gl.bindTexture(gl.TEXTURE_2D, normalTex);
+  gl.bindTexture(gl.TEXTURE_2D, texNormal);
   gl.uniform1i(u.uNormalTex, 1);
 
-  if (klaus) {
-    const lx = mirrorAxisX !== null ? -klaus.lx : klaus.lx;
-    const len = Math.hypot(lx, klaus.ly, 0.52) || 1;
+  gl.uniform1f(u.uHasMirror, hasMirror ? 1.0 : 0.0);
+
+  const resolved = resolveKlausLightParams(klausInput, _klausScratch);
+  if (resolved) {
     gl.uniform1f(u.uKlausActive, 1.0);
-    gl.uniform3f(u.uLightDir, lx / len, klaus.ly / len, 0.52 / len);
-    gl.uniform3f(
-      u.uRimColor,
-      klaus.rimR * klaus.rimStrength,
-      klaus.rimG * klaus.rimStrength,
-      klaus.rimB * klaus.rimStrength
+    gl.uniform3f(u.uLightDir, resolved.lx, resolved.ly, resolved.lz);
+    gl.uniform3f(u.uRimColor, resolved.rimColorR, resolved.rimColorG, resolved.rimColorB);
+    gl.uniform4f(
+      u.uShadowTint,
+      resolved.shadowR,
+      resolved.shadowG,
+      resolved.shadowB,
+      resolved.shadowStrength
     );
-    gl.uniform4f(u.uShadowTint, klaus.shadowR, klaus.shadowG, klaus.shadowB, klaus.shadowStrength);
   } else {
     gl.uniform1f(u.uKlausActive, 0.0);
   }
 }
 
-function prepareGlBackbufferAndFbo(
-  state: GlState,
+function beginFboCharacterRender(
+  state: WebGL2RendererMasterState,
+  res: GlEpochResources,
   cw: number,
-  ch: number,
-  useHalo: boolean
-): { yOffScreen: number; bufH: number } {
-  const { gl } = state;
-  const targetW = Math.min(2048, Math.ceil(cw / 64) * 64);
-  const targetH = Math.min(2048, Math.ceil(ch / 64) * 64);
-  if (state.canvas.width < cw || state.canvas.height < ch) {
-    state.canvas.width = Math.max(state.canvas.width, targetW);
-    state.canvas.height = Math.max(state.canvas.height, targetH);
-  }
-  const bufH = state.canvas.height;
+  ch: number
+): { fboW: number; fboH: number; fboScale: number; bufH: number; usedMsaa: boolean } | null {
+  const { gl, canvas } = state;
+  const maxSide = Math.max(cw, ch);
+  const fboScale = maxSide > MAX_POOLED_FBO_DIM ? MAX_POOLED_FBO_DIM / maxSide : 1.0;
+  const fboW = Math.max(2, Math.min(MAX_POOLED_FBO_DIM, Math.round(cw * fboScale)));
+  const fboH = Math.max(2, Math.min(MAX_POOLED_FBO_DIM, Math.round(ch * fboScale)));
 
-  if (useHalo) {
-    if (state.fboW < cw || state.fboH < ch) {
-      const nextFboW = Math.max(state.fboW, targetW);
-      const nextFboH = Math.max(state.fboH, targetH);
-      gl.bindTexture(gl.TEXTURE_2D, state.fboTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, nextFboW, nextFboH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, state.fboTex, 0);
-      state.fboW = nextFboW;
-      state.fboH = nextFboH;
-    } else {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, state.fbo);
-    }
-  } else {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  }
+  if (!ensurePooledFboCapacity(gl, res, fboW, fboH)) return null;
 
-  const yOffScreen = useHalo ? 0 : bufH - ch;
-  gl.viewport(0, yOffScreen, cw, ch);
+  if (canvas.width < fboW || canvas.height < fboH) {
+    const grow = (cur: number, req: number): number => {
+      let n = Math.max(512, cur);
+      while (n < req) n = Math.min(MAX_POOLED_FBO_DIM, n * 2);
+      return Math.max(req, n);
+    };
+    canvas.width = grow(canvas.width, fboW);
+    canvas.height = grow(canvas.height, fboH);
+  }
+  const bufH = canvas.height;
+
+  const usedMsaa = res.msaaSamples >= 2 && Boolean(res.msaaFbo);
+  const targetFbo = usedMsaa ? res.msaaFbo : res.resolveFbo;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+  gl.viewport(0, 0, fboW, fboH);
+  gl.enable(gl.SCISSOR_TEST);
+  gl.scissor(0, 0, fboW, fboH);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.disable(gl.SCISSOR_TEST);
+
   gl.disable(gl.DEPTH_TEST);
   gl.disable(gl.CULL_FACE);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-  gl.clearColor(0, 0, 0, 0);
-  if (useHalo) {
-    gl.disable(gl.SCISSOR_TEST);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(0, yOffScreen, cw, ch);
-  } else {
-    gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(0, yOffScreen, cw, ch);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-  }
-  return { yOffScreen, bufH };
+
+  return { fboW, fboH, fboScale, bufH, usedMsaa };
 }
 
-function runHaloPassAndBlit(
+function renderPass0SocketMiniAtlas(
+  gl: WebGL2RenderingContext,
+  res: GlEpochResources,
+  handle: GpuCharacterHandle,
+  bounds: { x: number; y: number; w: number; h: number },
+  ox: number,
+  oy: number,
+  fboW: number,
+  fboH: number,
+  fboScale: number,
+  mirrorAxisX: number | null,
+  klausLight: KlausLightConfig | FlexibleKlausLightInput | null | undefined
+): void {
+  if (
+    handle.socketIndexCount <= 0 ||
+    !handle.vaoSocket ||
+    !handle.texSocketAtlas
+  ) {
+    return;
+  }
+
+  const hasMirror = mirrorAxisX !== null && mirrorAxisX !== undefined;
+  gl.useProgram(res.socketProg);
+  gl.uniform4f(res.sockU.uBounds, bounds.x, bounds.y, bounds.w, bounds.h);
+  gl.uniform2f(res.sockU.uOrigin, ox, oy);
+  gl.uniform2f(res.sockU.uFboView, fboW, fboH);
+  gl.uniform1f(res.sockU.uFboScale, fboScale);
+  gl.uniform1f(res.sockU.uHasMirror, hasMirror ? 1.0 : 0.0);
+  gl.uniform1f(res.sockU.uMirrorAxisX, hasMirror ? mirrorAxisX! : 0.0);
+
+  bindKlausAndTextures(
+    gl,
+    res.sockU.klaus,
+    handle.texSocketAtlas,
+    res.neutralNormalTex,
+    klausLight,
+    hasMirror
+  );
+
+  gl.bindVertexArray(handle.vaoSocket);
+  gl.drawElements(gl.TRIANGLES, handle.socketIndexCount, gl.UNSIGNED_SHORT, 0);
+  gl.bindVertexArray(null);
+}
+
+function finishFboResolveAndBlitTo2D(
   ctx: CanvasRenderingContext2D,
-  state: GlState,
+  state: WebGL2RendererMasterState,
+  res: GlEpochResources,
+  fboW: number,
+  fboH: number,
+  bufH: number,
   ox: number,
   oy: number,
   cw: number,
   ch: number,
-  bufH: number,
   useHalo: boolean,
-  isRefl: boolean
+  usedMsaa: boolean
 ): void {
-  const { gl } = state;
-  if (useHalo) {
-    const outYOff = bufH - ch;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, outYOff, cw, ch);
-    gl.scissor(0, outYOff, cw, ch);
-    gl.disable(gl.BLEND);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+  const { gl, canvas } = state;
 
-    gl.useProgram(state.haloProg);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, state.fboTex);
-    gl.uniform1i(state.uComp, 0);
-    gl.uniform2f(state.uTexel, 1 / state.fboW, 1 / state.fboH);
-    gl.uniform2f(state.uUvScale, cw / state.fboW, ch / state.fboH);
-    if (isRefl) {
-      gl.uniform3f(state.uHaloColor, 0.0, 0.0, 0.0);
-      gl.uniform1f(state.uHaloOpacity, 0.0);
-    } else {
-      gl.uniform3f(state.uHaloColor, 0.96, 0.815, 0.54);
-      gl.uniform1f(state.uHaloOpacity, 0.34);
-    }
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, state.quadVbo);
-    disableAllVertexAttribsExcept(state, state.aQuad);
-    gl.enableVertexAttribArray(state.aQuad);
-    gl.vertexAttribPointer(state.aQuad, 2, gl.FLOAT, false, 0, 0);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  // Step 1: Resolve MSAA renderbuffer FBO -> single-sample `resolveFbo` + `invalidateFramebuffer`!
+  if (usedMsaa && res.msaaFbo) {
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, res.msaaFbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, res.resolveFbo);
+    gl.blitFramebuffer(
+      0,
+      0,
+      fboW,
+      fboH,
+      0,
+      0,
+      fboW,
+      fboH,
+      gl.COLOR_BUFFER_BIT,
+      gl.NEAREST
+    );
+    gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]);
   }
+
+  // Step 2: Composite `resolveTex` onto default backbuffer `(0, bufH - fboH, fboW, fboH)` (zero double-alpha!)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, bufH - fboH, fboW, fboH);
+  gl.enable(gl.SCISSOR_TEST);
+  gl.scissor(0, bufH - fboH, fboW, fboH);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
   gl.disable(gl.SCISSOR_TEST);
-  ctx.drawImage(state.canvas, 0, 0, cw, ch, ox, oy, cw, ch);
-}
+  gl.disable(gl.BLEND);
 
-function disableAllVertexAttribsExcept(
-  state: GlState,
-  keepA = -1,
-  keepB = -1,
-  keepC = -1,
-  keepD = -1,
-  keepE = -1
-): void {
-  const { gl } = state;
-  const all = [
-    state.aPos,
-    state.aUv,
-    state.aShade,
-    state.aRotCS,
-    state.aQuad,
-    state.sRestUV,
-    state.sBoneIdx,
-    state.sBoneWt,
-    state.sCorUV,
-    state.sShadePair,
-  ];
-  for (let i = 0; i < all.length; i++) {
-    const loc = all[i];
-    if (loc >= 0 && loc !== keepA && loc !== keepB && loc !== keepC && loc !== keepD && loc !== keepE) {
-      gl.disableVertexAttribArray(loc);
-    }
-  }
-}
-
-function bindGpuSkinVertexAttribs(state: GlState, vbo: WebGLBuffer): void {
-  const { gl } = state;
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  disableAllVertexAttribsExcept(
-    state,
-    state.sRestUV,
-    state.sBoneIdx,
-    state.sBoneWt,
-    state.sCorUV,
-    state.sShadePair
+  gl.useProgram(res.compProg);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, res.resolveTex);
+  gl.uniform1i(res.compU.uFboTex, 0);
+  gl.uniform2i(res.compU.uViewSize, fboW, fboH);
+  gl.uniform1f(res.compU.uUseHalo, useHalo ? 1.0 : 0.0);
+  gl.uniform3f(
+    res.compU.uHaloColor,
+    RENDER_PARITY_SPEC.HALO_SPEC.COLOR_RGB[0],
+    RENDER_PARITY_SPEC.HALO_SPEC.COLOR_RGB[1],
+    RENDER_PARITY_SPEC.HALO_SPEC.COLOR_RGB[2]
   );
-  const stride = 14 * 4;
-  if (state.sRestUV >= 0) {
-    gl.enableVertexAttribArray(state.sRestUV);
-    gl.vertexAttribPointer(state.sRestUV, 2, gl.FLOAT, false, stride, 0);
-  }
-  if (state.sBoneIdx >= 0) {
-    gl.enableVertexAttribArray(state.sBoneIdx);
-    gl.vertexAttribPointer(state.sBoneIdx, 4, gl.FLOAT, false, stride, 2 * 4);
-  }
-  if (state.sBoneWt >= 0) {
-    gl.enableVertexAttribArray(state.sBoneWt);
-    gl.vertexAttribPointer(state.sBoneWt, 4, gl.FLOAT, false, stride, 6 * 4);
-  }
-  if (state.sCorUV >= 0) {
-    gl.enableVertexAttribArray(state.sCorUV);
-    gl.vertexAttribPointer(state.sCorUV, 2, gl.FLOAT, false, stride, 10 * 4);
-  }
-  if (state.sShadePair >= 0) {
-    gl.enableVertexAttribArray(state.sShadePair);
-    gl.vertexAttribPointer(state.sShadePair, 2, gl.FLOAT, false, stride, 12 * 4);
+  gl.uniform1f(res.compU.uHaloOpacity, RENDER_PARITY_SPEC.HALO_SPEC.OPACITY);
+
+  gl.bindVertexArray(res.quadVao);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.bindVertexArray(null);
+
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+
+  ctx.drawImage(canvas, 0, 0, fboW, fboH, ox, oy, cw, ch);
+  scheduleIdleVramTrim();
+}
+
+// ============================================================================
+// Primary Public APIs
+// ============================================================================
+
+/**
+ * Hardware WebGL2 `#version 300 es` GPU Vertex-Shader Skinning (`renderConformingMeshWebGLGpuSkinned`).
+ * Zero per-vertex CPU skinning, 44-byte static VBO + Dual VAOs (`vaoNormal`, `vaoMirrored`),
+ * `std140` `BoneBlock` UBO, `Pass 0` `SocketMiniAtlas`, and `RGBA8 <= 1024²` MSAA FBO.
+ */
+export function renderConformingMeshWebGLGpuSkinned(
+  ctx: CanvasRenderingContext2D,
+  sourceCanvas: HTMLCanvasElement,
+  mesh: ConformingSkinnedMesh,
+  gpuBones: readonly GpuBoneTransform2D[],
+  bounds: { x: number; y: number; w: number; h: number },
+  screenBbox: { minX: number; minY: number; maxX: number; maxY: number },
+  opts?: RenderSkinnedMeshOptions
+): boolean {
+  if (mesh.vertexCount < 3 || gpuBones.length === 0) return false;
+
+  const state = getReadyWebGL2State();
+  if (!state || !state.res) return false;
+  const { gl, res } = state;
+
+  try {
+    state.frameCounter += 1;
+    const handle = getOrCreateGpuCharacterHandle(
+      gl,
+      state.contextEpoch,
+      state.frameCounter,
+      sourceCanvas,
+      mesh
+    );
+    if (!handle) return false;
+
+    const targetCanvas = ctx.canvas;
+    const targetW = targetCanvas ? targetCanvas.width : 4096;
+    const targetH = targetCanvas ? targetCanvas.height : 4096;
+
+    const useHalo = Boolean(opts?.nightHalo);
+    const pad = useHalo ? 10 : 4;
+    const ox = Math.max(0, Math.floor(screenBbox.minX) - pad);
+    const oy = Math.max(0, Math.floor(screenBbox.minY) - pad);
+    const ex = Math.min(targetW, Math.ceil(screenBbox.maxX) + pad);
+    const ey = Math.min(targetH, Math.ceil(screenBbox.maxY) + pad);
+    const cw = ex - ox;
+    const ch = ey - oy;
+    if (cw < 2 || ch < 2 || cw > 4096 || ch > 4096) return false;
+
+    const fboSetup = beginFboCharacterRender(state, res, cw, ch);
+    if (!fboSetup) return false;
+    const { fboW, fboH, fboScale, bufH, usedMsaa } = fboSetup;
+
+    uploadBonesToUbo(gl, res.uboBones, gpuBones);
+
+    const mirrorAxisX = opts?.mirrorAxisX ?? null;
+    const hasMirror = mirrorAxisX !== null && mirrorAxisX !== undefined;
+    const isMirrored = Boolean(opts?.mirroredOrder);
+    const isRefl = Boolean(opts?.isReflection);
+
+    // Pass 0: SocketMiniAtlas backing pass inside MSAA FBO
+    if (!isRefl && gpuBones.length > 1) {
+      renderPass0SocketMiniAtlas(
+        gl,
+        res,
+        handle,
+        bounds,
+        ox,
+        oy,
+        fboW,
+        fboH,
+        fboScale,
+        mirrorAxisX,
+        opts?.klausLight
+      );
+    }
+
+    // Check optional >120° crease-untangle residual (`null` in 99% of poses!)
+    const hp = opts?.headParallax ?? null;
+    const hatPx = opts?.hatFollowPx ?? 0;
+    const untangleDelta = computeCreaseUntangleDeltaIfFolded(
+      mesh,
+      gpuBones,
+      bounds,
+      hp,
+      hatPx
+    );
+    let hasUntangle = 0.0;
+    if (untangleDelta) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, handle.vboUntangle);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, untangleDelta);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      handle.untangleZeroed = false;
+      hasUntangle = 1.0;
+    }
+
+    // Pass 1: Hardware GPU Vertex-Shader Skinning via Dual VAO (`vaoNormal` / `vaoMirrored`)
+    gl.useProgram(res.gpuSkinProg);
+    gl.uniform4f(res.skinU.uBounds, bounds.x, bounds.y, bounds.w, bounds.h);
+    gl.uniform2f(res.skinU.uOrigin, ox, oy);
+    gl.uniform2f(res.skinU.uFboView, fboW, fboH);
+    gl.uniform1f(res.skinU.uFboScale, fboScale);
+    gl.uniform1f(res.skinU.uHasMirror, hasMirror ? 1.0 : 0.0);
+    gl.uniform1f(res.skinU.uMirrorAxisX, hasMirror ? mirrorAxisX! : 0.0);
+    gl.uniform1f(res.skinU.uUseMirroredShade, isMirrored ? 1.0 : 0.0);
+    gl.uniform1f(res.skinU.uIsReflection, isRefl ? 1.0 : 0.0);
+    gl.uniform1f(res.skinU.uHasUntangle, hasUntangle);
+    gl.uniform4fv(res.skinU.uShoulderPivots, handle.shoulderPivotsUV);
+    gl.uniform4f(
+      res.skinU.uHeadParallax,
+      hp ? hp.ampPx : 0.0,
+      hp ? hp.headCenterX : 0.5,
+      hp ? hp.headCenterY : 0.2,
+      hp ? hp.headEndV : 0.36
+    );
+    gl.uniform1f(res.skinU.uHatFollowPx, hatPx);
+
+    bindKlausAndTextures(
+      gl,
+      res.skinU.klaus,
+      handle.texColor,
+      handle.texNormal,
+      opts?.klausLight,
+      hasMirror
+    );
+
+    gl.bindVertexArray(isMirrored ? handle.vaoMirrored : handle.vaoNormal);
+    gl.drawElements(gl.TRIANGLES, handle.indexCount, handle.indexType, 0);
+    gl.bindVertexArray(null);
+
+    finishFboResolveAndBlitTo2D(
+      ctx,
+      state,
+      res,
+      fboW,
+      fboH,
+      bufH,
+      ox,
+      oy,
+      cw,
+      ch,
+      useHalo,
+      usedMsaa
+    );
+
+    return !gl.isContextLost();
+  } catch {
+    return false;
   }
 }
 
-const _socketPatchCanvasCache = new WeakMap<Uint8ClampedArray, HTMLCanvasElement>();
+/**
+ * Dynamic WebGL2 `#version 300 es` Mesh Renderer (`renderConformingMeshWebGL`) for ARAP /
+ * pre-evaluated vertex streams. Uses VAO + `gl.bufferSubData` capacity growth and shares the
+ * exact same `GpuCharacterHandle` textures, `Pass 0` `SocketMiniAtlas`, cofactor normal lighting,
+ * and `RGBA8 <= 1024²` MSAA FBO pipeline as `renderConformingMeshWebGLGpuSkinned`.
+ */
+export function renderConformingMeshWebGL(
+  ctx: CanvasRenderingContext2D,
+  sourceCanvas: HTMLCanvasElement,
+  mesh: ConformingSkinnedMesh,
+  positions: Float32Array,
+  opts?: RenderSkinnedMeshOptions
+): boolean {
+  const vCount = mesh.vertexCount;
+  if (vCount < 3 || positions.length < vCount * 2) return false;
+
+  const state = getReadyWebGL2State();
+  if (!state || !state.res) return false;
+  const { gl, res } = state;
+
+  try {
+    state.frameCounter += 1;
+    const handle = getOrCreateGpuCharacterHandle(
+      gl,
+      state.contextEpoch,
+      state.frameCounter,
+      sourceCanvas,
+      mesh
+    );
+    if (!handle) return false;
+
+    const mirrorAxisX = opts?.mirrorAxisX ?? null;
+    const hasMirror = mirrorAxisX !== null && mirrorAxisX !== undefined;
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let vi = 0; vi < vCount; vi++) {
+      const rawX = positions[vi * 2];
+      const x = hasMirror ? 2 * mirrorAxisX! - rawX : rawX;
+      const y = positions[vi * 2 + 1];
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+    if (!Number.isFinite(minX) || maxX - minX < 2 || maxY - minY < 2) {
+      return false;
+    }
+
+    const targetCanvas = ctx.canvas;
+    const targetW = targetCanvas ? targetCanvas.width : 4096;
+    const targetH = targetCanvas ? targetCanvas.height : 4096;
+
+    const useHalo = Boolean(opts?.nightHalo);
+    const pad = useHalo ? 10 : 4;
+    const ox = Math.max(0, Math.floor(minX) - pad);
+    const oy = Math.max(0, Math.floor(minY) - pad);
+    const ex = Math.min(targetW, Math.ceil(maxX) + pad);
+    const ey = Math.min(targetH, Math.ceil(maxY) + pad);
+    const cw = ex - ox;
+    const ch = ey - oy;
+    if (cw < 2 || ch < 2 || cw > 4096 || ch > 4096) return false;
+
+    const fboSetup = beginFboCharacterRender(state, res, cw, ch);
+    if (!fboSetup) return false;
+    const { fboW, fboH, fboScale, bufH, usedMsaa } = fboSetup;
+
+    const isMirrored = Boolean(opts?.mirroredOrder);
+    const isRefl = Boolean(opts?.isReflection);
+    const gpuBones = opts?.gpuBones;
+    const bounds = opts?.bounds;
+
+    // Pass 0: SocketMiniAtlas backing pass when `gpuBones` and `bounds` are supplied
+    if (!isRefl && gpuBones && gpuBones.length > 1 && bounds) {
+      uploadBonesToUbo(gl, res.uboBones, gpuBones);
+      renderPass0SocketMiniAtlas(
+        gl,
+        res,
+        handle,
+        bounds,
+        ox,
+        oy,
+        fboW,
+        fboH,
+        fboScale,
+        mirrorAxisX,
+        opts?.klausLight
+      );
+    }
+
+    const neededFloats = vCount * DYN_VERTEX_FLOATS;
+    if (_dynInterleavedF32.length < neededFloats) {
+      _dynInterleavedF32 = new Float32Array(Math.max(neededFloats, _dynInterleavedF32.length * 2));
+    }
+
+    const restUV = mesh.restUV;
+    const corUV = mesh.corUV;
+    const hasCor = Boolean(corUV && corUV.length >= vCount * 2);
+    const bIdx = mesh.boneIndices;
+    const bWt = mesh.boneWeights;
+    const rawShade = isMirrored && mesh.vertexShadeMirrored ? mesh.vertexShadeMirrored : mesh.vertexShade;
+    const hasKlaus = Boolean(opts?.klausLight);
+    const hasBones = Boolean(hasKlaus && gpuBones && gpuBones.length > 0);
+    const bw = bounds?.w ?? handle.sourceW;
+    const bh = bounds?.h ?? handle.sourceH;
+    const shLPivX = (mesh.bones[3]?.start.x ?? 0.35) * bw;
+    const shLPivY = (mesh.bones[3]?.start.y ?? 0.35) * bh;
+    const shRPivX = (mesh.bones[5]?.start.x ?? 0.65) * bw;
+    const shRPivY = (mesh.bones[5]?.start.y ?? 0.35) * bh;
+    const isSpineBone = (b: number): boolean =>
+      b === 0 || b === 1 || b === 11 || b === 12 || b === 13 || b === 15;
+
+    for (let vi = 0; vi < vCount; vi++) {
+      const rawX = positions[vi * 2];
+      const sx = (hasMirror ? 2 * mirrorAxisX! - rawX : rawX) - ox;
+      const sy = positions[vi * 2 + 1] - oy;
+      const u = restUV[vi * 2];
+      const v = restUV[vi * 2 + 1];
+      const shVal = isRefl
+        ? 1.0
+        : dequantizeParityShadeByte(quantizeParityShadeByte(rawShade[vi]));
+
+      let j00 = 1;
+      let j01 = 0;
+      let j10 = 0;
+      let j11 = 1;
+
+      if (hasBones && gpuBones) {
+        const px = u * bw;
+        const py = v * bh;
+        const o4 = vi * 4;
+        const b0 = bIdx[o4];
+        const b1 = bIdx[o4 + 1];
+        const b2 = bIdx[o4 + 2];
+        const b3 = bIdx[o4 + 3];
+        const w0 = bWt[o4];
+        const w1 = bWt[o4 + 1];
+        const w2 = bWt[o4 + 2];
+        const w3 = bWt[o4 + 3];
+
+        let validCor = hasCor && corUV![vi * 2] >= -0.5;
+        let corX = validCor ? corUV![vi * 2] * bw : 0;
+        let corY = validCor ? corUV![vi * 2 + 1] * bh : 0;
+        if (!validCor && w0 < 0.999999 && w1 > 1e-6 && mesh.bones.length > 0) {
+          const fb = resolveDistalHingePivotUV(mesh.bones, b0, b1);
+          if (fb) {
+            validCor = true;
+            corX = fb.x * bw;
+            corY = fb.y * bh;
+          }
+        }
+
+        evaluatePolarCoRPoint2D(
+          px,
+          py,
+          corX,
+          corY,
+          validCor,
+          gpuBones,
+          b0,
+          b1,
+          b2,
+          b3,
+          w0,
+          w1,
+          w2,
+          w3,
+          _dynCorOut
+        );
+        j00 = _dynCorOut.j00;
+        j01 = _dynCorOut.j01;
+        j10 = _dynCorOut.j10;
+        j11 = _dynCorOut.j11;
+
+        if (!validCor && mesh.bones.length > 5) {
+          let hasSpine = false;
+          let armL = 0;
+          let armR = 0;
+          for (let k = 0; k < 4; k++) {
+            const w = k === 0 ? w0 : k === 1 ? w1 : k === 2 ? w2 : w3;
+            if (w <= 1e-6) continue;
+            const bi = k === 0 ? b0 : k === 1 ? b1 : k === 2 ? b2 : b3;
+            if (isSpineBone(bi)) hasSpine = true;
+            if (bi === 3 || bi === 4) armL += w;
+            else if (bi === 5 || bi === 6) armR += w;
+          }
+          if (hasSpine && (armL > 0.005 || armR > 0.005)) {
+            const isLeft = armL >= armR;
+            const armAbsRot = Math.abs(gpuBones[isLeft ? 3 : 5]?.rotRad ?? 0);
+            if (armAbsRot > 0.72) {
+              const tHigh = Math.min(1, (armAbsRot - 0.72) / 0.65);
+              const dqsMix = tHigh * tHigh * (3 - 2 * tHigh) * 0.62;
+              evaluatePolarCoRPoint2D(
+                px,
+                py,
+                isLeft ? shLPivX : shRPivX,
+                isLeft ? shLPivY : shRPivY,
+                true,
+                gpuBones,
+                b0,
+                b1,
+                b2,
+                b3,
+                w0,
+                w1,
+                w2,
+                w3,
+                _dynShOut
+              );
+              const invMix = 1 - dqsMix;
+              j00 = j00 * invMix + _dynShOut.j00 * dqsMix;
+              j01 = j01 * invMix + _dynShOut.j01 * dqsMix;
+              j10 = j10 * invMix + _dynShOut.j10 * dqsMix;
+              j11 = j11 * invMix + _dynShOut.j11 * dqsMix;
+            }
+          }
+        }
+      }
+
+      const off = vi * DYN_VERTEX_FLOATS;
+      _dynInterleavedF32[off + 0] = sx;
+      _dynInterleavedF32[off + 1] = sy;
+      _dynInterleavedF32[off + 2] = u;
+      _dynInterleavedF32[off + 3] = v;
+      _dynInterleavedF32[off + 4] = shVal;
+      _dynInterleavedF32[off + 5] = j00;
+      _dynInterleavedF32[off + 6] = j01;
+      _dynInterleavedF32[off + 7] = j10;
+      _dynInterleavedF32[off + 8] = j11;
+    }
+
+    const vboView = _dynInterleavedF32.subarray(0, neededFloats);
+    const vboBytes = vboView.byteLength;
+    gl.bindBuffer(gl.ARRAY_BUFFER, res.dynVbo);
+    if (vboBytes > res.dynVboCapBytes) {
+      const nextCap = Math.max(vboBytes, res.dynVboCapBytes * 2);
+      gl.bufferData(gl.ARRAY_BUFFER, nextCap, gl.DYNAMIC_DRAW);
+      res.dynVboCapBytes = nextCap;
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, vboView);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+    const tris = isMirrored && mesh.trianglesMirrored ? mesh.trianglesMirrored : mesh.triangles;
+    const useU32 = vCount > 65535 || tris instanceof Uint32Array;
+    const idxArray =
+      useU32 && !(tris instanceof Uint32Array) ? new Uint32Array(tris) : tris;
+    const iboBytes = idxArray.byteLength;
+
+    gl.useProgram(res.dynMeshProg);
+    gl.uniform2f(res.dynU.uFboView, fboW, fboH);
+    gl.uniform1f(res.dynU.uFboScale, fboScale);
+
+    bindKlausAndTextures(
+      gl,
+      res.dynU.klaus,
+      handle.texColor,
+      handle.texNormal,
+      opts?.klausLight,
+      hasMirror
+    );
+
+    gl.bindVertexArray(res.dynVao);
+    if (iboBytes > res.dynIboCapBytes) {
+      const nextIboCap = Math.max(iboBytes, res.dynIboCapBytes * 2);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, res.dynIbo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, nextIboCap, gl.DYNAMIC_DRAW);
+      res.dynIboCapBytes = nextIboCap;
+    }
+    gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, idxArray);
+    gl.drawElements(
+      gl.TRIANGLES,
+      tris.length,
+      useU32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
+      0
+    );
+    gl.bindVertexArray(null);
+
+    finishFboResolveAndBlitTo2D(
+      ctx,
+      state,
+      res,
+      fboW,
+      fboH,
+      bufH,
+      ox,
+      oy,
+      cw,
+      ch,
+      useHalo,
+      usedMsaa
+    );
+
+    return !gl.isContextLost();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Automatic backend dispatcher:
+ *  - Hardware WebGL2 GPU -> `renderConformingMeshWebGL` (`#version 300 es`)
+ *  - Software Renderer / CPU Forced / WebGL Context Lost -> `renderConformingMeshCpuScanline`
+ *  - Mocked / Minimal 2D Context Fallback -> `renderConformingMeshLegacyClip2D`
+ */
+export function renderConformingMeshAuto(
+  ctx: CanvasRenderingContext2D,
+  sourceCanvas: HTMLCanvasElement,
+  mesh: ConformingSkinnedMesh,
+  positions: Float32Array,
+  opts?: RenderSkinnedMeshOptions
+): void {
+  const preferWebGL = !opts?.forceCpuRaster && !probeSoftwareRenderer();
+  if (preferWebGL && renderConformingMeshWebGL(ctx, sourceCanvas, mesh, positions, opts)) {
+    return;
+  }
+  if (renderConformingMeshCpuScanline(ctx, sourceCanvas, mesh, positions, opts)) {
+    return;
+  }
+  renderConformingMeshLegacyClip2D(ctx, sourceCanvas, mesh, positions, opts);
+}
+
+export function renderConformingMeshCanvas2D(
+  ctx: CanvasRenderingContext2D,
+  sourceCanvas: HTMLCanvasElement,
+  mesh: ConformingSkinnedMesh,
+  positions: Float32Array,
+  opts?: RenderSkinnedMeshOptions
+): void {
+  if (renderConformingMeshCpuScanline(ctx, sourceCanvas, mesh, positions, opts)) {
+    return;
+  }
+  renderConformingMeshLegacyClip2D(ctx, sourceCanvas, mesh, positions, opts);
+}
+
+// ============================================================================
+// Socket World-Point & Canvas2D Backing Helpers (Preserved for Unit Tests & Legacy Clip Fallback)
+// ============================================================================
+
+const _socketCanvasCache = new WeakMap<object, HTMLCanvasElement>();
+const _klausSocketCache = new WeakMap<HTMLCanvasElement, { key: string; canvas: HTMLCanvasElement }>();
 
 function getOrBuildSocketPatchCanvas(
   rgba: Uint8ClampedArray,
   w: number,
   h: number
 ): HTMLCanvasElement | null {
-  if (typeof document === 'undefined' || w < 2 || h < 2) return null;
-  const cached = _socketPatchCanvasCache.get(rgba);
-  if (cached && cached.width === w && cached.height === h) return cached;
-  try {
-    const c = document.createElement('canvas');
-    c.width = w;
-    c.height = h;
-    const cctx = c.getContext('2d');
-    if (!cctx) return null;
-    cctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), w, h), 0, 0);
-    _socketPatchCanvasCache.set(rgba, c);
-    return c;
-  } catch {
-    return null;
-  }
+  if (typeof document === 'undefined' || w < 1 || h < 1 || rgba.length < w * h * 4) return null;
+  let c = _socketCanvasCache.get(rgba);
+  if (c && c.width === w && c.height === h) return c;
+  c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const pctx = c.getContext('2d');
+  if (!pctx) return null;
+  const img = pctx.createImageData(w, h);
+  img.data.set(rgba.subarray(0, w * h * 4));
+  pctx.putImageData(img, 0, 0);
+  _socketCanvasCache.set(rgba, c);
+  return c;
 }
-
-const _tintedSocketScratchMap = new WeakMap<
-  HTMLCanvasElement,
-  { canvas: HTMLCanvasElement; key: string }
->();
 
 function getKlausLitSocketPatchCanvas(
   patchCanvas: HTMLCanvasElement,
-  klausLight?: KlausLightConfig | null
+  klausLight?: KlausLightConfig | FlexibleKlausLightInput | null
 ): HTMLCanvasElement {
-  if (!klausLight || klausLight.shadowStrength <= 0.01) return patchCanvas;
-  const sStr = Math.min(0.55, klausLight.shadowStrength * 0.72);
-  const sr = Math.round(klausLight.shadowR * 255);
-  const sg = Math.round(klausLight.shadowG * 255);
-  const sb = Math.round(klausLight.shadowB * 255);
-  const key = `${sr},${sg},${sb},${sStr.toFixed(2)}`;
-  const cached = _tintedSocketScratchMap.get(patchCanvas);
+  const resolved = resolveKlausLightParams(klausLight, _klausScratch);
+  if (!resolved || resolved.shadowStrength <= 0.01) return patchCanvas;
+
+  const ndl = resolved.lz;
+  const wrapCutoff = RENDER_PARITY_SPEC.KLAUS_SPEC.SHADOW_WRAP + 0.1;
+  if (ndl >= wrapCutoff) return patchCanvas;
+
+  const t = Math.min(1, Math.max(0, (wrapCutoff - ndl) * 2.1)) * resolved.shadowStrength;
+  if (t <= 0.005) return patchCanvas;
+
+  const sr = Math.round(resolved.shadowR * 255);
+  const sg = Math.round(resolved.shadowG * 255);
+  const sb = Math.round(resolved.shadowB * 255);
+  const key = `${sr}_${sg}_${sb}_${t.toFixed(3)}`;
+
+  const cached = _klausSocketCache.get(patchCanvas);
   if (cached && cached.key === key) return cached.canvas;
 
   const c = cached?.canvas ?? document.createElement('canvas');
   c.width = patchCanvas.width;
   c.height = patchCanvas.height;
-  const cctx = c.getContext('2d');
-  if (!cctx) return patchCanvas;
-  cctx.clearRect(0, 0, c.width, c.height);
-  cctx.globalCompositeOperation = 'source-over';
-  cctx.drawImage(patchCanvas, 0, 0);
-  cctx.globalCompositeOperation = 'source-atop';
-  cctx.fillStyle = `rgba(${sr}, ${sg}, ${sb}, ${sStr})`;
-  cctx.fillRect(0, 0, c.width, c.height);
-  cctx.globalCompositeOperation = 'source-over';
-  _tintedSocketScratchMap.set(patchCanvas, { canvas: c, key });
+  const lctx = c.getContext('2d');
+  if (!lctx) return patchCanvas;
+  lctx.clearRect(0, 0, c.width, c.height);
+  lctx.globalCompositeOperation = 'source-over';
+  lctx.globalAlpha = 1;
+  lctx.drawImage(patchCanvas, 0, 0);
+  lctx.globalCompositeOperation = 'source-atop';
+  lctx.fillStyle = `rgb(${sr}, ${sg}, ${sb})`;
+  lctx.globalAlpha = t;
+  lctx.fillRect(0, 0, c.width, c.height);
+  lctx.globalAlpha = 1;
+  lctx.globalCompositeOperation = 'source-over';
+
+  _klausSocketCache.set(patchCanvas, { key, canvas: c });
   return c;
 }
 
-/**
- * Computes the exact world-space position of any normalized `(u, v)` point on a `SocketSubPatch`
- * using its anatomical parent bone (`pelvis=0, chest=1, neck=12`). Guarantees 0.000 px parity
- * with `VERT_GPU_SKIN_SRC` and `drawInpaintedSocketBackingPass`!
- */
 export function evaluateSocketSubPatchWorldPoint(
   sub: SocketSubPatch,
   bones: readonly GpuBoneTransform2D[],
@@ -1055,19 +1800,13 @@ export function evaluateSocketSubPatchWorldPoint(
   return { x, y };
 }
 
-/**
- * Multi-Bone Socket Backing Pass (`pelvis=0` crotch, `chest=1` shoulders, `neck=12` collar):
- * Accepts either the full `readonly GpuBoneTransform2D[]` array (aligning every socket patch
- * to its exact anatomical bone with < 0.01 px error under S-spine leans!) or a single legacy
- * `GpuBoneTransform2D`.
- */
 export function drawInpaintedSocketBackingPass(
   ctx: CanvasRenderingContext2D,
   mesh: ConformingSkinnedMesh,
   bonesOrChest: readonly GpuBoneTransform2D[] | GpuBoneTransform2D | undefined,
   bounds: { x: number; y: number; w: number; h: number },
   mirrorAxisX?: number | null,
-  klausLight?: KlausLightConfig | null
+  klausLight?: KlausLightConfig | FlexibleKlausLightInput | null
 ): boolean {
   if (!mesh.inpaintedDims || !bonesOrChest) return false;
   const srcW = mesh.inpaintedDims.w;
@@ -1092,7 +1831,6 @@ export function drawInpaintedSocketBackingPass(
     return false;
   }
 
-  // Multi-bone cropped sub-patch path: each socket region follows its own spine/pelvis/neck bone!
   if (mesh.inpaintedSubPatches && mesh.inpaintedSubPatches.length > 0 && boneList && boneList.length > 0) {
     let drewAny = false;
     for (const sub of mesh.inpaintedSubPatches) {
@@ -1145,308 +1883,6 @@ export function drawInpaintedSocketBackingPass(
   return true;
 }
 
-export function renderConformingMeshWebGLGpuSkinned(
-  ctx: CanvasRenderingContext2D,
-  sourceCanvas: HTMLCanvasElement,
-  mesh: ConformingSkinnedMesh,
-  bones: readonly GpuBoneTransform2D[],
-  bounds: { x: number; y: number; w: number; h: number },
-  screenBbox: { minX: number; minY: number; maxX: number; maxY: number },
-  opts?: RenderSkinnedMeshOptions
-): boolean {
-  if (opts?.forceCpuRaster) return false;
-  const state = getOrInitWebGL();
-  if (!state || !state.gpuSkinProg) return false;
-
-  const vCount = mesh.vertexCount;
-  if (vCount < 3) return true;
-
-  const useHalo = Boolean(opts?.nightHalo) && !opts?.isReflection;
-  const pad = useHalo ? 10 : 4;
-  const ox = Math.floor(screenBbox.minX - pad);
-  const oy = Math.floor(screenBbox.minY - pad);
-  const cw = Math.max(16, Math.min(2048, Math.ceil(screenBbox.maxX - ox + pad)));
-  const ch = Math.max(16, Math.min(2048, Math.ceil(screenBbox.maxY - oy + pad)));
-  if (!Number.isFinite(ox) || !Number.isFinite(oy) || cw < 2 || ch < 2) return true;
-
-  const textures = getOrUploadActorTextures(state, sourceCanvas, Boolean(opts?.klausLight));
-  const isMirrored = Boolean(opts?.mirroredOrder);
-  const indices = isMirrored ? mesh.trianglesMirrored : mesh.triangles;
-  const ibo = getOrUploadIndexBuffer(state, indices);
-  const staticVbo = getOrUploadStaticSkinVbo(state, mesh);
-  if (!textures || !ibo || !staticVbo) return false;
-
-  const socketEntry = !opts?.isReflection && bones.length > 1 ? getOrUploadSocketGpuEntry(state, mesh) : null;
-
-  const boneCount = Math.min(MAX_GPU_SKIN_BONES, bones.length);
-  for (let i = 0; i < boneCount; i++) {
-    const b = bones[i];
-    const o = i * 4;
-    _boneRow0Buf[o] = b.m00;
-    _boneRow0Buf[o + 1] = b.m01;
-    _boneRow0Buf[o + 2] = b.tx;
-    _boneRow0Buf[o + 3] = Math.cos(b.rotRad);
-    _boneRow1Buf[o] = b.m10;
-    _boneRow1Buf[o + 1] = b.m11;
-    _boneRow1Buf[o + 2] = b.ty;
-    _boneRow1Buf[o + 3] = Math.sin(b.rotRad);
-  }
-  for (let i = boneCount; i < MAX_GPU_SKIN_BONES; i++) {
-    const o = i * 4;
-    _boneRow0Buf[o] = 1;
-    _boneRow0Buf[o + 1] = 0;
-    _boneRow0Buf[o + 2] = 0;
-    _boneRow0Buf[o + 3] = 1;
-    _boneRow1Buf[o] = 0;
-    _boneRow1Buf[o + 1] = 1;
-    _boneRow1Buf[o + 2] = 0;
-    _boneRow1Buf[o + 3] = 0;
-  }
-
-  const { bufH } = prepareGlBackbufferAndFbo(state, cw, ch, useHalo);
-  const { gl } = state;
-  const mirrorAxisX = opts?.mirrorAxisX ?? null;
-  const hp = opts?.headParallax ?? null;
-
-  gl.useProgram(state.gpuSkinProg);
-  gl.uniform2f(state.sRes, cw, ch);
-  gl.uniform4f(state.sBounds, bounds.x, bounds.y, bounds.w, bounds.h);
-  gl.uniform2f(state.sOrigin, ox, oy);
-  gl.uniform2f(state.sMirror, mirrorAxisX !== null ? 1.0 : 0.0, mirrorAxisX ?? 0.0);
-  gl.uniform1f(state.sUseMirroredShade, isMirrored ? 1.0 : 0.0);
-  gl.uniform1f(state.sIsRefl, opts?.isReflection ? 1.0 : 0.0);
-  gl.uniform4f(
-    state.sHeadParallax,
-    hp ? hp.ampPx : 0.0,
-    hp ? hp.headCenterX : 0.5,
-    hp ? hp.headCenterY : 0.2,
-    hp ? hp.headEndV : 0.35
-  );
-  gl.uniform1f(state.sHatFollowPx, opts?.hatFollowPx ?? 0.0);
-  gl.uniform4fv(state.sBoneRow0, _boneRow0Buf);
-  gl.uniform4fv(state.sBoneRow1, _boneRow1Buf);
-
-  // Pass 0 (inside FBO, behind character mesh): Multi-bone socket sub-patches (pelvis=0, chest=1, neck=12)
-  if (socketEntry && socketEntry.vertCount > 0) {
-    bindKlausUniforms(gl, state.skinKlaus, socketEntry.tex, state.flatNormalTex, opts?.klausLight, mirrorAxisX);
-    bindGpuSkinVertexAttribs(state, socketEntry.vbo);
-    gl.drawArrays(gl.TRIANGLES, 0, socketEntry.vertCount);
-  }
-
-  // Pass 1: Main character conforming skinned mesh
-  bindKlausUniforms(gl, state.skinKlaus, textures.tex, textures.normalTex, opts?.klausLight, mirrorAxisX);
-  bindGpuSkinVertexAttribs(state, staticVbo);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-  gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0);
-
-  runHaloPassAndBlit(ctx, state, ox, oy, cw, ch, bufH, useHalo, Boolean(opts?.isReflection));
-  return true;
-}
-
-export function renderConformingMeshWebGL(
-  ctx: CanvasRenderingContext2D,
-  sourceCanvas: HTMLCanvasElement,
-  mesh: ConformingSkinnedMesh,
-  positions: Float32Array,
-  opts?: RenderSkinnedMeshOptions
-): boolean {
-  if (opts?.forceCpuRaster) return false;
-  const state = getOrInitWebGL();
-  if (!state) return false;
-
-  const vCount = mesh.vertexCount;
-  if (vCount < 3) return true;
-
-  const mirrorAxisX = opts?.mirrorAxisX ?? null;
-
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (let vi = 0; vi < vCount; vi++) {
-    const rawX = positions[vi * 2];
-    const x = mirrorAxisX !== null ? 2 * mirrorAxisX - rawX : rawX;
-    const y = positions[vi * 2 + 1];
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
-  }
-  if (!Number.isFinite(minX) || maxX <= minX || maxY <= minY) return true;
-
-  const useHalo = Boolean(opts?.nightHalo) && !opts?.isReflection;
-  const pad = useHalo ? 10 : 4;
-  const ox = Math.floor(minX - pad);
-  const oy = Math.floor(minY - pad);
-  const cw = Math.max(16, Math.min(2048, Math.ceil(maxX - ox + pad)));
-  const ch = Math.max(16, Math.min(2048, Math.ceil(maxY - oy + pad)));
-
-  const textures = getOrUploadActorTextures(state, sourceCanvas, Boolean(opts?.klausLight));
-  const isMirrored = Boolean(opts?.mirroredOrder);
-  const indices = isMirrored ? mesh.trianglesMirrored : mesh.triangles;
-  const ibo = getOrUploadIndexBuffer(state, indices);
-  if (!textures || !ibo) return false;
-
-  if (_interleavedBuf.length < vCount * 7) {
-    _interleavedBuf = new Float32Array(vCount * 7);
-  }
-  if (_vRotAccum.length < vCount * 2) {
-    _vRotAccum = new Float32Array(vCount * 2);
-  }
-
-  const restUV = mesh.restUV;
-  const hasBones = Boolean(opts?.gpuBones && opts.gpuBones.length > 0);
-  if (hasBones) {
-    const bones = opts!.gpuBones!;
-    const bLen = bones.length;
-    const bIdx = mesh.boneIndices;
-    const bWt = mesh.boneWeights;
-    for (let vi = 0; vi < vCount; vi++) {
-      const o4 = vi * 4;
-      const i0 = bIdx[o4] < bLen ? bIdx[o4] : 0;
-      const w0 = bWt[o4];
-      const r0 = bones[i0]?.rotRad ?? 0;
-      const refC = Math.cos(r0);
-      const refS = Math.sin(r0);
-      let sumC = refC * w0;
-      let sumS = refS * w0;
-      for (let k = 1; k < 4; k++) {
-        const wk = bWt[o4 + k];
-        if (wk <= 0.0001) continue;
-        const ik = bIdx[o4 + k] < bLen ? bIdx[o4 + k] : 0;
-        const rk = bones[ik]?.rotRad ?? 0;
-        const ck = Math.cos(rk);
-        const sk = Math.sin(rk);
-        const sign = refC * ck + refS * sk < 0 ? -1 : 1;
-        sumC += wk * sign * ck;
-        sumS += wk * sign * sk;
-      }
-      const len = Math.hypot(sumC, sumS) || 1;
-      _vRotAccum[vi * 2] = sumC / len;
-      _vRotAccum[vi * 2 + 1] = sumS / len;
-    }
-  } else if (opts?.klausLight) {
-    _vRotAccum.fill(0, 0, vCount * 2);
-    const sw = Math.max(1, sourceCanvas.width - 1);
-    const sh = Math.max(1, sourceCanvas.height - 1);
-    for (let t = 0; t < indices.length; t += 3) {
-      const ia = indices[t];
-      const ib = indices[t + 1];
-      const ic = indices[t + 2];
-      const du1 = (restUV[ib * 2] - restUV[ia * 2]) * sw;
-      const dv1 = (restUV[ib * 2 + 1] - restUV[ia * 2 + 1]) * sh;
-      const du2 = (restUV[ic * 2] - restUV[ia * 2]) * sw;
-      const dv2 = (restUV[ic * 2 + 1] - restUV[ia * 2 + 1]) * sh;
-      const det = du1 * dv2 - dv1 * du2;
-      if (Math.abs(det) <= 1e-5) continue;
-      const inv = 1 / det;
-      const dx1 = positions[ib * 2] - positions[ia * 2];
-      const dy1 = positions[ib * 2 + 1] - positions[ia * 2 + 1];
-      const dx2 = positions[ic * 2] - positions[ia * 2];
-      const dy2 = positions[ic * 2 + 1] - positions[ia * 2 + 1];
-      const rc = (dx1 * dv2 - dx2 * dv1) * inv + (-dy1 * du2 + dy2 * du1) * inv;
-      const rs = (dy1 * dv2 - dy2 * dv1) * inv - (-dx1 * du2 + dx2 * du1) * inv;
-      const rLen = Math.hypot(rc, rs);
-      if (rLen > 1e-5) {
-        const nc = rc / rLen;
-        const ns = rs / rLen;
-        _vRotAccum[ia * 2] += nc; _vRotAccum[ia * 2 + 1] += ns;
-        _vRotAccum[ib * 2] += nc; _vRotAccum[ib * 2 + 1] += ns;
-        _vRotAccum[ic * 2] += nc; _vRotAccum[ic * 2 + 1] += ns;
-      }
-    }
-    for (let vi = 0; vi < vCount; vi++) {
-      const len = Math.hypot(_vRotAccum[vi * 2], _vRotAccum[vi * 2 + 1]);
-      if (len > 1e-5) {
-        _vRotAccum[vi * 2] /= len;
-        _vRotAccum[vi * 2 + 1] /= len;
-      } else {
-        _vRotAccum[vi * 2] = 1;
-        _vRotAccum[vi * 2 + 1] = 0;
-      }
-    }
-  } else {
-    for (let vi = 0; vi < vCount; vi++) {
-      _vRotAccum[vi * 2] = 1;
-      _vRotAccum[vi * 2 + 1] = 0;
-    }
-  }
-
-  const shade = isMirrored && mesh.vertexShadeMirrored ? mesh.vertexShadeMirrored : mesh.vertexShade;
-  const isRefl = Boolean(opts?.isReflection);
-  for (let vi = 0; vi < vCount; vi++) {
-    const rawX = positions[vi * 2];
-    const sx = (mirrorAxisX !== null ? 2 * mirrorAxisX - rawX : rawX) - ox;
-    const sy = positions[vi * 2 + 1] - oy;
-    const o = vi * 7;
-    _interleavedBuf[o] = sx;
-    _interleavedBuf[o + 1] = sy;
-    _interleavedBuf[o + 2] = restUV[vi * 2];
-    _interleavedBuf[o + 3] = restUV[vi * 2 + 1];
-    _interleavedBuf[o + 4] = isRefl ? 1.0 : shade[vi];
-    _interleavedBuf[o + 5] = _vRotAccum[vi * 2];
-    _interleavedBuf[o + 6] = _vRotAccum[vi * 2 + 1];
-  }
-
-  const { bufH } = prepareGlBackbufferAndFbo(state, cw, ch, useHalo);
-  const { gl } = state;
-
-  gl.useProgram(state.meshProg);
-  gl.uniform2f(state.uRes, cw, ch);
-  bindKlausUniforms(gl, state.meshKlaus, textures.tex, textures.normalTex, opts?.klausLight, mirrorAxisX);
-
-  gl.bindBuffer(gl.ARRAY_BUFFER, state.vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, _interleavedBuf.subarray(0, vCount * 7), gl.DYNAMIC_DRAW);
-  disableAllVertexAttribsExcept(state, state.aPos, state.aUv, state.aShade, state.aRotCS);
-  const stride = 7 * 4;
-  gl.enableVertexAttribArray(state.aPos);
-  gl.vertexAttribPointer(state.aPos, 2, gl.FLOAT, false, stride, 0);
-  gl.enableVertexAttribArray(state.aUv);
-  gl.vertexAttribPointer(state.aUv, 2, gl.FLOAT, false, stride, 2 * 4);
-  gl.enableVertexAttribArray(state.aShade);
-  gl.vertexAttribPointer(state.aShade, 1, gl.FLOAT, false, stride, 4 * 4);
-  if (state.aRotCS >= 0) {
-    gl.enableVertexAttribArray(state.aRotCS);
-    gl.vertexAttribPointer(state.aRotCS, 2, gl.FLOAT, false, stride, 5 * 4);
-  }
-
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-  gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0);
-
-  runHaloPassAndBlit(ctx, state, ox, oy, cw, ch, bufH, useHalo, isRefl);
-  return true;
-}
-
-export function renderConformingMeshAuto(
-  ctx: CanvasRenderingContext2D,
-  sourceCanvas: HTMLCanvasElement,
-  mesh: ConformingSkinnedMesh,
-  positions: Float32Array,
-  opts?: RenderSkinnedMeshOptions
-): 'webgl' | 'cpu-scanline' | 'legacy-2d' {
-  if (!opts?.forceCpuRaster && renderConformingMeshWebGL(ctx, sourceCanvas, mesh, positions, opts)) {
-    return 'webgl';
-  }
-  if (renderConformingMeshCpuScanline(ctx, sourceCanvas, mesh, positions, opts)) {
-    return 'cpu-scanline';
-  }
-  renderConformingMeshLegacyClip2D(ctx, sourceCanvas, mesh, positions, opts);
-  return 'legacy-2d';
-}
-
-export function renderConformingMeshCanvas2D(
-  ctx: CanvasRenderingContext2D,
-  sourceCanvas: HTMLCanvasElement,
-  mesh: ConformingSkinnedMesh,
-  positions: Float32Array,
-  opts?: RenderSkinnedMeshOptions
-): void {
-  if (renderConformingMeshCpuScanline(ctx, sourceCanvas, mesh, positions, opts)) {
-    return;
-  }
-  renderConformingMeshLegacyClip2D(ctx, sourceCanvas, mesh, positions, opts);
-}
-
 function renderConformingMeshLegacyClip2D(
   ctx: CanvasRenderingContext2D,
   sourceCanvas: HTMLCanvasElement,
@@ -1454,66 +1890,86 @@ function renderConformingMeshLegacyClip2D(
   positions: Float32Array,
   opts?: RenderSkinnedMeshOptions
 ): void {
-  const indices = opts?.mirroredOrder ? mesh.trianglesMirrored : mesh.triangles;
   const sw = sourceCanvas.width;
   const sh = sourceCanvas.height;
-  const restUV = mesh.restUV;
+  if (sw < 2 || sh < 2 || mesh.vertexCount < 3) return;
+
+  if (!opts?.isReflection && opts?.gpuBones && opts.gpuBones.length > 1 && opts?.bounds) {
+    drawInpaintedSocketBackingPass(
+      ctx,
+      mesh,
+      opts.gpuBones,
+      opts.bounds,
+      opts.mirrorAxisX,
+      opts.klausLight
+    );
+  }
+
+  const tris = opts?.mirroredOrder && mesh.trianglesMirrored ? mesh.trianglesMirrored : mesh.triangles;
+  const uv = mesh.restUV;
   const mirrorAxisX = opts?.mirrorAxisX ?? null;
 
-  for (let i = 0; i < indices.length; i += 3) {
-    const a = indices[i];
-    const b = indices[i + 1];
-    const c = indices[i + 2];
+  for (let i = 0; i + 2 < tris.length; i += 3) {
+    const i0 = tris[i];
+    const i1 = tris[i + 1];
+    const i2 = tris[i + 2];
 
-    const sx0 = restUV[a * 2] * sw;
-    const sy0 = restUV[a * 2 + 1] * sh;
-    const sx1 = restUV[b * 2] * sw;
-    const sy1 = restUV[b * 2 + 1] * sh;
-    const sx2 = restUV[c * 2] * sw;
-    const sy2 = restUV[c * 2 + 1] * sh;
+    const sx0 = uv[i0 * 2] * sw;
+    const sy0 = uv[i0 * 2 + 1] * sh;
+    const sx1 = uv[i1 * 2] * sw;
+    const sy1 = uv[i1 * 2 + 1] * sh;
+    const sx2 = uv[i2 * 2] * sw;
+    const sy2 = uv[i2 * 2 + 1] * sh;
+
+    const rawDx0 = positions[i0 * 2];
+    const rawDx1 = positions[i1 * 2];
+    const rawDx2 = positions[i2 * 2];
+    const dx0 = mirrorAxisX !== null ? 2 * mirrorAxisX - rawDx0 : rawDx0;
+    const dy0 = positions[i0 * 2 + 1];
+    const dx1 = mirrorAxisX !== null ? 2 * mirrorAxisX - rawDx1 : rawDx1;
+    const dy1 = positions[i1 * 2 + 1];
+    const dx2 = mirrorAxisX !== null ? 2 * mirrorAxisX - rawDx2 : rawDx2;
+    const dy2 = positions[i2 * 2 + 1];
 
     const denom = sx0 * (sy1 - sy2) + sx1 * (sy2 - sy0) + sx2 * (sy0 - sy1);
     if (Math.abs(denom) < 1e-4) continue;
 
-    const dx0 = mirrorAxisX !== null ? 2 * mirrorAxisX - positions[a * 2] : positions[a * 2];
-    const dy0 = positions[a * 2 + 1];
-    const dx1 = mirrorAxisX !== null ? 2 * mirrorAxisX - positions[b * 2] : positions[b * 2];
-    const dy1 = positions[b * 2 + 1];
-    const dx2 = mirrorAxisX !== null ? 2 * mirrorAxisX - positions[c * 2] : positions[c * 2];
-    const dy2 = positions[c * 2 + 1];
-
     const cx = (dx0 + dx1 + dx2) / 3;
     const cy = (dy0 + dy1 + dy2) / 3;
-    const pad = (x: number, y: number): [number, number] => {
-      const vx = x - cx;
-      const vy = y - cy;
+    const expand = (px: number, py: number): [number, number] => {
+      const vx = px - cx;
+      const vy = py - cy;
       const len = Math.hypot(vx, vy) || 1;
-      return [x + (vx / len) * 0.55, y + (vy / len) * 0.55];
+      return [px + (vx / len) * 0.45, py + (vy / len) * 0.45];
     };
-    const [e0x, e0y] = pad(dx0, dy0);
-    const [e1x, e1y] = pad(dx1, dy1);
-    const [e2x, e2y] = pad(dx2, dy2);
+    const [ex0, ey0] = expand(dx0, dy0);
+    const [ex1, ey1] = expand(dx1, dy1);
+    const [ex2, ey2] = expand(dx2, dy2);
 
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(e0x, e0y);
-    ctx.lineTo(e1x, e1y);
-    ctx.lineTo(e2x, e2y);
+    ctx.moveTo(ex0, ey0);
+    ctx.lineTo(ex1, ey1);
+    ctx.lineTo(ex2, ey2);
     ctx.closePath();
     ctx.clip();
 
-    const ma = (dx0 * (sy1 - sy2) + dx1 * (sy2 - sy0) + dx2 * (sy0 - sy1)) / denom;
-    const mb = (dy0 * (sy1 - sy2) + dy1 * (sy2 - sy0) + dy2 * (sy0 - sy1)) / denom;
-    const mc = (dx0 * (sx2 - sx1) + dx1 * (sx0 - sx2) + dx2 * (sx1 - sx0)) / denom;
-    const md = (dy0 * (sx2 - sx1) + dy1 * (sx0 - sx2) + dy2 * (sx1 - sx0)) / denom;
-    const me =
-      (dx0 * (sx1 * sy2 - sx2 * sy1) + dx1 * (sx2 * sy0 - sx0 * sy2) + dx2 * (sx0 * sy1 - sx1 * sy0)) /
+    const a = (dx0 * (sy1 - sy2) + dx1 * (sy2 - sy0) + dx2 * (sy0 - sy1)) / denom;
+    const b = (dy0 * (sy1 - sy2) + dy1 * (sy2 - sy0) + dy2 * (sy0 - sy1)) / denom;
+    const c = (dx0 * (sx2 - sx1) + dx1 * (sx0 - sx2) + dx2 * (sx1 - sx0)) / denom;
+    const d = (dy0 * (sx2 - sx1) + dy1 * (sx0 - sx2) + dy2 * (sx1 - sx0)) / denom;
+    const e =
+      (dx0 * (sx1 * sy2 - sx2 * sy1) +
+        dx1 * (sx2 * sy0 - sx0 * sy2) +
+        dx2 * (sx0 * sy1 - sx1 * sy0)) /
       denom;
-    const mf =
-      (dy0 * (sx1 * sy2 - sx2 * sy1) + dy1 * (sx2 * sy0 - sx0 * sy2) + dy2 * (sx0 * sy1 - sx1 * sy0)) /
+    const f =
+      (dy0 * (sx1 * sy2 - sx2 * sy1) +
+        dy1 * (sx2 * sy0 - sx0 * sy2) +
+        dy2 * (sx0 * sy1 - sx1 * sy0)) /
       denom;
 
-    ctx.transform(ma, mb, mc, md, me, mf);
+    ctx.transform(a, b, c, d, e, f);
     ctx.drawImage(sourceCanvas, 0, 0);
     ctx.restore();
   }

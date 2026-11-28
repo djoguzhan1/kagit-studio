@@ -1,4 +1,3 @@
-import { useStudioStore } from '../store/useStudioStore';
 import type { StudioLocale } from '../types/studio';
 export type { StudioLocale };
 
@@ -2627,8 +2626,14 @@ export function translate(locale: StudioLocale, key: TranslationKey): string {
   return TRANSLATIONS[locale]?.[key] ?? TR[key];
 }
 
+let _studioLocaleHook: (() => StudioLocale) | null = null;
+
+export function registerStudioLocaleHook(hook: () => StudioLocale): void {
+  _studioLocaleHook = hook;
+}
+
 export function useT(): (key: TranslationKey) => string {
-  const locale = useStudioStore((s) => s.locale);
+  const locale: StudioLocale = _studioLocaleHook ? _studioLocaleHook() : 'tr';
   return (key: TranslationKey) => translate(locale, key);
 }
 
@@ -2647,7 +2652,7 @@ export function translateFmt(
 }
 
 export function useTFmt(): (key: TranslationKey, vars?: Record<string, string | number>) => string {
-  const locale = useStudioStore((s) => s.locale);
+  const locale: StudioLocale = _studioLocaleHook ? _studioLocaleHook() : 'tr';
   return (key: TranslationKey, vars?: Record<string, string | number>) =>
     translateFmt(locale, key, vars);
 }

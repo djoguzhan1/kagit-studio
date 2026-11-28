@@ -1,20 +1,24 @@
 import type { CharacterViewAngle, RigViewSlot, ViewAnchors, ViewSourceKind } from '../types/masterRig';
 import { defaultViewAnchors } from '../types/masterRig';
-import { stripPaperBackgroundBfsRGBA } from './characterIntakeEngine';
+import {
+  cleanClosedBodyPaperPocketsRGBA,
+  stripPaperBackgroundBfsRGBA,
+  type LocalPaperMap,
+} from './characterIntakeEngine';
 
 /**
  * INKTROPE V4 — 5-Line Anchor Calibration, A4 Multi-Pose Turnaround Slicer & Style-Lock Filter.
  *
  * Pure RGBA algorithms run identically in Node/Vitest and Browser Canvas:
  * 1. extractViewAnchorsRGBA: Measures 5 canonical calibration lines (headTop, eyeLine, shoulder, hip, sole)
- *    plus centerU so Front / Side / Back / 3-4 views match to 0.0 px height!
+ *    plus centerU so Front / Side / Back / 3-4 views match to 0.0 px height.
  * 2. alignViewToReferenceRGBA: Scales & translates any secondary view cleanly onto the reference 5-line frame
- *    without blurring or distorting the artist's hand-drawn ink strokes.
- * 3. splitMultiPoseSheetRGBA: Takes ONE A4 paper photo with 2–4 character poses (side-by-side OR 2×2 grid),
- *    strips the paper cleanly, clusters each pose, aligns every angle to 0.0 px with the Front view,
+ *    without clipping bottom/right edge pixels or guillotining outstretched arms/wings (`0%` horizontal crop).
+ * 3. splitMultiPoseSheetRGBA: Takes ONE A4 paper photo with 2–4 character poses (side-by-side, stacked, OR 2×2 grid),
+ *    strips exterior & closed-pocket paper cleanly, clusters each pose, aligns every angle to 0.0 px with Front,
  *    and returns ready-to-rig slots.
  * 4. applyStyleLockFilterRGBA: Locks any optional AI-generated side guide strictly into the artist's
- *    original drawing color palette, ink darkness, and subtle paper tooth (zero plastic AI gloss!).
+ *    original drawing color palette, ink darkness, and subtle paper tooth (zero plastic AI gloss).
  */
 
 export interface SlicedPoseRGBA {
@@ -121,8 +125,55 @@ export function extractViewAnchorsRGBA(
 }
 
 /**
+ * Premultiplied 2× box downsample step used before bilinear resampling when `invScale > 1.75`
+ * so 1–2 px hand-drawn ink lines never skip between sample rays on high-res scans.
+ */
+function boxDownsampleHalfPremultipliedRGBA(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number
+): { rgba: Uint8ClampedArray; w: number; h: number } {
+  const dstW = Math.max(8, Math.ceil(srcW * 0.5));
+  const dstH = Math.max(8, Math.ceil(srcH * 0.5));
+  const dst = new Uint8ClampedArray(dstW * dstH * 4);
+
+  for (let dy = 0; dy < dstH; dy++) {
+    const y0 = dy * 2;
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    for (let dx = 0; dx < dstW; dx++) {
+      const x0 = dx * 2;
+      const x1 = Math.min(srcW - 1, x0 + 1);
+      const i00 = (y0 * srcW + x0) * 4;
+      const i10 = (y0 * srcW + x1) * 4;
+      const i01 = (y1 * srcW + x0) * 4;
+      const i11 = (y1 * srcW + x1) * 4;
+      const a00 = src[i00 + 3];
+      const a10 = src[i10 + 3];
+      const a01 = src[i01 + 3];
+      const a11 = src[i11 + 3];
+      const aSum = a00 + a10 + a01 + a11;
+      if (aSum === 0) continue;
+      const o = (dy * dstW + dx) * 4;
+      dst[o] = Math.round((src[i00] * a00 + src[i10] * a10 + src[i01] * a01 + src[i11] * a11) / aSum);
+      dst[o + 1] = Math.round(
+        (src[i00 + 1] * a00 + src[i10 + 1] * a10 + src[i01 + 1] * a01 + src[i11 + 1] * a11) / aSum
+      );
+      dst[o + 2] = Math.round(
+        (src[i00 + 2] * a00 + src[i10 + 2] * a10 + src[i01 + 2] * a01 + src[i11 + 2] * a11) / aSum
+      );
+      dst[o + 3] = Math.round(aSum * 0.25);
+    }
+  }
+  return { rgba: dst, w: dstW, h: dstH };
+}
+
+/**
  * Aligns a secondary view (Side / Back / 3-4) onto the exact 5-line vertical & horizontal frame
- * of the Front view so headTopV and soleV match to 0.0 px during 360° 2.5D rotation!
+ * of the Front view so `headTopV` and `soleV` match to `0.0 px` during 360° 2.5D rotation:
+ * - Preserves bottom row (`srcH - 1`) and right column (`srcW - 1`) without off-by-one erasure.
+ * - Automatically widens `width >= outW` around `refAnchors.centerU` whenever wide T-poses, wings,
+ *   tails, or quadruped bodies would horizontally overflow `outW` (`0%` horizontal guillotining while
+ *   keeping vertical 5-line calibration exact to `0.0 px`).
  */
 export function alignViewToReferenceRGBA(
   srcRgba: Uint8ClampedArray,
@@ -132,41 +183,99 @@ export function alignViewToReferenceRGBA(
   outW = srcW,
   outH = srcH
 ): { rgba: Uint8ClampedArray; width: number; height: number; anchors: ViewAnchors } {
-  const srcAnchors = extractViewAnchorsRGBA(srcRgba, srcW, srcH);
-  const out = new Uint8ClampedArray(outW * outH * 4);
+  const safeOutW = Math.max(8, Math.round(outW));
+  const safeOutH = Math.max(8, Math.round(outH));
+  if (srcW < 1 || srcH < 1 || srcRgba.length < srcW * srcH * 4) {
+    return {
+      rgba: new Uint8ClampedArray(safeOutW * safeOutH * 4),
+      width: safeOutW,
+      height: safeOutH,
+      anchors: refAnchors,
+    };
+  }
 
-  const srcTopPx = srcAnchors.headTopV * srcH;
-  const srcBotPx = srcAnchors.soleV * srcH;
-  const srcSpanPx = Math.max(8, srcBotPx - srcTopPx);
-  const srcCenterPx = srcAnchors.centerU * srcW;
+  let sampleRgba = srcRgba;
+  let sampleW = srcW;
+  let sampleH = srcH;
 
-  const refTopPx = refAnchors.headTopV * outH;
-  const refBotPx = refAnchors.soleV * outH;
+  const origAnchors = extractViewAnchorsRGBA(srcRgba, srcW, srcH);
+  const origSpanPx = Math.max(8, (origAnchors.soleV - origAnchors.headTopV) * srcH);
+  const refTopPx = refAnchors.headTopV * safeOutH;
+  const refBotPx = refAnchors.soleV * safeOutH;
   const refSpanPx = Math.max(8, refBotPx - refTopPx);
-  const refCenterPx = refAnchors.centerU * outW;
 
-  // Uniform isotropic scale so proportions NEVER squash or distort!
+  // Pre-filter high-resolution scans before resampling so thin ink strokes never alias
+  let estInvScale = origSpanPx / refSpanPx;
+  while (estInvScale > 1.85 && sampleW >= 32 && sampleH >= 32) {
+    const half = boxDownsampleHalfPremultipliedRGBA(sampleRgba, sampleW, sampleH);
+    sampleRgba = half.rgba;
+    sampleW = half.w;
+    sampleH = half.h;
+    estInvScale *= 0.5;
+  }
+
+  const sxFactor = sampleW / srcW;
+  const syFactor = sampleH / srcH;
+  const srcTopPx = origAnchors.headTopV * srcH * syFactor;
+  const srcBotPx = origAnchors.soleV * srcH * syFactor;
+  const srcSpanPx = Math.max(4, srcBotPx - srcTopPx);
+  const srcCenterPx = origAnchors.centerU * srcW * sxFactor;
+
+  // Uniform isotropic vertical calibration scale so proportions NEVER squash or distort
   const scale = refSpanPx / srcSpanPx;
   const invScale = 1 / Math.max(0.05, scale);
 
-  // Bilinear sample with crisp alpha handling
-  for (let dy = 0; dy < outH; dy++) {
-    const sy = srcTopPx + (dy - refTopPx) * invScale;
-    if (sy < 0 || sy >= srcH - 1) continue;
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(srcH - 1, y0 + 1);
-    const fy = sy - y0;
-    const wy0 = 1 - fy;
-    const rowOut = dy * outW;
-    const r0 = y0 * srcW;
-    const r1 = y1 * srcW;
+  // Measure horizontal foreground span `[fgMinX, fgMaxX]` in `sampleRgba` to prevent horizontal guillotining
+  let fgMinX = sampleW;
+  let fgMaxX = -1;
+  for (let y = 0; y < sampleH; y++) {
+    const ro = y * sampleW;
+    for (let x = 0; x < sampleW; x++) {
+      if (sampleRgba[(ro + x) * 4 + 3] > 16) {
+        if (x < fgMinX) fgMinX = x;
+        if (x > fgMaxX) fgMaxX = x;
+      }
+    }
+  }
 
-    for (let dx = 0; dx < outW; dx++) {
+  let finalOutW = safeOutW;
+  const safeCenterU = Math.max(0.15, Math.min(0.85, refAnchors.centerU));
+  if (fgMaxX >= fgMinX) {
+    const rawExtLeft = Math.max(0, srcCenterPx - fgMinX) * scale;
+    const rawExtRight = Math.max(0, fgMaxX - srcCenterPx) * scale;
+    const availLeft = refAnchors.centerU * safeOutW;
+    const availRight = (safeOutW - 1) - availLeft;
+    if (rawExtLeft > availLeft + 1e-3 || rawExtRight > availRight + 1e-3) {
+      const padPx = Math.max(2, Math.min(12, Math.round(safeOutW * 0.025)));
+      const reqWLeft = Math.ceil((rawExtLeft + padPx) / safeCenterU);
+      const reqWRight = Math.ceil((rawExtRight + padPx + 1) / (1 - safeCenterU));
+      finalOutW = Math.min(safeOutW * 4, Math.max(safeOutW, reqWLeft, reqWRight));
+    }
+  }
+
+  const refCenterPx = refAnchors.centerU * finalOutW;
+  const out = new Uint8ClampedArray(finalOutW * safeOutH * 4);
+
+  // Premultiplied bilinear sample inclusive of full `[0 .. sampleW - 1] × [0 .. sampleH - 1]` border pixels
+  for (let dy = 0; dy < safeOutH; dy++) {
+    const sy = srcTopPx + (dy - refTopPx) * invScale;
+    if (sy < -0.5 || sy > sampleH - 0.5) continue;
+    const clampedY = Math.max(0, Math.min(sampleH - 1, sy));
+    const y0 = Math.floor(clampedY);
+    const y1 = Math.min(sampleH - 1, y0 + 1);
+    const fy = clampedY - y0;
+    const wy0 = 1 - fy;
+    const rowOut = dy * finalOutW;
+    const r0 = y0 * sampleW;
+    const r1 = y1 * sampleW;
+
+    for (let dx = 0; dx < finalOutW; dx++) {
       const sx = srcCenterPx + (dx - refCenterPx) * invScale;
-      if (sx < 0 || sx >= srcW - 1) continue;
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(srcW - 1, x0 + 1);
-      const fx = sx - x0;
+      if (sx < -0.5 || sx > sampleW - 0.5) continue;
+      const clampedX = Math.max(0, Math.min(sampleW - 1, sx));
+      const x0 = Math.floor(clampedX);
+      const x1 = Math.min(sampleW - 1, x0 + 1);
+      const fx = clampedX - x0;
       const wx0 = 1 - fx;
 
       const i00 = (r0 + x0) * 4;
@@ -179,14 +288,13 @@ export function alignViewToReferenceRGBA(
       const w01 = wx0 * fy;
       const w11 = fx * fy;
 
-      const a00 = srcRgba[i00 + 3];
-      const a10 = srcRgba[i10 + 3];
-      const a01 = srcRgba[i01 + 3];
-      const a11 = srcRgba[i11 + 3];
+      const a00 = sampleRgba[i00 + 3];
+      const a10 = sampleRgba[i10 + 3];
+      const a01 = sampleRgba[i01 + 3];
+      const a11 = sampleRgba[i11 + 3];
       const a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
       if (a < 8) continue;
 
-      // Premultiplied bilinear interpolation prevents dark/white fringe halos around ink!
       const pa00 = w00 * a00;
       const pa10 = w10 * a10;
       const pa01 = w01 * a01;
@@ -194,25 +302,39 @@ export function alignViewToReferenceRGBA(
       const paSum = Math.max(1e-4, pa00 + pa10 + pa01 + pa11);
 
       const o = (rowOut + dx) * 4;
-      out[o] = Math.round((srcRgba[i00] * pa00 + srcRgba[i10] * pa10 + srcRgba[i01] * pa01 + srcRgba[i11] * pa11) / paSum);
-      out[o + 1] = Math.round((srcRgba[i00 + 1] * pa00 + srcRgba[i10 + 1] * pa10 + srcRgba[i01 + 1] * pa01 + srcRgba[i11 + 1] * pa11) / paSum);
-      out[o + 2] = Math.round((srcRgba[i00 + 2] * pa00 + srcRgba[i10 + 2] * pa10 + srcRgba[i01 + 2] * pa01 + srcRgba[i11 + 2] * pa11) / paSum);
+      out[o] = Math.round(
+        (sampleRgba[i00] * pa00 +
+          sampleRgba[i10] * pa10 +
+          sampleRgba[i01] * pa01 +
+          sampleRgba[i11] * pa11) /
+          paSum
+      );
+      out[o + 1] = Math.round(
+        (sampleRgba[i00 + 1] * pa00 +
+          sampleRgba[i10 + 1] * pa10 +
+          sampleRgba[i01 + 1] * pa01 +
+          sampleRgba[i11 + 1] * pa11) /
+          paSum
+      );
+      out[o + 2] = Math.round(
+        (sampleRgba[i00 + 2] * pa00 +
+          sampleRgba[i10 + 2] * pa10 +
+          sampleRgba[i01 + 2] * pa01 +
+          sampleRgba[i11 + 2] * pa11) /
+          paSum
+      );
       out[o + 3] = Math.round(Math.max(0, Math.min(255, a)));
     }
   }
 
   return {
     rgba: out,
-    width: outW,
-    height: outH,
-    anchors: extractViewAnchorsRGBA(out, outW, outH),
+    width: finalOutW,
+    height: safeOutH,
+    anchors: extractViewAnchorsRGBA(out, finalOutW, safeOutH),
   };
 }
 
-/**
- * Splits ONE A4 paper sheet containing 2–4 character poses (side-by-side or 2×2 grid)
- * into clean, transparent, 0.0px height-aligned individual angle slots.
- */
 export interface TurnaroundPoseClassification {
   angle: CharacterViewAngle;
   symmetry: number;
@@ -431,24 +553,29 @@ export function splitMultiPoseSheetRGBA(
   options?: { alreadyTransparent?: boolean; targetSize?: number }
 ): MultiPoseSliceResult {
   const targetSize = options?.targetSize ?? 384;
-  // 1) Strip paper background cleanly unless caller already passed transparent RGBA
-  const clean = new Uint8ClampedArray(sheetRgba);
-  if (!options?.alreadyTransparent) {
-    stripPaperBackgroundBfsRGBA(clean, w, h);
+  if (w < 8 || h < 8 || sheetRgba.length < w * h * 4) {
+    return { poses: [], detectedCount: 0, layout: 'single' };
   }
 
-  // 2) Downsample into coarse occupancy grid (~160px max side) to cluster drawings robustly
+  // 1) Strip exterior paper background + closed armpit/leg paper pockets cleanly
+  const clean = new Uint8ClampedArray(sheetRgba);
+  const paperHolder: { map: LocalPaperMap | null } = { map: null };
+  if (!options?.alreadyTransparent) {
+    stripPaperBackgroundBfsRGBA(clean, w, h, paperHolder);
+  }
+
+  // 2) Downsample into coarse occupancy grid (~160px max side) inclusive of last row/column
   const scale = Math.min(1, 160 / Math.max(w, h));
   const gw = Math.max(16, Math.round(w * scale));
   const gh = Math.max(16, Math.round(h * scale));
   const occ = new Uint8Array(gw * gh);
 
   for (let y = 0; y < gh; y++) {
-    const sy0 = Math.floor((y / gh) * h);
-    const sy1 = Math.max(sy0 + 1, Math.floor(((y + 1) / gh) * h));
+    const sy0 = Math.floor((y * h) / gh);
+    const sy1 = y === gh - 1 ? h : Math.max(sy0 + 1, Math.floor(((y + 1) * h) / gh));
     for (let x = 0; x < gw; x++) {
-      const sx0 = Math.floor((x / gw) * w);
-      const sx1 = Math.max(sx0 + 1, Math.floor(((x + 1) / gw) * w));
+      const sx0 = Math.floor((x * w) / gw);
+      const sx1 = x === gw - 1 ? w : Math.max(sx0 + 1, Math.floor(((x + 1) * w) / gw));
       let hit = false;
       for (let sy = sy0; sy < sy1 && !hit; sy++) {
         const ro = sy * w;
@@ -463,8 +590,19 @@ export function splitMultiPoseSheetRGBA(
     }
   }
 
-  // Dilate by 2 coarse cells (~1.2% of page) so close hats/antennas stay attached to their own pose
-  // without merging separate drawings across the gap between poses!
+  // Detect empty vertical gutter columns so horizontal dilation never merges adjacent wide poses
+  const colOcc = new Uint8Array(gw);
+  for (let x = 0; x < gw; x++) {
+    for (let y = 0; y < gh; y++) {
+      if (occ[y * gw + x]) {
+        colOcc[x] = 1;
+        break;
+      }
+    }
+  }
+
+  // Dilate vertically (`dy in -1..1`) so hats/antennas stay attached to their own pose,
+  // and horizontally ONLY into columns that already carry foreground ink (`colOcc[nx] === 1`).
   const dil = new Uint8Array(gw * gh);
   for (let y = 0; y < gh; y++) {
     for (let x = 0; x < gw; x++) {
@@ -472,11 +610,9 @@ export function splitMultiPoseSheetRGBA(
       for (let dy = -1; dy <= 1; dy++) {
         const ny = y + dy;
         if (ny < 0 || ny >= gh) continue;
-        for (let dx = -1; dx <= 1; dx++) {
-          const nx = x + dx;
-          if (nx < 0 || nx >= gw) continue;
-          dil[ny * gw + nx] = 1;
-        }
+        dil[ny * gw + x] = 1;
+        if (x > 0 && colOcc[x - 1]) dil[ny * gw + (x - 1)] = 1;
+        if (x + 1 < gw && colOcc[x + 1]) dil[ny * gw + (x + 1)] = 1;
       }
     }
   }
@@ -510,11 +646,13 @@ export function splitMultiPoseSheetRGBA(
       const idx = queue[head++];
       const cx = idx % gw;
       const cy = (idx - cx) / gw;
-      if (occ[idx]) count++;
-      if (cx < minX) minX = cx;
-      if (cx > maxX) maxX = cx;
-      if (cy < minY) minY = cy;
-      if (cy > maxY) maxY = cy;
+      if (occ[idx]) {
+        count++;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+      }
 
       if (cx > 0 && dil[idx - 1] && compId[idx - 1] === -1) {
         compId[idx - 1] = id;
@@ -533,25 +671,32 @@ export function splitMultiPoseSheetRGBA(
         queue[tail++] = idx + gw;
       }
     }
-    if (count > 0) boxes.push({ minX, maxX, minY, maxY, count });
+    if (count > 0 && maxX >= minX && maxY >= minY) {
+      boxes.push({ minX, maxX, minY, maxY, count });
+    }
   }
 
   if (boxes.length === 0) {
     return { poses: [], detectedCount: 0, layout: 'single' };
   }
 
-  // Keep substantial character clusters (>= 12% of largest cluster) & cap at 4 views
+  // Keep substantial character clusters (preserving narrow side profiles while filtering tiny specks) & cap at 4 views
   boxes.sort((a, b) => b.count - a.count);
   const peakCount = boxes[0].count;
+  const minClusterCells = Math.max(4, Math.min(12, Math.floor(peakCount * 0.25)));
   const kept = boxes
-    .filter((b) => b.count >= Math.max(12, peakCount * 0.14))
+    .filter((b) => b.count >= Math.max(minClusterCells, peakCount * 0.09))
     .slice(0, 4);
 
-  // Detect 2x2 grid vs horizontal strip layout
+  // Detect 2x2 grid vs vertical stack vs horizontal strip layout
   const cyVals = kept.map((b) => (b.minY + b.maxY) * 0.5);
+  const cxVals = kept.map((b) => (b.minX + b.maxX) * 0.5);
   const minCy = Math.min(...cyVals);
   const maxCy = Math.max(...cyVals);
+  const minCx = Math.min(...cxVals);
+  const maxCx = Math.max(...cxVals);
   const isGrid2x2 = kept.length >= 3 && maxCy - minCy > gh * 0.30;
+  const isVerticalStack2 = kept.length === 2 && maxCy - minCy > gh * 0.30 && maxCx - minCx < gw * 0.22;
 
   if (isGrid2x2) {
     const midY = (minCy + maxCy) * 0.5;
@@ -561,6 +706,8 @@ export function splitMultiPoseSheetRGBA(
       if (rowA !== rowB) return rowA - rowB;
       return a.minX - b.minX;
     });
+  } else if (isVerticalStack2) {
+    kept.sort((a, b) => a.minY - b.minY);
   } else {
     kept.sort((a, b) => a.minX - b.minX);
   }
@@ -586,18 +733,22 @@ export function splitMultiPoseSheetRGBA(
     const b = kept[i];
     const padX = Math.max(4, Math.round((w / gw) * 1.5));
     const padY = Math.max(4, Math.round((h / gh) * 1.5));
-    const x0 = Math.max(0, Math.floor((b.minX / gw) * w) - padX);
-    const y0 = Math.max(0, Math.floor((b.minY / gh) * h) - padY);
-    const x1 = Math.min(w - 1, Math.ceil(((b.maxX + 1) / gw) * w) + padX);
-    const y1 = Math.min(h - 1, Math.ceil(((b.maxY + 1) / gh) * h) + padY);
-    const cw = Math.max(8, x1 - x0 + 1);
-    const ch = Math.max(8, y1 - y0 + 1);
+    const x0 = Math.max(0, Math.min(w - 1, Math.floor((b.minX * w) / gw) - padX));
+    const y0 = Math.max(0, Math.min(h - 1, Math.floor((b.minY * h) / gh) - padY));
+    const x1 = Math.max(x0, Math.min(w - 1, Math.ceil(((b.maxX + 1) * w) / gw) - 1 + padX));
+    const y1 = Math.max(y0, Math.min(h - 1, Math.ceil(((b.maxY + 1) * h) / gh) - 1 + padY));
+    const cw = Math.max(1, Math.min(w - x0, x1 - x0 + 1));
+    const ch = Math.max(1, Math.min(h - y0, y1 - y0 + 1));
 
     const crop = new Uint8ClampedArray(cw * ch * 4);
     for (let cy = 0; cy < ch; cy++) {
       const srcOff = ((y0 + cy) * w + x0) * 4;
       const dstOff = cy * cw * 4;
       crop.set(clean.subarray(srcOff, srcOff + cw * 4), dstOff);
+    }
+
+    if (!options?.alreadyTransparent && cw >= 24 && ch >= 24) {
+      cleanClosedBodyPaperPocketsRGBA(crop, cw, ch, null);
     }
 
     rawSlots.push({
@@ -643,8 +794,8 @@ export function splitMultiPoseSheetRGBA(
     }
   }
 
-  // Normalize the Front slot first into clean square targetSize canvas with 8% margin,
-  // then align EVERY other slot strictly to Front's 5-line anchors (0.0 px match)!
+  // Normalize the Front slot first into targetSize canvas with 8% vertical margin,
+  // then align EVERY other slot strictly to Front's 5-line anchors (`0.0 px` height match, `0%` wing/arm guillotine).
   const canonicalRefAnchors: ViewAnchors = {
     headTopV: 0.08,
     eyeLineV: 0.19,
@@ -709,7 +860,7 @@ export function splitMultiPoseSheetRGBA(
 /**
  * Style-Lock Filter: Quantizes and harmonizes an optional AI-generated side guide
  * strictly to the artist's original drawing palette, ink darkness, and subtle paper grain
- * so it NEVER looks like glossy synthetic AI art beside the real hand-drawn front view!
+ * so it NEVER looks like glossy synthetic AI art beside the real hand-drawn front view.
  */
 export function applyStyleLockFilterRGBA(
   aiRgba: Uint8ClampedArray,
@@ -720,7 +871,6 @@ export function applyStyleLockFilterRGBA(
   refH: number,
   strength = 0.78
 ): Uint8ClampedArray {
-  // 1) Extract compact representative palette (up to 28 quantized color buckets) from artist's Front drawing
   const buckets = new Map<number, { r: number; g: number; b: number; n: number }>();
   let darkestLuma = 255;
   let darkestR = 24;
@@ -766,7 +916,6 @@ export function applyStyleLockFilterRGBA(
     return new Uint8ClampedArray(aiRgba);
   }
 
-  // Ensure the artist's real ink color is always in the palette
   palette.push({ r: darkestR, g: darkestG, b: darkestB });
 
   const out = new Uint8ClampedArray(aiRgba.length);
@@ -797,9 +946,8 @@ export function applyStyleLockFilterRGBA(
       }
 
       const target = palette[bestIdx];
-      // Deterministic organic paper-tooth grain (±3.5 levels) removes AI smooth plastic sheen
       const hash = (((x * 374761393 + y * 668265263) ^ 0x5bf03635) >>> 0) % 256;
-      const grain = ((hash / 255) - 0.5) * 7.0;
+      const grain = (hash / 255 - 0.5) * 7.0;
 
       out[o] = Math.max(0, Math.min(255, Math.round(r * keep + target.r * blend + grain)));
       out[o + 1] = Math.max(0, Math.min(255, Math.round(g * keep + target.g * blend + grain)));
@@ -864,9 +1012,12 @@ export function alignViewCanvasToReference(
     outSize
   );
   const outCanvas = rgbaToCanvas(aligned.rgba, aligned.width, aligned.height);
+  const dataUrl = outCanvas.toDataURL('image/png');
+  outCanvas.width = 0;
+  outCanvas.height = 0;
   return {
     angle,
-    dataUrl: outCanvas.toDataURL('image/png'),
+    dataUrl,
     source,
     anchors: aligned.anchors,
     width: aligned.width,
@@ -908,9 +1059,12 @@ export function splitMultiPoseSheetCanvas(
   const now = Date.now();
   const slots: RigViewSlot[] = res.poses.map((p) => {
     const c = rgbaToCanvas(p.rgba, p.width, p.height);
+    const dataUrl = c.toDataURL('image/png');
+    c.width = 0;
+    c.height = 0;
     return {
       angle: p.angle,
-      dataUrl: c.toDataURL('image/png'),
+      dataUrl,
       source: 'multi_pose_sheet',
       anchors: p.anchors,
       width: p.width,
@@ -923,26 +1077,32 @@ export function splitMultiPoseSheetCanvas(
 
 const CANONICAL_ANGLE_ORDER: CharacterViewAngle[] = ['front', 'side', 'back', 'threeQuarter'];
 
+/**
+ * Locale-safe Turkish/ASCII stem normalizer:
+ * Decomposes `'İ' -> 'I\u0307'`, `'Ö' -> 'O\u0308'`, `'Ş' -> 'S\u0327'`, `'Ğ' -> 'G\u0306'`, `'Ç' -> 'C\u0327'`
+ * BEFORE stripping combining marks and converting `'ı' -> 'i'` and `.toLowerCase()`,
+ * preventing JavaScript's `'İ'.toLowerCase() === 'i\u0307'` bug on `'KARAKTER_PROFİL.png'`.
+ */
 function normalizeTrFileHint(name: string): string {
   return name
     .replace(/\.[^.]+$/, '')
-    .toLowerCase()
-    .replace(/ö/g, 'o')
-    .replace(/ü/g, 'u')
-    .replace(/ş/g, 's')
-    .replace(/ğ/g, 'g')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
     .replace(/ı/g, 'i')
-    .replace(/İ/g, 'i')
-    .replace(/ç/g, 'c');
+    .toLowerCase();
 }
 
 function detectAngleHintFromName(name?: string): CharacterViewAngle | null {
   if (!name) return null;
   const stem = normalizeTrFileHint(name);
-  if (/(^|[^a-z0-9])(3-4|3_4|34|three|quarter|capraz|45deg|45)([^a-z0-9]|$)/.test(stem)) {
+  if (
+    /(^|[^a-z0-9])(3-4|3_4|34|three|quarter|uc_ceyrek|uc-ceyrek|ucceyrek|capraz|45deg|45)([^a-z0-9]|$)/.test(
+      stem
+    )
+  ) {
     return 'threeQuarter';
   }
-  if (/(^|[^a-z0-9])(back|arka|rear|180deg|180)([^a-z0-9]|$)/.test(stem)) {
+  if (/(^|[^a-z0-9])(back|arka|sirt|rear|180deg|180)([^a-z0-9]|$)/.test(stem)) {
     return 'back';
   }
   if (/(^|[^a-z0-9])(side|yan|profil|profile|sol|sag|left|right|90deg|90)([^a-z0-9]|$)/.test(stem)) {
@@ -968,7 +1128,10 @@ export function assignItemsToViewAngles<T extends { name?: string }>(
   const requireFront = options?.requireFront ?? true;
   const fallbackOrder =
     options?.preferEmptyAngles && options.preferEmptyAngles.length > 0
-      ? [...options.preferEmptyAngles, ...CANONICAL_ANGLE_ORDER.filter((a) => !options.preferEmptyAngles!.includes(a))]
+      ? [
+          ...options.preferEmptyAngles,
+          ...CANONICAL_ANGLE_ORDER.filter((a) => !options.preferEmptyAngles!.includes(a)),
+        ]
       : CANONICAL_ANGLE_ORDER;
 
   const assigned = new Map<CharacterViewAngle, T>();
@@ -988,7 +1151,6 @@ export function assignItemsToViewAngles<T extends { name?: string }>(
     if (nextAngle) assigned.set(nextAngle, item);
   }
 
-  // Ensure front is always populated when creating a brand-new multi-view rig
   if (requireFront && !assigned.has('front') && assigned.size > 0) {
     const firstKey = Array.from(assigned.keys())[0];
     const firstItem = assigned.get(firstKey)!;

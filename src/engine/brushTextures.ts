@@ -3,7 +3,15 @@ import type { PaperStyleId } from '../types/studio';
 export const GRAIN_TILE_SIZE = 128;
 
 let graphiteMaskCache: HTMLCanvasElement | null = null;
-const screentoneCache: Map<string, CanvasPattern | null> = new Map();
+const screentoneTileCache: Map<string, HTMLCanvasElement> = new Map();
+let screentonePatternByCtx = new WeakMap<
+  CanvasRenderingContext2D,
+  Map<string, CanvasPattern | null>
+>();
+const MAX_SCREENTONE_TILES = 32;
+
+const paperSurfaceCache: Map<string, HTMLCanvasElement> = new Map();
+const MAX_PAPER_SURFACE_CACHE = 6;
 
 function hash2d(ix: number, iy: number, period: number): number {
   const wx = ((ix % period) + period) % period;
@@ -67,13 +75,13 @@ export function getGraphiteGrainCanvas(): HTMLCanvasElement {
   return c;
 }
 
-/** Screen-locked Manga Halftone Screentone pattern in the active ink color */
-export function getScreentonePattern(
-  ctx: CanvasRenderingContext2D,
-  color: string
-): CanvasPattern | null {
-  const key = color.toLowerCase();
-  if (screentoneCache.has(key)) return screentoneCache.get(key) ?? null;
+function getScreentoneTile(key: string, color: string): HTMLCanvasElement {
+  const existing = screentoneTileCache.get(key);
+  if (existing) {
+    screentoneTileCache.delete(key);
+    screentoneTileCache.set(key, existing);
+    return existing;
+  }
 
   const tile = document.createElement('canvas');
   tile.width = 10;
@@ -85,25 +93,51 @@ export function getScreentonePattern(
   tctx.arc(7.5, 7.5, 1.75, 0, Math.PI * 2);
   tctx.fill();
 
+  while (screentoneTileCache.size >= MAX_SCREENTONE_TILES) {
+    const oldestKey = screentoneTileCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = screentoneTileCache.get(oldestKey);
+    screentoneTileCache.delete(oldestKey);
+    if (evicted) {
+      evicted.width = 0;
+      evicted.height = 0;
+    }
+  }
+  screentoneTileCache.set(key, tile);
+  return tile;
+}
+
+/** Screen-locked Manga Halftone Screentone pattern in the active ink color (zero-GC LRU + WeakMap cache) */
+export function getScreentonePattern(
+  ctx: CanvasRenderingContext2D,
+  color: string
+): CanvasPattern | null {
+  const key = color.toLowerCase();
+  let ctxPatterns = screentonePatternByCtx.get(ctx);
+  if (ctxPatterns && ctxPatterns.has(key)) {
+    return ctxPatterns.get(key) ?? null;
+  }
+
+  const tile = getScreentoneTile(key, color);
   const pattern = ctx.createPattern(tile, 'repeat');
-  if (screentoneCache.size > 24) screentoneCache.clear();
-  screentoneCache.set(key, pattern);
+  if (!ctxPatterns) {
+    ctxPatterns = new Map();
+    screentonePatternByCtx.set(ctx, ctxPatterns);
+  } else if (ctxPatterns.size >= MAX_SCREENTONE_TILES) {
+    const oldest = ctxPatterns.keys().next().value;
+    if (oldest !== undefined) ctxPatterns.delete(oldest);
+  }
+  ctxPatterns.set(key, pattern);
   return pattern;
 }
 
-/**
- * Draws authentic physical animation paper surfaces (Bristol, Grid, Lined, Kraft, ACME 12-Field)
- * directly onto the canvas background before cel layers.
- */
-export function renderPaperSurface(
+function drawPaperSurfaceImmediate(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  paperColor: string,
-  paperStyle: PaperStyleId = 'bristol',
-  lightboxDim = 1
+  baseColor: string,
+  paperStyle: PaperStyleId
 ): void {
-  const baseColor = paperStyle === 'kraft' ? '#D9C29C' : paperColor;
   ctx.fillStyle = baseColor;
   ctx.fillRect(0, 0, width, height);
 
@@ -180,6 +214,71 @@ export function renderPaperSurface(
       ctx.fillRect(x, y, 4, 1.5);
     }
     ctx.restore();
+  }
+}
+
+function getCachedPaperSurfaceCanvas(
+  width: number,
+  height: number,
+  baseColor: string,
+  paperStyle: PaperStyleId
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined' || width <= 0 || height <= 0 || width > 4096 || height > 4096) {
+    return null;
+  }
+  const key = `${width}x${height}:${paperStyle}:${baseColor.toLowerCase()}`;
+  const cached = paperSurfaceCache.get(key);
+  if (cached) {
+    paperSurfaceCache.delete(key);
+    paperSurfaceCache.set(key, cached);
+    return cached;
+  }
+
+  const c = document.createElement('canvas');
+  c.width = width;
+  c.height = height;
+  const pctx = c.getContext('2d', { alpha: false });
+  if (!pctx) return null;
+  drawPaperSurfaceImmediate(pctx, width, height, baseColor, paperStyle);
+
+  while (paperSurfaceCache.size >= MAX_PAPER_SURFACE_CACHE) {
+    const oldestKey = paperSurfaceCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = paperSurfaceCache.get(oldestKey);
+    paperSurfaceCache.delete(oldestKey);
+    if (evicted) {
+      evicted.width = 0;
+      evicted.height = 0;
+    }
+  }
+  paperSurfaceCache.set(key, c);
+  return c;
+}
+
+/**
+ * Draws authentic physical animation paper surfaces (Bristol, Grid, Lined, Kraft, ACME 12-Field)
+ * directly onto the canvas background before cel layers, caching ruled/textured surfaces zero-GC.
+ */
+export function renderPaperSurface(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  paperColor: string,
+  paperStyle: PaperStyleId = 'bristol',
+  lightboxDim = 1
+): void {
+  const baseColor = paperStyle === 'kraft' ? '#D9C29C' : paperColor;
+
+  if (paperStyle === 'bristol') {
+    ctx.fillStyle = baseColor;
+    ctx.fillRect(0, 0, width, height);
+  } else {
+    const cached = getCachedPaperSurfaceCanvas(width, height, baseColor, paperStyle);
+    if (cached && typeof ctx.drawImage === 'function') {
+      ctx.drawImage(cached, 0, 0);
+    } else {
+      drawPaperSurfaceImmediate(ctx, width, height, baseColor, paperStyle);
+    }
   }
 
   if (lightboxDim < 0.99) {

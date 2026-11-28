@@ -18,14 +18,14 @@ import {
 } from './rigWorkerClient';
 
 /**
- * KÂĞIT Skeleton & Ink-Graph Skinning Engine
- * ------------------------------------------
- * Pure, deterministic, real-time (<15ms) 2D character rigging engine:
- * 1. Closed-Contour Gouache Volume Fill — gives outline doodles solid hand-painted volume
- * 2. Ink-Graph Geodesic Limb Segmentation — separates Head, Torso, Back/Front Arms & Legs
- *    along drawn ink paths (zero cross-air rubber webbing!)
- * 3. Analytic 2-Bone Inverse Kinematics (IK) — true bending knees & elbows with soft knee-lock guard
- * 4. Face Eye Detector — locates user-drawn eyes for authentic organic blinking
+ * KÂĞIT V4 Skeleton, Cropped Lazy Limb Patch & Ink-Graph Skinning Engine
+ * ----------------------------------------------------------------------
+ *  1. 1px Contour-Aware Gouache Volume Fill — seals 1px outline micro-breaks while preserving 2..6px finger/leg gaps!
+ *  2. Zero-Allocation Int32Array Dial's Geodesic Limb Segmentation — zero JS bucket arrays!
+ *  3. 26 -> 1 Eager Canvas Diet — allocates ONLY 1 eager `filledCanvas`; stores `±0.04` UV padded `CroppedLimbPatch`
+ *     buffers and exposes lazy `Object.defineProperty` getters for `part.canvas`, `part.darkCanvas`, `part.nightCanvas`,
+ *     `part.nightFarCanvas` & `pack.nightFilledCanvas`.
+ *  4. Zero-Offset Cropped Limb Helpers (`drawCroppedPartInActorBounds`, `blitCroppedPartFromFullSourceRect`, `sampleCroppedPartTexelXY`).
  */
 
 export type LimbPartId = 'head' | 'torso' | 'arm_l' | 'arm_r' | 'leg_l' | 'leg_r';
@@ -45,21 +45,33 @@ export interface TwoBoneIKSolution {
 
 export interface DetectedEyes {
   found: boolean;
-  left: Vec2; // normalized 0..1 of actor
+  left: Vec2;
   right: Vec2;
-  radius: number; // normalized 0..1
+  radius: number;
+}
+
+export interface CroppedLimbPatch {
+  cropX: number;
+  cropY: number;
+  cropW: number;
+  cropH: number;
+  cropU0: number;
+  cropV0: number;
+  cropU1: number;
+  cropV1: number;
+  rgba: Uint8ClampedArray;
+  darkRgba: Uint8ClampedArray;
 }
 
 export interface SegmentedLimbPart {
   id: LimbPartId;
+  /** Lazy full-size `(sw × sh)` canvas materialized on first read (0 eager allocation!) */
   canvas: HTMLCanvasElement;
-  /** Pre-tinted slightly darker limb cutout for far-side depth separation (zero per-frame ctx.filter!) */
+  /** Lazy full-size `(sw × sh)` darker far-side cutout materialized on first read */
   darkCanvas: HTMLCanvasElement;
-  /** Pre-baked crisp warm paper-cutout halo version for crystal-clear night scene readability (zero ctx.filter!) */
-  nightCanvas: HTMLCanvasElement;
-  /** Pre-baked far-side night cutout */
-  nightFarCanvas: HTMLCanvasElement;
-  /** Normalized 0..1 bounding box inside full actor canvas */
+  /** Cropped `±0.04` UV safety-padded RGBA patch for fast zero-full-canvas rendering & sampling */
+  croppedPatch: CroppedLimbPatch;
+  /** Normalized 0..1 tight opaque bounding box inside full actor canvas */
   u0: number;
   v0: number;
   u1: number;
@@ -77,9 +89,9 @@ export interface SegmentedLimbPart {
 export type CharacterArchetype = 'humanoid' | 'quadruped' | 'floater';
 
 export interface RiggedCharacterPack {
-  /** Solid interior-filled full actor canvas (for fallback & shadows) */
+  /** Solid interior-filled full actor canvas (the ONLY eager `<canvas>` allocated by `buildRiggedCharacterPack`!) */
   filledCanvas: HTMLCanvasElement;
-  /** Night-lit warm paper-cutout rim version of filledCanvas (for single-blob night fallback) */
+  /** Lazy night-lit warm paper-cutout rim version of filledCanvas (materialized only if read!) */
   nightFilledCanvas: HTMLCanvasElement;
   /** Original outline/color canvas */
   sourceCanvas: HTMLCanvasElement;
@@ -88,30 +100,44 @@ export interface RiggedCharacterPack {
   parts: Record<LimbPartId, SegmentedLimbPart>;
   /** True when distinct articulated limbs were cleanly extracted (false for single-blob ghosts/clouds) */
   useMultiPart: boolean;
-  /** Auto-detected character archetype so animals, birds & blobs animate naturally without bad cuts */
+  /** Auto-detected character archetype */
   archetype: CharacterArchetype;
-  /** V4 Universal 7-Class Creature Rig Type (humanoid, quadruped, avian_winged, aquatic_fish, serpentine_tentacle, biped_tailed, amorphous_vehicle) */
+  /** V4 Universal 7-Class Creature Rig Type */
   creatureClass: UniversalCreatureClass;
   /** Dominant warm fill hex used for eyelid blinks */
   faceFillColor: string;
   /** Sampled dark ink color of the drawing for invisible continuous joint-socket welds */
   inkColor: string;
-  /** True when artist already drew a prominent mouth/grin (prevents double-mouth overlays!) */
+  /** True when artist already drew a prominent mouth/grin */
   hasDrawnMouth: boolean;
-  /** Zero-Kopma continuous topology-aware 11-bone conforming skinned mesh (for humanoid 2D/2.5D rendering!) */
+  /** Zero-Kopma continuous topology-aware 21-bone conforming skinned mesh */
   skinnedMesh: ConformingSkinnedMesh | null;
-  /** Air-split WebGL2 silhouette conforming mesh for quadrupeds, ghosts, clouds & custom-pin rigs (0 air webbing!) */
+  /** Air-split WebGL2 silhouette conforming mesh */
   silhouetteMesh: ConformingSkinnedMesh | null;
   /** Optional artist-uploaded custom mouth sprites (closed, A, E, O) resolved for live lip-sync */
   customMouthBitmaps?: Partial<Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>>;
+  /** Releases materialized internal/lazy `<canvas>` buffers (`width = 0; height = 0`) without touching `sourceCanvas` or triggering unmaterialized getters */
+  disposeLazyCanvases?: () => void;
 }
 
 export interface PreparedLimbPartRGBA {
   id: LimbPartId;
+  /** Cropped `cropW * cropH * 4` RGBA buffer */
   rgba: Uint8ClampedArray;
+  /** Cropped `cropW * cropH * 4` pre-tinted dark RGBA buffer */
   darkRgba: Uint8ClampedArray;
+  /** Empty `Uint8ClampedArray(0)` in V4 (kept for Worker transferable contract compatibility) */
   nightRgba: Uint8ClampedArray;
+  /** Empty `Uint8ClampedArray(0)` in V4 (kept for Worker transferable contract compatibility) */
   nightFarRgba: Uint8ClampedArray;
+  cropX: number;
+  cropY: number;
+  cropW: number;
+  cropH: number;
+  cropU0: number;
+  cropV0: number;
+  cropU1: number;
+  cropV1: number;
   u0: number;
   v0: number;
   u1: number;
@@ -124,6 +150,7 @@ export interface PreparedLimbPartRGBA {
 
 export interface PreparedRigPackBaseRGBA {
   filledRgba: Uint8ClampedArray;
+  /** Empty `Uint8ClampedArray(0)` in V4 (synthesized lazily only if `nightFilledCanvas` is read) */
   nightFilledRgba: Uint8ClampedArray;
   sw: number;
   sh: number;
@@ -136,14 +163,201 @@ export interface PreparedRigPackBaseRGBA {
   hasDrawnMouth: boolean;
 }
 
+const CROPPED_UV_MARGIN = 0.04;
+
+/** Internal WeakMap storing lazy `cropW × cropH` patch canvases without polluting full `part.canvas` */
+const _croppedCanvasCache = new WeakMap<
+  SegmentedLimbPart,
+  { normal?: HTMLCanvasElement; dark?: HTMLCanvasElement }
+>();
+
+function getOrCreateCroppedPatchCanvas(
+  part: SegmentedLimbPart,
+  variant: 'normal' | 'dark'
+): HTMLCanvasElement {
+  let entry = _croppedCanvasCache.get(part);
+  if (!entry) {
+    entry = {};
+    _croppedCanvasCache.set(part, entry);
+  }
+  const existing = variant === 'dark' ? entry.dark : entry.normal;
+  if (existing) return existing;
+
+  const patch = part.croppedPatch;
+  const buf = variant === 'dark' ? patch.darkRgba : patch.rgba;
+  const c = rgbaToHtmlCanvas(buf, patch.cropW, patch.cropH);
+  if (variant === 'dark') entry.dark = c;
+  else entry.normal = c;
+  return c;
+}
+
+/**
+ * Draws a cropped `SegmentedLimbPart` (`'normal'` or `'dark'`) into full actor screen bounds
+ * `(actorOriginX, actorOriginY, actorW, actorH)` without allocating a full `(sw × sh)` canvas.
+ */
+export function drawCroppedPartInActorBounds(
+  ctx: CanvasRenderingContext2D,
+  pack: RiggedCharacterPack,
+  partId: LimbPartId,
+  variant: 'normal' | 'dark',
+  actorOriginX: number,
+  actorOriginY: number,
+  actorW: number,
+  actorH: number
+): void {
+  const part = pack.parts[partId];
+  if (!part || part.pixelCount <= 0 || actorW === 0 || actorH === 0) return;
+  const patch = part.croppedPatch;
+  if (!patch || patch.cropW <= 0 || patch.cropH <= 0) return;
+
+  const dw = (patch.cropU1 - patch.cropU0) * actorW;
+  const dh = (patch.cropV1 - patch.cropV0) * actorH;
+  if (Math.abs(dw) < 1e-4 || Math.abs(dh) < 1e-4) return;
+
+  const dx = actorOriginX + patch.cropU0 * actorW;
+  const dy = actorOriginY + patch.cropV0 * actorH;
+  const patchCanvas = getOrCreateCroppedPatchCanvas(part, variant);
+  ctx.drawImage(patchCanvas, dx, dy, dw, dh);
+}
+
+/**
+ * Blits an arbitrary source rectangle `(srcX, srcY, srcW, srcH)` expressed in full
+ * `(pack.filledCanvas.width × pack.filledCanvas.height)` actor pixel coordinates from
+ * `pack.parts[partId]` into `(dstX, dstY, dstW, dstH)` on `dstCtx`, clipping cleanly to `croppedPatch`.
+ */
+export function blitCroppedPartFromFullSourceRect(
+  dstCtx: CanvasRenderingContext2D,
+  pack: RiggedCharacterPack,
+  partId: LimbPartId,
+  srcX: number,
+  srcY: number,
+  srcW: number,
+  srcH: number,
+  dstX: number,
+  dstY: number,
+  dstW: number,
+  dstH: number
+): void {
+  const part = pack.parts[partId];
+  if (
+    !part ||
+    part.pixelCount <= 0 ||
+    !Number.isFinite(srcX) ||
+    !Number.isFinite(srcY) ||
+    !Number.isFinite(srcW) ||
+    !Number.isFinite(srcH) ||
+    !Number.isFinite(dstX) ||
+    !Number.isFinite(dstY) ||
+    !Number.isFinite(dstW) ||
+    !Number.isFinite(dstH) ||
+    srcW === 0 ||
+    srcH === 0 ||
+    dstW === 0 ||
+    dstH === 0
+  ) {
+    return;
+  }
+  const patch = part.croppedPatch;
+  if (!patch || patch.cropW <= 0 || patch.cropH <= 0) return;
+
+  const sX0 = srcW < 0 ? srcX + srcW : srcX;
+  const absSrcW = Math.abs(srcW);
+  const sX1 = sX0 + absSrcW;
+
+  const sY0 = srcH < 0 ? srcY + srcH : srcY;
+  const absSrcH = Math.abs(srcH);
+  const sY1 = sY0 + absSrcH;
+
+  const ix0 = Math.max(sX0, patch.cropX);
+  const iy0 = Math.max(sY0, patch.cropY);
+  const ix1 = Math.min(sX1, patch.cropX + patch.cropW);
+  const iy1 = Math.min(sY1, patch.cropY + patch.cropH);
+  if (ix1 <= ix0 || iy1 <= iy0) return;
+
+  const localSrcX = ix0 - patch.cropX;
+  const localSrcY = iy0 - patch.cropY;
+  const localSrcW = ix1 - ix0;
+  const localSrcH = iy1 - iy0;
+
+  const dEdgeX0 = dstX + ((ix0 - srcX) / srcW) * dstW;
+  const dEdgeX1 = dstX + ((ix1 - srcX) / srcW) * dstW;
+  const dEdgeY0 = dstY + ((iy0 - srcY) / srcH) * dstH;
+  const dEdgeY1 = dstY + ((iy1 - srcY) / srcH) * dstH;
+
+  const minDstX = Math.min(dEdgeX0, dEdgeX1);
+  const posDstW = Math.abs(dEdgeX1 - dEdgeX0);
+  const minDstY = Math.min(dEdgeY0, dEdgeY1);
+  const posDstH = Math.abs(dEdgeY1 - dEdgeY0);
+  if (posDstW < 1e-4 || posDstH < 1e-4) return;
+
+  const patchCanvas = getOrCreateCroppedPatchCanvas(part, 'normal');
+  const flipX = srcW * dstW < 0;
+  const flipY = srcH * dstH < 0;
+  if (!flipX && !flipY) {
+    dstCtx.drawImage(
+      patchCanvas,
+      localSrcX,
+      localSrcY,
+      localSrcW,
+      localSrcH,
+      minDstX,
+      minDstY,
+      posDstW,
+      posDstH
+    );
+  } else {
+    dstCtx.save();
+    dstCtx.translate(flipX ? minDstX + posDstW : minDstX, flipY ? minDstY + posDstH : minDstY);
+    dstCtx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+    dstCtx.drawImage(patchCanvas, localSrcX, localSrcY, localSrcW, localSrcH, 0, 0, posDstW, posDstH);
+    dstCtx.restore();
+  }
+}
+
+/**
+ * Maps normalized full-actor UV `(fullU, fullV) ∈ [0..1]²` into integer texel coordinates `(tx, ty)`
+ * inside `part.croppedPatch.rgba` (`width = cropW`, `height = cropH`). Because `croppedPatch` carries
+ * a `±0.04` UV transparent border wherever the limb does not touch the canvas edge, clamped out-of-bounds
+ * UVs safely read transparent `[0,0,0,0]` texels with zero branch or bounds hazard.
+ */
+export function sampleCroppedPartTexelXY(
+  part: SegmentedLimbPart,
+  fullU: number,
+  fullV: number
+): { tx: number; ty: number; rgba: Uint8ClampedArray; width: number; height: number } {
+  const patch = part.croppedPatch;
+  const width = Math.max(1, patch.cropW);
+  const height = Math.max(1, patch.cropH);
+  if (!Number.isFinite(fullU) || !Number.isFinite(fullV)) {
+    return {
+      tx: 0,
+      ty: 0,
+      rgba: patch.rgba,
+      width,
+      height,
+    };
+  }
+  const uClamped = fullU < 0 ? 0 : fullU > 1 ? 1 : fullU;
+  const vClamped = fullV < 0 ? 0 : fullV > 1 ? 1 : fullV;
+  const spanU = Math.max(1e-8, patch.cropU1 - patch.cropU0);
+  const spanV = Math.max(1e-8, patch.cropV1 - patch.cropV0);
+  const localU = (uClamped - patch.cropU0) / spanU;
+  const localV = (vClamped - patch.cropV0) / spanV;
+  const tx = Math.max(0, Math.min(width - 1, Math.floor(localU * width)));
+  const ty = Math.max(0, Math.min(height - 1, Math.floor(localV * height)));
+  return {
+    tx,
+    ty,
+    rgba: patch.rgba,
+    width,
+    height,
+  };
+}
+
 // ============================================================================
 // 1. ANALYTIC 2-BONE INVERSE KINEMATICS (True Bending Knees & Elbows!)
 // ============================================================================
 
-/**
- * Pure analytic 2-Bone IK solver using Law of Cosines with soft knee/elbow hyperextension clamp.
- * bendDir: +1 bends mid-joint clockwise from root->target vector, -1 bends counter-clockwise.
- */
 export function solveTwoBoneIK(
   rootX: number,
   rootY: number,
@@ -160,7 +374,7 @@ export function solveTwoBoneIK(
   const rawDist = Math.hypot(dx, dy);
 
   const minDist = Math.abs(l1 - l2) + 0.002;
-  const maxDist = (l1 + l2) * 0.994; // Soft-knee guard prevents snappy straight-leg pop!
+  const maxDist = (l1 + l2) * 0.994;
   const d = Math.max(minDist, Math.min(maxDist, rawDist || minDist));
 
   const baseAngle = Math.atan2(dy, dx);
@@ -185,13 +399,13 @@ export function solveTwoBoneIK(
 }
 
 // ============================================================================
-// 2. CLOSED-CONTOUR AUTOMATIC GOUACHE VOLUME FILL (Pure Pixel Engine!)
+// 2. CLOSED-CONTOUR AUTOMATIC GOUACHE VOLUME FILL (1px Contour-Aware Bridging!)
 // ============================================================================
 
 /**
  * Finds enclosed interior transparent cavities (head circle, coat/torso polygon, hat)
- * using exterior border BFS with 1px morphological gap-closing so sketchy outlines still seal cleanly!
- * Returns a new RGBA buffer with warm hand-painted paper/gouache volume UNDER the original crisp strokes.
+ * using exterior border BFS with strictly **1px** contour-aware micro-gap bridging so
+ * 1px sketchy pen breaks seal cleanly while `2..6 px` finger & leg gaps NEVER glue together!
  */
 export function fillClosedContoursRGBA(
   srcRgba: Uint8ClampedArray,
@@ -216,16 +430,39 @@ export function fillClosedContoursRGBA(
     }
   }
 
-  // Morphological closing (dilate R=3 -> erode R=3) ONLY for exterior flood leak prevention:
-  // Seals sketchy 1..6px hand-drawn loop endpoint gaps so 4-stroke faces NEVER crack,
-  // while keeping true wide U-cavities (between legs/arms > 8px) completely open!
-  const closeR = 3;
+  // Contour-Aware Bridging (1px base seal + cavity-validated endpoint corks, ZERO 2..6px finger/leg fusion!):
+  // Blind `closeR = 3` previously marked every 2..6px finger/leg channel `sealed = 1`, which blocked `exterior`
+  // AND caused those open 2..6px gaps themselves to be painted opaque with gouache!
+  // Fix:
+  //  1) Apply 1px micro-gap seal on strokes.
+  //  2) Probe candidate endpoint corks (`closeR = 3`) ONLY to locate genuine wide interior volumes (`area >= 48`
+  //     AND interior 3x3 clearance >= 7px wide — impossible inside 2..6px parallel finger/leg channels!),
+  //     discarding every bridge pixel that does NOT directly plug a wide hollow head/torso cavity!
+  const sealed1 = new Uint8Array(wall);
+  for (let y = 1; y < ph - 1; y++) {
+    const row = y * pw;
+    for (let x = 1; x < pw - 1; x++) {
+      const idx = row + x;
+      if (wall[idx]) continue;
+      if ((wall[idx - 1] && wall[idx + 1]) || (wall[idx - pw] && wall[idx + pw])) {
+        sealed1[idx] = 1;
+      } else if (wall[idx - pw - 1] && wall[idx + pw + 1]) {
+        sealed1[idx] = 1;
+        sealed1[idx - 1] = 1;
+      } else if (wall[idx - pw + 1] && wall[idx + pw - 1]) {
+        sealed1[idx] = 1;
+        sealed1[idx + 1] = 1;
+      }
+    }
+  }
+
+  const probeR = 3;
   const dilH = new Uint8Array(total);
   for (let y = 0; y < ph; y++) {
     const row = y * pw;
     for (let x = 0; x < pw; x++) {
-      const x0 = Math.max(0, x - closeR);
-      const x1 = Math.min(pw - 1, x + closeR);
+      const x0 = Math.max(0, x - probeR);
+      const x1 = Math.min(pw - 1, x + probeR);
       for (let kx = x0; kx <= x1; kx++) {
         if (wall[row + kx]) {
           dilH[row + x] = 1;
@@ -236,8 +473,8 @@ export function fillClosedContoursRGBA(
   }
   const dil = new Uint8Array(total);
   for (let y = 0; y < ph; y++) {
-    const y0 = Math.max(0, y - closeR);
-    const y1 = Math.min(ph - 1, y + closeR);
+    const y0 = Math.max(0, y - probeR);
+    const y1 = Math.min(ph - 1, y + probeR);
     const row = y * pw;
     for (let x = 0; x < pw; x++) {
       for (let ky = y0; ky <= y1; ky++) {
@@ -251,10 +488,9 @@ export function fillClosedContoursRGBA(
   const eroH = new Uint8Array(total);
   for (let y = 0; y < ph; y++) {
     const row = y * pw;
-    for (let x = 0; x < pw; x++) {
-      if (x < closeR || x >= pw - closeR) continue;
+    for (let x = probeR; x < pw - probeR; x++) {
       let all = 1;
-      for (let kx = x - closeR; kx <= x + closeR; kx++) {
+      for (let kx = x - probeR; kx <= x + probeR; kx++) {
         if (!dil[row + kx]) {
           all = 0;
           break;
@@ -263,67 +499,121 @@ export function fillClosedContoursRGBA(
       eroH[row + x] = all;
     }
   }
-  const sealed = new Uint8Array(wall);
-  for (let y = closeR; y < ph - closeR; y++) {
+  const candSealed = new Uint8Array(sealed1);
+  for (let y = probeR; y < ph - probeR; y++) {
     const row = y * pw;
-    for (let x = closeR; x < pw - closeR; x++) {
+    for (let x = probeR; x < pw - probeR; x++) {
       let all = 1;
-      for (let ky = y - closeR; ky <= y + closeR; ky++) {
+      for (let ky = y - probeR; ky <= y + probeR; ky++) {
         if (!eroH[ky * pw + x]) {
           all = 0;
           break;
         }
       }
-      if (all) sealed[row + x] = 1;
+      if (all) candSealed[row + x] = 1;
     }
   }
 
-  // BFS flood-fill from outer border (0, 0) to mark all exterior air pixels
-  const exterior = new Uint8Array(total);
+  // Probe exterior air against `candSealed` to identify candidate unsealed hollow rooms
+  const extProbe = new Uint8Array(total);
   const queue = new Int32Array(total);
   let qHead = 0;
   let qTail = 0;
-  exterior[0] = 1;
+  extProbe[0] = 1;
   queue[qTail++] = 0;
-
   while (qHead < qTail) {
     const cur = queue[qHead++];
     const cx = cur % pw;
     const cy = (cur - cx) / pw;
+    if (cx > 0 && !extProbe[cur - 1] && !candSealed[cur - 1]) { extProbe[cur - 1] = 1; queue[qTail++] = cur - 1; }
+    if (cx + 1 < pw && !extProbe[cur + 1] && !candSealed[cur + 1]) { extProbe[cur + 1] = 1; queue[qTail++] = cur + 1; }
+    if (cy > 0 && !extProbe[cur - pw] && !candSealed[cur - pw]) { extProbe[cur - pw] = 1; queue[qTail++] = cur - pw; }
+    if (cy + 1 < ph && !extProbe[cur + pw] && !candSealed[cur + pw]) { extProbe[cur + pw] = 1; queue[qTail++] = cur + pw; }
+  }
 
-    if (cx > 0) {
-      const n = cur - 1;
-      if (!exterior[n] && !sealed[n]) {
-        exterior[n] = 1;
-        queue[qTail++] = n;
+  // Validate unsealed cavities: ONLY genuine wide rooms (`area >= 48` & `minSpan >= 7px`) retain endpoint corks;
+  // narrow 2..6px finger/leg channels have `0` valid cavity area so ALL `candSealed \ sealed1` pixels stay open!
+  const validCav = new Uint8Array(total);
+  const cavVis = new Uint8Array(total);
+  const compPixels: number[] = [];
+  for (let i = 0; i < total; i++) {
+    if (extProbe[i] || candSealed[i] || cavVis[i]) continue;
+    compPixels.length = 0;
+    qHead = 0;
+    qTail = 0;
+    cavVis[i] = 1;
+    queue[qTail++] = i;
+    let minCx = pw;
+    let maxCx = 0;
+    let minCy = ph;
+    let maxCy = 0;
+    let wideCoreCnt = 0;
+    while (qHead < qTail) {
+      const cur = queue[qHead++];
+      compPixels.push(cur);
+      const cx = cur % pw;
+      const cy = (cur - cx) / pw;
+      if (cx < minCx) minCx = cx;
+      if (cx > maxCx) maxCx = cx;
+      if (cy < minCy) minCy = cy;
+      if (cy > maxCy) maxCy = cy;
+      if (
+        cx >= 3 && cx + 3 < pw && cy >= 3 && cy + 3 < ph &&
+        !wall[cur - 3] && !wall[cur + 3] && !wall[cur - 3 * pw] && !wall[cur + 3 * pw]
+      ) {
+        wideCoreCnt++;
       }
+      if (cx > 0 && !extProbe[cur - 1] && !candSealed[cur - 1] && !cavVis[cur - 1]) { cavVis[cur - 1] = 1; queue[qTail++] = cur - 1; }
+      if (cx + 1 < pw && !extProbe[cur + 1] && !candSealed[cur + 1] && !cavVis[cur + 1]) { cavVis[cur + 1] = 1; queue[qTail++] = cur + 1; }
+      if (cy > 0 && !extProbe[cur - pw] && !candSealed[cur - pw] && !cavVis[cur - pw]) { cavVis[cur - pw] = 1; queue[qTail++] = cur - pw; }
+      if (cy + 1 < ph && !extProbe[cur + pw] && !candSealed[cur + pw] && !cavVis[cur + pw]) { cavVis[cur + pw] = 1; queue[qTail++] = cur + pw; }
     }
-    if (cx + 1 < pw) {
-      const n = cur + 1;
-      if (!exterior[n] && !sealed[n]) {
-        exterior[n] = 1;
-        queue[qTail++] = n;
-      }
-    }
-    if (cy > 0) {
-      const n = cur - pw;
-      if (!exterior[n] && !sealed[n]) {
-        exterior[n] = 1;
-        queue[qTail++] = n;
-      }
-    }
-    if (cy + 1 < ph) {
-      const n = cur + pw;
-      if (!exterior[n] && !sealed[n]) {
-        exterior[n] = 1;
-        queue[qTail++] = n;
-      }
+    if (compPixels.length >= 48 && maxCx - minCx + 1 >= 7 && maxCy - minCy + 1 >= 7 && wideCoreCnt >= 4) {
+      for (let k = 0; k < compPixels.length; k++) validCav[compPixels[k]] = 1;
     }
   }
 
-  // Distinguish hollow outline doodles (head/torso interiors transparent -> deserve warm gouache fill!)
-  // from already solid-filled / paper-extracted artwork (where enclosed transparent cavities are
-  // intentional negative space such as hands-on-hips armpit holes or cane-to-leg gaps!).
+  // Keep `candSealed` bridge corks ONLY within 3px of a verified wide cavity (`validCav`); everything else uses strict `sealed1`!
+  const sealed = new Uint8Array(sealed1);
+  for (let y = 1; y < ph - 1; y++) {
+    const row = y * pw;
+    for (let x = 1; x < pw - 1; x++) {
+      const idx = row + x;
+      if (!candSealed[idx] || sealed[idx]) continue;
+      let touchesValidCavity = false;
+      const y0 = Math.max(0, y - probeR);
+      const y1 = Math.min(ph - 1, y + probeR);
+      const x0 = Math.max(0, x - probeR);
+      const x1 = Math.min(pw - 1, x + probeR);
+      for (let ky = y0; ky <= y1 && !touchesValidCavity; ky++) {
+        const kRow = ky * pw;
+        for (let kx = x0; kx <= x1; kx++) {
+          if (validCav[kRow + kx]) {
+            touchesValidCavity = true;
+            break;
+          }
+        }
+      }
+      if (touchesValidCavity) sealed[idx] = 1;
+    }
+  }
+
+  // Final exterior BFS against `sealed`
+  const exterior = new Uint8Array(total);
+  qHead = 0;
+  qTail = 0;
+  exterior[0] = 1;
+  queue[qTail++] = 0;
+  while (qHead < qTail) {
+    const cur = queue[qHead++];
+    const cx = cur % pw;
+    const cy = (cur - cx) / pw;
+    if (cx > 0 && !exterior[cur - 1] && !sealed[cur - 1]) { exterior[cur - 1] = 1; queue[qTail++] = cur - 1; }
+    if (cx + 1 < pw && !exterior[cur + 1] && !sealed[cur + 1]) { exterior[cur + 1] = 1; queue[qTail++] = cur + 1; }
+    if (cy > 0 && !exterior[cur - pw] && !sealed[cur - pw]) { exterior[cur - pw] = 1; queue[qTail++] = cur - pw; }
+    if (cy + 1 < ph && !exterior[cur + pw] && !sealed[cur + pw]) { exterior[cur + pw] = 1; queue[qTail++] = cur + pw; }
+  }
+
   let totalInterior = 0;
   let opaqueInterior = 0;
   let headInterior = 0;
@@ -351,7 +641,6 @@ export function fillClosedContoursRGBA(
     return { rgba: out, filledPixels: 0 };
   }
 
-  // Fill every non-exterior interior pixel UNDERNEATH existing crisp strokes with warm gouache gradient!
   let filledPixels = 0;
   for (let y = 0; y < height; y++) {
     const v = y / Math.max(1, height - 1);
@@ -362,10 +651,9 @@ export function fillClosedContoursRGBA(
 
       const oIdx = (y * width + x) * 4;
       const srcA = srcRgba[oIdx + 3];
-      if (srcA >= 245) continue; // Already fully opaque painted ink/color!
+      if (srcA >= 245) continue;
 
       const u = x / Math.max(1, width - 1);
-      // Warm hand-painted cream gouache shading (subtle top-left key light -> warm parchment shadow!)
       const shade = 1 - ((u - 0.35) * 0.06 + (v - 0.25) * 0.07);
       const baseR = inHead ? 252 : 244;
       const baseG = inHead ? 246 : 234;
@@ -375,7 +663,6 @@ export function fillClosedContoursRGBA(
       const fg = Math.max(0, Math.min(255, Math.round(baseG * shade)));
       const fb = Math.max(0, Math.min(255, Math.round(baseB * shade)));
 
-      // Alpha-composite existing anti-aliased stroke OVER the warm gouache interior fill!
       const sa = srcA / 255;
       out[oIdx] = Math.round(srcRgba[oIdx] * sa + fr * (1 - sa));
       out[oIdx + 1] = Math.round(srcRgba[oIdx + 1] * sa + fg * (1 - sa));
@@ -389,15 +676,11 @@ export function fillClosedContoursRGBA(
 }
 
 // ============================================================================
-// 3. GEODESIC INK-GRAPH LIMB SEGMENTATION (Pure, Zero Cross-Air Webbing!)
+// 3. GEODESIC INK-GRAPH LIMB SEGMENTATION (Zero-Alloc Int32Array Dial Queue!)
 // ============================================================================
 
 const PART_ORDER: LimbPartId[] = ['head', 'torso', 'arm_l', 'arm_r', 'leg_l', 'leg_r'];
 
-/**
- * Scans the lower-mid torso band (below armpits, above hips) from centerX outward
- * to find the TRUE left and right walls of the drawn torso/coat!
- */
 function detectTorsoWalls(
   rgba: Uint8ClampedArray,
   width: number,
@@ -446,8 +729,6 @@ function detectTorsoWalls(
       rightU: Math.min(0.76, Math.max(anatomy.centerX + 0.08, anatomy.shoulderRightX)),
     };
   }
-  // Use inner waist quantile (70th pct for leftU = innermost left wall, 30th pct for rightU = innermost right wall)
-  // so hands resting on hips or wide sleeves NEVER pull the torso wall outward into the arms!
   leftWalls.sort((a, b) => a - b);
   rightWalls.sort((a, b) => a - b);
   const innerL = leftWalls[Math.min(leftWalls.length - 1, Math.floor(leftWalls.length * 0.7))];
@@ -458,11 +739,6 @@ function detectTorsoWalls(
   };
 }
 
-/**
- * Computes geodesic ink-aware limb ownership for every pixel on a compact grid!
- * Flows preferentially through drawn ink (cost 2) and strongly penalizes crossing empty air (cost 24),
- * guaranteeing independent arms & legs that NEVER stick together across air!
- */
 export function computeGeodesicPartLabels(
   rgba: Uint8ClampedArray,
   width: number,
@@ -482,23 +758,42 @@ export function computeGeodesicPartLabels(
   const torsoLeftCol = Math.round(torsoWalls.leftU * (width - 1));
   const torsoRightCol = Math.round(torsoWalls.rightU * (width - 1));
 
-  // Fast Dial's bucket queue (O(N) integer priority queue — zero GC pressure!)
+  // Zero-allocation Int32Array intrusive doubly-linked Dial's priority queue
   const MAX_COST = 4096;
-  const buckets: number[][] = Array.from({ length: MAX_COST }, () => []);
+  const bucketHead = new Int32Array(MAX_COST).fill(-1);
+  const nodePrev = new Int32Array(N).fill(-1);
+  const nodeNext = new Int32Array(N).fill(-1);
+  const nodeBucket = new Int16Array(N).fill(-1);
+
+  const insertDialBucket = (idx: number, cost: number) => {
+    const oldB = nodeBucket[idx];
+    if (oldB >= 0) {
+      const p = nodePrev[idx];
+      const n = nodeNext[idx];
+      if (p >= 0) nodeNext[p] = n;
+      else bucketHead[oldB] = n;
+      if (n >= 0) nodePrev[n] = p;
+    }
+    const head = bucketHead[cost];
+    nodePrev[idx] = -1;
+    nodeNext[idx] = head;
+    if (head >= 0) nodePrev[head] = idx;
+    bucketHead[cost] = idx;
+    nodeBucket[idx] = cost;
+  };
 
   const pushSeedAt = (idx: number, partIdx: number, initCost = 0) => {
-    if (idx < 0 || idx >= N) return;
+    if (idx < 0 || idx >= N || initCost < 0 || initCost >= MAX_COST) return;
     if (initCost < dist[idx]) {
       dist[idx] = initCost;
       labels[idx] = partIdx;
-      buckets[initCost].push(idx);
+      insertDialBucket(idx, initCost);
     }
   };
 
   const pushSeed = (nx: number, ny: number, partIdx: number, initCost = 0) => {
     const gx = Math.max(0, Math.min(width - 1, Math.round(nx * (width - 1))));
     const gy = Math.max(0, Math.min(height - 1, Math.round(ny * (height - 1))));
-    // Snap seed to nearest opaque pixel within a small search radius so seeds always land ON the drawing!
     let bestIdx = gy * width + gx;
     let bestD2 = opaque[bestIdx] ? 0 : Infinity;
     if (bestD2 > 0) {
@@ -533,8 +828,6 @@ export function computeGeodesicPartLabels(
   const hipRow = Math.round(anatomy.hipV * (height - 1));
   const midCol = Math.round(anatomy.centerX * (width - 1));
   const headCol = Math.round(anatomy.headCenterX * (width - 1));
-  // Measure true head horizontal envelope near upper-head (above shoulders) so broad suit shoulders
-  // NEVER get swallowed into the rotating head segment!
   let headMinCol = Math.max(0, headCol - Math.round(width * 0.17));
   let headMaxCol = Math.min(width - 1, headCol + Math.round(width * 0.17));
   const hScanY0 = Math.max(0, Math.round((anatomy.headCenterY - 0.09) * (height - 1)));
@@ -553,16 +846,11 @@ export function computeGeodesicPartLabels(
     headMinCol = Math.max(0, measuredL - 2);
     headMaxCol = Math.min(width - 1, measuredR + 2);
   }
-  // Effective shoulder top row (broad blocky shoulders can start above chin level!)
   const shoulderTopRow = Math.max(2, Math.round((anatomy.headEndV - 0.09) * (height - 1)));
 
-  // 0: Head (center + crown)
   seedSegment(anatomy.headCenterX, Math.max(0.06, anatomy.headCenterY - 0.08), anatomy.headCenterX, anatomy.headCenterY + 0.04, 0, 4);
-  // 1: Torso (spine from below neck down to hips + upper inner shoulders outside head envelope!)
   seedSegment(anatomy.centerX, Math.min(anatomy.hipV - 0.04, anatomy.neckY + 0.05), anatomy.centerX, anatomy.hipV - 0.03, 1, 5);
 
-  // 2 & 3: Direct silhouette-aware seeding for BOTH Left Arm and Right Arm!
-  // Every opaque pixel protruding beyond the real torso walls in the upper-body zone seeds its arm directly!
   const armMinRow = Math.max(0, shoulderTopRow);
   const armMaxRow = Math.min(height - 1, hipRow + 1);
   let seededArmL = false;
@@ -578,7 +866,6 @@ export function computeGeodesicPartLabels(
         pushSeedAt(idx, 3, 0);
         seededArmR = true;
       } else if (y < neckRow && (x < headMinCol - 1 || x > headMaxCol + 1)) {
-        // Broad shoulders rising above chin height belong to Torso, never Head!
         pushSeedAt(idx, 1, 0);
       }
     }
@@ -604,7 +891,6 @@ export function computeGeodesicPartLabels(
     );
   }
 
-  // 4: Left Leg (upper-thigh right below hip -> foot)
   seedSegment(
     Math.min(anatomy.centerX - 0.06, (anatomy.centerX - 0.08 + anatomy.footLeftX) * 0.5),
     Math.min(anatomy.groundV - 0.08, anatomy.hipV + 0.04),
@@ -613,7 +899,6 @@ export function computeGeodesicPartLabels(
     4,
     6
   );
-  // 5: Right Leg (upper-thigh right below hip -> foot)
   seedSegment(
     Math.max(anatomy.centerX + 0.06, (anatomy.centerX + 0.08 + anatomy.footRightX) * 0.5),
     Math.min(anatomy.groundV - 0.08, anatomy.hipV + 0.04),
@@ -623,13 +908,17 @@ export function computeGeodesicPartLabels(
     6
   );
 
-  // 4-neighbor geodesic propagation
   for (let c = 0; c < MAX_COST; c++) {
-    const b = buckets[c];
-    if (b.length === 0) continue;
-    for (let bi = 0; bi < b.length; bi++) {
-      const cur = b[bi];
+    while (bucketHead[c] !== -1) {
+      const cur = bucketHead[c];
+      const nxt = nodeNext[cur];
+      bucketHead[c] = nxt;
+      if (nxt >= 0) nodePrev[nxt] = -1;
+      nodePrev[cur] = -1;
+      nodeNext[cur] = -1;
+      nodeBucket[cur] = -1;
       if (dist[cur] < c) continue;
+
       const lbl = labels[cur];
       const cx = cur % width;
       const cy = (cur - cx) / width;
@@ -637,24 +926,16 @@ export function computeGeodesicPartLabels(
       const relax = (nx: number, ny: number) => {
         if (nx < 0 || nx >= width || ny < 0 || ny >= height) return;
         const nIdx = ny * width + nx;
-        // Cheap through opaque character pixels, very expensive across empty air (keeps canes/props on hands, never legs!)
         let stepCost = opaque[nIdx] ? 2 : 44;
-        // Hanging arms & hand-held props (canes, umbrellas, staffs) outside the torso flow swiftly downward from hands
         if (opaque[nIdx] && ny > hipRow && ((lbl === 2 && nx < torsoLeftCol - 2) || (lbl === 3 && nx > torsoRightCol + 2))) {
           stepCost = 1;
         }
-
-        // Soft anatomical boundary guards so parts respect natural joints cleanly:
-        // - Head stays inside head horizontal column & above neck line; torso/arms may occupy shoulders beside head!
         if (lbl === 0 && (ny > neckRow + 1 || nx < headMinCol - 2 || nx > headMaxCol + 2)) stepCost += 18;
         if (lbl !== 0 && ny < neckRow - 1 && nx >= headMinCol && nx <= headMaxCol) stepCost += 18;
-        // - Torso stays cleanly inside torso walls and yields outer upper thighs to legs (keeping center hem intact!)
         if (lbl === 1 && (nx < torsoLeftCol - 1 || nx > torsoRightCol + 1)) stepCost += 18;
         if (lbl === 1 && ny > hipRow + 2 && Math.abs(nx - midCol) > 3) stepCost += 14;
-        // - Arms stop cleanly at the torso wall (never bite into chest!)
         if (lbl === 2 && nx > torsoLeftCol + 1) stepCost += 14;
         if (lbl === 3 && nx < torsoRightCol - 1) stepCost += 14;
-        // - Legs stay below hips and respect left/right midline
         if ((lbl === 4 || lbl === 5) && ny < hipRow - 1) stepCost += 12;
         if (lbl === 4 && nx > midCol + 2) stepCost += 12;
         if (lbl === 5 && nx < midCol - 2) stepCost += 12;
@@ -663,7 +944,7 @@ export function computeGeodesicPartLabels(
         if (nd < dist[nIdx] && nd < MAX_COST) {
           dist[nIdx] = nd;
           labels[nIdx] = lbl;
-          buckets[nd].push(nIdx);
+          insertDialBucket(nIdx, nd);
         }
       };
 
@@ -684,17 +965,19 @@ export function computeGeodesicPartLabels(
   };
   for (let i = 0; i < N; i++) {
     if (!opaque[i]) continue;
-    const lbl = labels[i];
-    if (lbl >= 0 && lbl < PART_ORDER.length) {
-      counts[PART_ORDER[lbl]]++;
+    let lbl = labels[i];
+    if (lbl < 0 || lbl >= PART_ORDER.length) {
+      lbl = 1;
+      labels[i] = 1;
     }
+    counts[PART_ORDER[lbl]]++;
   }
 
   return { labels, counts };
 }
 
 // ============================================================================
-// 4. FACE EYE DETECTOR (Detects Real Drawn Eyes for Natural Blinking!)
+// 4. FACE EYE DETECTOR & ON-DEMAND NIGHT HALO BAKER
 // ============================================================================
 
 export function detectFaceEyesFromPixels(
@@ -714,14 +997,11 @@ export function detectFaceEyesFromPixels(
   const cxPx = Math.round(anatomy.headCenterX * width);
   const spanX = Math.max(6, Math.round(width * 0.14));
 
-  // Locate the brightest vertical face band inside the head (skips dark hats on top & dark grins below!)
   const headTopPx = Math.max(2, Math.floor(height * 0.03));
   const headBotPx = Math.min(height - 3, Math.ceil(anatomy.headEndV * height));
   let faceStartRow = Math.max(headTopPx, Math.floor((anatomy.headCenterY - 0.08) * height));
   let faceEndRow = Math.min(headBotPx, Math.ceil((anatomy.headCenterY + 0.06) * height));
 
-  // Find the LARGEST contiguous bright vertical face band inside the head
-  // (skips striped horns / hat ornaments on top AND dark open grins below!)
   let bestRunTop = -1;
   let bestRunBot = -1;
   let curRunTop = -1;
@@ -747,7 +1027,6 @@ export function detectFaceEyesFromPixels(
       curRunTop = -1;
     }
   }
-  // Focus eye search on the upper face band (10%..44% of face height) so wide smiles/beards never interfere!
   if (bestRunTop >= 0 && bestRunBot - bestRunTop >= Math.max(10, height * 0.07)) {
     const faceH = bestRunBot - bestRunTop;
     faceStartRow = Math.max(headTopPx, bestRunTop + Math.round(faceH * 0.08));
@@ -770,7 +1049,6 @@ export function detectFaceEyesFromPixels(
         if (a < 150) continue;
         const lum = 0.299 * srcRgba[i] + 0.587 * srcRgba[i + 1] + 0.114 * srcRgba[i + 2];
         if (lum < 95) {
-          // Prefer dark pupils surrounded by light sclera/face pixels rather than outer side hair!
           const lOff = (y * width + Math.max(0, x - 3)) * 4;
           const rOff = (y * width + Math.min(width - 1, x + 3)) * 4;
           const lBright = srcRgba[lOff + 3] > 140 && srcRgba[lOff] + srcRgba[lOff + 1] + srcRgba[lOff + 2] > 420;
@@ -797,7 +1075,7 @@ export function detectFaceEyesFromPixels(
     if (Math.abs(leftEye.y - rightEye.y) < 0.06 && rightEye.x - leftEye.x > 0.032) {
       const approxR = Math.max(
         0.018,
-        Math.min(0.034, Math.sqrt((leftEye.count + rightEye.count) * 0.25) / Math.max(width, height) * 0.85)
+        Math.min(0.034, (Math.sqrt((leftEye.count + rightEye.count) * 0.25) / Math.max(width, height)) * 0.85)
       );
       return {
         found: true,
@@ -808,7 +1086,6 @@ export function detectFaceEyesFromPixels(
     }
   }
 
-  // Fallback with wider span if eyes are wide-set
   const wideL = findDarkEyeDot(cxPx - spanX, cxPx - 2);
   const wideR = findDarkEyeDot(cxPx + 2, cxPx + spanX);
   if (wideL.count >= 3 && wideR.count >= 3) {
@@ -825,116 +1102,70 @@ export function detectFaceEyesFromPixels(
   return fallback;
 }
 
-/**
- * Pure pixel-space baker for pre-tinted far limbs and crisp hand-cut paper-halo night cutouts!
- * Runs ONCE at rig-build time (<3ms) so the 60fps & GIF loops use ZERO ctx.filter calls!
- */
-function bakePartVariantsRGBA(
+/** Lazy on-demand night halo baker (invoked ONLY if a night fallback getter is actually read!) */
+function bakeNightHaloRGBA(
   srcBuf: Uint8ClampedArray,
-  sw: number,
-  sh: number,
-  bbox: { minX: number; minY: number; maxX: number; maxY: number },
+  w: number,
+  h: number,
   haloRadius: number,
-  includeDarkAndFar = true
-): {
-  darkRgba: Uint8ClampedArray;
-  nightRgba: Uint8ClampedArray;
-  nightFarRgba: Uint8ClampedArray;
-} {
-  const darkBuf = includeDarkAndFar ? new Uint8ClampedArray(sw * sh * 4) : new Uint8ClampedArray(0);
-  const nightBuf = new Uint8ClampedArray(sw * sh * 4);
-  const nightFarBuf = includeDarkAndFar ? new Uint8ClampedArray(sw * sh * 4) : new Uint8ClampedArray(0);
-  if (bbox.maxX < bbox.minX || bbox.maxY < bbox.minY) {
-    return { darkRgba: darkBuf, nightRgba: nightBuf, nightFarRgba: nightFarBuf };
-  }
+  farTint: boolean
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(w * h * 4);
+  if (w <= 0 || h <= 0 || srcBuf.length < w * h * 4) return out;
 
-  const pad = haloRadius + 1;
-  const x0 = Math.max(0, bbox.minX - pad);
-  const y0 = Math.max(0, bbox.minY - pad);
-  const x1 = Math.min(sw - 1, bbox.maxX + pad);
-  const y1 = Math.min(sh - 1, bbox.maxY + pad);
+  const hMax = new Uint8Array(w * h);
+  const dil = new Uint8Array(w * h);
 
-  const bw = x1 - x0 + 1;
-  const bh = y1 - y0 + 1;
-  const hMax = new Uint8Array(bw * bh);
-  const dil = new Uint8Array(bw * bh);
-
-  for (let ly = 0; ly < bh; ly++) {
-    const y = y0 + ly;
-    const rowOff = y * sw;
-    const hRow = ly * bw;
-    for (let lx = 0; lx < bw; lx++) {
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
       let mx = 0;
-      const sx0 = Math.max(x0, x0 + lx - haloRadius);
-      const sx1 = Math.min(x1, x0 + lx + haloRadius);
+      const sx0 = Math.max(0, x - haloRadius);
+      const sx1 = Math.min(w - 1, x + haloRadius);
       for (let sx = sx0; sx <= sx1; sx++) {
-        const a = srcBuf[(rowOff + sx) * 4 + 3];
+        const a = srcBuf[(row + sx) * 4 + 3];
         if (a > mx) mx = a;
       }
-      hMax[hRow + lx] = mx;
+      hMax[row + x] = mx;
     }
   }
-  for (let ly = 0; ly < bh; ly++) {
-    const sy0 = Math.max(0, ly - haloRadius);
-    const sy1 = Math.min(bh - 1, ly + haloRadius);
-    const dRow = ly * bw;
-    for (let lx = 0; lx < bw; lx++) {
+  for (let y = 0; y < h; y++) {
+    const sy0 = Math.max(0, y - haloRadius);
+    const sy1 = Math.min(h - 1, y + haloRadius);
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
       let mx = 0;
       for (let sy = sy0; sy <= sy1; sy++) {
-        const a = hMax[sy * bw + lx];
+        const a = hMax[sy * w + x];
         if (a > mx) mx = a;
       }
-      dil[dRow + lx] = mx;
+      dil[row + x] = mx;
     }
   }
 
-  for (let ly = 0; ly < bh; ly++) {
-    const y = y0 + ly;
-    const dRow = ly * bw;
-    for (let lx = 0; lx < bw; lx++) {
-      const x = x0 + lx;
-      const off = (y * sw + x) * 4;
-      const a = srcBuf[off + 3];
-      const haloA = dil[dRow + lx];
-
-      if (includeDarkAndFar && a > 0) {
-        darkBuf[off] = Math.round(srcBuf[off] * 0.85);
-        darkBuf[off + 1] = Math.round(srcBuf[off + 1] * 0.84);
-        darkBuf[off + 2] = Math.round(srcBuf[off + 2] * 0.87);
-        darkBuf[off + 3] = a;
-      }
-
-      if (haloA > 16) {
-        const sa = a / 255;
-        const ha = Math.min(1, (haloA / 255) * 0.9);
-        const outA = sa + ha * (1 - sa);
-        if (outA > 0.01) {
-          const nr = (srcBuf[off] * sa + 252 * ha * (1 - sa)) / outA;
-          const ng = (srcBuf[off + 1] * sa + 240 * ha * (1 - sa)) / outA;
-          const nb = (srcBuf[off + 2] * sa + 212 * ha * (1 - sa)) / outA;
-          nightBuf[off] = Math.min(255, Math.round(nr));
-          nightBuf[off + 1] = Math.min(255, Math.round(ng));
-          nightBuf[off + 2] = Math.min(255, Math.round(nb));
-          nightBuf[off + 3] = Math.min(255, Math.round(outA * 255));
-
-          if (includeDarkAndFar) {
-            const fr = (srcBuf[off] * 0.86 * sa + 218 * ha * (1 - sa)) / outA;
-            const fg = (srcBuf[off + 1] * 0.86 * sa + 212 * ha * (1 - sa)) / outA;
-            const fb = (srcBuf[off + 2] * 0.9 * sa + 196 * ha * (1 - sa)) / outA;
-            nightFarBuf[off] = Math.min(255, Math.round(fr));
-            nightFarBuf[off + 1] = Math.min(255, Math.round(fg));
-            nightFarBuf[off + 2] = Math.min(255, Math.round(fb));
-            nightFarBuf[off + 3] = Math.min(255, Math.round(outA * 255));
-          }
-        }
-      }
+  for (let i = 0; i < w * h; i++) {
+    const haloA = dil[i];
+    if (haloA <= 16) continue;
+    const off = i * 4;
+    const a = srcBuf[off + 3];
+    const sa = a / 255;
+    const ha = Math.min(1, (haloA / 255) * 0.9);
+    const outA = sa + ha * (1 - sa);
+    if (outA <= 0.01) continue;
+    if (!farTint) {
+      out[off] = Math.min(255, Math.round((srcBuf[off] * sa + 252 * ha * (1 - sa)) / outA));
+      out[off + 1] = Math.min(255, Math.round((srcBuf[off + 1] * sa + 240 * ha * (1 - sa)) / outA));
+      out[off + 2] = Math.min(255, Math.round((srcBuf[off + 2] * sa + 212 * ha * (1 - sa)) / outA));
+    } else {
+      out[off] = Math.min(255, Math.round((srcBuf[off] * 0.86 * sa + 218 * ha * (1 - sa)) / outA));
+      out[off + 1] = Math.min(255, Math.round((srcBuf[off + 1] * 0.86 * sa + 212 * ha * (1 - sa)) / outA));
+      out[off + 2] = Math.min(255, Math.round((srcBuf[off + 2] * 0.9 * sa + 196 * ha * (1 - sa)) / outA));
     }
+    out[off + 3] = Math.min(255, Math.round(outA * 255));
   }
-
-  return { darkRgba: darkBuf, nightRgba: nightBuf, nightFarRgba: nightFarBuf };
+  return out;
 }
 
-/** Pure Worker-safe box-area RGBA downsampler (replaces DOM gctx.drawImage) */
 function downsampleRgbaToGrid(
   src: Uint8ClampedArray,
   sw: number,
@@ -997,14 +1228,33 @@ function rgbaToHtmlCanvas(rgba: Uint8ClampedArray, w: number, h: number): HTMLCa
   return c;
 }
 
+function croppedPatchToFullCanvas(
+  patchRgba: Uint8ClampedArray,
+  cropX: number,
+  cropY: number,
+  cropW: number,
+  cropH: number,
+  sw: number,
+  sh: number
+): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = sw;
+  c.height = sh;
+  if (cropW > 0 && cropH > 0 && patchRgba.length === cropW * cropH * 4) {
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      const img = ctx.createImageData(cropW, cropH);
+      img.data.set(patchRgba);
+      ctx.putImageData(img, cropX, cropY);
+    }
+  }
+  return c;
+}
+
 // ============================================================================
-// 5. PURE RGBA WORKER-SAFE PACK BUILDER + MAIN-THREAD CANVAS HYDRATION
+// 5. PURE RGBA WORKER-SAFE PACK BUILDER + 1-CANVAS LAZY HYDRATION
 // ============================================================================
 
-/**
- * Pure pixel-buffer (`Uint8ClampedArray`) character base builder with ZERO DOM/HTMLCanvas dependencies.
- * Runs identically inside `rigWorker.ts` (off-main-thread!), Node/Vitest, and browsers.
- */
 export function prepareRigPackBaseRGBA(
   srcRgba: Uint8ClampedArray,
   sw: number,
@@ -1013,23 +1263,10 @@ export function prepareRigPackBaseRGBA(
 ): PreparedRigPackBaseRGBA {
   const anatomy: DrawingAnatomy = { ...initialAnatomy };
 
-  // 1. Auto-fill enclosed head/torso contours with warm gouache paper volume
   const { rgba: filledRgba } = fillClosedContoursRGBA(srcRgba, sw, sh, anatomy.headEndV);
-
-  const haloR = Math.max(2, Math.min(5, Math.round(Math.min(sw, sh) * 0.014)));
-  const { nightRgba: nightFilledRgba } = bakePartVariantsRGBA(
-    filledRgba,
-    sw,
-    sh,
-    { minX: 0, minY: 0, maxX: sw - 1, maxY: sh - 1 },
-    haloR,
-    false
-  );
-
-  // 2. Detect real drawn eyes for natural blinking
+  const nightFilledRgba = new Uint8ClampedArray(0);
   const eyes = detectFaceEyesFromPixels(srcRgba, sw, sh, anatomy);
 
-  // 3. Downscale to compact analysis grid (<= 112px) in pure RGBA (zero DOM canvas!)
   const maxGrid = 112;
   const scale = Math.min(1, maxGrid / Math.max(sw, sh));
   const gw = Math.max(24, Math.round(sw * scale));
@@ -1084,7 +1321,6 @@ export function prepareRigPackBaseRGBA(
     },
   };
 
-  // Refine real shoulder Y and hip X directly from segmented pixels
   {
     const armLCol = Math.round(torsoWalls.leftU * (gw - 1));
     const armRCol = Math.round(torsoWalls.rightU * (gw - 1));
@@ -1129,25 +1365,30 @@ export function prepareRigPackBaseRGBA(
   const partsRgba = {} as Record<LimbPartId, PreparedLimbPartRGBA>;
   const jointOverlapPx = Math.max(10, Math.round(Math.min(sw, sh) * 0.068));
   const hipMaxY = Math.round(anatomy.hipV * (sh - 1)) + 4;
+  const keepAlphaScratch = new Uint8Array(sw * sh);
+  const padX = Math.max(1, Math.ceil(sw * CROPPED_UV_MARGIN));
+  const padY = Math.max(1, Math.ceil(sh * CROPPED_UV_MARGIN));
 
   PART_ORDER.forEach((partId, partIdx) => {
     const spec = jointSpecs[partId];
-    const outBuf = new Uint8ClampedArray(sw * sh * 4);
+    keepAlphaScratch.fill(0);
 
     const jxPx = spec.root.x * (sw - 1);
     const jyPx = spec.root.y * (sh - 1);
 
     let minX = sw;
     let minY = sh;
-    let maxX = 0;
-    let maxY = 0;
+    let maxX = -1;
+    let maxY = -1;
     let pxCount = 0;
 
     for (let y = 0; y < sh; y++) {
       const gy = Math.min(gh - 1, Math.floor((y / Math.max(1, sh - 1)) * (gh - 1)));
       const gRow = gy * gw;
+      const sRow = y * sw;
       for (let x = 0; x < sw; x++) {
-        const srcOff = (y * sw + x) * 4;
+        const idx = sRow + x;
+        const srcOff = idx * 4;
         const a = filledRgba[srcOff + 3];
         if (a < 16) continue;
 
@@ -1190,28 +1431,66 @@ export function prepareRigPackBaseRGBA(
         }
 
         if (keepAlpha > 0.02) {
-          outBuf[srcOff] = filledRgba[srcOff];
-          outBuf[srcOff + 1] = filledRgba[srcOff + 1];
-          outBuf[srcOff + 2] = filledRgba[srcOff + 2];
-          outBuf[srcOff + 3] = Math.round(a * keepAlpha);
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-          pxCount++;
+          const outA = Math.round(a * keepAlpha);
+          if (outA > 0) {
+            keepAlphaScratch[idx] = outA;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+            pxCount++;
+          }
+        }
+      }
+    }
+
+    // Compute cropped rectangle with ±0.04 UV safety margin clamped to [0..sw, 0..sh]
+    const hasPixels = pxCount > 0 && maxX >= minX && maxY >= minY;
+    const cropX = hasPixels ? Math.max(0, minX - padX) : 0;
+    const cropY = hasPixels ? Math.max(0, minY - padY) : 0;
+    const cropEndX = hasPixels ? Math.min(sw, maxX + 1 + padX) : 1;
+    const cropEndY = hasPixels ? Math.min(sh, maxY + 1 + padY) : 1;
+    const cropW = Math.max(1, cropEndX - cropX);
+    const cropH = Math.max(1, cropEndY - cropY);
+
+    const cropRgba = new Uint8ClampedArray(cropW * cropH * 4);
+    const cropDarkRgba = new Uint8ClampedArray(cropW * cropH * 4);
+
+    if (hasPixels) {
+      for (let y = minY; y <= maxY; y++) {
+        const sRow = y * sw;
+        const dRow = (y - cropY) * cropW;
+        for (let x = minX; x <= maxX; x++) {
+          const outA = keepAlphaScratch[sRow + x];
+          if (outA === 0) continue;
+          const sOff = (sRow + x) * 4;
+          const dOff = (dRow + (x - cropX)) * 4;
+          const r = filledRgba[sOff];
+          const g = filledRgba[sOff + 1];
+          const b = filledRgba[sOff + 2];
+          cropRgba[dOff] = r;
+          cropRgba[dOff + 1] = g;
+          cropRgba[dOff + 2] = b;
+          cropRgba[dOff + 3] = outA;
+
+          cropDarkRgba[dOff] = Math.round(r * 0.85);
+          cropDarkRgba[dOff + 1] = Math.round(g * 0.84);
+          cropDarkRgba[dOff + 2] = Math.round(b * 0.87);
+          cropDarkRgba[dOff + 3] = outA;
         }
       }
     }
 
     let refinedEnd = { ...spec.end };
-    if (pxCount > 12) {
+    if (pxCount > 12 && hasPixels) {
       const tipBand = Math.max(4, Math.round((maxX - minX) * 0.14));
       if (partId === 'arm_l') {
         let sy = 0;
         let cnt = 0;
         for (let y = minY; y <= maxY; y++) {
+          const sRow = y * sw;
           for (let x = minX; x <= Math.min(maxX, minX + tipBand); x++) {
-            if (outBuf[(y * sw + x) * 4 + 3] > 60) {
+            if (keepAlphaScratch[sRow + x] > 60) {
               sy += y;
               cnt++;
             }
@@ -1225,8 +1504,9 @@ export function prepareRigPackBaseRGBA(
         let sy = 0;
         let cnt = 0;
         for (let y = minY; y <= maxY; y++) {
+          const sRow = y * sw;
           for (let x = Math.max(minX, maxX - tipBand); x <= maxX; x++) {
-            if (outBuf[(y * sw + x) * 4 + 3] > 60) {
+            if (keepAlphaScratch[sRow + x] > 60) {
               sy += y;
               cnt++;
             }
@@ -1241,8 +1521,9 @@ export function prepareRigPackBaseRGBA(
         let sx = 0;
         let cnt = 0;
         for (let y = Math.max(minY, maxY - footBand); y <= maxY; y++) {
+          const sRow = y * sw;
           for (let x = minX; x <= maxX; x++) {
-            if (outBuf[(y * sw + x) * 4 + 3] > 60) {
+            if (keepAlphaScratch[sRow + x] > 60) {
               sx += x;
               cnt++;
             }
@@ -1259,25 +1540,24 @@ export function prepareRigPackBaseRGBA(
       y: (spec.root.y + refinedEnd.y) * 0.5,
     };
 
-    const { darkRgba, nightRgba, nightFarRgba } = bakePartVariantsRGBA(
-      outBuf,
-      sw,
-      sh,
-      { minX, minY, maxX, maxY },
-      haloR,
-      true
-    );
-
     partsRgba[partId] = {
       id: partId,
-      rgba: outBuf,
-      darkRgba,
-      nightRgba,
-      nightFarRgba,
-      u0: maxX >= minX ? minX / sw : 0,
-      v0: maxY >= minY ? minY / sh : 0,
-      u1: maxX >= minX ? (maxX + 1) / sw : 1,
-      v1: maxY >= minY ? (maxY + 1) / sh : 1,
+      rgba: cropRgba,
+      darkRgba: cropDarkRgba,
+      nightRgba: new Uint8ClampedArray(0),
+      nightFarRgba: new Uint8ClampedArray(0),
+      cropX,
+      cropY,
+      cropW,
+      cropH,
+      cropU0: cropX / sw,
+      cropV0: cropY / sh,
+      cropU1: (cropX + cropW) / sw,
+      cropV1: (cropY + cropH) / sh,
+      u0: hasPixels ? minX / sw : 0,
+      v0: hasPixels ? minY / sh : 0,
+      u1: hasPixels ? (maxX + 1) / sw : 1,
+      v1: hasPixels ? (maxY + 1) / sh : 1,
       root: spec.root,
       mid: refinedMid,
       end: refinedEnd,
@@ -1420,18 +1700,38 @@ export function hydrateRigPackFromWorkerData(
 ): RiggedCharacterPack {
   const { sw, sh } = base;
   const anatomy = base.anatomy;
+  const haloR = Math.max(2, Math.min(5, Math.round(Math.min(sw, sh) * 0.014)));
+
+  // THE ONLY EAGER CANVAS ALLOCATION (`26 -> 1` canvas diet!)
   const filledCanvas = rgbaToHtmlCanvas(base.filledRgba, sw, sh);
-  const nightFilledCanvas = rgbaToHtmlCanvas(base.nightFilledRgba, sw, sh);
 
   const parts = {} as Record<LimbPartId, SegmentedLimbPart>;
+  const partDisposers: Array<() => void> = [];
   for (const partId of PART_ORDER) {
     const p = base.partsRgba[partId];
-    parts[partId] = {
+    const cropX = p.cropW > 0 ? p.cropX : 0;
+    const cropY = p.cropH > 0 ? p.cropY : 0;
+    const cropW = p.cropW > 0 ? p.cropW : sw;
+    const cropH = p.cropH > 0 ? p.cropH : sh;
+    const croppedPatch: CroppedLimbPatch = {
+      cropX,
+      cropY,
+      cropW,
+      cropH,
+      cropU0: p.cropW > 0 ? p.cropU0 : 0,
+      cropV0: p.cropH > 0 ? p.cropV0 : 0,
+      cropU1: p.cropW > 0 ? p.cropU1 : 1,
+      cropV1: p.cropH > 0 ? p.cropV1 : 1,
+      rgba: p.rgba,
+      darkRgba: p.darkRgba,
+    };
+
+    let lazyCanvas: HTMLCanvasElement | null = null;
+    let lazyDarkCanvas: HTMLCanvasElement | null = null;
+
+    const partObj = {
       id: partId,
-      canvas: rgbaToHtmlCanvas(p.rgba, sw, sh),
-      darkCanvas: rgbaToHtmlCanvas(p.darkRgba, sw, sh),
-      nightCanvas: rgbaToHtmlCanvas(p.nightRgba, sw, sh),
-      nightFarCanvas: rgbaToHtmlCanvas(p.nightFarRgba, sw, sh),
+      croppedPatch,
       u0: p.u0,
       v0: p.v0,
       u1: p.u1,
@@ -1440,7 +1740,56 @@ export function hydrateRigPackFromWorkerData(
       mid: { ...p.mid },
       end: { ...p.end },
       pixelCount: p.pixelCount,
-    };
+    } as SegmentedLimbPart;
+
+    Object.defineProperty(partObj, 'canvas', {
+      enumerable: true,
+      configurable: true,
+      get(): HTMLCanvasElement {
+        if (!lazyCanvas) {
+          lazyCanvas = croppedPatchToFullCanvas(croppedPatch.rgba, cropX, cropY, cropW, cropH, sw, sh);
+        }
+        return lazyCanvas;
+      },
+    });
+
+    Object.defineProperty(partObj, 'darkCanvas', {
+      enumerable: true,
+      configurable: true,
+      get(): HTMLCanvasElement {
+        if (!lazyDarkCanvas) {
+          lazyDarkCanvas = croppedPatchToFullCanvas(croppedPatch.darkRgba, cropX, cropY, cropW, cropH, sw, sh);
+        }
+        return lazyDarkCanvas;
+      },
+    });
+
+    partDisposers.push(() => {
+      if (lazyCanvas && lazyCanvas !== sourceCanvas) {
+        lazyCanvas.width = 0;
+        lazyCanvas.height = 0;
+        lazyCanvas = null;
+      }
+      if (lazyDarkCanvas && lazyDarkCanvas !== sourceCanvas) {
+        lazyDarkCanvas.width = 0;
+        lazyDarkCanvas.height = 0;
+        lazyDarkCanvas = null;
+      }
+      const cachedCrop = _croppedCanvasCache.get(partObj);
+      if (cachedCrop) {
+        if (cachedCrop.normal && cachedCrop.normal !== sourceCanvas) {
+          cachedCrop.normal.width = 0;
+          cachedCrop.normal.height = 0;
+        }
+        if (cachedCrop.dark && cachedCrop.dark !== sourceCanvas) {
+          cachedCrop.dark.width = 0;
+          cachedCrop.dark.height = 0;
+        }
+        _croppedCanvasCache.delete(partObj);
+      }
+    });
+
+    parts[partId] = partObj;
   }
 
   const isHumanoid = creatureClass === 'humanoid';
@@ -1466,9 +1815,9 @@ export function hydrateRigPackFromWorkerData(
     anatomy.footRightX = skinnedMesh.bones[10].end.x;
   }
 
-  return {
+  let lazyNightFilledCanvas: HTMLCanvasElement | null = null;
+  const packObj = {
     filledCanvas,
-    nightFilledCanvas,
     sourceCanvas,
     anatomy,
     eyes: base.eyes,
@@ -1481,7 +1830,43 @@ export function hydrateRigPackFromWorkerData(
     hasDrawnMouth: base.hasDrawnMouth,
     skinnedMesh,
     silhouetteMesh,
-  };
+    disposeLazyCanvases() {
+      for (let i = 0; i < partDisposers.length; i++) {
+        partDisposers[i]();
+      }
+      if (lazyNightFilledCanvas && lazyNightFilledCanvas !== sourceCanvas) {
+        lazyNightFilledCanvas.width = 0;
+        lazyNightFilledCanvas.height = 0;
+        lazyNightFilledCanvas = null;
+      }
+      if (filledCanvas && filledCanvas !== sourceCanvas) {
+        filledCanvas.width = 0;
+        filledCanvas.height = 0;
+      }
+    },
+  } as RiggedCharacterPack;
+
+  Object.defineProperty(packObj, 'nightFilledCanvas', {
+    enumerable: true,
+    configurable: true,
+    get(): HTMLCanvasElement {
+      if (!lazyNightFilledCanvas) {
+        let srcPixels = base.filledRgba;
+        if (srcPixels.length < sw * sh * 4) {
+          const ctx = filledCanvas.getContext('2d', { willReadFrequently: true });
+          srcPixels = ctx ? ctx.getImageData(0, 0, sw, sh).data : new Uint8ClampedArray(sw * sh * 4);
+        }
+        const nightRgba =
+          base.nightFilledRgba.length === sw * sh * 4
+            ? base.nightFilledRgba
+            : bakeNightHaloRGBA(srcPixels, sw, sh, haloR, false);
+        lazyNightFilledCanvas = rgbaToHtmlCanvas(nightRgba, sw, sh);
+      }
+      return lazyNightFilledCanvas;
+    },
+  });
+
+  return packObj;
 }
 
 export interface BuildRigPackOptions {
@@ -1513,11 +1898,6 @@ export function buildRiggedCharacterPack(
   return hydrateRigPackFromWorkerData(sourceCanvas, base, skinnedMesh, silhouetteMesh, creatureClass);
 }
 
-/**
- * INKTROPE V4 Full-Pipeline Async Rig Builder — offloads BOTH `prepareRigPackBaseRGBA`
- * (gouache contour fill, halo variants, geodesic limb segmentation) AND conforming mesh
- * construction (`rigWorker.ts`) off the UI thread with cancellable request coalescing!
- */
 export async function buildRiggedCharacterPackAsync(
   sourceCanvas: HTMLCanvasElement,
   anatomy: DrawingAnatomy,
@@ -1548,7 +1928,6 @@ export async function buildRiggedCharacterPackAsync(
     );
   }
 
-  // Fallback path if Worker is disabled in Node/Vitest
   const base = prepareRigPackBaseRGBA(srcRgba, sw, sh, anatomy);
   const creatureClass = resolveCreatureClassFromBaseRGBA(base, opts?.creatureClass);
   const skinnedMesh =

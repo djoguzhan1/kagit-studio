@@ -22,6 +22,11 @@ class DrawingTimelapseRecorder {
     if (projectId !== this.projectId) {
       this.projectId = projectId;
       this.snapshots = [];
+      if (this.tempCanvas) {
+        this.tempCanvas.width = 0;
+        this.tempCanvas.height = 0;
+        this.tempCanvas = null;
+      }
     }
   }
 
@@ -35,6 +40,11 @@ class DrawingTimelapseRecorder {
 
   public clear(): void {
     this.snapshots = [];
+    if (this.tempCanvas) {
+      this.tempCanvas.width = 0;
+      this.tempCanvas.height = 0;
+      this.tempCanvas = null;
+    }
   }
 
   public async captureCanvas(source: HTMLCanvasElement): Promise<void> {
@@ -104,10 +114,6 @@ class DrawingTimelapseRecorder {
             }
           },
         });
-        if (cachedBmp) {
-          (cachedBmp as ImageBitmap).close();
-          cachedBmp = null;
-        }
         if (mp4Blob) {
           const filename = `${safeBase}_timelapse.mp4`;
           this.triggerBlobDownload(mp4Blob, filename);
@@ -117,13 +123,14 @@ class DrawingTimelapseRecorder {
       } finally {
         if (cachedBmp) {
           (cachedBmp as ImageBitmap).close();
+          cachedBmp = null;
         }
       }
     }
 
-    // Fallback Path: MediaRecorder prioritizing MP4 BEFORE WebM!
+    // Fallback Path: MediaRecorder prioritizing MP4 BEFORE WebM, with leak-free stream & canvas cleanup!
     const chosen = pickBestMediaRecorderFormat(false);
-    if (!chosen) {
+    if (!chosen || typeof document === 'undefined') {
       throw new Error('Video recording is not supported in this browser.');
     }
 
@@ -132,41 +139,65 @@ class DrawingTimelapseRecorder {
     c.height = this.targetH;
     const ctx = c.getContext('2d')!;
 
-    const stream = c.captureStream(24);
-    const recorder = new MediaRecorder(stream, {
-      mimeType: chosen.mime,
-      videoBitsPerSecond: 2_800_000,
-    });
-    const chunks: Blob[] = [];
-    recorder.ondataavailable = (e) => {
-      if (e.data.size > 0) chunks.push(e.data);
-    };
+    let stream: MediaStream | null = null;
+    let recorder: MediaRecorder | null = null;
 
-    const done = new Promise<Blob>((resolve) => {
-      recorder.onstop = () => resolve(new Blob(chunks, { type: chosen.mime }));
-    });
+    try {
+      stream = c.captureStream(24);
+      recorder = new MediaRecorder(stream, {
+        mimeType: chosen.mime,
+        videoBitsPerSecond: 2_800_000,
+      });
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) chunks.push(e.data);
+      };
 
-    recorder.start(100);
-    const stepMs = Math.max(45, Math.min(180, Math.round(7000 / this.snapshots.length)));
+      const done = new Promise<Blob>((resolve, reject) => {
+        recorder!.onstop = () => resolve(new Blob(chunks, { type: chosen.mime }));
+        recorder!.onerror = () => reject(new Error('MediaRecorder error during timelapse export.'));
+      });
 
-    for (let i = 0; i < this.snapshots.length; i++) {
-      onProgress?.(
-        `${i + 1}/${this.snapshots.length}`,
-        Math.round(((i + 1) / this.snapshots.length) * 90)
-      );
-      const bmp = await createImageBitmap(this.snapshots[i]);
-      ctx.drawImage(bmp, 0, 0, c.width, c.height);
-      bmp.close();
-      await new Promise((r) => setTimeout(r, stepMs));
+      recorder.start(100);
+      const stepMs = Math.max(45, Math.min(180, Math.round(7000 / this.snapshots.length)));
+
+      for (let i = 0; i < this.snapshots.length; i++) {
+        onProgress?.(
+          `${i + 1}/${this.snapshots.length}`,
+          Math.round(((i + 1) / this.snapshots.length) * 90)
+        );
+        const bmp = await createImageBitmap(this.snapshots[i]);
+        try {
+          ctx.drawImage(bmp, 0, 0, c.width, c.height);
+        } finally {
+          bmp.close();
+        }
+        await new Promise((r) => setTimeout(r, stepMs));
+      }
+      await new Promise((r) => setTimeout(r, 900));
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+      const outBlob = await done;
+      onProgress?.('100%', 100);
+
+      const filename = `${safeBase}_timelapse.${chosen.ext}`;
+      this.triggerBlobDownload(outBlob, filename);
+      return { filename, blob: outBlob };
+    } finally {
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+      c.width = 0;
+      c.height = 0;
     }
-    await new Promise((r) => setTimeout(r, 900));
-    recorder.stop();
-    const outBlob = await done;
-    onProgress?.('100%', 100);
-
-    const filename = `${safeBase}_timelapse.${chosen.ext}`;
-    this.triggerBlobDownload(outBlob, filename);
-    return { filename, blob: outBlob };
   }
 
   private triggerBlobDownload(blob: Blob, filename: string): void {

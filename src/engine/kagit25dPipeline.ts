@@ -11,13 +11,37 @@ import type {
 import type { StudioLocale } from '../types/studio';
 import { canvasToPngBlob, loadBlob, makeId, saveBlob } from './db';
 import { buildZipBlob, parseZipBytes, type ZipEntryInput } from './zipBuilder';
-import { sanitizeImportMime, triggerDownload } from './exportEngine';
 import { analyzeCanvasAnatomy } from './cartoonMotionEngine';
-import { buildRiggedCharacterPackAsync } from './skeletonSkinEngine';
+import {
+  blitCroppedPartFromFullSourceRect,
+  buildRiggedCharacterPackAsync,
+  type LimbPartId,
+} from './skeletonSkinEngine';
 import { computeDepthAndNormalAsync } from './rigWorkerClient';
 import { stripPaperBackgroundBfsRGBA } from './characterIntakeEngine';
 import { translate } from '../i18n/translations';
 import { useStudioStore } from '../store/useStudioStore';
+
+const SAFE_PACKAGE_MIMES = new Set<string>([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'audio/webm',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/aac',
+]);
+
+function sanitizePackageMime(mime: string | undefined | null, fallback: string): string {
+  if (!mime || typeof mime !== 'string') return fallback;
+  const normalized = mime.split(';')[0].trim().toLowerCase();
+  return SAFE_PACKAGE_MIMES.has(normalized) ? normalized : fallback;
+}
 
 export type CinemaLookId =
   | 'ghibli-watercolor'
@@ -221,7 +245,7 @@ function ensureTransparentCharacterCanvas(
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
-  const ctx = c.getContext('2d')!;
+  const ctx = c.getContext('2d', { willReadFrequently: true })!;
   ctx.drawImage(source, 0, 0, w, h);
 
   const img = ctx.getImageData(0, 0, w, h);
@@ -238,7 +262,7 @@ export async function decomposeCharacterLocally(
   const clean = ensureTransparentCharacterCanvas(source);
   const W = clean.width;
   const H = clean.height;
-  const ctx = clean.getContext('2d')!;
+  const ctx = clean.getContext('2d', { willReadFrequently: true })!;
   const imgData = ctx.getImageData(0, 0, W, H);
   const d = imgData.data;
 
@@ -269,7 +293,7 @@ export async function decomposeCharacterLocally(
   const cropC = document.createElement('canvas');
   cropC.width = bw;
   cropC.height = bh;
-  cropC.getContext('2d')!.drawImage(clean, minX, minY, bw, bh, 0, 0, bw, bh);
+  cropC.getContext('2d', { willReadFrequently: true })!.drawImage(clean, minX, minY, bw, bh, 0, 0, bw, bh);
   const anatomy = analyzeCanvasAnatomy(cropC);
   const pack = await buildRiggedCharacterPackAsync(cropC, anatomy);
 
@@ -306,7 +330,8 @@ export async function decomposeCharacterLocally(
     ];
 
     for (const rm of roleMeta) {
-      const seg = pack.parts[rm.role as keyof typeof pack.parts];
+      const partId = rm.role as LimbPartId;
+      const seg = pack.parts[partId];
       if (!seg || seg.pixelCount < 4) continue;
       const sx0 = Math.max(0, Math.floor(seg.u0 * bw) - 2);
       const sy0 = Math.max(0, Math.floor(seg.v0 * bh) - 2);
@@ -328,7 +353,8 @@ export async function decomposeCharacterLocally(
         pctx.fill();
         pctx.restore();
       }
-      pctx.drawImage(seg.canvas, sx0, sy0, pw, ph, 0, 0, pw, ph);
+      // Blit directly from cropped limb patch (0 lazy full-actor `seg.canvas` materializations!)
+      blitCroppedPartFromFullSourceRect(pctx, pack, partId, sx0, sy0, pw, ph, 0, 0, pw, ph);
 
       const blobKey = await saveBlob(await canvasToPngBlob(pc));
       parts.push({
@@ -353,8 +379,9 @@ export async function decomposeCharacterLocally(
   const mc = document.createElement('canvas');
   mc.width = mapW;
   mc.height = mapH;
-  mc.getContext('2d')!.drawImage(clean, 0, 0, mapW, mapH);
-  const mRgba = mc.getContext('2d')!.getImageData(0, 0, mapW, mapH).data;
+  const mctx = mc.getContext('2d', { willReadFrequently: true })!;
+  mctx.drawImage(clean, 0, 0, mapW, mapH);
+  const mRgba = mctx.getImageData(0, 0, mapW, mapH).data;
   const { depthRgba, normalRgba } = await computeDepthAndNormalAsync(mRgba, mapW, mapH);
 
   const dc = document.createElement('canvas');
@@ -580,7 +607,6 @@ export function analyzeSmartBackgroundDepthRGBA(
     let bestScore = -1;
     let bestRow = Math.round(detectedHorizonY * H);
     for (let y = yMinSearch; y <= yMaxSearch; y++) {
-      // 5-tap smoothing + gentle prior centered around hintHorizonY
       const sm =
         (rowScores[Math.max(yMinSearch, y - 2)] +
           2 * rowScores[Math.max(yMinSearch, y - 1)] +
@@ -612,7 +638,6 @@ export function analyzeSmartBackgroundDepthRGBA(
   for (let y = 0; y < skySampleRows; y++) {
     for (let x = 0; x < W; x++) {
       const i = y * W + x;
-      // Prefer calm low-gradient pixels when estimating sky/backdrop color
       if (gradMag[i] > 0.25 && skyCnt > 16) continue;
       const o = i * 4;
       const r = rgba[o] / 255;
@@ -643,7 +668,6 @@ export function analyzeSmartBackgroundDepthRGBA(
   const skyProb = new Float32Array(N);
   const fgCandidate = new Uint8Array(N);
 
-  // Estimate row-wise median/mean luminance so vertical foreground silhouettes/pillars stand out from their row!
   const rowMeanLum = new Float32Array(H);
   for (let y = 0; y < H; y++) {
     let s = 0;
@@ -669,7 +693,6 @@ export function analyzeSmartBackgroundDepthRGBA(
       const pSky = clamp01(colorAff * flatAff * (0.25 + 0.75 * skyPrior));
       skyProb[i] = pSky;
 
-      // Candidate foreground occluder pixel: distinctly non-sky AND high contrast against row background or strong edge/dark silhouette
       const rgbDistFromSky = Math.hypot(r - meanR, g - meanG, b - meanB);
       const rowContrast = Math.abs(lum[i] - rowMeanLum[y]);
       if (
@@ -683,10 +706,6 @@ export function analyzeSmartBackgroundDepthRGBA(
   }
 
   // (c) Connected-Component Extraction for True Foreground Occluders (Z5)
-  // Strict criteria:
-  //   1. Bottom-anchored (`maxY >= floor(0.88 * H)`)
-  //   2. Crosses horizon vertically (`minY <= floor(yhRow - 0.08 * H)`)
-  //   3. Columnar foreground silhouette (`bboxW <= 0.28 * W`, `area <= 0.24 * N`, vertical Sobel boundary support)
   const visited = new Uint8Array(N);
   const z5Raw = new Float32Array(N);
   const queue = new Int32Array(N);
@@ -757,7 +776,6 @@ export function analyzeSmartBackgroundDepthRGBA(
 
     if (isTrueForegroundPillar) {
       for (const idx of compPixels) {
-        // Double-guard: sky-colored pixels never leak into Z5
         if (skyProb[idx] < 0.25) {
           z5Raw[idx] = 1;
         }
@@ -813,7 +831,6 @@ export function analyzeSmartBackgroundDepthRGBA(
       } else {
         const uFrac = y / Math.max(1, yhRow);
         const skyDepth = 0.04 + 0.09 * uFrac;
-        // Non-sky midground structures rising above horizon (hills, buildings, foliage)
         const darkMass = clamp01((0.65 - lum[i]) * 0.55);
         const structDepth = 0.24 + 0.22 * uFrac + 0.14 * edgeTex + 0.08 * darkMass;
         dVal = skyDepth * pSky + structDepth * (1 - pSky);
@@ -836,7 +853,7 @@ export function analyzeSmartBackgroundDepthRGBA(
       let wAcc = 0;
       for (let dy = -1; dy <= 1; dy++) {
         const ny = Math.max(0, Math.min(H - 1, y + dy));
-        for (let dx = -1; dx <= 1; dx++) {
+        for (let dx = -1; dy !== 99 && dx <= 1; dx++) {
           const nx = Math.max(0, Math.min(W - 1, x + dx));
           const nIdx = ny * W + nx;
           const spatialW = dx === 0 && dy === 0 ? 2.0 : dx === 0 || dy === 0 ? 1.0 : 0.6;
@@ -883,6 +900,83 @@ function sampleFieldBilinear(
   return (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
 }
 
+/**
+ * Fills foreground disocclusion holes (`z5Alpha > 0.12`) and border fringes on `AW × AH` via
+ * scanline neighbor-pixel extension (`komşu piksel uzatması`) so Z0 never exposes ghost pillars or edge seams!
+ */
+function buildNeighborExtendedZ0PatchRGBA(
+  anaRgba: Uint8ClampedArray,
+  aw: number,
+  ah: number,
+  z5Alpha: Float32Array
+): { patched: Uint8ClampedArray; hasMask: boolean } {
+  const out = new Uint8ClampedArray(anaRgba);
+  let hasMask = false;
+
+  // Dilate mask by 2px on AWxAH so foreground silhouettes leave zero dark halos on Z0
+  const mask = new Uint8Array(aw * ah);
+  for (let y = 0; y < ah; y++) {
+    for (let x = 0; x < aw; x++) {
+      if (z5Alpha[y * aw + x] > 0.12) {
+        hasMask = true;
+        for (let dy = -2; dy <= 2; dy++) {
+          const ny = Math.max(0, Math.min(ah - 1, y + dy));
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = Math.max(0, Math.min(aw - 1, x + dx));
+            mask[ny * aw + nx] = 1;
+          }
+        }
+      }
+    }
+  }
+  if (!hasMask) return { patched: out, hasMask: false };
+
+  // Horizontal scanline neighbor-pixel extension across each occluded span [startX .. endX]
+  for (let y = 0; y < ah; y++) {
+    let x = 0;
+    while (x < aw) {
+      if (!mask[y * aw + x]) {
+        x++;
+        continue;
+      }
+      const startX = x;
+      while (x < aw && mask[y * aw + x]) x++;
+      const endX = x - 1;
+
+      const leftIdx = startX > 0 ? y * aw + (startX - 1) : -1;
+      const rightIdx = endX + 1 < aw ? y * aw + (endX + 1) : -1;
+      const span = Math.max(1, endX - startX + 2);
+
+      for (let sx = startX; sx <= endX; sx++) {
+        const dstO = (y * aw + sx) * 4;
+        if (leftIdx >= 0 && rightIdx >= 0) {
+          const t = (sx - startX + 1) / span;
+          const lo = leftIdx * 4;
+          const ro = rightIdx * 4;
+          out[dstO] = Math.round(out[lo] * (1 - t) + out[ro] * t);
+          out[dstO + 1] = Math.round(out[lo + 1] * (1 - t) + out[ro + 1] * t);
+          out[dstO + 2] = Math.round(out[lo + 2] * (1 - t) + out[ro + 2] * t);
+          out[dstO + 3] = 255;
+        } else if (leftIdx >= 0) {
+          const lo = leftIdx * 4;
+          out[dstO] = out[lo];
+          out[dstO + 1] = out[lo + 1];
+          out[dstO + 2] = out[lo + 2];
+          out[dstO + 3] = 255;
+        } else if (rightIdx >= 0) {
+          const ro = rightIdx * 4;
+          out[dstO] = out[ro];
+          out[dstO + 1] = out[ro + 1];
+          out[dstO + 2] = out[ro + 2];
+          out[dstO + 3] = 255;
+        }
+      }
+    }
+  }
+
+  return { patched: out, hasMask: true };
+}
+
 export async function decomposeBackgroundLocally(
   bgSource: HTMLCanvasElement | ImageBitmap,
   horizonY = 0.56
@@ -895,21 +989,18 @@ export async function decomposeBackgroundLocally(
   const sctx = src.getContext('2d')!;
   sctx.drawImage(bgSource, 0, 0, W, H);
 
-  // Run pixel-level Sobel horizon + sky color model + connected foreground Z5 + bilateral depth on 320x180
   const AW = 320;
   const AH = 180;
   const anaCanvas = document.createElement('canvas');
   anaCanvas.width = AW;
   anaCanvas.height = AH;
-  const actx = anaCanvas.getContext('2d')!;
+  const actx = anaCanvas.getContext('2d', { willReadFrequently: true })!;
   actx.drawImage(src, 0, 0, AW, AH);
   const anaRgba = actx.getImageData(0, 0, AW, AH).data;
 
   const analysis = analyzeSmartBackgroundDepthRGBA(anaRgba, AW, AH, horizonY);
   const resolvedHorizonY = analysis.horizonY;
-  const hPx = Math.round(resolvedHorizonY * H);
 
-  // Build reusable 320x180 alpha mask helper upsampled smoothly to 1280x720 via Canvas bilinear smoothing
   const maskSmall = document.createElement('canvas');
   maskSmall.width = AW;
   maskSmall.height = AH;
@@ -952,14 +1043,37 @@ export async function decomposeBackgroundLocally(
     return { zLayer, label, parallax, blobKey };
   };
 
-  // Z0: Seamless Sky & Far Backdrop Base (extends smoothly to full frame so camera tilt/zoom never exposes gaps!)
+  const z0Patch = buildNeighborExtendedZ0PatchRGBA(anaRgba, AW, AH, analysis.z5Alpha);
+
+  // Z0: Seamless Sky & Far Backdrop Base with clamped neighbor-pixel edge extension & disocclusion fill!
   const z0 = await applyMaskPlane('z0', 'Z0 Gökyüzü', 0.06, () => 1, (ctx) => {
+    const pad = 24;
+    ctx.drawImage(src, pad, pad, W - pad * 2, H - pad * 2);
+    // Extend top, bottom, left, right 1px border strips outward so camera pan/tilt never exposes empty seams
+    ctx.drawImage(src, 0, 0, W, 2, pad, 0, W - pad * 2, pad + 1);
+    ctx.drawImage(src, 0, H - 2, W, 2, pad, H - pad - 1, W - pad * 2, pad + 1);
+    ctx.drawImage(src, 0, 0, 2, H, 0, pad, pad + 1, H - pad * 2);
+    ctx.drawImage(src, W - 2, 0, 2, H, W - pad - 1, pad, pad + 1, H - pad * 2);
+    // Corner texel fills
+    ctx.drawImage(src, 0, 0, 2, 2, 0, 0, pad + 1, pad + 1);
+    ctx.drawImage(src, W - 2, 0, 2, 2, W - pad - 1, 0, pad + 1, pad + 1);
+    ctx.drawImage(src, 0, H - 2, 2, 2, 0, H - pad - 1, pad + 1, pad + 1);
+    ctx.drawImage(src, W - 2, H - 2, 2, 2, W - pad - 1, H - pad - 1, pad + 1, pad + 1);
+    // Draw crisp center source and seamlessly patch Z5 foreground disocclusion zones via neighbor extension
     ctx.drawImage(src, 0, 0, W, H);
-    // Softly stretch upper horizon band downward as clean behind-layer fill
-    const copyH = Math.max(32, Math.min(H, Math.round(hPx * 1.08)));
-    ctx.globalAlpha = 0.65;
-    ctx.drawImage(src, 0, 0, W, copyH, 0, 0, W, H);
-    ctx.globalAlpha = 1;
+    if (z0Patch.hasMask) {
+      const inpaintSmall = document.createElement('canvas');
+      inpaintSmall.width = AW;
+      inpaintSmall.height = AH;
+      const ictx = inpaintSmall.getContext('2d')!;
+      const patchImg = new Uint8ClampedArray(z0Patch.patched);
+      for (let i = 0; i < AW * AH; i++) {
+        patchImg[i * 4 + 3] = Math.round(clamp01(analysis.z5Alpha[i] * 1.45) * 255);
+      }
+      ictx.putImageData(new ImageData(patchImg, AW, AH), 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(inpaintSmall, 0, 0, AW, AH, 0, 0, W, H);
+    }
   });
 
   // Z1: Distant Horizon Structures (0.24x parallax, depth ~ 0.14..0.42)
@@ -983,6 +1097,7 @@ export async function decomposeBackgroundLocally(
 
   // Z3: Sharp Focal-Plane Walkable Ground (1.0x parallax, below detected horizon)
   const z3 = await applyMaskPlane('z3', 'Z3 Zemin', 1.0, (i, _x, y) => {
+    if (analysis.z5Alpha[i] > 0.45) return 0;
     const vNorm = y / Math.max(1, AH - 1);
     const groundRamp = smoothstep(resolvedHorizonY - 0.035, resolvedHorizonY + 0.055, vNorm);
     const dRamp = smoothstep(0.38, 0.50, analysis.depthField[i]);
@@ -992,7 +1107,6 @@ export async function decomposeBackgroundLocally(
   // Z5: Connected True Foreground Occluders ONLY (0 alpha on sky/flat walls!)
   const z5 = await applyMaskPlane('z5', 'Z5 Ön Plan', 1.38, (i) => analysis.z5Alpha[i]);
 
-  // Render true pixel-derived continuous depth map (256x144)
   const DW = 256;
   const DH = 144;
   const dc = document.createElement('canvas');
@@ -1137,7 +1251,7 @@ export async function exportKagit25dPackage(
   for (const key of blobKeys) {
     const blob = await loadBlob(key);
     if (blob) {
-      imageMimes[key] = sanitizeImportMime(blob.type || 'image/png', 'image/png');
+      imageMimes[key] = sanitizePackageMime(blob.type || 'image/png', 'image/png');
       entries.push({ name: `blobs/${key}.png`, data: new Uint8Array(await blob.arrayBuffer()) });
     }
   }
@@ -1150,7 +1264,7 @@ export async function exportKagit25dPackage(
   for (const key of audioKeys) {
     const blob = await loadBlob(key);
     if (blob) {
-      audioMimes[key] = sanitizeImportMime(blob.type || 'audio/webm', 'audio/webm');
+      audioMimes[key] = sanitizePackageMime(blob.type || 'audio/webm', 'audio/webm');
       entries.push({ name: `audio/${key}.bin`, data: new Uint8Array(await blob.arrayBuffer()) });
     }
   }
@@ -1173,6 +1287,7 @@ export async function exportKagit25dPackage(
     .replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_')
     .slice(0, 50);
   const filename = `${safe}.kagit25d`;
+  const { triggerDownload } = await import('./exportEngine');
   triggerDownload(zip, filename);
   return filename;
 }
@@ -1215,7 +1330,6 @@ export async function importKagit25dPackage(
     throw new Error(translate(loc, 'backupInvalidErr'));
   }
 
-  // Generate fresh local IndexedDB blob keys (NEVER overwrite existing keys from untrusted ZIP names!)
   const keyMap = new Map<string, string>();
 
   const remapImage = async (oldKey: string | null | undefined): Promise<string | null> => {
@@ -1225,7 +1339,7 @@ export async function importKagit25dPackage(
     if (!data) return null;
     const copy = new Uint8Array(data.byteLength);
     copy.set(data);
-    const safeMime = sanitizeImportMime(parsed.imageMimes?.[oldKey], 'image/png');
+    const safeMime = sanitizePackageMime(parsed.imageMimes?.[oldKey], 'image/png');
     const newKey = await saveBlob(new Blob([copy], { type: safeMime }));
     keyMap.set(oldKey, newKey);
     return newKey;
@@ -1238,7 +1352,7 @@ export async function importKagit25dPackage(
     if (!data) return null;
     const copy = new Uint8Array(data.byteLength);
     copy.set(data);
-    const safeMime = sanitizeImportMime(parsed.audioMimes?.[oldKey], 'audio/webm');
+    const safeMime = sanitizePackageMime(parsed.audioMimes?.[oldKey], 'audio/webm');
     const newKey = await saveBlob(new Blob([copy], { type: safeMime }));
     keyMap.set(oldKey, newKey);
     return newKey;

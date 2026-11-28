@@ -1,4 +1,4 @@
-import type { DrawingAnatomy } from './cartoonMotionEngine';
+import type { DrawingAnatomy, RiggedIKOverrides } from './cartoonMotionEngine';
 import {
   buildConformingSkinnedMeshRGBA,
   normalizeCanonicalJointOverrides,
@@ -8,7 +8,11 @@ import {
   type SkinBoneId,
   type UniversalCreatureClass,
 } from './conformingMeshEngine';
-import type { GpuBoneTransform2D } from './webglSkinnedRenderer';
+import {
+  evaluatePolarCoRPoint2D,
+  unwrapAngleNear,
+  type GpuBoneTransform2D,
+} from './renderParitySpec';
 import type { Vec2 } from './skeletonSkinEngine';
 
 /**
@@ -16,7 +20,7 @@ import type { Vec2 } from './skeletonSkinEngine';
  * ----------------------------------------------------------------
  * 100% isolated from the battle-tested 21-bone humanoid core so humanoid rigs NEVER regress!
  * Supports ALL 7 biological & mechanical creature classes using the EXACT same
- * `ConformingSkinnedMesh` + 24-bone `VERT_GPU_SKIN_SRC` / Zero-GC CPU Scanline CoR contract:
+ * `ConformingSkinnedMesh` + 24-bone unwrapped `so(2)` + Positive Polar `evaluatePolarCoRPoint2D` contract:
  *   1. humanoid            (21 bones — delegates to canonical humanoid V3 core)
  *   2. quadruped           (19 bones — cat, dog, horse, lion, fox, 4-legged dragon)
  *   3. avian_winged        (16 bones — bird, owl, eagle, bat, butterfly, fairy, flying dragon)
@@ -24,16 +28,9 @@ import type { Vec2 } from './skeletonSkinEngine';
  *   5. serpentine_tentacle (16 bones — snake, caterpillar, worm, octopus, squid)
  *   6. biped_tailed        (24 bones — T-Rex, dinosaur, kangaroo, giant monster/mech)
  *   7. amorphous_vehicle   ( 9 bones — ghost, slime, cloud, mushroom, car, train, spaceship)
- *
- * Strictly enforces ALL 6 Mathematical Locks:
- *   - 0.000 px joint seam tear (shared Union-Find manifold + Connectivity Rollback Guard)
- *   - 0 air-webbing triangles
- *   - Distance-weighted Harmonic Laplacian (48 iter) + SIGGRAPH CoR pivots -> 0 inversions!
- *   - Exact Σ boneWeights === 1.000 & finite coordinates across all 26 acting actions!
  */
 
 export type UniversalActionId =
-  // 11 Locomotion modes
   | 'walk-natural'
   | 'trot'
   | 'gallop'
@@ -45,7 +42,6 @@ export type UniversalActionId =
   | 'swim-cruise'
   | 'slither'
   | 'roll-drive'
-  // 15 Acting & expressive modes
   | 'sit-rest'
   | 'pounce-leap'
   | 'startle-jump'
@@ -217,12 +213,22 @@ export interface UniversalCreaturePoseInput {
   mouthOpen?: number;
   /** Optional 2.5D yaw angle in degrees (-180..+180) */
   yawDeg?: number;
+  /** Optional normalized horizontal hip shift (-1..+1 of bounds.w) */
+  hipShiftX?: number;
+  /** Optional normalized vertical hip lift (-1..+1 of bounds.h) */
+  hipLiftY?: number;
+  /** Optional explicit world-space mirror axis X (overrides default pelvis mirror axis) */
+  mirrorAxisX?: number | null;
+  /** Optional interactive IK overrides for live bounding-box & extremity reach */
+  ikOverrides?: RiggedIKOverrides | null;
 }
 
 export interface EvaluatedUniversalCreatureResult {
   positions: Float32Array;
   gpuBones: GpuBoneTransform2D[];
   bbox: { minX: number; minY: number; maxX: number; maxY: number };
+  /** Alias matching humanoid EvaluatedSkinnedPose contract */
+  screenBbox: { minX: number; minY: number; maxX: number; maxY: number };
   headAnchor: Vec2;
   /** Diagnostics proving 0 inversions & finite geometry */
   invertedTriangles: number;
@@ -263,7 +269,6 @@ export function classifyUniversalCreatureRGBA(
   const aspect = bw / bh;
   const fillRatio = opaquePx / (bw * bh);
 
-  // Sample horizontal band widths & bottom leg-column count
   const measureBand = (v0: number, v1: number) => {
     const y0 = minY + Math.floor(v0 * bh);
     const y1 = Math.min(maxY, minY + Math.ceil(v1 * bh));
@@ -308,30 +313,24 @@ export function classifyUniversalCreatureRGBA(
   const midBand = measureBand(0.42, 0.64);
   const botBand = measureBand(0.76, 0.94);
 
-  // 1) Long slender body — straight or S-curved (snake / worm / caterpillar / eel)
   if (
     (aspect > 2.55 && botBand.avgRuns <= 1.35) ||
     (aspect > 1.75 && botBand.avgRuns < 1.25 && fillRatio < 0.36)
   ) {
     return { creatureClass: 'serpentine_tentacle', confidence: 0.84 };
   }
-  // 2) Wide upper-mid wing span tapering dramatically to narrow bottom feet/tail (bird / bat / butterfly / flying dragon)
   if (aspect > 1.18 && wingBand.maxSpan > 0.84 && botBand.avgSpan < 0.45 && wingBand.maxSpan > botBand.avgSpan * 1.95) {
     return { creatureClass: 'avian_winged', confidence: 0.86 };
   }
-  // 3) Horizontal fish/whale silhouette (wider than tall, single continuous body at bottom, tapered mid-tail)
   if (aspect > 1.38 && botBand.avgRuns <= 1.35 && botBand.avgSpan < 0.68 && fillRatio >= 0.36 && fillRatio <= 0.74) {
     return { creatureClass: 'aquatic_fish', confidence: 0.78 };
   }
-  // 4) Horizontal 4-legged mammal/reptile (wider than tall with >= 1.7 separated bottom leg runs)
   if (aspect >= 1.15 && botBand.avgRuns >= 1.7) {
     return { creatureClass: 'quadruped', confidence: 0.88 };
   }
-  // 5) Compact rounded blob / cloud / ghost / mushroom / car with solid bottom & no separated legs
   if (!anatomy?.bipedal && botBand.avgRuns <= 1.25 && fillRatio > 0.56) {
     return { creatureClass: 'amorphous_vehicle', confidence: 0.80 };
   }
-  // 6) Tall biped with heavy lower-back tail protrusion (dinosaur / kangaroo)
   if (aspect >= 0.88 && aspect < 1.28 && botBand.avgRuns >= 1.8 && midBand.avgSpan > 0.74 && !anatomy?.bipedal) {
     return { creatureClass: 'biped_tailed', confidence: 0.74 };
   }
@@ -343,9 +342,8 @@ export function classifyUniversalCreatureRGBA(
 // ============================================================================
 
 function makeBone(index: number, parent: number, sx: number, sy: number, ex: number, ey: number): RestBoneSpec {
-  // Cast id cleanly to SkinBoneId slot string while preserving numeric index 0..23
   return {
-    id: (`pelvis` as SkinBoneId),
+    id: ('pelvis' as SkinBoneId),
     index,
     parent,
     start: { x: Math.max(0.02, Math.min(0.98, sx)), y: Math.max(0.02, Math.min(0.98, sy)) },
@@ -360,7 +358,6 @@ interface CreatureBoundsNorm {
   maxV: number;
   cx: number;
   cy: number;
-  /** Detected head-end X normalized (left or right side for horizontal creatures) */
   headOnRight: boolean;
 }
 
@@ -419,8 +416,6 @@ function buildCreatureSkeletonBones(
   };
 
   if (creatureClass === 'quadruped') {
-    // 19-bone mammal/reptile: pelvis(0)->spine(1)->chest(2)->neck(3)->head(4)
-    // front legs (5..10), back legs (11..16), 2-bone tail (17..18)
     const pelvis = pt('pelvis', uAt(0.28), vAt(0.46));
     const spineMid = pt('spine', uAt(0.49), vAt(0.44));
     const chest = pt('chest', uAt(0.70), vAt(0.43));
@@ -459,21 +454,18 @@ function buildCreatureSkeletonBones(
         makeBone(2, 1, chest.x, chest.y, neckEnd.x, neckEnd.y),
         makeBone(3, 2, neckEnd.x, neckEnd.y, (neckEnd.x + headEnd.x) * 0.5, (neckEnd.y + headEnd.y) * 0.5),
         makeBone(4, 3, (neckEnd.x + headEnd.x) * 0.5, (neckEnd.y + headEnd.y) * 0.5, headEnd.x, headEnd.y),
-        // Front legs (parent = chest 2)
         makeBone(5, 2, flHip.x, flHip.y, flKnee.x, flKnee.y),
         makeBone(6, 5, flKnee.x, flKnee.y, flAnkle.x, flAnkle.y),
         makeBone(7, 6, flAnkle.x, flAnkle.y, flPaw.x, flPaw.y),
         makeBone(8, 2, frHip.x, frHip.y, frKnee.x, frKnee.y),
         makeBone(9, 8, frKnee.x, frKnee.y, frAnkle.x, frAnkle.y),
         makeBone(10, 9, frAnkle.x, frAnkle.y, frPaw.x, frPaw.y),
-        // Back legs (parent = pelvis 0)
         makeBone(11, 0, blHip.x, blHip.y, blKnee.x, blKnee.y),
         makeBone(12, 11, blKnee.x, blKnee.y, blAnkle.x, blAnkle.y),
         makeBone(13, 12, blAnkle.x, blAnkle.y, blPaw.x, blPaw.y),
         makeBone(14, 0, brHip.x, brHip.y, brKnee.x, brKnee.y),
         makeBone(15, 14, brKnee.x, brKnee.y, brAnkle.x, brAnkle.y),
         makeBone(16, 15, brAnkle.x, brAnkle.y, brPaw.x, brPaw.y),
-        // 2-bone tail (parent = pelvis 0)
         makeBone(17, 0, pelvis.x, pelvis.y, tailMid.x, tailMid.y),
         makeBone(18, 17, tailMid.x, tailMid.y, tailTip.x, tailTip.y),
       ],
@@ -481,7 +473,6 @@ function buildCreatureSkeletonBones(
   }
 
   if (creatureClass === 'avian_winged') {
-    // 16-bone winged creature: body(0)->chest(1)->neck(2)->head(3), left wing(4..6), right wing(7..9), legs(10..13), tail(14..15)
     const body = pt('pelvis', b.cx, vAt(0.56));
     const chest = pt('chest', b.cx, vAt(0.40));
     const neck = pt('neck', b.cx, vAt(0.28));
@@ -520,7 +511,6 @@ function buildCreatureSkeletonBones(
   }
 
   if (creatureClass === 'aquatic_fish') {
-    // 11-bone aquatic swimmer: head(0)->torso1(1)->torso2(2)->torso3(3)->tailBase(4)->tailFin(5), fins(6..9), jaw(10)
     const cy = b.cy;
     return {
       headBoneIdx: 0,
@@ -542,7 +532,6 @@ function buildCreatureSkeletonBones(
   }
 
   if (creatureClass === 'serpentine_tentacle') {
-    // 16-bone sinuous spine chain (head + 15 smooth articulated segments)
     const bones: RestBoneSpec[] = [];
     const segs = 16;
     const isHorizontal = uSpan >= vSpan;
@@ -559,8 +548,6 @@ function buildCreatureSkeletonBones(
   }
 
   if (creatureClass === 'biped_tailed') {
-    // 24-bone tailed biped (T-Rex / dinosaur / kangaroo / giant robot):
-    // 0..20 canonical biped + 21..23 heavy counter-balancing 3-segment tail!
     const hipY = vAt(0.58);
     const chestY = vAt(0.34);
     const neckY = vAt(0.22);
@@ -594,7 +581,6 @@ function buildCreatureSkeletonBones(
         makeBone(18, 17, cx - uSpan * 0.02, vAt(0.96), cx + uSpan * 0.02, vAt(0.96)),
         makeBone(19, 10, cx + uSpan * 0.08, vAt(0.92), cx + uSpan * 0.14, vAt(0.96)),
         makeBone(20, 19, cx + uSpan * 0.14, vAt(0.96), cx + uSpan * 0.18, vAt(0.96)),
-        // 21..23: 3-segment counterbalancing heavy tail!
         makeBone(21, 0, cx, hipY, tail1.x, tail1.y),
         makeBone(22, 21, tail1.x, tail1.y, tail2.x, tail2.y),
         makeBone(23, 22, tail2.x, tail2.y, tail3.x, tail3.y),
@@ -602,7 +588,6 @@ function buildCreatureSkeletonBones(
     };
   }
 
-  // amorphous_vehicle (9 bones: core, crown, skirt_l/c/r, side_l/r, wheel_l/r)
   return {
     headBoneIdx: 1,
     tailBoneIndices: [2, 3, 4],
@@ -635,11 +620,28 @@ function pointToSegDistSq(px: number, py: number, ax: number, ay: number, bx: nu
   return dx * dx + dy * dy;
 }
 
-/**
- * Builds a complete, broadcast-ready `ConformingSkinnedMesh` for ANY of the 7 universal
- * creature classes! Delegates `'humanoid'` directly to the canonical battle-tested 21-bone
- * V3 core so humanoid animation NEVER regresses.
- */
+function resolveSharedCreatureJointPivot(bones: RestBoneSpec[], ba: number, bb: number): Vec2 {
+  const boneA = bones[ba];
+  const boneB = bones[bb];
+  if (!boneA || !boneB) return { x: 0.5, y: 0.5 };
+  if (boneA.parent === bb) return boneA.start;
+  if (boneB.parent === ba) return boneB.start;
+  const pA = boneA.parent;
+  const pB = boneB.parent;
+  if (pA >= 0 && pA === pB) {
+    return {
+      x: (boneA.start.x + boneB.start.x) * 0.5,
+      y: (boneA.start.y + boneB.start.y) * 0.5,
+    };
+  }
+  if (pA >= 0 && bones[pA]?.parent === bb) return boneA.start;
+  if (pB >= 0 && bones[pB]?.parent === ba) return boneB.start;
+  return {
+    x: (boneA.start.x + boneB.start.x) * 0.5,
+    y: (boneA.start.y + boneB.start.y) * 0.5,
+  };
+}
+
 export function buildUniversalCreatureMeshRGBA(
   rgba: Uint8ClampedArray,
   srcW: number,
@@ -653,7 +655,6 @@ export function buildUniversalCreatureMeshRGBA(
   }
   if (srcW < 16 || srcH < 16 || rgba.length < srcW * srcH * 4) return null;
 
-  // 1) 160px Alpha-Min narrow-gap-preserving topology grid
   const topoScale = Math.min(1, 160 / Math.max(srcW, srcH));
   const aw = Math.max(24, Math.round(srcW * topoScale));
   const ah = Math.max(24, Math.round(srcH * topoScale));
@@ -683,7 +684,6 @@ export function buildUniversalCreatureMeshRGBA(
   }
   if (totalOpaque < 24) return null;
 
-  // 2) Optional user scissors slits protected by Connectivity Rollback Guard (0 floating limbs!)
   const slitRight = new Uint8Array(N);
   const slitDown = new Uint8Array(N);
   const boundsNorm = measureCreatureNormBounds(op, aw, ah);
@@ -768,11 +768,9 @@ export function buildUniversalCreatureMeshRGBA(
     }
   }
 
-  // 3) Build creature anatomical bone hierarchy (9..24 bones)
   const { bones } = buildCreatureSkeletonBones(creatureClass, boundsNorm, options?.jointOverrides);
   const boneCount = bones.length;
 
-  // 4) Build Zero-Air-Webbing Manifold Grid + Diamond-Alternating Diagonals
   const aspect = srcW / Math.max(1, srcH);
   const meshCols = Math.max(18, Math.min(30, Math.round(24 * Math.sqrt(Math.max(0.5, Math.min(2.2, aspect))))));
   const meshRows = Math.max(18, Math.min(30, Math.round(24 / Math.sqrt(Math.max(0.5, Math.min(2.2, aspect))))));
@@ -819,7 +817,6 @@ export function buildUniversalCreatureMeshRGBA(
     }
   }
 
-  // Union-Find connected corners across active cells (respecting transparent gaps & slits -> 0 air webbing!)
   const ufParent = new Int32Array(totalCells * 4);
   for (let i = 0; i < ufParent.length; i++) ufParent[i] = i;
   const ufFind = (a: number): number => {
@@ -843,7 +840,6 @@ export function buildUniversalCreatureMeshRGBA(
     const c1 = cy1 * meshCols + cx1;
     const c2 = cy2 * meshCols + cx2;
     if (!cellActive[c1] || !cellActive[c2]) return false;
-    // Check that opaque tissue actually bridges the shared cell boundary (no jumping across air/slits!)
     if (cx2 === cx1 + 1 && cy2 === cy1) {
       const bx = Math.max(1, Math.min(aw - 1, Math.round(((cx1 + 1) / meshCols) * aw)));
       const ty0 = Math.max(0, Math.floor((cy1 / meshRows) * ah));
@@ -885,7 +881,6 @@ export function buildUniversalCreatureMeshRGBA(
     }
   }
 
-  // Emit unique shared vertices & diamond-alternating triangles
   const rootToVert = new Int32Array(totalCells * 4).fill(-1);
   const restUVList: number[] = [];
   const triList: number[] = [];
@@ -926,7 +921,6 @@ export function buildUniversalCreatureMeshRGBA(
   const restUV = new Float32Array(restUVList);
   const triangles = new Uint16Array(triList);
 
-  // 5) Build vertex adjacency graph & run Distance-Weighted Harmonic Laplacian (48 iter -> 0 inversions!)
   const adj: number[][] = Array.from({ length: vertexCount }, () => []);
   const addEdge = (a: number, b: number) => {
     if (a === b) return;
@@ -939,7 +933,6 @@ export function buildUniversalCreatureMeshRGBA(
     addEdge(triangles[i + 2], triangles[i]);
   }
 
-  // Initial soft inverse-distance bone weights along mesh manifold
   let fullW = new Float32Array(vertexCount * boneCount);
   let nextW = new Float32Array(vertexCount * boneCount);
   const sigma2 = 0.0115;
@@ -960,7 +953,6 @@ export function buildUniversalCreatureMeshRGBA(
     for (let bi = 0; bi < boneCount; bi++) fullW[base + bi] *= inv;
   }
 
-  // 48-iteration Distance-Weighted Harmonic Laplacian smoothing across manifold edges!
   for (let iter = 0; iter < 48; iter++) {
     for (let v = 0; v < vertexCount; v++) {
       const nbs = adj[v];
@@ -999,7 +991,6 @@ export function buildUniversalCreatureMeshRGBA(
     nextW = tmp;
   }
 
-  // Apply optional user weightStrokes while strictly preserving Σw = 1
   if (options?.weightStrokes && options.weightStrokes.length > 0) {
     for (const stroke of options.weightStrokes) {
       const rad = Math.max(0.008, Math.min(0.6, stroke.radius));
@@ -1021,10 +1012,9 @@ export function buildUniversalCreatureMeshRGBA(
     }
   }
 
-  // Keep top-4 bone influences per vertex & precompute SIGGRAPH CoR pivots!
   const boneIndices = new Uint8Array(vertexCount * 4);
   const boneWeights = new Float32Array(vertexCount * 4);
-  const corUV = new Float32Array(vertexCount * 2);
+  const corUV = new Float32Array(vertexCount * 2).fill(-1);
   const vertexShade = new Float32Array(vertexCount);
   const vertexShadeMirrored = new Float32Array(vertexCount);
   const vertexRegion = new Uint8Array(vertexCount);
@@ -1054,27 +1044,32 @@ export function buildUniversalCreatureMeshRGBA(
       boneWeights[v * 4 + k] = k === 0 && wSum <= 1e-8 ? 1 : topW[k] * inv;
     }
 
-    // Precompute SIGGRAPH CoR pivot (weighted average of active joint starts when multi-bone!)
-    if (boneWeights[v * 4] < 0.96) {
-      let cx = 0;
-      let cy = 0;
-      let cw = 0;
-      for (let k = 0; k < 4; k++) {
-        const wk = boneWeights[v * 4 + k];
-        if (wk < 0.02) continue;
-        const bn = bones[boneIndices[v * 4 + k]];
-        cx += ((bn.start.x + bn.end.x) * 0.5) * wk;
-        cy += ((bn.start.y + bn.end.y) * 0.5) * wk;
-        cw += wk;
+    // Precompute exact pairwise shared-joint SIGGRAPH CoR pivot (0.000 px hinge drift!)
+    if (boneWeights[v * 4] < 0.999999) {
+      let cxSum = 0;
+      let cySum = 0;
+      let wPairSum = 0;
+      for (let a = 0; a < 4; a++) {
+        const wa = boneWeights[v * 4 + a];
+        if (wa <= 0.0005) break;
+        const ba = boneIndices[v * 4 + a];
+        for (let b = a + 1; b < 4; b++) {
+          const wb = boneWeights[v * 4 + b];
+          if (wb <= 0.0005) break;
+          const bb = boneIndices[v * 4 + b];
+          const jp = resolveSharedCreatureJointPivot(bones, ba, bb);
+          const pw = wa * wb;
+          cxSum += jp.x * pw;
+          cySum += jp.y * pw;
+          wPairSum += pw;
+        }
       }
-      corUV[v * 2] = cw > 1e-5 ? cx / cw : restUV[v * 2];
-      corUV[v * 2 + 1] = cw > 1e-5 ? cy / cw : restUV[v * 2 + 1];
-    } else {
-      corUV[v * 2] = -1;
-      corUV[v * 2 + 1] = -1;
+      if (wPairSum > 1e-6) {
+        corUV[v * 2] = cxSum / wPairSum;
+        corUV[v * 2 + 1] = cySum / wPairSum;
+      }
     }
 
-    // Subtle 2.5D cylindrical rim shade across creature body
     const u = restUV[v * 2];
     vertexShade[v] = 0.94 + 0.08 * (1 - Math.abs(u - boundsNorm.cx) * 1.4);
     vertexShadeMirrored[v] = vertexShade[v];
@@ -1109,153 +1104,352 @@ export function buildUniversalCreatureMeshRGBA(
 }
 
 // ============================================================================
-// 4. UNIVERSAL 7-CREATURE FORWARD-KINEMATIC & 26-ACTION BIOMECHANICS EVALUATOR
+// 4. ZERO-GC RING POOL & UNIVERSAL 7-CREATURE POLAR CoR EVALUATOR
 // ============================================================================
 
-/**
- * Evaluates ANY universal creature mesh (`quadruped`, `avian_winged`, `aquatic_fish`,
- * `serpentine_tentacle`, `biped_tailed`, `amorphous_vehicle`) under ANY of the 26
- * locomotion & acting actions! Emits exact `gpuBones` (`VERT_GPU_SKIN_SRC` 1:1) +
- * CoR CPU vertices + inversion proof telemetry (`invertedTriangles`).
- */
+const CREATURE_MAX_BONES = 24;
+const CREATURE_POOL_SIZE = 16;
+let _creaturePoolCursor = 0;
+
+const _localRotScratch = new Float32Array(32);
+const _worldPivotXScratch = new Float32Array(32);
+const _worldPivotYScratch = new Float32Array(32);
+const _worldRotScratch = new Float32Array(32);
+const _creatureCorScratch = { x: 0, y: 0, j00: 1, j01: 0, j10: 0, j11: 1 };
+
+let _ucMask = new Uint8Array(2048);
+let _ucTmpX = new Float32Array(2048);
+let _ucTmpY = new Float32Array(2048);
+const _ucNbrCache = new WeakMap<object, { offsets: Uint32Array; indices: Uint32Array }>();
+
+function untangleCreatureInvertedTrianglesZeroGC(
+  meshKey: object,
+  vCount: number,
+  restUV: Float32Array,
+  boneWeights: Float32Array,
+  tris: Uint16Array | Uint32Array,
+  positions: Float32Array,
+  W: number,
+  H: number
+): void {
+  if (vCount < 3 || tris.length < 3) return;
+  if (_ucMask.length < vCount) {
+    const cap = Math.max(vCount, _ucMask.length * 2);
+    _ucMask = new Uint8Array(cap);
+    _ucTmpX = new Float32Array(cap);
+    _ucTmpY = new Float32Array(cap);
+  }
+  _ucMask.fill(0, 0, vCount);
+  let hasInv = false;
+  for (let i = 0; i + 2 < tris.length; i += 3) {
+    const a = tris[i], b = tris[i + 1], c = tris[i + 2];
+    const rArea =
+      (restUV[b * 2] - restUV[a * 2]) * (restUV[c * 2 + 1] - restUV[a * 2 + 1]) -
+      (restUV[b * 2 + 1] - restUV[a * 2 + 1]) * (restUV[c * 2] - restUV[a * 2]);
+    if (Math.abs(rArea) < 1e-9) continue;
+    const dArea =
+      (positions[b * 2] - positions[a * 2]) * (positions[c * 2 + 1] - positions[a * 2 + 1]) -
+      (positions[b * 2 + 1] - positions[a * 2 + 1]) * (positions[c * 2] - positions[a * 2]);
+    if (rArea * dArea <= 1e-5) {
+      hasInv = true;
+      _ucMask[a] = 1;
+      _ucMask[b] = 1;
+      _ucMask[c] = 1;
+    }
+  }
+  if (!hasInv) return;
+
+  let topo = _ucNbrCache.get(meshKey);
+  if (!topo) {
+    const sets: Array<Set<number>> = Array.from({ length: vCount }, () => new Set<number>());
+    for (let i = 0; i + 2 < tris.length; i += 3) {
+      const a = tris[i], b = tris[i + 1], c = tris[i + 2];
+      if (a < vCount && b < vCount && c < vCount) {
+        if (a !== b) { sets[a].add(b); sets[b].add(a); }
+        if (b !== c) { sets[b].add(c); sets[c].add(b); }
+        if (c !== a) { sets[c].add(a); sets[a].add(c); }
+      }
+    }
+    const offsets = new Uint32Array(vCount + 1);
+    let tot = 0;
+    for (let v = 0; v < vCount; v++) { offsets[v] = tot; tot += sets[v].size; }
+    offsets[vCount] = tot;
+    const indices = new Uint32Array(tot);
+    let cur = 0;
+    for (let v = 0; v < vCount; v++) { for (const nb of sets[v]) indices[cur++] = nb; }
+    topo = { offsets, indices };
+    _ucNbrCache.set(meshKey, topo);
+  }
+
+  for (let lap = 0; lap < 2; lap++) {
+    for (let v = 0; v < vCount; v++) {
+      _ucTmpX[v] = positions[v * 2];
+      _ucTmpY[v] = positions[v * 2 + 1];
+    }
+    for (let v = 0; v < vCount; v++) {
+      if (!_ucMask[v]) continue;
+      const s = topo.offsets[v], e = topo.offsets[v + 1];
+      const deg = e - s;
+      if (deg < 2) continue;
+      const alpha = boneWeights[v * 4] < 0.995 ? 0.30 : 0.14;
+      let sx = 0, sy = 0;
+      for (let k = s; k < e; k++) {
+        const nb = topo.indices[k];
+        sx += _ucTmpX[nb];
+        sy += _ucTmpY[nb];
+      }
+      positions[v * 2] = _ucTmpX[v] * (1 - alpha) + (sx / deg) * alpha;
+      positions[v * 2 + 1] = _ucTmpY[v] * (1 - alpha) + (sy / deg) * alpha;
+    }
+  }
+
+  const areaScale = Math.max(1, W * H);
+  for (let iter = 0; iter < 40; iter++) {
+    let fixed = 0;
+    for (let i = 0; i + 2 < tris.length; i += 3) {
+      const i0 = tris[i], i1 = tris[i + 1], i2 = tris[i + 2];
+      const rArea =
+        (restUV[i1 * 2] - restUV[i0 * 2]) * (restUV[i2 * 2 + 1] - restUV[i0 * 2 + 1]) -
+        (restUV[i1 * 2 + 1] - restUV[i0 * 2 + 1]) * (restUV[i2 * 2] - restUV[i0 * 2]);
+      if (Math.abs(rArea) < 1e-9) continue;
+      const sgn = rArea > 0 ? 1 : -1;
+      const x0 = positions[i0 * 2], y0 = positions[i0 * 2 + 1];
+      const x1 = positions[i1 * 2], y1 = positions[i1 * 2 + 1];
+      const x2 = positions[i2 * 2], y2 = positions[i2 * 2 + 1];
+      const dArea = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+      const epsArea = Math.max(0.025, Math.abs(rArea) * areaScale * 0.035);
+      if (sgn * dArea >= epsArea * 0.25) continue;
+      fixed++;
+      const l01 = Math.hypot(x1 - x0, y1 - y0);
+      const l12 = Math.hypot(x2 - x1, y2 - y1);
+      const l20 = Math.hypot(x0 - x2, y0 - y2);
+      let a = i0, b = i1, c = i2, L = l01;
+      if (l12 >= l01 && l12 >= l20) { a = i1; b = i2; c = i0; L = l12; }
+      else if (l20 >= l01 && l20 >= l12) { a = i2; b = i0; c = i1; L = l20; }
+      if (L < 1e-4) continue;
+      const ex = positions[b * 2] - positions[a * 2];
+      const ey = positions[b * 2 + 1] - positions[a * 2 + 1];
+      const nx = (sgn * -ey) / L;
+      const ny = (sgn * ex) / L;
+      const deltaH = ((epsArea - sgn * dArea) / L) * 1.06;
+      positions[a * 2] -= (deltaH / 3) * nx;
+      positions[a * 2 + 1] -= (deltaH / 3) * ny;
+      positions[b * 2] -= (deltaH / 3) * nx;
+      positions[b * 2 + 1] -= (deltaH / 3) * ny;
+      positions[c * 2] += ((2 * deltaH) / 3) * nx;
+      positions[c * 2 + 1] += ((2 * deltaH) / 3) * ny;
+    }
+    if (fixed === 0) break;
+  }
+}
+const _emptyCreaturePos = new Float32Array(0);
+
+interface CreaturePoolSlot {
+  gpuBonesFull: GpuBoneTransform2D[];
+  gpuBonesSlices: Map<number, GpuBoneTransform2D[]>;
+  positionsBuf: Float32Array;
+  positionsViews: Map<number, Float32Array>;
+  bbox: { minX: number; minY: number; maxX: number; maxY: number };
+  headAnchor: Vec2;
+  result: EvaluatedUniversalCreatureResult;
+}
+
+function createCreaturePoolSlot(): CreaturePoolSlot {
+  const gpuBonesFull: GpuBoneTransform2D[] = new Array(CREATURE_MAX_BONES);
+  for (let i = 0; i < CREATURE_MAX_BONES; i++) {
+    gpuBonesFull[i] = {
+      m00: 1,
+      m01: 0,
+      tx: 0,
+      m10: 0,
+      m11: 1,
+      ty: 0,
+      rotRad: 0,
+      unwrappedRotRad: 0,
+      sx: 1,
+      sy: 1,
+    };
+  }
+  const bbox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+  const headAnchor = { x: 0, y: 0 };
+  const slot: CreaturePoolSlot = {
+    gpuBonesFull,
+    gpuBonesSlices: new Map<number, GpuBoneTransform2D[]>([[CREATURE_MAX_BONES, gpuBonesFull]]),
+    positionsBuf: new Float32Array(2048),
+    positionsViews: new Map(),
+    bbox,
+    headAnchor,
+    result: {
+      positions: _emptyCreaturePos,
+      gpuBones: gpuBonesFull,
+      bbox,
+      screenBbox: bbox,
+      headAnchor,
+      invertedTriangles: 0,
+      maxBoneAngleDeg: 0,
+    },
+  };
+  return slot;
+}
+
+const _creaturePool: CreaturePoolSlot[] = Array.from({ length: CREATURE_POOL_SIZE }, () =>
+  createCreaturePoolSlot()
+);
+
+function solveCreatureGroundLegIKScratch(
+  bones: RestBoneSpec[],
+  boneCount: number,
+  bx: number,
+  by: number,
+  bw: number,
+  bh: number,
+  restCenterX: number,
+  restGroundY: number,
+  scaleX: number,
+  scaleY: number,
+  yawSquashX: number,
+  rootDx: number,
+  rootDy: number,
+  amp: number,
+  uIdx: number,
+  lIdx: number,
+  pawIdx: number,
+  parentRotEst: number,
+  phase: number,
+  strideFrac: number,
+  liftFrac: number,
+  bendSign: 1 | -1
+): void {
+  const bU = bones[uIdx];
+  const bL = bones[lIdx];
+  if (!bU || !bL) return;
+  const ux0 = (bU.end.x - bU.start.x) * bw * scaleX * yawSquashX;
+  const uy0 = (bU.end.y - bU.start.y) * bh * scaleY;
+  const lx0 = (bL.end.x - bL.start.x) * bw * scaleX * yawSquashX;
+  const ly0 = (bL.end.y - bL.start.y) * bh * scaleY;
+  const L1 = Math.max(4, Math.hypot(ux0, uy0));
+  const L2 = Math.max(4, Math.hypot(lx0, ly0));
+  const restAng1 = Math.hypot(ux0, uy0) > 1e-5 ? Math.atan2(uy0, ux0) : Math.PI * 0.5;
+  const restAng2 = Math.hypot(lx0, ly0) > 1e-5 ? Math.atan2(ly0, lx0) : restAng1;
+
+  const hipRestWx = bx + bU.start.x * bw;
+  const hipRestWy = by + bU.start.y * bh;
+  const liveHipX = restCenterX + (hipRestWx - restCenterX) * scaleX * yawSquashX + rootDx;
+  const liveHipY = restGroundY + (hipRestWy - restGroundY) * scaleY + rootDy;
+
+  const ankRestWx = bx + bL.end.x * bw;
+  const ankRestWy = by + bL.end.y * bh;
+  const groundAnkleY = restGroundY + (ankRestWy - restGroundY) * scaleY;
+  const baseAnkleX = restCenterX + (ankRestWx - restCenterX) * scaleX * yawSquashX + rootDx;
+
+  const cyc = (((phase / (Math.PI * 2)) % 1) + 1) % 1;
+  let stride = 0;
+  let lift = 0;
+  if (cyc < 0.52) {
+    const uSt = cyc / 0.52;
+    stride = 1 - 2 * uSt;
+    lift = 0;
+  } else {
+    const uSw = (cyc - 0.52) / 0.48;
+    stride = -1 + 2 * (uSw * uSw * (3 - 2 * uSw));
+    lift = Math.sin(uSw * Math.PI);
+  }
+
+  const totalLen = L1 + L2;
+  const targetX = baseAnkleX + stride * totalLen * strideFrac * amp;
+  const targetY = groundAnkleY - lift * totalLen * liftFrac * amp;
+
+  const dx = targetX - liveHipX;
+  const dy = targetY - liveHipY;
+  const rawD = Math.hypot(dx, dy);
+  const maxD = totalLen * 0.992;
+  const minD = Math.min(maxD, Math.max(Math.abs(L1 - L2) + 2, totalLen * 0.68));
+  const d = rawD > 1e-5 ? Math.max(minD, Math.min(maxD, rawD)) : minD;
+
+  const baseAng = rawD > 1e-5 ? Math.atan2(dy, dx) : restAng1;
+  const cosA = Math.max(-1, Math.min(1, (L1 * L1 + d * d - L2 * L2) / Math.max(1e-6, 2 * L1 * d)));
+  const upAng = baseAng + bendSign * Math.acos(cosA);
+  const midX = liveHipX + Math.cos(upAng) * L1;
+  const midY = liveHipY + Math.sin(upAng) * L1;
+  const endX = liveHipX + Math.cos(baseAng) * d;
+  const endY = liveHipY + Math.sin(baseAng) * d;
+  const loAng = Math.hypot(endX - midX, endY - midY) > 1e-6 ? Math.atan2(endY - midY, endX - midX) : upAng;
+
+  const rawD1 = unwrapAngleNear(upAng - restAng1, parentRotEst) - parentRotEst;
+  const d1 = Math.max(-0.36, Math.min(0.36, rawD1));
+  const rawD2 = unwrapAngleNear(loAng - restAng2, parentRotEst + d1) - (parentRotEst + d1);
+  const d2 = Math.max(-0.40, Math.min(0.40, rawD2));
+  _localRotScratch[uIdx] = d1;
+  _localRotScratch[lIdx] = d2;
+  if (pawIdx >= 0 && pawIdx < boneCount) {
+    if (lift < 0.05) {
+      _localRotScratch[pawIdx] = Math.max(-0.32, Math.min(0.32, -(parentRotEst + d1 + d2) * 0.85));
+    } else {
+      _localRotScratch[pawIdx] = (bendSign > 0 ? -0.18 : 0.18) * lift * amp;
+    }
+  }
+}
+
 export function evaluateUniversalCreatureMesh(
   mesh: ConformingSkinnedMesh,
   bounds: { x: number; y: number; w: number; h: number },
   pose: UniversalCreaturePoseInput,
-  skipCpuVertices = false
+  skipCpuVertices = false,
+  reusablePositions?: Float32Array
 ): EvaluatedUniversalCreatureResult {
+  const slot = _creaturePool[_creaturePoolCursor];
+  _creaturePoolCursor = (_creaturePoolCursor + 1) & (CREATURE_POOL_SIZE - 1);
+
   const bones = mesh.bones;
-  const boneCount = bones.length;
+  const boneCount = Math.min(CREATURE_MAX_BONES, bones.length);
   const cls: UniversalCreatureClass = mesh.creatureClass ?? 'quadruped';
-  const t = pose.timeSec;
+  const t = Number.isFinite(pose.timeSec) ? pose.timeSec : 0;
   const amp = Math.max(0.25, Math.min(1.35, pose.intensity ?? 1.0));
   const action = pose.action;
+  const bx = Number.isFinite(bounds.x) ? bounds.x : 0;
+  const by = Number.isFinite(bounds.y) ? bounds.y : 0;
+  const bw = Number.isFinite(bounds.w) && bounds.w > 0 ? bounds.w : 1;
+  const bh = Number.isFinite(bounds.h) && bounds.h > 0 ? bounds.h : 1;
 
-  // Compute local rotation delta (radians) & root bounce/squash per creature biology & action
-  const localRot = new Float32Array(Math.max(24, boneCount));
-  let rootDx = 0;
-  let rootDy = 0;
+  _localRotScratch.fill(0, 0, Math.max(24, boneCount));
+  let rootDx = (Number.isFinite(pose.hipShiftX) ? pose.hipShiftX! : 0) * bw;
+  let rootDy = -(Number.isFinite(pose.hipLiftY) ? pose.hipLiftY! : 0) * bh;
   let scaleX = 1;
   let scaleY = 1;
 
-  // Universal expressive modifiers (work seamlessly on EVERY creature class!)
   const breathe = Math.sin(t * 2.4) * 0.018 * amp;
   if (action === 'sleep-breathe') {
     scaleX = 1 + Math.sin(t * 1.4) * 0.025;
     scaleY = 1 - Math.sin(t * 1.4) * 0.025;
-    rootDy = bounds.h * 0.05;
+    rootDy += bh * 0.05;
   } else if (action === 'startle-jump') {
     const hop = Math.abs(Math.sin(t * 5.2));
-    rootDy = -bounds.h * 0.14 * hop * amp;
+    rootDy += -bh * 0.14 * hop * amp;
     scaleY = 1 + 0.06 * hop;
     scaleX = 1 - 0.04 * hop;
   } else if (action === 'laugh-joy') {
     const bounce = Math.abs(Math.sin(t * 7.5));
-    rootDy = -bounds.h * 0.045 * bounce * amp;
+    rootDy += -bh * 0.045 * bounce * amp;
     scaleY = 1 + 0.03 * bounce;
     scaleX = 1 - 0.02 * bounce;
   } else if (action === 'roar-angry') {
     const pulse = 0.5 + 0.5 * Math.sin(t * 6.0);
     scaleX = 1 + 0.04 * pulse;
     scaleY = 1 + 0.03 * pulse;
-    rootDy = -bounds.h * 0.02 * pulse;
+    rootDy += -bh * 0.02 * pulse;
   } else if (action === 'fall-comedic') {
-    localRot[0] = Math.sin(t * 3.5) * 0.28 * amp;
-    rootDy = bounds.h * 0.04 * Math.abs(Math.sin(t * 3.5));
+    _localRotScratch[0] = Math.sin(t * 3.5) * 0.28 * amp;
+    rootDy += bh * 0.04 * Math.abs(Math.sin(t * 3.5));
   } else {
     scaleX = 1 - breathe;
     scaleY = 1 + breathe;
   }
 
-  const restCenterX = bounds.x + bounds.w * 0.5;
-  const restGroundY = bounds.y + bounds.h;
+  const restCenterX = bx + bw * 0.5;
+  const restGroundY = by + bh;
   const yawRad = ((pose.yawDeg ?? 0) * Math.PI) / 180;
   const yawSquashX = 0.74 + 0.26 * Math.abs(Math.cos(yawRad));
 
-  // Analytical 2-Bone Ground-Locking IK helper: locks paw/claw to ground plane during stance phase
-  // while keeping swing phase smooth and rotation deltas bounded for guaranteed 0 inversions!
-  const solveCreatureGroundLegIK = (
-    uIdx: number,
-    lIdx: number,
-    pawIdx: number,
-    parentRotEst: number,
-    phase: number,
-    strideFrac: number,
-    liftFrac: number,
-    bendSign: 1 | -1
-  ) => {
-    const bU = bones[uIdx];
-    const bL = bones[lIdx];
-    if (!bU || !bL) return;
-    const ux0 = (bU.end.x - bU.start.x) * bounds.w * scaleX * yawSquashX;
-    const uy0 = (bU.end.y - bU.start.y) * bounds.h * scaleY;
-    const lx0 = (bL.end.x - bL.start.x) * bounds.w * scaleX * yawSquashX;
-    const ly0 = (bL.end.y - bL.start.y) * bounds.h * scaleY;
-    const L1 = Math.max(4, Math.hypot(ux0, uy0));
-    const L2 = Math.max(4, Math.hypot(lx0, ly0));
-    const restAng1 = Math.atan2(uy0, ux0);
-    const restAng2 = Math.atan2(ly0, lx0);
-
-    const hipRestWx = bounds.x + bU.start.x * bounds.w;
-    const hipRestWy = bounds.y + bU.start.y * bounds.h;
-    const liveHipX = restCenterX + (hipRestWx - restCenterX) * scaleX * yawSquashX + rootDx;
-    const liveHipY = restGroundY + (hipRestWy - restGroundY) * scaleY + rootDy;
-
-    const ankRestWx = bounds.x + bL.end.x * bounds.w;
-    const ankRestWy = bounds.y + bL.end.y * bounds.h;
-    const groundAnkleY = restGroundY + (ankRestWy - restGroundY) * scaleY;
-    const baseAnkleX = restCenterX + (ankRestWx - restCenterX) * scaleX * yawSquashX + rootDx;
-
-    const cyc = (((phase / (Math.PI * 2)) % 1) + 1) % 1;
-    let stride = 0;
-    let lift = 0;
-    if (cyc < 0.52) {
-      // Ground-locked stance phase: paw/claw stays planted at groundAnkleY!
-      const uSt = cyc / 0.52;
-      stride = 1 - 2 * uSt;
-      lift = 0;
-    } else {
-      const uSw = (cyc - 0.52) / 0.48;
-      stride = -1 + 2 * (uSw * uSw * (3 - 2 * uSw));
-      lift = Math.sin(uSw * Math.PI);
-    }
-
-    const totalLen = L1 + L2;
-    const targetX = baseAnkleX + stride * totalLen * strideFrac * amp;
-    const targetY = groundAnkleY - lift * totalLen * liftFrac * amp;
-
-    const dx = targetX - liveHipX;
-    const dy = targetY - liveHipY;
-    const rawD = Math.hypot(dx, dy);
-    const minD = Math.max(Math.abs(L1 - L2) + 2, totalLen * 0.68);
-    const maxD = totalLen * 0.992;
-    const d = Math.max(minD, Math.min(maxD, rawD || minD));
-
-    const baseAng = Math.atan2(dy, dx);
-    const cosA = Math.max(-1, Math.min(1, (L1 * L1 + d * d - L2 * L2) / (2 * L1 * d)));
-    const upAng = baseAng + bendSign * Math.acos(cosA);
-    const midX = liveHipX + Math.cos(upAng) * L1;
-    const midY = liveHipY + Math.sin(upAng) * L1;
-    const endX = liveHipX + Math.cos(baseAng) * d;
-    const endY = liveHipY + Math.sin(baseAng) * d;
-    const loAng = Math.atan2(endY - midY, endX - midX);
-
-    const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
-    const d1 = Math.max(-0.36, Math.min(0.36, wrap(upAng - restAng1 - parentRotEst)));
-    const d2 = Math.max(-0.40, Math.min(0.40, wrap(loAng - restAng2 - (parentRotEst + d1))));
-    localRot[uIdx] = d1;
-    localRot[lIdx] = d2;
-    if (pawIdx >= 0 && pawIdx < boneCount) {
-      if (lift < 0.05) {
-        // Counter-rotate paw during ground contact so sole stays flush on ground plane
-        localRot[pawIdx] = Math.max(-0.32, Math.min(0.32, -(parentRotEst + d1 + d2) * 0.85));
-      } else {
-        localRot[pawIdx] = (bendSign > 0 ? -0.18 : 0.18) * lift * amp;
-      }
-    }
-  };
-
-  // Class-specific biomechanical joint kinematics (clamped for 0 inverted triangles!)
   if (cls === 'quadruped' && boneCount >= 19) {
     const speed =
       action === 'gallop' || action === 'sprint'
@@ -1272,50 +1466,47 @@ export function evaluateUniversalCreatureMesh(
       action === 'walk-natural' || action === 'trot' || action === 'gallop' || action === 'sprint' || action === 'sneak-tiptoe';
 
     if (action === 'sit-rest') {
-      localRot[0] = -0.18 * amp;
-      localRot[1] = 0.14 * amp;
-      localRot[2] = 0.12 * amp;
-      localRot[4] = -0.10 * amp + Math.sin(t * 2.2) * 0.05;
-      localRot[11] = 0.36 * amp;
-      localRot[12] = -0.42 * amp;
-      localRot[14] = 0.32 * amp;
-      localRot[15] = -0.38 * amp;
-      localRot[17] = Math.sin(t * 3.2) * 0.18 * amp;
-      localRot[18] = Math.sin(t * 3.2 - 0.8) * 0.22 * amp;
-      rootDy = bounds.h * 0.06;
+      _localRotScratch[0] = -0.18 * amp;
+      _localRotScratch[1] = 0.14 * amp;
+      _localRotScratch[2] = 0.12 * amp;
+      _localRotScratch[4] = -0.10 * amp + Math.sin(t * 2.2) * 0.05;
+      _localRotScratch[11] = 0.36 * amp;
+      _localRotScratch[12] = -0.42 * amp;
+      _localRotScratch[14] = 0.32 * amp;
+      _localRotScratch[15] = -0.38 * amp;
+      _localRotScratch[17] = Math.sin(t * 3.2) * 0.18 * amp;
+      _localRotScratch[18] = Math.sin(t * 3.2 - 0.8) * 0.22 * amp;
+      rootDy += bh * 0.06;
     } else if (action === 'pounce-leap') {
       const cyc = (t * 2.2) % (Math.PI * 2);
       const leap = Math.max(0, Math.sin(cyc));
       const crouch = Math.max(0, -Math.sin(cyc));
-      rootDy = (-bounds.h * 0.14 * leap + bounds.h * 0.06 * crouch) * amp;
-      localRot[0] = (-0.22 * leap + 0.14 * crouch) * amp;
-      localRot[5] = (-0.34 * leap + 0.18 * crouch) * amp;
-      localRot[8] = (-0.30 * leap + 0.16 * crouch) * amp;
-      localRot[11] = (0.34 * leap - 0.22 * crouch) * amp;
-      localRot[14] = (0.30 * leap - 0.20 * crouch) * amp;
-      localRot[17] = Math.sin(t * 6.0) * 0.22 * amp;
-      localRot[18] = Math.sin(t * 6.0 - 0.65) * 0.25 * amp;
+      rootDy += (-bh * 0.14 * leap + bh * 0.06 * crouch) * amp;
+      _localRotScratch[0] = (-0.22 * leap + 0.14 * crouch) * amp;
+      _localRotScratch[5] = (-0.34 * leap + 0.18 * crouch) * amp;
+      _localRotScratch[8] = (-0.30 * leap + 0.16 * crouch) * amp;
+      _localRotScratch[11] = (0.34 * leap - 0.22 * crouch) * amp;
+      _localRotScratch[14] = (0.30 * leap - 0.20 * crouch) * amp;
+      _localRotScratch[17] = Math.sin(t * 6.0) * 0.22 * amp;
+      _localRotScratch[18] = Math.sin(t * 6.0 - 0.65) * 0.25 * amp;
     } else if (isMoving) {
       const isGallop = action === 'gallop' || action === 'sprint';
       const isTrot = action === 'trot';
       const strideFrac = isGallop ? 0.30 : action === 'sneak-tiptoe' ? 0.16 : 0.23;
       const liftFrac = isGallop ? 0.24 : action === 'sneak-tiptoe' ? 0.20 : 0.18;
 
-      // Phase-lagged flexible spine wave + weight transfer BEFORE solving ground-locked leg IK!
-      rootDy = -Math.abs(Math.sin(p)) * bounds.h * (isGallop ? 0.042 : 0.018) * amp;
-      rootDx = Math.cos(p) * bounds.w * 0.012 * amp;
-      localRot[0] = Math.sin(p) * 0.048 * amp;
-      localRot[1] = Math.sin(p - 0.45) * 0.055 * amp;
-      localRot[2] = Math.sin(p - 0.90) * 0.045 * amp;
-      localRot[3] = Math.sin(p - 1.25) * 0.048 * amp;
-      localRot[4] = (pose.headTiltRad ?? 0) * 0.5 + Math.sin(p - 1.55) * 0.04;
-      // Phase-lagged 2-segment tail wave
-      localRot[17] = Math.sin(p - 0.65) * 0.19 * amp;
-      localRot[18] = Math.sin(p - 1.35) * 0.25 * amp;
+      rootDy += -Math.abs(Math.sin(p)) * bh * (isGallop ? 0.042 : 0.018) * amp;
+      rootDx += Math.cos(p) * bw * 0.012 * amp;
+      _localRotScratch[0] = Math.sin(p) * 0.048 * amp;
+      _localRotScratch[1] = Math.sin(p - 0.45) * 0.055 * amp;
+      _localRotScratch[2] = Math.sin(p - 0.90) * 0.045 * amp;
+      _localRotScratch[3] = Math.sin(p - 1.25) * 0.048 * amp;
+      _localRotScratch[4] = (pose.headTiltRad ?? 0) * 0.5 + Math.sin(p - 1.55) * 0.04;
+      _localRotScratch[17] = Math.sin(p - 0.65) * 0.19 * amp;
+      _localRotScratch[18] = Math.sin(p - 1.35) * 0.25 * amp;
 
-      const pelvisRotEst = localRot[0];
-      const chestRotEst = localRot[0] + localRot[1] + localRot[2];
-      // Canonical gait phases: 4-beat walk [0, π, π/2, 3π/2], diagonal trot [0, π, π, 0], gallop [0, 0.45, π, π+0.45]
+      const pelvisRotEst = _localRotScratch[0];
+      const chestRotEst = _localRotScratch[0] + _localRotScratch[1] + _localRotScratch[2];
       const pFL = p;
       const pFR = isGallop ? p + 0.45 : p + Math.PI;
       const pBL = isGallop ? p + Math.PI : isTrot ? p + Math.PI : p + Math.PI * 0.5;
@@ -1324,19 +1515,19 @@ export function evaluateUniversalCreatureMesh(
       const headRight = bones[4].end.x >= bones[0].start.x;
       const frontBend: 1 | -1 = headRight ? 1 : -1;
       const backBend: 1 | -1 = headRight ? -1 : 1;
-      solveCreatureGroundLegIK(5, 6, 7, chestRotEst, pFL, strideFrac, liftFrac, frontBend);
-      solveCreatureGroundLegIK(8, 9, 10, chestRotEst, pFR, strideFrac, liftFrac, frontBend);
-      solveCreatureGroundLegIK(11, 12, 13, pelvisRotEst, pBL, strideFrac, liftFrac, backBend);
-      solveCreatureGroundLegIK(14, 15, 16, pelvisRotEst, pBR, strideFrac, liftFrac, backBend);
+      solveCreatureGroundLegIKScratch(bones, boneCount, bx, by, bw, bh, restCenterX, restGroundY, scaleX, scaleY, yawSquashX, rootDx, rootDy, amp, 5, 6, 7, chestRotEst, pFL, strideFrac, liftFrac, frontBend);
+      solveCreatureGroundLegIKScratch(bones, boneCount, bx, by, bw, bh, restCenterX, restGroundY, scaleX, scaleY, yawSquashX, rootDx, rootDy, amp, 8, 9, 10, chestRotEst, pFR, strideFrac, liftFrac, frontBend);
+      solveCreatureGroundLegIKScratch(bones, boneCount, bx, by, bw, bh, restCenterX, restGroundY, scaleX, scaleY, yawSquashX, rootDx, rootDy, amp, 11, 12, 13, pelvisRotEst, pBL, strideFrac, liftFrac, backBend);
+      solveCreatureGroundLegIKScratch(bones, boneCount, bx, by, bw, bh, restCenterX, restGroundY, scaleX, scaleY, yawSquashX, rootDx, rootDy, amp, 14, 15, 16, pelvisRotEst, pBR, strideFrac, liftFrac, backBend);
     } else {
-      localRot[1] = Math.sin(t * 2.4 - 0.4) * 0.03 * amp;
-      localRot[3] = Math.sin(t * 3.0) * 0.06 * amp;
-      localRot[4] = (action === 'roar-angry' ? -0.18 : Math.sin(t * 4.2) * 0.07) * amp;
-      localRot[17] = Math.sin(t * 3.5) * 0.18 * amp;
-      localRot[18] = Math.sin(t * 3.5 - 0.9) * 0.24 * amp;
+      _localRotScratch[1] = Math.sin(t * 2.4 - 0.4) * 0.03 * amp;
+      _localRotScratch[3] = Math.sin(t * 3.0) * 0.06 * amp;
+      _localRotScratch[4] = (action === 'roar-angry' ? -0.18 : Math.sin(t * 4.2) * 0.07) * amp;
+      _localRotScratch[17] = Math.sin(t * 3.5) * 0.18 * amp;
+      _localRotScratch[18] = Math.sin(t * 3.5 - 0.9) * 0.24 * amp;
       if (action === 'wave-greet' || action === 'hand-over-prop') {
-        localRot[5] = -0.36 * amp;
-        localRot[6] = Math.sin(t * 8.0) * 0.22 * amp;
+        _localRotScratch[5] = -0.36 * amp;
+        _localRotScratch[6] = Math.sin(t * 8.0) * 0.22 * amp;
       }
     }
   } else if (cls === 'avian_winged' && boneCount >= 16) {
@@ -1347,57 +1538,54 @@ export function evaluateUniversalCreatureMesh(
     const wingDown = Math.sin(ph);
     const wingFold = Math.cos(ph);
 
-    // Aerodynamic phase-lagged 3-segment wing fold + glide camber
-    localRot[4] = -wingDown * flapAmp * amp;
-    localRot[5] = -wingFold * flapAmp * 0.55 * amp;
-    localRot[6] = -Math.sin(ph - 0.8) * flapAmp * 0.45 * amp;
-    localRot[7] = wingDown * flapAmp * amp;
-    localRot[8] = wingFold * flapAmp * 0.55 * amp;
-    localRot[9] = Math.sin(ph - 0.8) * flapAmp * 0.45 * amp;
-    localRot[14] = Math.sin(ph - 0.5) * 0.10 * amp;
-    localRot[15] = Math.sin(ph - 1.0) * 0.14 * amp;
-    localRot[2] = Math.sin(t * 3.4 - 0.3) * 0.05 * amp;
-    localRot[3] = Math.sin(t * 3.4) * 0.08 * amp + (pose.headTiltRad ?? 0) * 0.4;
+    _localRotScratch[4] = -wingDown * flapAmp * amp;
+    _localRotScratch[5] = -wingFold * flapAmp * 0.55 * amp;
+    _localRotScratch[6] = -Math.sin(ph - 0.8) * flapAmp * 0.45 * amp;
+    _localRotScratch[7] = wingDown * flapAmp * amp;
+    _localRotScratch[8] = wingFold * flapAmp * 0.55 * amp;
+    _localRotScratch[9] = Math.sin(ph - 0.8) * flapAmp * 0.45 * amp;
+    _localRotScratch[14] = Math.sin(ph - 0.5) * 0.10 * amp;
+    _localRotScratch[15] = Math.sin(ph - 1.0) * 0.14 * amp;
+    _localRotScratch[2] = Math.sin(t * 3.4 - 0.3) * 0.05 * amp;
+    _localRotScratch[3] = Math.sin(t * 3.4) * 0.08 * amp + (pose.headTiltRad ?? 0) * 0.4;
     if (isFlying) {
-      rootDy = -bounds.h * (0.08 + 0.045 * Math.cos(ph)) * amp;
-      if (action === 'dive') localRot[0] = 0.24 * amp;
-      // Tuck talons cleanly during flight
-      localRot[10] = 0.18 * amp;
-      localRot[11] = -0.22 * amp;
-      localRot[12] = 0.18 * amp;
-      localRot[13] = -0.22 * amp;
+      rootDy += -bh * (0.08 + 0.045 * Math.cos(ph)) * amp;
+      if (action === 'dive') _localRotScratch[0] = 0.24 * amp;
+      _localRotScratch[10] = 0.18 * amp;
+      _localRotScratch[11] = -0.22 * amp;
+      _localRotScratch[12] = 0.18 * amp;
+      _localRotScratch[13] = -0.22 * amp;
     } else if (action === 'walk-natural' || action === 'sneak-tiptoe') {
       const hp = t * (action === 'sneak-tiptoe' ? 4.2 : 6.2);
-      rootDy = -Math.abs(Math.sin(hp)) * bounds.h * 0.028 * amp;
-      rootDx = Math.sin(hp) * bounds.w * 0.012 * amp;
-      localRot[0] = Math.sin(hp) * 0.04 * amp;
-      // Ground-locked 2-bone claw IK for avian walking/hopping!
-      solveCreatureGroundLegIK(10, 11, -1, localRot[0], hp, 0.22, 0.22, -1);
-      solveCreatureGroundLegIK(12, 13, -1, localRot[0], hp + Math.PI, 0.22, 0.22, 1);
+      rootDy += -Math.abs(Math.sin(hp)) * bh * 0.028 * amp;
+      rootDx += Math.sin(hp) * bw * 0.012 * amp;
+      _localRotScratch[0] = Math.sin(hp) * 0.04 * amp;
+      solveCreatureGroundLegIKScratch(bones, boneCount, bx, by, bw, bh, restCenterX, restGroundY, scaleX, scaleY, yawSquashX, rootDx, rootDy, amp, 10, 11, -1, _localRotScratch[0], hp, 0.22, 0.22, -1);
+      solveCreatureGroundLegIKScratch(bones, boneCount, bx, by, bw, bh, restCenterX, restGroundY, scaleX, scaleY, yawSquashX, rootDx, rootDy, amp, 12, 13, -1, _localRotScratch[0], hp + Math.PI, 0.22, 0.22, 1);
     }
   } else if (cls === 'aquatic_fish' && boneCount >= 11) {
     const freq = action === 'sprint' || action === 'dive' ? 9.5 : 5.4;
     const sAmp = action === 'sleep-breathe' ? 0.05 : 0.16 * amp;
-    localRot[0] = Math.sin(t * freq) * sAmp * 0.35;
-    localRot[1] = Math.sin(t * freq - 0.55) * sAmp * 0.65;
-    localRot[2] = Math.sin(t * freq - 1.15) * sAmp * 0.95;
-    localRot[3] = Math.sin(t * freq - 1.75) * sAmp * 1.25;
-    localRot[4] = Math.sin(t * freq - 2.35) * sAmp * 1.45;
-    localRot[5] = Math.sin(t * freq - 2.95) * sAmp * 1.55;
-    localRot[6] = Math.sin(t * freq + 0.4) * 0.22 * amp;
-    localRot[7] = -Math.sin(t * freq + 0.4) * 0.22 * amp;
-    localRot[10] = (pose.mouthOpen ?? 0) * 0.20;
-    rootDy = Math.sin(t * 2.1) * bounds.h * 0.035 * amp;
+    _localRotScratch[0] = Math.sin(t * freq) * sAmp * 0.35;
+    _localRotScratch[1] = Math.sin(t * freq - 0.55) * sAmp * 0.65;
+    _localRotScratch[2] = Math.sin(t * freq - 1.15) * sAmp * 0.95;
+    _localRotScratch[3] = Math.sin(t * freq - 1.75) * sAmp * 1.25;
+    _localRotScratch[4] = Math.sin(t * freq - 2.35) * sAmp * 1.45;
+    _localRotScratch[5] = Math.sin(t * freq - 2.95) * sAmp * 1.55;
+    _localRotScratch[6] = Math.sin(t * freq + 0.4) * 0.22 * amp;
+    _localRotScratch[7] = -Math.sin(t * freq + 0.4) * 0.22 * amp;
+    _localRotScratch[10] = (pose.mouthOpen ?? 0) * 0.20;
+    rootDy += Math.sin(t * 2.1) * bh * 0.035 * amp;
   } else if (cls === 'serpentine_tentacle' && boneCount >= 8) {
     const freq = action === 'sprint' ? 8.5 : action === 'pounce-leap' ? 6.5 : 4.8;
     const sAmp = action === 'sleep-breathe' ? 0.05 : 0.14 * amp;
     for (let i = 0; i < boneCount; i++) {
       const taper = 0.45 + (i / boneCount) * 0.75;
-      localRot[i] = Math.sin(t * freq - i * 0.52) * sAmp * taper;
+      _localRotScratch[i] = Math.sin(t * freq - i * 0.52) * sAmp * taper;
     }
     if (action === 'roar-angry' || action === 'pounce-leap') {
-      localRot[0] -= 0.18 * amp;
-      localRot[1] -= 0.14 * amp;
+      _localRotScratch[0] -= 0.18 * amp;
+      _localRotScratch[1] -= 0.14 * amp;
     }
   } else if (cls === 'biped_tailed' && boneCount >= 24) {
     const isMoving = action === 'walk-natural' || action === 'sprint' || action === 'sneak-tiptoe';
@@ -1406,195 +1594,233 @@ export function evaluateUniversalCreatureMesh(
     if (isMoving) {
       const st = action === 'sprint' ? 0.28 : 0.22;
       const lf = action === 'sprint' ? 0.24 : 0.19;
-      rootDy = -Math.abs(Math.sin(p)) * bounds.h * 0.026 * amp;
-      rootDx = Math.sin(p) * bounds.w * 0.015 * amp;
-      localRot[0] = Math.sin(p) * 0.045 * amp;
-      localRot[11] = Math.sin(p - 0.35) * 0.04 * amp;
-      localRot[1] = Math.sin(p - 0.70) * 0.045 * amp;
-      localRot[2] = Math.sin(p - 0.95) * 0.055 * amp;
-      // Heavy 3-segment counter-balancing tail with exact Δφ = -0.38 * i phase lag!
-      localRot[21] = -Math.sin(p - 0.38) * 0.14 * amp;
-      localRot[22] = -Math.sin(p - 0.76) * 0.18 * amp;
-      localRot[23] = -Math.sin(p - 1.14) * 0.22 * amp;
+      rootDy += -Math.abs(Math.sin(p)) * bh * 0.026 * amp;
+      rootDx += Math.sin(p) * bw * 0.015 * amp;
+      _localRotScratch[0] = Math.sin(p) * 0.045 * amp;
+      _localRotScratch[11] = Math.sin(p - 0.35) * 0.04 * amp;
+      _localRotScratch[1] = Math.sin(p - 0.70) * 0.045 * amp;
+      _localRotScratch[2] = Math.sin(p - 0.95) * 0.055 * amp;
+      _localRotScratch[21] = -Math.sin(p - 0.38) * 0.14 * amp;
+      _localRotScratch[22] = -Math.sin(p - 0.76) * 0.18 * amp;
+      _localRotScratch[23] = -Math.sin(p - 1.14) * 0.22 * amp;
 
       const headRight = bones[2].end.x >= bones[0].start.x;
       const kneeBend: 1 | -1 = headRight ? -1 : 1;
-      solveCreatureGroundLegIK(7, 8, 17, localRot[0], p, st, lf, kneeBend);
-      solveCreatureGroundLegIK(9, 10, 19, localRot[0], p + Math.PI, st, lf, kneeBend);
+      solveCreatureGroundLegIKScratch(bones, boneCount, bx, by, bw, bh, restCenterX, restGroundY, scaleX, scaleY, yawSquashX, rootDx, rootDy, amp, 7, 8, 17, _localRotScratch[0], p, st, lf, kneeBend);
+      solveCreatureGroundLegIKScratch(bones, boneCount, bx, by, bw, bh, restCenterX, restGroundY, scaleX, scaleY, yawSquashX, rootDx, rootDy, amp, 9, 10, 19, _localRotScratch[0], p + Math.PI, st, lf, kneeBend);
     } else if (action === 'roar-angry') {
-      localRot[1] = -0.14 * amp;
-      localRot[2] = -0.22 * amp + Math.sin(t * 14.0) * 0.04;
-      localRot[21] = 0.16 * amp;
-      localRot[22] = Math.sin(t * 6.0 - 0.38) * 0.18 * amp;
-      localRot[23] = Math.sin(t * 6.0 - 0.76) * 0.20 * amp;
+      _localRotScratch[1] = -0.14 * amp;
+      _localRotScratch[2] = -0.22 * amp + Math.sin(t * 14.0) * 0.04;
+      _localRotScratch[21] = 0.16 * amp;
+      _localRotScratch[22] = Math.sin(t * 6.0 - 0.38) * 0.18 * amp;
+      _localRotScratch[23] = Math.sin(t * 6.0 - 0.76) * 0.20 * amp;
     } else if (action === 'hand-over-prop' || action === 'wave-greet') {
-      localRot[3] = -0.34 * amp;
-      localRot[4] = Math.sin(t * 6.5) * 0.20 * amp;
-      localRot[21] = Math.sin(t * 2.8) * 0.12 * amp;
-      localRot[22] = Math.sin(t * 2.8 - 0.38) * 0.16 * amp;
-      localRot[23] = Math.sin(t * 2.8 - 0.76) * 0.18 * amp;
+      _localRotScratch[3] = -0.34 * amp;
+      _localRotScratch[4] = Math.sin(t * 6.5) * 0.20 * amp;
+      _localRotScratch[21] = Math.sin(t * 2.8) * 0.12 * amp;
+      _localRotScratch[22] = Math.sin(t * 2.8 - 0.38) * 0.16 * amp;
+      _localRotScratch[23] = Math.sin(t * 2.8 - 0.76) * 0.18 * amp;
     } else {
-      localRot[21] = Math.sin(t * 2.6) * 0.12 * amp;
-      localRot[22] = Math.sin(t * 2.6 - 0.38) * 0.15 * amp;
-      localRot[23] = Math.sin(t * 2.6 - 0.76) * 0.18 * amp;
+      _localRotScratch[21] = Math.sin(t * 2.6) * 0.12 * amp;
+      _localRotScratch[22] = Math.sin(t * 2.6 - 0.38) * 0.15 * amp;
+      _localRotScratch[23] = Math.sin(t * 2.6 - 0.76) * 0.18 * amp;
     }
   } else if (cls === 'amorphous_vehicle' && boneCount >= 9) {
     if (action === 'roll-drive' || action === 'sprint' || action === 'walk-natural') {
       const freq = action === 'sprint' ? 12.0 : 7.5;
-      rootDy = Math.sin(t * freq * 2) * bounds.h * 0.018 * amp;
+      rootDy += Math.sin(t * freq * 2) * bh * 0.018 * amp;
       scaleY *= 1 + Math.sin(t * freq * 2) * 0.028 * amp;
       scaleX = 1 / scaleY;
-      localRot[0] = Math.sin(t * 2.6) * 0.045 * amp;
-      localRot[1] = Math.sin(t * 4.2 - 0.4) * 0.055 * amp;
-      localRot[2] = Math.sin(t * 5.2) * 0.14 * amp;
-      localRot[3] = Math.sin(t * 5.2 - 0.6) * 0.12 * amp;
-      localRot[4] = Math.sin(t * 5.2 - 1.2) * 0.14 * amp;
-      localRot[7] = Math.sin(t * freq * 1.4) * 0.24 * amp;
-      localRot[8] = Math.cos(t * freq * 1.4) * 0.24 * amp;
+      _localRotScratch[0] = Math.sin(t * 2.6) * 0.045 * amp;
+      _localRotScratch[1] = Math.sin(t * 4.2 - 0.4) * 0.055 * amp;
+      _localRotScratch[2] = Math.sin(t * 5.2) * 0.14 * amp;
+      _localRotScratch[3] = Math.sin(t * 5.2 - 0.6) * 0.12 * amp;
+      _localRotScratch[4] = Math.sin(t * 5.2 - 1.2) * 0.14 * amp;
+      _localRotScratch[7] = Math.sin(t * freq * 1.4) * 0.24 * amp;
+      _localRotScratch[8] = Math.cos(t * freq * 1.4) * 0.24 * amp;
     } else {
-      localRot[1] = Math.sin(t * 3.0) * 0.07 * amp;
-      localRot[2] = Math.sin(t * 3.8) * 0.16 * amp;
-      localRot[3] = Math.sin(t * 3.8 - 0.6) * 0.14 * amp;
-      localRot[4] = Math.sin(t * 3.8 - 1.2) * 0.16 * amp;
+      _localRotScratch[1] = Math.sin(t * 3.0) * 0.07 * amp;
+      _localRotScratch[2] = Math.sin(t * 3.8) * 0.16 * amp;
+      _localRotScratch[3] = Math.sin(t * 3.8 - 0.6) * 0.14 * amp;
+      _localRotScratch[4] = Math.sin(t * 3.8 - 1.2) * 0.16 * amp;
     }
   }
 
-  // Forward-kinematic 2D bone matrices in ACTOR-LOCAL pixel space [0..bounds.w, 0..bounds.h]
-  // Exact 1:1 contract with dualQuatSkinning.ts and VERT_GPU_SKIN_SRC (`worldPos = u_bounds.xy + deformed`)!
-  const worldPivotX = new Float32Array(boneCount);
-  const worldPivotY = new Float32Array(boneCount);
-  const worldRot = new Float32Array(boneCount);
-  const gpuBones: GpuBoneTransform2D[] = [];
+  let gpuBones = slot.gpuBonesSlices.get(boneCount);
+  if (!gpuBones) {
+    gpuBones = slot.gpuBonesFull.slice(0, boneCount);
+    slot.gpuBonesSlices.set(boneCount, gpuBones);
+  }
+
+  const polarSx = scaleX * yawSquashX;
+  const polarSy = scaleY;
   let maxBoneAngleDeg = 0;
 
-  for (let i = 0; i < boneCount; i++) {
+  // Resolve topological parent evaluation even if parent index > child index (e.g. biped_tailed 1->11, 2->12!)
+  const resolved = new Uint8Array(boneCount);
+  const evalFkBone = (i: number, depth: number): void => {
+    if (resolved[i]) return;
+    resolved[i] = 1;
     const bn = bones[i];
-    const lx = bn.start.x * bounds.w;
-    const ly = bn.start.y * bounds.h;
-    const rx = bounds.x + lx;
-    const ry = bounds.y + ly;
+    const lx = bn.start.x * bw;
+    const ly = bn.start.y * bh;
+    const rx = bx + lx;
+    const ry = by + ly;
     const pIdx = bn.parent;
-
-    const lRot = Math.max(-0.58, Math.min(0.58, localRot[i]));
+    const lRot = Math.max(-0.58, Math.min(0.58, _localRotScratch[i]));
     const deg = Math.abs((lRot * 180) / Math.PI);
     if (deg > maxBoneAngleDeg) maxBoneAngleDeg = deg;
 
-    if (pIdx < 0 || pIdx >= i) {
-      const px = restCenterX + (rx - restCenterX) * scaleX * yawSquashX + rootDx;
-      const py = restGroundY + (ry - restGroundY) * scaleY + rootDy;
-      worldPivotX[i] = px;
-      worldPivotY[i] = py;
-      worldRot[i] = lRot;
+    if (pIdx < 0 || pIdx >= boneCount || pIdx === i || depth > boneCount) {
+      _worldPivotXScratch[i] = restCenterX + (rx - restCenterX) * polarSx + rootDx;
+      _worldPivotYScratch[i] = restGroundY + (ry - restGroundY) * polarSy + rootDy;
+      _worldRotScratch[i] = lRot;
     } else {
-      const prx = bounds.x + bones[pIdx].start.x * bounds.w;
-      const pry = bounds.y + bones[pIdx].start.y * bounds.h;
-      const dx = (rx - prx) * scaleX * yawSquashX;
-      const dy = (ry - pry) * scaleY;
-      const c = Math.cos(worldRot[pIdx]);
-      const s = Math.sin(worldRot[pIdx]);
-      worldPivotX[i] = worldPivotX[pIdx] + dx * c - dy * s;
-      worldPivotY[i] = worldPivotY[pIdx] + dx * s + dy * c;
-      worldRot[i] = worldRot[pIdx] + lRot;
+      if (!resolved[pIdx]) evalFkBone(pIdx, depth + 1);
+      const prx = bx + bones[pIdx].start.x * bw;
+      const pry = by + bones[pIdx].start.y * bh;
+      const dx = (rx - prx) * polarSx;
+      const dy = (ry - pry) * polarSy;
+      const pRot = _worldRotScratch[pIdx];
+      const c = Math.cos(pRot);
+      const s = Math.sin(pRot);
+      _worldPivotXScratch[i] = _worldPivotXScratch[pIdx] + dx * c - dy * s;
+      _worldPivotYScratch[i] = _worldPivotYScratch[pIdx] + dx * s + dy * c;
+      _worldRotScratch[i] = pRot + lRot; // Strictly unwrapped cumulative so(2) angle!
     }
 
-    const r = worldRot[i];
+    const r = _worldRotScratch[i];
     const cosR = Math.cos(r);
     const sinR = Math.sin(r);
-    const m00 = cosR * scaleX * yawSquashX;
-    const m01 = -sinR * scaleY;
-    const m10 = sinR * scaleX * yawSquashX;
-    const m11 = cosR * scaleY;
-    const tx = (worldPivotX[i] - bounds.x) - (m00 * lx + m01 * ly);
-    const ty = (worldPivotY[i] - bounds.y) - (m10 * lx + m11 * ly);
-    gpuBones.push({ m00, m01, tx, m10, m11, ty, rotRad: r });
+    const m00 = cosR * polarSx;
+    const m01 = -sinR * polarSy;
+    const m10 = sinR * polarSx;
+    const m11 = cosR * polarSy;
+    const tx = (_worldPivotXScratch[i] - bx) - (m00 * lx + m01 * ly);
+    const ty = (_worldPivotYScratch[i] - by) - (m10 * lx + m11 * ly);
+    const gb = gpuBones[i];
+    gb.m00 = m00;
+    gb.m01 = m01;
+    gb.tx = tx;
+    gb.m10 = m10;
+    gb.m11 = m11;
+    gb.ty = ty;
+    gb.rotRad = r;
+    gb.unwrappedRotRad = r;
+    gb.sx = polarSx;
+    gb.sy = polarSy;
+  };
+
+  for (let i = 0; i < boneCount; i++) {
+    evalFkBone(i, 0);
   }
 
-  // Evaluate CoR-skinned vertex positions — 0.000 px identical to VERT_GPU_SKIN_SRC!
-  const vCount = mesh.vertexCount;
-  const positions = new Float32Array(vCount * 2);
+  // Compute exact live bounding box from active bone starts/ends + rest corners + mirror/IK overrides!
+  const facingLeft = Boolean(pose.facingLeft);
+  const explicitMirrorAxis =
+    pose.mirrorAxisX !== undefined && pose.mirrorAxisX !== null ? pose.mirrorAxisX : null;
+  const defaultMirrorAxisA = bx + bw * 0.5 + (pose.hipShiftX ?? 0) * bw;
+  const defaultMirrorAxisB =
+    bx + (bones[0]?.start.x ?? 0.5) * bw + (pose.hipShiftX ?? 0) * bw;
+
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
 
+  const includeWorldPtInBbox = (rawX: number, rawY: number) => {
+    if (rawY < minY) minY = rawY;
+    if (rawY > maxY) maxY = rawY;
+    if (!facingLeft) {
+      if (rawX < minX) minX = rawX;
+      if (rawX > maxX) maxX = rawX;
+    } else if (explicitMirrorAxis !== null) {
+      const mx = 2 * explicitMirrorAxis - rawX;
+      if (mx < minX) minX = mx;
+      if (mx > maxX) maxX = mx;
+    } else {
+      // Encompass both unmirrored and mirrored around center/pelvis so caller's pelvisX mirror NEVER clips!
+      const mxA = 2 * defaultMirrorAxisA - rawX;
+      const mxB = 2 * defaultMirrorAxisB - rawX;
+      const lo = Math.min(rawX, mxA, mxB);
+      const hi = Math.max(rawX, mxA, mxB);
+      if (lo < minX) minX = lo;
+      if (hi > maxX) maxX = hi;
+    }
+  };
+
+  const headIdx = Math.min(
+    Math.max(0, boneCount - 1),
+    cls === 'quadruped' ? 4 : cls === 'avian_winged' ? 3 : cls === 'biped_tailed' ? 2 : 0
+  );
+
+  // Evaluate CoR-skinned CPU vertices via SSoT evaluatePolarCoRPoint2D (0.000000 px w0=0.998 & squash/yaw parity!)
+  const vCount = mesh.vertexCount;
+  let positions: Float32Array;
+  if (reusablePositions && reusablePositions.length >= vCount * 2) {
+    positions = reusablePositions;
+  } else if (skipCpuVertices) {
+    positions = _emptyCreaturePos;
+  } else {
+    const needLen = vCount * 2;
+    if (slot.positionsBuf.length < needLen) {
+      slot.positionsBuf = new Float32Array(needLen);
+      slot.positionsViews.clear();
+    }
+    let view = slot.positionsViews.get(needLen);
+    if (!view) {
+      view = slot.positionsBuf.length === needLen ? slot.positionsBuf : slot.positionsBuf.subarray(0, needLen);
+      slot.positionsViews.set(needLen, view);
+    }
+    positions = view;
+  }
+
+  let invertedTriangles = 0;
   if (!skipCpuVertices) {
     const restUV = mesh.restUV;
     const bIdx = mesh.boneIndices;
     const bWt = mesh.boneWeights;
     const corUV = mesh.corUV;
+    const hasCor = Boolean(corUV && corUV.length >= vCount * 2);
 
     for (let v = 0; v < vCount; v++) {
-      const restPxX = restUV[v * 2] * bounds.w;
-      const restPxY = restUV[v * 2 + 1] * bounds.h;
+      const restPxX = restUV[v * 2] * bw;
+      const restPxY = restUV[v * 2 + 1] * bh;
       const o4 = v * 4;
-      const w0 = bWt[o4];
-      const b0 = gpuBones[bIdx[o4]] ?? gpuBones[0];
+      const validCor = hasCor && corUV![v * 2] >= -0.5;
+      const corPxX = validCor ? corUV![v * 2] * bw : 0;
+      const corPxY = validCor ? corUV![v * 2 + 1] * bh : 0;
 
-      let defX = 0;
-      let defY = 0;
-      if (w0 >= 0.998) {
-        defX = b0.m00 * restPxX + b0.m01 * restPxY + b0.tx;
-        defY = b0.m10 * restPxX + b0.m11 * restPxY + b0.ty;
-      } else if (corUV && corUV[v * 2] >= -0.5) {
-        const corX = corUV[v * 2] * bounds.w;
-        const corY = corUV[v * 2 + 1] * bounds.h;
-        let corDefX = (b0.m00 * corX + b0.m01 * corY + b0.tx) * w0;
-        let corDefY = (b0.m10 * corX + b0.m11 * corY + b0.ty) * w0;
-        const refC = Math.cos(b0.rotRad);
-        const refS = Math.sin(b0.rotRad);
-        let sumCos = refC * w0;
-        let sumSin = refS * w0;
+      evaluatePolarCoRPoint2D(
+        restPxX,
+        restPxY,
+        corPxX,
+        corPxY,
+        validCor,
+        gpuBones,
+        bIdx[o4],
+        bIdx[o4 + 1],
+        bIdx[o4 + 2],
+        bIdx[o4 + 3],
+        bWt[o4],
+        bWt[o4 + 1],
+        bWt[o4 + 2],
+        bWt[o4 + 3],
+        _creatureCorScratch
+      );
 
-        for (let k = 1; k < 4; k++) {
-          const w = bWt[o4 + k];
-          if (w <= 0.0001) continue;
-          const b = gpuBones[bIdx[o4 + k]] ?? gpuBones[0];
-          corDefX += (b.m00 * corX + b.m01 * corY + b.tx) * w;
-          corDefY += (b.m10 * corX + b.m11 * corY + b.ty) * w;
-          const ck = Math.cos(b.rotRad);
-          const sk = Math.sin(b.rotRad);
-          const sign = refC * ck + refS * sk < 0 ? -1 : 1;
-          sumCos += sign * ck * w;
-          sumSin += sign * sk * w;
-        }
-        const rLen = Math.max(0.0001, Math.hypot(sumCos, sumSin));
-        const rc = sumCos / rLen;
-        const rs = sumSin / rLen;
-        const dx = restPxX - corX;
-        const dy = restPxY - corY;
-        defX = corDefX + dx * rc - dy * rs;
-        defY = corDefY + dx * rs + dy * rc;
-      } else {
-        for (let k = 0; k < 4; k++) {
-          const w = bWt[o4 + k];
-          if (w <= 0.0001) continue;
-          const b = gpuBones[bIdx[o4 + k]] ?? gpuBones[0];
-          defX += (b.m00 * restPxX + b.m01 * restPxY + b.tx) * w;
-          defY += (b.m10 * restPxX + b.m11 * restPxY + b.ty) * w;
-        }
-      }
-
-      const px = bounds.x + defX;
-      const py = bounds.y + defY;
+      const px = bx + _creatureCorScratch.x;
+      const py = by + _creatureCorScratch.y;
       positions[v * 2] = px;
       positions[v * 2 + 1] = py;
-      if (px < minX) minX = px;
-      if (py < minY) minY = py;
-      if (px > maxX) maxX = px;
-      if (py > maxY) maxY = py;
+      includeWorldPtInBbox(px, py);
     }
-  } else {
-    const pad = Math.max(bounds.w, bounds.h) * 0.25;
-    minX = bounds.x - pad;
-    minY = bounds.y - pad;
-    maxX = bounds.x + bounds.w + pad;
-    maxY = bounds.y + bounds.h + pad;
-  }
 
-  let invertedTriangles = 0;
-  if (!skipCpuVertices) {
     const tris = mesh.triangles;
-    const restUV = mesh.restUV;
+    untangleCreatureInvertedTrianglesZeroGC(mesh, vCount, restUV, bWt, tris, positions, bw, bh);
+    for (let v = 0; v < vCount; v++) {
+      includeWorldPtInBbox(positions[v * 2], positions[v * 2 + 1]);
+    }
     for (let i = 0; i < tris.length; i += 3) {
       const a = tris[i];
       const b = tris[i + 1];
@@ -1607,27 +1833,73 @@ export function evaluateUniversalCreatureMesh(
         (positions[b * 2 + 1] - positions[a * 2 + 1]) * (positions[c * 2] - positions[a * 2]);
       if (rArea * dArea < -1e-6) invertedTriangles++;
     }
+  } else {
+    // Exact GPU-skinned live bounding box from all transformed bones, rest corners & IK overrides (0 px clipping!)
+    const transformByBone = (bi: number, lx: number, ly: number) => {
+      const gb = gpuBones[bi];
+      if (!gb) return;
+      includeWorldPtInBbox(bx + gb.m00 * lx + gb.m01 * ly + gb.tx, by + gb.m10 * lx + gb.m11 * ly + gb.ty);
+    };
+
+    if (boneCount > 0) {
+      transformByBone(0, 0, 0);
+      transformByBone(0, bw, 0);
+      transformByBone(0, 0, bh);
+      transformByBone(0, bw, bh);
+      if (headIdx !== 0) {
+        transformByBone(headIdx, 0, 0);
+        transformByBone(headIdx, bw, 0);
+        transformByBone(headIdx, 0, bh);
+        transformByBone(headIdx, bw, bh);
+      }
+    }
+    for (let i = 0; i < boneCount; i++) {
+      const bn = bones[i];
+      transformByBone(i, bn.start.x * bw, bn.start.y * bh);
+      transformByBone(i, bn.end.x * bw, bn.end.y * bh);
+    }
   }
 
-  const headIdx = Math.min(
-    boneCount - 1,
-    cls === 'quadruped' ? 4 : cls === 'avian_winged' ? 3 : cls === 'biped_tailed' ? 2 : 0
-  );
+  // Also encompass any explicit interactive IK pin overrides if supplied
+  const ikOv = pose.ikOverrides;
+  if (ikOv) {
+    if (ikOv.handLeft) includeWorldPtInBbox(ikOv.handLeft.x, ikOv.handLeft.y);
+    if (ikOv.handRight) includeWorldPtInBbox(ikOv.handRight.x, ikOv.handRight.y);
+    if (ikOv.footLeft) includeWorldPtInBbox(ikOv.footLeft.x, ikOv.footLeft.y);
+    if (ikOv.footRight) includeWorldPtInBbox(ikOv.footRight.x, ikOv.footRight.y);
+    if (ikOv.headOffset) {
+      includeWorldPtInBbox(
+        restCenterX + ikOv.headOffset.x,
+        by + bh * 0.25 + ikOv.headOffset.y
+      );
+    }
+  }
+
+  if (skipCpuVertices) {
+    const padX = Math.max(20, bw * 0.24);
+    const padY = Math.max(20, bh * 0.22);
+    minX -= padX;
+    maxX += padX;
+    minY -= padY;
+    maxY += padY;
+  }
+
   const hb = gpuBones[headIdx];
   const headRest = bones[headIdx];
-  const hlx = headRest.end.x * bounds.w;
-  const hly = headRest.end.y * bounds.h;
-  const headAnchor: Vec2 = {
-    x: hb ? bounds.x + (hb.m00 * hlx + hb.m01 * hly + hb.tx) : bounds.x + bounds.w * 0.5,
-    y: hb ? bounds.y + (hb.m10 * hlx + hb.m11 * hly + hb.ty) : bounds.y + bounds.h * 0.25,
-  };
+  const hlx = headRest ? headRest.end.x * bw : bw * 0.5;
+  const hly = headRest ? headRest.end.y * bh : bh * 0.25;
+  slot.headAnchor.x = hb ? bx + (hb.m00 * hlx + hb.m01 * hly + hb.tx) : bx + bw * 0.5;
+  slot.headAnchor.y = hb ? by + (hb.m10 * hlx + hb.m11 * hly + hb.ty) : by + bh * 0.25;
 
-  return {
-    positions,
-    gpuBones,
-    bbox: { minX, minY, maxX, maxY },
-    headAnchor,
-    invertedTriangles,
-    maxBoneAngleDeg,
-  };
+  slot.bbox.minX = minX;
+  slot.bbox.minY = minY;
+  slot.bbox.maxX = maxX;
+  slot.bbox.maxY = maxY;
+
+  const res = slot.result;
+  res.positions = positions;
+  res.gpuBones = gpuBones;
+  res.invertedTriangles = invertedTriangles;
+  res.maxBoneAngleDeg = maxBoneAngleDeg;
+  return res;
 }

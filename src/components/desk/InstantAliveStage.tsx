@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CircleDot,
@@ -72,16 +72,8 @@ import {
   onSampleHeroReady,
 } from '../../engine/sampleHeroAsset';
 import { drawStorybookWorldBackdrop, drawStorybookWorldForeground } from '../../engine/storybookWorlds';
-import {
-  recordAndEchoVoiceFx,
-  recordSoundtrackVideo,
-  renderProceduralSoundtrackOffline,
-  type VoiceEffectId,
-} from '../../engine/liveAudioStudio';
-import {
-  createStageImageShareLink,
-  resolveSharedSnapshotFromLocation,
-} from '../../engine/exportEngine';
+import type { VoiceEffectId } from '../../engine/liveAudioStudio';
+import { useManagedRafLoop } from '../../hooks/useManagedRafLoop';
 import {
   decodeSharedStage,
   encodeSharedStage,
@@ -91,7 +83,7 @@ import {
 import { useStudioStore } from '../../store/useStudioStore';
 import { localizeActorName, translate, useT, useTFmt, type TranslationKey } from '../../i18n/translations';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
-import { getLiveDeviceProfile, reportRenderFrameTime } from '../../engine/deviceTierEngine';
+import { getLiveDeviceProfile, probeSoftwareRenderer, reportRenderFrameTime } from '../../engine/deviceTierEngine';
 import {
   countRigViews,
   createMasterRigFromFront,
@@ -105,7 +97,7 @@ import {
   extractViewAnchorsFromCanvas,
 } from '../../engine/turnaroundSlicer';
 import { MasterRigRuntimeCache, renderMasterRigCharacter } from '../../engine/viewRigBlender';
-import CharacterMasterModal from '../rig/CharacterMasterModal';
+const CharacterMasterModal = lazy(() => import('../rig/CharacterMasterModal'));
 
 export type AliveToyMode = 'dance' | 'talk' | 'film' | 'pull';
 
@@ -1708,7 +1700,7 @@ export function InstantAliveStage({
       typeof window !== 'undefined' &&
       (window.location.search.includes('s=') || window.location.hash.startsWith('#inktrope-snap='))
     ) {
-      void resolveSharedSnapshotFromLocation().then(async (shared) => {
+      void import('../../engine/exportEngine').then(({ resolveSharedSnapshotFromLocation }) => resolveSharedSnapshotFromLocation()).then(async (shared) => {
         if (!shared || shared.kind !== 'stage-image') return;
         const img = new Image();
         await new Promise<void>((resolve, reject) => {
@@ -1755,7 +1747,7 @@ export function InstantAliveStage({
   useEffect(() => {
     const gc = guideCanvasRef.current;
     if (!gc) return;
-    const gctx = gc.getContext('2d');
+    const gctx = gc.getContext('2d', probeSoftwareRenderer() ? { willReadFrequently: true } : undefined);
     if (!gctx) return;
     if (phase !== 'draw') {
       gctx.clearRect(0, 0, gc.width, gc.height);
@@ -2003,53 +1995,41 @@ export function InstantAliveStage({
     offsetsRef.current = {};
   }, [pullTarget, hasBuddy]);
 
-  // 60 FPS Live Animation & Physics Loop (Halts cleanly to 0 RAF when modal/drawer pauses stage!)
+  const lastVoiceBarUpdateRef = useRef(0);
+
   useEffect(() => {
-    if (phase !== 'alive' || paused) return;
-    let raf = 0;
-    const t0 = performance.now();
-    aliveStartPerfRef.current = t0;
-    let prevNow = t0;
-    let lastBarUpdate = 0;
+    if (phase === 'alive' && !paused) {
+      aliveStartPerfRef.current = performance.now();
+      lastVoiceBarUpdateRef.current = 0;
+    }
+  }, [phase, paused]);
 
-    const spawnDust = (x: number, y: number, tSec: number, count = 5) => {
-      for (let i = 0; i < count; i++) {
-        dustPuffsRef.current.push({
-          x: x + (Math.random() - 0.5) * 32,
-          y: y - 4,
-          vx: (Math.random() - 0.5) * 95,
-          vy: -30 - Math.random() * 55,
-          bornSec: tSec,
-          radius: 7 + Math.random() * 6,
-        });
-      }
-      if (dustPuffsRef.current.length > 22) dustPuffsRef.current.splice(0, 6);
-    };
+  const liveDeviceProfile = getLiveDeviceProfile(performancePref);
 
-    let lastRenderAt = 0;
-    const profile = getLiveDeviceProfile(performancePref);
-    const loop = (now: number) => {
-      if (document.hidden) {
-        prevNow = now;
-        raf = requestAnimationFrame(loop);
-        return;
-      }
-      const minIntervalMs = profile.targetFps >= 55 ? 0 : 1000 / profile.targetFps;
-      if (minIntervalMs > 0 && now - lastRenderAt < minIntervalMs) {
-        raf = requestAnimationFrame(loop);
-        return;
-      }
-      lastRenderAt = now;
+  // 60 FPS Live Animation & Physics Loop (Halts cleanly to 0 RAF via useManagedRafLoop when modal/drawer/tab pauses stage!)
+  useManagedRafLoop(
+    ({ now, dtSec }) => {
+      const spawnDust = (x: number, y: number, tSec: number, count = 5) => {
+        for (let i = 0; i < count; i++) {
+          dustPuffsRef.current.push({
+            x: x + (Math.random() - 0.5) * 32,
+            y: y - 4,
+            vx: (Math.random() - 0.5) * 95,
+            vy: -30 - Math.random() * 55,
+            bornSec: tSec,
+            radius: 7 + Math.random() * 6,
+          });
+        }
+        if (dustPuffsRef.current.length > 22) dustPuffsRef.current.splice(0, 6);
+      };
+
       const frameRenderStart = performance.now();
-      const dtSec = Math.min(0.05, Math.max(0.004, (now - prevNow) / 1000));
-      prevNow = now;
-
       const c = aliveCanvasRef.current;
       const pack = rigPackRef.current;
       if (c && pack) {
-        const ctx = c.getContext('2d');
+        const ctx = c.getContext('2d', liveDeviceProfile.softwareRenderer ? { willReadFrequently: true } : undefined);
         if (ctx) {
-          const tSec = (now - t0) / 1000;
+          const tSec = Math.max(0, (now - aliveStartPerfRef.current) / 1000);
           const floorY = toy === 'film' ? c.height * 0.77 : c.height * 0.82;
 
           const lookAlpha = 1 - Math.pow(1 - 0.1, dtSec * 60);
@@ -2160,8 +2140,8 @@ export function InstantAliveStage({
                 rawVoice = speaking * syllables;
               }
             }
-            if (now - lastBarUpdate > 75) {
-              lastBarUpdate = now;
+            if (now - lastVoiceBarUpdateRef.current > 75) {
+              lastVoiceBarUpdateRef.current = now;
               setLiveAudioBar(rawVoice);
             }
           }
@@ -2205,12 +2185,12 @@ export function InstantAliveStage({
           reportRenderFrameTime(performance.now() - frameRenderStart);
         }
       }
-      raf = requestAnimationFrame(loop);
-    };
-
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [phase, paused, toy, world, mood, prop, cadenceFps, pullTarget, performancePref]);
+    },
+    {
+      enabled: phase === 'alive' && !paused && !masterModalOpen,
+      targetFps: liveDeviceProfile.targetFps,
+    }
+  );
 
   // --- Drawing Handlers ---
   const toCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -2429,10 +2409,10 @@ export function InstantAliveStage({
         // Multi-photo 2.5D path (2..4 separate angle photos selected or dropped together!)
         if (files.length >= 2 && drawTarget !== 'buddy') {
           const mapped = assignItemsToViewAngles(files, { requireFront: true });
-          const decoded: Array<{ angle: CharacterViewAngle; canvas: HTMLCanvasElement }> = [];
+          const decoded: Array<{ angle: CharacterViewAngle; canvas: HTMLCanvasElement; anatomy: DrawingAnatomy }> = [];
           for (const entry of mapped) {
             const prep = await decodePreparedFile(entry.item);
-            if (!prep.empty) decoded.push({ angle: entry.angle, canvas: prep.canvas });
+            if (!prep.empty) decoded.push({ angle: entry.angle, canvas: prep.canvas, anatomy: prep.anatomy });
           }
           if (decoded.length === 0) {
             notify(t('aliveErrNoDrawingsBatch'), 'error');
@@ -2440,7 +2420,7 @@ export function InstantAliveStage({
           }
 
           const frontEntry = decoded.find((d) => d.angle === 'front') ?? decoded[0];
-          const anatomy = analyzeCanvasAnatomy(frontEntry.canvas);
+          const anatomy = frontEntry.anatomy;
           const pack = await buildRiggedCharacterPackAsync(frontEntry.canvas, anatomy);
           const frontAnchors = extractViewAnchorsFromCanvas(pack.filledCanvas);
           const baseRig = createMasterRigFromFront(
@@ -2501,7 +2481,7 @@ export function InstantAliveStage({
           notify(t('aliveErrNoCharacterPhoto'), 'error');
           return;
         }
-        const anatomy = analyzeCanvasAnatomy(prepared.canvas);
+        const anatomy = prepared.anatomy;
         const pack = await buildRiggedCharacterPackAsync(prepared.canvas, anatomy);
 
         if (drawTarget === 'buddy') {
@@ -2513,16 +2493,6 @@ export function InstantAliveStage({
           setPhase('alive');
           return;
         }
-
-        const freshAnchors = extractViewAnchorsFromCanvas(pack.filledCanvas);
-        const freshRig = createMasterRigFromFront(
-          pack.filledCanvas.toDataURL('image/png'),
-          pack.creatureClass,
-          localizeActorName('Karakter', locale),
-          freshAnchors,
-          pack.filledCanvas.width,
-          pack.filledCanvas.height
-        );
 
         heroStrokesRef.current = [];
         heroUnderlayRef.current = prepared.canvas;
@@ -2536,10 +2506,9 @@ export function InstantAliveStage({
         ripplesRef.current = [];
         sparksRef.current = [];
         setHeroYawManual(null);
-        setHeroMasterRig(freshRig);
-        useStudioStore.getState().setActiveMasterRig(freshRig);
-        masterRigCacheRef.current = new MasterRigRuntimeCache(freshRig);
-        masterRigCacheRef.current.prewarmAngle('front', pack, freshRig.views.front?.dataUrl ?? '');
+        setHeroMasterRig(null);
+        useStudioStore.getState().setActiveMasterRig(null);
+        masterRigCacheRef.current = null;
         repositionHeroForLane(Boolean(buddyPackRef.current));
         soundEngine.magicAwaken();
         setMood('natural');
@@ -2673,6 +2642,7 @@ export function InstantAliveStage({
   const handleVoiceEcho = async () => {
     if (echoPhase !== 'idle') return;
     soundEngine.click(1.18);
+    const { recordAndEchoVoiceFx } = await import('../../engine/liveAudioStudio');
     await recordAndEchoVoiceFx({
       micStream: micStreamRef.current,
       effect: voiceFx,
@@ -2783,6 +2753,13 @@ export function InstantAliveStage({
     const c = aliveCanvasRef.current;
     const pack = rigPackRef.current;
     if (!c) return;
+    if (
+      toy !== 'film' &&
+      !(toy === 'dance' && flingRef.current.mode === 'grabbing') &&
+      !(toy === 'pull' && draggingPinRef.current && pack)
+    ) {
+      return;
+    }
     const r = c.getBoundingClientRect();
     const cx = ((e.clientX - r.left) / Math.max(1, r.width)) * c.width;
     const cy = ((e.clientY - r.top) / Math.max(1, r.height)) * c.height;
@@ -2930,6 +2907,7 @@ export function InstantAliveStage({
         const vh = 540;
         const vFps = 24;
         const totalF = 72;
+        const { renderProceduralSoundtrackOffline } = await import('../../engine/liveAudioStudio');
         const offlineAudio = await renderProceduralSoundtrackOffline(
           totalF / vFps,
           toy,
@@ -2987,6 +2965,7 @@ export function InstantAliveStage({
         notify(t('exportWebViewFallbackToast'), 'info');
         return;
       }
+      const { recordSoundtrackVideo } = await import('../../engine/liveAudioStudio');
       const { blob, ext } = await recordSoundtrackVideo(c, {
         durationMs: 3000,
         mode: toy,
@@ -3041,6 +3020,7 @@ export function InstantAliveStage({
         notify(tf('shareStrokesClippedToast', { dropped }), 'info');
       }
     } else if (rigPackRef.current?.sourceCanvas) {
+      const { createStageImageShareLink } = await import('../../engine/exportEngine');
       shareUrl = await createStageImageShareLink({
         canvas: rigPackRef.current.sourceCanvas,
         mode: toy,
@@ -3952,13 +3932,15 @@ export function InstantAliveStage({
         </div>
       )}
 
-      {heroMasterRig && (
-        <CharacterMasterModal
-          open={masterModalOpen}
-          initialRig={heroMasterRig}
-          onClose={() => setMasterModalOpen(false)}
-          onSave={(saved) => void handleSaveMasterRig(saved)}
-        />
+      {heroMasterRig && masterModalOpen && (
+        <Suspense fallback={null}>
+          <CharacterMasterModal
+            open={masterModalOpen}
+            initialRig={heroMasterRig}
+            onClose={() => setMasterModalOpen(false)}
+            onSave={(saved) => void handleSaveMasterRig(saved)}
+          />
+        </Suspense>
       )}
     </div>
   );

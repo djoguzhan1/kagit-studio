@@ -2,17 +2,37 @@ import type { CelFrame, StudioProject, StudioScene } from '../types/studio';
 import { getBlobBitmap } from './db';
 import { renderPaperSurface } from './brushTextures';
 import { applySceneAtmosphere, evaluateCameraAtFrame } from './cameraEngine';
+import { getCanvasRevision } from './renderParitySpec';
+
+interface CachedMultiplyKeyEntry {
+  rev: number;
+  w: number;
+  h: number;
+  canvas: HTMLCanvasElement;
+}
+
+const multiplyTransparentCache = new WeakMap<object, CachedMultiplyKeyEntry>();
 
 /**
  * Converts an opaque `multiply`-mode scanned paper layer into clean transparent-paper ink RGBA
  * (`alpha = originalAlpha * clamp01((paperWhite - lum) / range)`) so both Onion-Skin silhouettes
  * AND `transparentBg: true` PNG/Sprite exports never leave a solid white/opaque paper box!
+ * Cached via `WeakMap` + `getCanvasRevision` for zero repeated readback/GC churn across frames.
  */
 export function convertMultiplySourceToTransparentCanvas(
   source: CanvasImageSource,
   w: number,
   h: number
 ): HTMLCanvasElement {
+  const cacheObj = typeof source === 'object' && source !== null ? (source as object) : null;
+  const rev = getCanvasRevision(source);
+  if (cacheObj) {
+    const hit = multiplyTransparentCache.get(cacheObj);
+    if (hit && hit.rev === rev && hit.w === w && hit.h === h) {
+      return hit.canvas;
+    }
+  }
+
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
@@ -25,9 +45,12 @@ export function convertMultiplySourceToTransparentCanvas(
   const cornerAlpha =
     d[3] +
     d[(w - 1) * 4 + 3] +
-    d[((h - 1) * w) * 4 + 3] +
+    d[(h - 1) * w * 4 + 3] +
     d[((h - 1) * w + (w - 1)) * 4 + 3];
   if (cornerAlpha < 64) {
+    if (cacheObj) {
+      multiplyTransparentCache.set(cacheObj, { rev, w, h, canvas: c });
+    }
     return c;
   }
 
@@ -49,6 +72,9 @@ export function convertMultiplySourceToTransparentCanvas(
     }
   }
   ctx.putImageData(img, 0, 0);
+  if (cacheObj) {
+    multiplyTransparentCache.set(cacheObj, { rev, w, h, canvas: c });
+  }
   return c;
 }
 

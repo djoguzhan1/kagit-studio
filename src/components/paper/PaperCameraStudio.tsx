@@ -151,25 +151,67 @@ export default function PaperCameraStudio() {
   } | null>(null);
   const mountedRef = useRef(true);
   const scanReqSeqRef = useRef(0);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const cornerRafRef = useRef<number>(0);
+  const cameraSessionRef = useRef(0);
+  const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+
+  const clearCountdownTimer = useCallback(() => {
+    if (countdownTimerRef.current !== null) {
+      clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+  }, []);
+
+  const stopCamera = useCallback(() => {
+    cameraSessionRef.current++;
+    clearCountdownTimer();
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((tr) => tr.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      try {
+        videoRef.current.pause();
+      } catch {
+        // ignore pause failure
+      }
+      videoRef.current.srcObject = null;
+    }
+    if (mountedRef.current) {
+      setCountdown(null);
+      setCameraActive(false);
+    }
+  }, [clearCountdownTimer]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       scanReqSeqRef.current++;
+      scanAbortRef.current?.abort();
+      scanAbortRef.current = null;
+      if (cornerRafRef.current) {
+        cancelAnimationFrame(cornerRafRef.current);
+        cornerRafRef.current = 0;
+      }
+      clearCountdownTimer();
+      cameraSessionRef.current++;
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((tr) => tr.stop());
+        streamRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
     };
-  }, []);
-
-  const stopCamera = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    setCameraActive(false);
-  }, []);
+  }, [clearCountdownTimer]);
 
   const startCamera = useCallback(async () => {
     stopCamera();
+    const sessionId = ++cameraSessionRef.current;
     setCameraError(null);
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraError(t('paperErrNoCam'));
@@ -184,14 +226,34 @@ export default function PaperCameraStudio() {
         },
         audio: false,
       });
+      if (
+        !mountedRef.current ||
+        cameraSessionRef.current !== sessionId ||
+        tabRef.current !== 'camera'
+      ) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
+        if (
+          !mountedRef.current ||
+          cameraSessionRef.current !== sessionId ||
+          tabRef.current !== 'camera'
+        ) {
+          stream.getTracks().forEach((tr) => tr.stop());
+          if (streamRef.current === stream) streamRef.current = null;
+          if (videoRef.current) videoRef.current.srcObject = null;
+          return;
+        }
       }
       setCameraActive(true);
     } catch {
-      setCameraError(t('paperErrCamDenied'));
+      if (mountedRef.current && cameraSessionRef.current === sessionId) {
+        setCameraError(t('paperErrCamDenied'));
+      }
     }
   }, [facingMode, stopCamera, t]);
 
@@ -317,20 +379,28 @@ export default function PaperCameraStudio() {
       void captureLiveFrame();
       return;
     }
+    clearCountdownTimer();
     setCountdown(timerSec);
     let remaining = timerSec;
     const iv = setInterval(() => {
+      if (!mountedRef.current || tabRef.current !== 'camera') {
+        clearInterval(iv);
+        if (countdownTimerRef.current === iv) countdownTimerRef.current = null;
+        return;
+      }
       remaining--;
       soundEngine.click(1.2);
       if (remaining <= 0) {
         clearInterval(iv);
+        if (countdownTimerRef.current === iv) countdownTimerRef.current = null;
         setCountdown(null);
         void captureLiveFrame();
       } else {
         setCountdown(remaining);
       }
     }, 1000);
-  }, [timerSec, captureLiveFrame]);
+    countdownTimerRef.current = iv;
+  }, [timerSec, captureLiveFrame, clearCountdownTimer]);
 
   // Hands-free Spacebar shutter shortcut when camera is live
   useEffect(() => {
@@ -528,32 +598,42 @@ export default function PaperCameraStudio() {
     const img = loadedSourceImgRef.current;
     if (!img || !project) return;
     const reqId = ++scanReqSeqRef.current;
+    scanAbortRef.current?.abort();
+    const abortCtrl = new AbortController();
+    scanAbortRef.current = abortCtrl;
 
     const pw = 640;
     const ph = Math.round((project.height / project.width) * pw);
     const srcC = document.createElement('canvas');
     const srcScale = Math.min(1, 960 / Math.max(img.naturalWidth, img.naturalHeight));
-    srcC.width = Math.round(img.naturalWidth * srcScale);
-    srcC.height = Math.round(img.naturalHeight * srcScale);
-    srcC.getContext('2d')!.drawImage(img, 0, 0, srcC.width, srcC.height);
+    const srcW = Math.round(img.naturalWidth * srcScale);
+    const srcH = Math.round(img.naturalHeight * srcScale);
+    srcC.width = srcW;
+    srcC.height = srcH;
+    srcC.getContext('2d')!.drawImage(img, 0, 0, srcW, srcH);
 
-    const rgba = srcC.getContext('2d')!.getImageData(0, 0, srcC.width, srcC.height).data;
+    const rgba = srcC.getContext('2d')!.getImageData(0, 0, srcW, srcH).data;
+    srcC.width = 0;
+    srcC.height = 0;
     let res: Awaited<ReturnType<typeof runPaperProcess>>;
     try {
-      res = await runPaperProcess({
-        width: srcC.width,
-        height: srcC.height,
-        rgba,
-        corners,
-        outWidth: pw,
-        outHeight: ph,
-        transparentBg,
-        preserveColor,
-        sensitivity,
-        inkStrength,
-        stripBluePencil,
-        stripRedPencil,
-      });
+      res = await runPaperProcess(
+        {
+          width: srcW,
+          height: srcH,
+          rgba,
+          corners,
+          outWidth: pw,
+          outHeight: ph,
+          transparentBg,
+          preserveColor,
+          sensitivity,
+          inkStrength,
+          stripBluePencil,
+          stripRedPencil,
+        },
+        { signal: abortCtrl.signal }
+      );
     } catch {
       return;
     }
@@ -645,11 +725,25 @@ export default function PaperCameraStudio() {
   }, [currentPhotoId]);
 
   useEffect(() => {
-    redrawCornerOverlay();
+    if (cornerRafRef.current) {
+      cancelAnimationFrame(cornerRafRef.current);
+    }
+    cornerRafRef.current = requestAnimationFrame(() => {
+      cornerRafRef.current = 0;
+      if (mountedRef.current) {
+        redrawCornerOverlay();
+      }
+    });
     const timer = setTimeout(() => {
       void refreshScanPreview();
     }, 90);
-    return () => clearTimeout(timer);
+    return () => {
+      if (cornerRafRef.current) {
+        cancelAnimationFrame(cornerRafRef.current);
+        cornerRafRef.current = 0;
+      }
+      clearTimeout(timer);
+    };
   }, [redrawCornerOverlay, refreshScanPreview]);
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {

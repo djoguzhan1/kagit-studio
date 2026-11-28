@@ -1,22 +1,30 @@
 /**
- * INKTROPE V3 Zero-Compromise Device & GPU-Free Equal-Quality Engine
- * ------------------------------------------------------------------
+ * INKTROPE V3/V4 Zero-Compromise Device & GPU-Free Equal-Quality Engine
+ * ---------------------------------------------------------------------
  * Never downgrades character skeleton (21 bones), Reverse-Foot IK, zero-merge topology,
  * or export resolution on ANY device!
  *
  * Instead, intelligently pairs each hardware class with its fastest lossless backend:
- *  - Phones & Desktops with Hardware GPU (~95% of devices):
- *      -> `webgl-gpu-skinning` (static GPU VBO + 24 bone uniforms/frame -> 60 FPS @ full 1.0x sharpness!)
- *  - GPU-free Laptops / Software Renderers (SwiftShader, llvmpipe, Basic Render):
+ *  - Phones & Desktops with WebGL2 Hardware GPU (~95% of devices):
+ *      -> `webgl-gpu-skinning` (44B static GPU VBO + Dual VAO + UBO -> 60 FPS @ full 1.0x sharpness!)
+ *  - GPU-free Laptops / Software Renderers (SwiftShader, llvmpipe, Basic Render) or No WebGL2:
  *      -> `cpu-scanline` (Zero-GC Uint32Array top-left scanline rasterizer -> 30-60 FPS @ 1.0x sharpness,
  *         0.000px seams, identical 2.5D Klaus lighting — only trimming secondary ambient particles!)
  *  - Offline Exports (MP4 / GIF / PNG / PDF):
- *      -> 100% pixel-identical Full-HD V3 studio output across EVERY device!
+ *      -> 100% pixel-identical Full-HD studio output across EVERY device!
  */
 
 export type PerformancePref = 'auto' | 'high' | 'eco';
 export type DeviceTier = 0 | 1 | 2;
 export type SkinnedRenderBackend = 'webgl-gpu-skinning' | 'cpu-scanline';
+
+export interface WebGL2CapabilitySnapshot {
+  supported: boolean;
+  softwareRenderer: boolean;
+  maxSamples: number;
+  maxTextureSize: number;
+  rendererString: string;
+}
 
 export interface DeviceRuntimeProfile {
   tier: DeviceTier;
@@ -27,9 +35,9 @@ export interface DeviceRuntimeProfile {
   particleScale: 0.5 | 0.65 | 0.75 | 1;
   reducedMotion: boolean;
   softwareRenderer: boolean;
-  /** V3 lossless backend selector: hardware GPU vertex-skinning vs Zero-GC CPU scanline rasterizer */
+  /** Lossless backend selector: WebGL2 hardware GPU vertex-skinning vs Zero-GC CPU scanline rasterizer */
   renderBackend: SkinnedRenderBackend;
-  /** V3 guarantee: 21-bone skeleton, Reverse-Foot IK & zero-merge mesh are ALWAYS locked at 100% */
+  /** 21-bone skeleton, Reverse-Foot IK & zero-merge mesh are ALWAYS locked at 100% */
   characterQualityLocked: true;
   reason:
     | 'user-eco'
@@ -75,41 +83,80 @@ export function isSoftwareGpuRendererString(renderer: string | null | undefined)
   return SOFTWARE_GPU_REGEX.test(renderer);
 }
 
-let cachedSoftwareProbe: boolean | null = null;
+let cachedWebGL2Caps: WebGL2CapabilitySnapshot | null = null;
 
 /**
- * Lightweight 1x1 one-shot capability probe to detect GPU-free / software renderers
- * (SwiftShader, llvmpipe, Microsoft Basic Render) without keeping any WebGL context alive!
+ * Strictly pure WebGL2 (`getContext('webgl2')` ONLY — never requests WebGL1 `webgl` or
+ * `experimental-webgl`!) 1x1 capability probe that inspects `UNMASKED_RENDERER_WEBGL`,
+ * `MAX_SAMPLES`, and `MAX_TEXTURE_SIZE`, then immediately releases the probe context.
  */
-export function probeSoftwareRenderer(): boolean {
-  if (cachedSoftwareProbe !== null) return cachedSoftwareProbe;
+export function probeWebGL2Capabilities(): WebGL2CapabilitySnapshot {
+  if (cachedWebGL2Caps !== null) return cachedWebGL2Caps;
   if (typeof document === 'undefined') {
-    cachedSoftwareProbe = false;
-    return false;
+    cachedWebGL2Caps = {
+      supported: false,
+      softwareRenderer: false,
+      maxSamples: 0,
+      maxTextureSize: 0,
+      rendererString: '',
+    };
+    return cachedWebGL2Caps;
   }
   try {
     const c = document.createElement('canvas');
     c.width = 1;
     c.height = 1;
-    const gl = (c.getContext('webgl2') ||
-      c.getContext('webgl') ||
-      c.getContext('experimental-webgl')) as WebGLRenderingContext | null;
+    const gl = c.getContext('webgl2', {
+      alpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      powerPreference: 'high-performance',
+    }) as WebGL2RenderingContext | null;
     if (!gl) {
-      cachedSoftwareProbe = true;
-      return true;
+      cachedWebGL2Caps = {
+        supported: false,
+        softwareRenderer: true,
+        maxSamples: 0,
+        maxTextureSize: 0,
+        rendererString: '',
+      };
+      return cachedWebGL2Caps;
     }
     const debugExt = gl.getExtension('WEBGL_debug_renderer_info');
     const renderer = debugExt
       ? String(gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) ?? '')
       : String(gl.getParameter(gl.RENDERER) ?? '');
+    const maxSamples = Number(gl.getParameter(gl.MAX_SAMPLES) ?? 0) | 0;
+    const maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE) ?? 2048) | 0;
     const lose = gl.getExtension('WEBGL_lose_context');
     lose?.loseContext();
-    cachedSoftwareProbe = isSoftwareGpuRendererString(renderer);
-    return cachedSoftwareProbe;
+    cachedWebGL2Caps = {
+      supported: true,
+      softwareRenderer: isSoftwareGpuRendererString(renderer),
+      maxSamples: Math.max(0, maxSamples),
+      maxTextureSize: Math.max(1024, maxTextureSize),
+      rendererString: renderer,
+    };
+    return cachedWebGL2Caps;
   } catch {
-    cachedSoftwareProbe = false;
-    return false;
+    cachedWebGL2Caps = {
+      supported: false,
+      softwareRenderer: false,
+      maxSamples: 0,
+      maxTextureSize: 0,
+      rendererString: '',
+    };
+    return cachedWebGL2Caps;
   }
+}
+
+/**
+ * Lightweight 1x1 one-shot capability probe to detect GPU-free / software renderers
+ * (SwiftShader, llvmpipe, Microsoft Basic Render) or missing WebGL2 support.
+ */
+export function probeSoftwareRenderer(): boolean {
+  return probeWebGL2Capabilities().softwareRenderer;
 }
 
 export function prefersReducedMotion(): boolean {
@@ -134,8 +181,6 @@ export function profileForTier(
     : 'webgl-gpu-skinning';
 
   if (tier === 0) {
-    // Zero-compromise V3: even on GPU-free / eco devices, character sharpness stays 1.0x and
-    // Zero-GC CPU Scanline hits 30 FPS smoothly (12 FPS only when user explicitly asks for reduced-motion!)
     const fps: 12 | 30 = meta.reducedMotion ? 12 : 30;
     return {
       tier: 0,
@@ -211,9 +256,6 @@ export function resolveDeviceRuntimeProfile(input: HardwareProbeInput): DeviceRu
     });
   }
 
-  // V3 Auto Mode:
-  // - Hardware-GPU phones & desktops get full 60 FPS GPU Vertex-Shader Skinning!
-  // - Software-GPU / GPU-free PCs get Zero-GC CPU Scanline Rasterizer @ 30 FPS full 1.0x sharpness!
   let tier: DeviceTier = 2;
   let reason: DeviceRuntimeProfile['reason'] = 'full-gpu';
 
@@ -231,7 +273,6 @@ export function resolveDeviceRuntimeProfile(input: HardwareProbeInput): DeviceRu
     (typeof input.memoryGb === 'number' && input.memoryGb <= 4) ||
     (typeof input.cores === 'number' && input.cores <= 4)
   ) {
-    // Mid-range mobile phones HAVE real WebGL2 GPUs -> Tier 1 still runs 60 FPS GPU Skinning @ 1.0x!
     tier = 1;
     reason = 'low-hardware';
   }
@@ -271,10 +312,6 @@ export function getLiveDeviceProfile(pref: PerformancePref = loadPerformancePref
   });
 }
 
-/**
- * Feeds real canvas render duration (ms). If a device struggles (>36ms/frame sustained),
- * trims secondary ambient effects WITHOUT reducing character skeleton, IK, or sharpness!
- */
 export function reportRenderFrameTime(renderMs: number): void {
   if (!Number.isFinite(renderMs) || renderMs <= 0) return;
   slowSampleWindow.push(renderMs);
@@ -305,5 +342,5 @@ export function resetAdaptiveTierForTests(): void {
   dynamicTierCap = 2;
   slowSampleWindow.length = 0;
   slowStreak = 0;
-  cachedSoftwareProbe = null;
+  cachedWebGL2Caps = null;
 }

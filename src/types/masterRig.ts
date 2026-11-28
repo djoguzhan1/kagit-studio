@@ -35,6 +35,8 @@ export interface RigViewSlot {
   angle: CharacterViewAngle;
   /** Transparent-background PNG data URL aligned to the Front view's 5-line anchors */
   dataUrl: string;
+  /** Optional IndexedDB binary PNG Blob key for zero-JSON-bloat persistence */
+  blobKey?: string | null;
   source: ViewSourceKind;
   anchors: ViewAnchors;
   width: number;
@@ -50,6 +52,8 @@ export interface CustomFaceSprites {
   autoInkStyle: boolean;
   mouths?: Partial<Record<CustomMouthKey, string>>;
   eyes?: Partial<Record<CustomEyeKey, string>>;
+  mouthBlobKeys?: Partial<Record<CustomMouthKey, string>>;
+  eyeBlobKeys?: Partial<Record<CustomEyeKey, string>>;
 }
 
 export interface WeightStroke {
@@ -128,7 +132,7 @@ export function getAvailableRigAngles(rig?: CharacterMasterRig | null): Characte
   if (!rig?.views) return ['front'];
   const list: CharacterViewAngle[] = [];
   for (const ang of VIEW_ANGLE_ORDER) {
-    if (rig.views[ang]?.dataUrl) list.push(ang);
+    if (rig.views[ang]?.dataUrl || rig.views[ang]?.blobKey) list.push(ang);
   }
   return list.length > 0 ? list : ['front'];
 }
@@ -137,7 +141,7 @@ export function countRigViews(rig?: CharacterMasterRig | null): number {
   if (!rig?.views) return 1;
   let n = 0;
   for (const ang of VIEW_ANGLE_ORDER) {
-    if (rig.views[ang]?.dataUrl) n++;
+    if (rig.views[ang]?.dataUrl || rig.views[ang]?.blobKey) n++;
   }
   return Math.max(1, n);
 }

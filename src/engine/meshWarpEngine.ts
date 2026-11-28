@@ -21,6 +21,7 @@ import {
 import type { CharacterArchetype } from './skeletonSkinEngine';
 import type { ConformingSkinnedMesh } from './conformingMeshEngine';
 import { solveGeodesicArapMesh } from './arapSolver';
+import { sanitizeMeshFrameOffsets, sanitizePinOffset } from './pinLayoutUtils';
 import { renderConformingMeshAuto } from './webglSkinnedRenderer';
 
 export type MeshPresetId = 'breathe' | 'bounce' | 'walk' | 'wave' | 'dance' | 'stretch';
@@ -42,6 +43,9 @@ export interface BarycentricMeshAnchor {
   /** Residual UV offset (0,0 when strictly inside the triangle) rotated rigidly with the triangle */
   du: number;
   dv: number;
+  /** Unnormalized rest UV edge (u1 - u0, v1 - v0) so screen-space frame scales identically with (drawW, drawH) */
+  restDu?: number;
+  restDv?: number;
   restUx: number;
   restUy: number;
 }
@@ -193,6 +197,8 @@ export function bindBarycentricMeshAnchor(
         b2: proj.b2,
         du: u - proj.qx,
         dv: v - proj.qy,
+        restDu: ex,
+        restDv: ey,
         restUx: ex / el,
         restUy: ey / el,
       };
@@ -223,15 +229,22 @@ export function evalBarycentricMeshAnchor(
   let x = anchor.b0 * x0 + anchor.b1 * x1 + anchor.b2 * x2;
   let y = anchor.b0 * y0 + anchor.b1 * y1 + anchor.b2 * y2;
 
-  if (Math.abs(anchor.du) > 1e-6 || Math.abs(anchor.dv) > 1e-6) {
+  if (Math.abs(anchor.du) > 1e-7 || Math.abs(anchor.dv) > 1e-7) {
+    // Evaluate BOTH rest and deformed reference edges in the identical (drawW, drawH) screen metric!
+    const restEx = (anchor.restDu !== undefined ? anchor.restDu : anchor.restUx) * drawW;
+    const restEy = (anchor.restDv !== undefined ? anchor.restDv : anchor.restUy) * drawH;
+    const restLen = Math.hypot(restEx, restEy);
+    const rUx = restLen > 1e-6 ? restEx / restLen : anchor.restUx;
+    const rUy = restLen > 1e-6 ? restEy / restLen : anchor.restUy;
+
     const defEx = x1 - x0;
     const defEy = y1 - y0;
     const defLen = Math.hypot(defEx, defEy);
-    const curUx = defLen > 1e-4 ? defEx / defLen : anchor.restUx;
-    const curUy = defLen > 1e-4 ? defEy / defLen : anchor.restUy;
-    // Rotation from rest edge direction to deformed edge direction
-    const cosR = anchor.restUx * curUx + anchor.restUy * curUy;
-    const sinR = anchor.restUx * curUy - anchor.restUy * curUx;
+    const curUx = defLen > 1e-6 ? defEx / defLen : rUx;
+    const curUy = defLen > 1e-6 ? defEy / defLen : rUy;
+
+    const cosR = rUx * curUx + rUy * curUy;
+    const sinR = rUx * curUy - rUy * curUx;
     const ox = anchor.du * drawW;
     const oy = anchor.dv * drawH;
     x += cosR * ox - sinR * oy;
@@ -747,12 +760,9 @@ export async function renderMeshWarpFrame(
       ? audio.rmsPerFrame[prevAudioIdx]
       : 0;
 
-  const effectiveOffsets: MeshFrameOffsets = { ...baseOffsets };
+  const effectiveOffsets: MeshFrameOffsets = sanitizeMeshFrameOffsets(rig.pins, baseOffsets);
   if (options?.liveDragOverride) {
-    effectiveOffsets[options.liveDragOverride.pinId] = {
-      dx: options.liveDragOverride.dx,
-      dy: options.liveDragOverride.dy,
-    };
+    effectiveOffsets[options.liveDragOverride.pinId] = sanitizePinOffset(options.liveDragOverride);
   }
   if (rms > 0.08) {
     for (const pin of rig.pins) {
@@ -1040,6 +1050,8 @@ export async function renderMeshWarpFrame(
       iterations: 2,
       boilAmp,
       boilPhase,
+      sourceW: pack.filledCanvas.width || rig.sourceW,
+      sourceH: pack.filledCanvas.height || rig.sourceH,
     });
     const pos = arap.positions;
 

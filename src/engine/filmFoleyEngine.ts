@@ -189,11 +189,54 @@ export function getWorldSoundProfile(setId?: ExtendedWorldSetId | string): World
  * Includes pink/brown filtered texture, slow wind gust breathing, and individual resonant
  * water-droplet pings when `weather === 'rain'` — with ZERO loop boundary click!
  */
+const _ambiencePcmCache = new Map<string, Float32Array>();
+const _foleyBufferCache = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
+
+function getOrCreateCachedAudioBuffer(
+  ctx: AudioContext,
+  key: string,
+  buildPcm: (sr: number) => Float32Array
+): AudioBuffer {
+  let map = _foleyBufferCache.get(ctx);
+  if (!map) {
+    map = new Map<string, AudioBuffer>();
+    _foleyBufferCache.set(ctx, map);
+  }
+  const fullKey = `${key}:${ctx.sampleRate}`;
+  const cached = map.get(fullKey);
+  if (cached) return cached;
+  const pcm = buildPcm(ctx.sampleRate);
+  const buf = ctx.createBuffer(1, pcm.length, ctx.sampleRate);
+  buf.getChannelData(0).set(pcm);
+  map.set(fullKey, buf);
+  return buf;
+}
+
+function disconnectOnEnded(source: AudioScheduledSourceNode, nodes: AudioNode[]): void {
+  source.onended = () => {
+    try {
+      source.disconnect();
+    } catch {
+      // ignore
+    }
+    for (const n of nodes) {
+      try {
+        n.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+  };
+}
+
 export function buildSeamlessAmbienceMonoPCM(
   sampleRate: number,
   weather: WeatherKind
 ): Float32Array {
   const sr = Math.max(8000, Math.round(sampleRate));
+  const cacheKey = `${sr}:${weather}`;
+  const hit = _ambiencePcmCache.get(cacheKey);
+  if (hit) return hit;
   const loopSec = 8.0;
   const xfadeSec = 1.6;
   const len = Math.floor(sr * loopSec);
@@ -260,6 +303,11 @@ export function buildSeamlessAmbienceMonoPCM(
   for (let i = xfadeLen; i < len; i++) {
     out[i] = raw[i];
   }
+  if (_ambiencePcmCache.size > 16) {
+    const firstKey = _ambiencePcmCache.keys().next().value;
+    if (firstKey !== undefined) _ambiencePcmCache.delete(firstKey);
+  }
+  _ambiencePcmCache.set(cacheKey, out);
   return out;
 }
 
@@ -275,6 +323,7 @@ export class FilmFoleyEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private ambientSource: AudioBufferSourceNode | null = null;
+  private ambientFilter: BiquadFilterNode | null = null;
   private ambientGain: GainNode | null = null;
   private ambientWeather: WeatherKind = 'none';
   private activeWorldSet: ExtendedWorldSetId = 'rainy-alley';
@@ -401,11 +450,27 @@ export class FilmFoleyEngine {
       } catch {
         // ignore
       }
-      this.ambientSource.disconnect();
+      try {
+        this.ambientSource.disconnect();
+      } catch {
+        // ignore
+      }
       this.ambientSource = null;
     }
+    if (this.ambientFilter) {
+      try {
+        this.ambientFilter.disconnect();
+      } catch {
+        // ignore
+      }
+      this.ambientFilter = null;
+    }
     if (this.ambientGain) {
-      this.ambientGain.disconnect();
+      try {
+        this.ambientGain.disconnect();
+      } catch {
+        // ignore
+      }
       this.ambientGain = null;
     }
   }
@@ -418,9 +483,9 @@ export class FilmFoleyEngine {
   ): void {
     if (!this.masterGain) return;
     const prof = getWorldSoundProfile(setId);
-    const pcm = buildSeamlessAmbienceMonoPCM(ctx.sampleRate, weather);
-    const buf = ctx.createBuffer(1, pcm.length, ctx.sampleRate);
-    buf.getChannelData(0).set(pcm);
+    const buf = getOrCreateCachedAudioBuffer(ctx, `amb:${weather}`, (sr) =>
+      buildSeamlessAmbienceMonoPCM(sr, weather)
+    );
 
     const src = ctx.createBufferSource();
     src.buffer = buf;
@@ -448,6 +513,7 @@ export class FilmFoleyEngine {
     gain.connect(this.masterGain);
     src.start();
     this.ambientSource = src;
+    this.ambientFilter = filter;
     this.ambientGain = gain;
   }
 
@@ -508,6 +574,7 @@ export class FilmFoleyEngine {
           bg.gain.exponentialRampToValueAtTime(0.0008, nextBeatTime + 0.85);
           bell.connect(bg);
           bg.connect(this.musicGain);
+          disconnectOnEnded(bell, [bg]);
           bell.start(nextBeatTime);
           bell.stop(nextBeatTime + 0.9);
         }
@@ -543,13 +610,20 @@ export class FilmFoleyEngine {
     const cutoffJitter = 1 + (Math.random() * 2 - 1) * 0.14;
 
     const dur = prof.durSec;
-    const len = Math.max(32, Math.floor(ctx.sampleRate * dur));
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) {
-      const env = Math.exp((-i / len) * prof.decay);
-      d[i] = (Math.random() * 2 - 1) * env;
-    }
+    const variant = Math.floor(Math.random() * 4);
+    const buf = getOrCreateCachedAudioBuffer(ctx, `foot:${setId}:${variant}`, (sr) => {
+      const len = Math.max(32, Math.floor(sr * dur));
+      const d = new Float32Array(len);
+      let seed = (0x9e3779b9 ^ (variant * 0x85ebca6b)) >>> 0;
+      for (let i = 0; i < len; i++) {
+        seed ^= seed << 13;
+        seed ^= seed >>> 17;
+        seed ^= seed << 5;
+        const white = ((seed >>> 0) / 4294967295) * 2 - 1;
+        d[i] = white * Math.exp((-i / len) * prof.decay);
+      }
+      return d;
+    });
 
     const src = ctx.createBufferSource();
     src.buffer = buf;
@@ -568,6 +642,7 @@ export class FilmFoleyEngine {
     src.connect(bp);
     bp.connect(g);
     g.connect(this.masterGain);
+    disconnectOnEnded(src, [bp, g]);
     src.start(now);
 
     // Surface-tuned low heel thud
@@ -580,6 +655,7 @@ export class FilmFoleyEngine {
     tg.gain.exponentialRampToValueAtTime(0.001, now + 0.052);
     thud.connect(tg);
     tg.connect(this.masterGain);
+    disconnectOnEnded(thud, [tg]);
     thud.start(now);
     thud.stop(now + 0.056);
   }
@@ -591,18 +667,24 @@ export class FilmFoleyEngine {
     if (!ctx || !this.masterGain) return;
     const now = ctx.currentTime;
     const dur = 1.65;
-    const len = Math.floor(ctx.sampleRate * dur);
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const d = buf.getChannelData(0);
-    let lp = 0;
-    for (let i = 0; i < len; i++) {
-      const t = i / len;
-      const crack = Math.exp(-t * 12) * 0.8;
-      const rumble = Math.sin(t * Math.PI) * Math.exp(-t * 1.9);
-      const n = Math.random() * 2 - 1;
-      lp = lp * 0.92 + n * 0.08;
-      d[i] = lp * (crack + rumble) * 1.6;
-    }
+    const buf = getOrCreateCachedAudioBuffer(ctx, 'thunder', (sr) => {
+      const len = Math.floor(sr * dur);
+      const d = new Float32Array(len);
+      let lp = 0;
+      let seed = 0xc2b2ae35;
+      for (let i = 0; i < len; i++) {
+        seed ^= seed << 13;
+        seed ^= seed >>> 17;
+        seed ^= seed << 5;
+        const n = ((seed >>> 0) / 4294967295) * 2 - 1;
+        const t = i / len;
+        const crack = Math.exp(-t * 12) * 0.8;
+        const rumble = Math.sin(t * Math.PI) * Math.exp(-t * 1.9);
+        lp = lp * 0.92 + n * 0.08;
+        d[i] = lp * (crack + rumble) * 1.6;
+      }
+      return d;
+    });
 
     const src = ctx.createBufferSource();
     src.buffer = buf;
@@ -619,6 +701,7 @@ export class FilmFoleyEngine {
     src.connect(filter);
     filter.connect(g);
     g.connect(this.masterGain);
+    disconnectOnEnded(src, [filter, g]);
     src.start(now);
   }
 
@@ -629,12 +712,19 @@ export class FilmFoleyEngine {
     if (!ctx || !this.masterGain) return;
     const now = ctx.currentTime;
     const dur = 0.16;
-    const len = Math.floor(ctx.sampleRate * dur);
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) {
-      d[i] = (Math.random() * 2 - 1) * Math.sin((i / len) * Math.PI);
-    }
+    const buf = getOrCreateCachedAudioBuffer(ctx, 'whoosh', (sr) => {
+      const len = Math.floor(sr * dur);
+      const d = new Float32Array(len);
+      let seed = 0x27d4eb2f;
+      for (let i = 0; i < len; i++) {
+        seed ^= seed << 13;
+        seed ^= seed >>> 17;
+        seed ^= seed << 5;
+        const n = ((seed >>> 0) / 4294967295) * 2 - 1;
+        d[i] = n * Math.sin((i / len) * Math.PI);
+      }
+      return d;
+    });
     const src = ctx.createBufferSource();
     src.buffer = buf;
     const bp = ctx.createBiquadFilter();
@@ -647,6 +737,7 @@ export class FilmFoleyEngine {
     src.connect(bp);
     bp.connect(g);
     g.connect(this.masterGain);
+    disconnectOnEnded(src, [bp, g]);
     src.start(now);
   }
 
@@ -675,6 +766,18 @@ export class FilmFoleyEngine {
     vg.gain.value = 1.0;
     src.connect(vg);
     vg.connect(this.masterGain);
+    src.onended = () => {
+      if (this.voiceSource === src) {
+        this.stopVoice();
+      } else {
+        try {
+          src.disconnect();
+          vg.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+    };
     src.start(ctx.currentTime, Math.max(0, offsetSec));
     this.voiceSource = src;
     this.voiceGain = vg;
@@ -683,16 +786,26 @@ export class FilmFoleyEngine {
   public stopVoice(): void {
     this.activeVoiceKey = null;
     if (this.voiceSource) {
+      const vs = this.voiceSource;
+      this.voiceSource = null;
+      vs.onended = null;
       try {
-        this.voiceSource.stop();
+        vs.stop();
       } catch {
         // ignore
       }
-      this.voiceSource.disconnect();
-      this.voiceSource = null;
+      try {
+        vs.disconnect();
+      } catch {
+        // ignore
+      }
     }
     if (this.voiceGain) {
-      this.voiceGain.disconnect();
+      try {
+        this.voiceGain.disconnect();
+      } catch {
+        // ignore
+      }
       this.voiceGain = null;
     }
   }
@@ -727,6 +840,7 @@ export class FilmFoleyEngine {
 
   public dispose(): void {
     this.stop();
+    this.voiceCache.clear();
     if (this.ctx) {
       void this.ctx.close().catch(() => {});
       this.ctx = null;

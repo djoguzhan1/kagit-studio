@@ -1,13 +1,9 @@
 import type { DrawingAnatomy } from './cartoonMotionEngine';
-import {
-  buildConformingSkinnedMeshRGBA,
-  buildSilhouetteConformingMeshRGBA,
-  type ConformingMeshBuildOptions,
-  type ConformingSkinnedMesh,
-  type UniversalCreatureClass,
+import type {
+  ConformingMeshBuildOptions,
+  ConformingSkinnedMesh,
+  UniversalCreatureClass,
 } from './conformingMeshEngine';
-import { buildUniversalCreatureMeshRGBA } from './universalCreatureRig';
-import { computeDepthAndNormalRGBA } from './normalMapEngine';
 import type {
   RigWorkerFullPackPayload,
   RigWorkerRequest,
@@ -15,13 +11,17 @@ import type {
 } from './rigWorker';
 
 /**
- * Cancellable, Coalescing Client Queue for INKTROPE V4 Dedicated Rig Web Worker.
- * - Runs heavy character topology & skinning strictly off-main-thread in browsers (0 ms UI freeze!).
- * - Supports `channelKey` superseding: rapid pin/scissor/weight-brush edits automatically drop
- *   unstarted queued builds on the same channel so worker backlog never accumulates.
- * - Supports `AbortSignal` & explicit `cancelRigChannel(channelKey)`.
- * - Gracefully falls back to synchronous execution in Node/Vitest or restricted WebViews.
+ * Cancellable, Self-Healing, Idle-Reclaiming Client Queue for INKTROPE V4 Rig Web Worker.
+ * - Zero static value imports of heavy rigging engines (`import type` only; main-thread fallbacks
+ *   are loaded lazily via dynamic `await import(...)` only if Worker execution is unavailable or fails).
+ * - Self-healing crash recovery (`consecutiveFailures` with temporary cooldown instead of permanent lockup).
+ * - `AbortSignal` listener cleanup + `channelKey` superseding.
+ * - Automatic `45_000 ms` idle `terminate()` to reclaim background Worker heap & JIT memory.
  */
+
+const RIG_WORKER_IDLE_MS = 45_000;
+const MAX_CONSECUTIVE_FAILURES = 3;
+const FAILURE_COOLDOWN_MS = 5_000;
 
 interface QueuedRigJob {
   id: number;
@@ -30,11 +30,15 @@ interface QueuedRigJob {
   buildRequest: () => { req: RigWorkerRequest; transfer: Transferable[] };
   resolve: (res: RigWorkerResponse) => void;
   reject: (err: Error) => void;
+  cleanupAbort?: () => void;
   cancelled: boolean;
 }
 
 let _worker: Worker | null = null;
-let _workerDisabled = false;
+let _workerUnsupported = false;
+let _consecutiveFailures = 0;
+let _cooldownUntil = 0;
+let _idleTimer: ReturnType<typeof setTimeout> | null = null;
 let _nextId = 1;
 let _inFlightJob: QueuedRigJob | null = null;
 const _queue: QueuedRigJob[] = [];
@@ -46,13 +50,170 @@ function makeAbortError(): Error {
   return err;
 }
 
+function clearIdleTimer(): void {
+  if (_idleTimer !== null) {
+    clearTimeout(_idleTimer);
+    _idleTimer = null;
+  }
+}
+
+function scheduleIdleTerminate(): void {
+  clearIdleTimer();
+  if (!_worker || _inFlightJob || _queue.length > 0) return;
+  _idleTimer = setTimeout(() => {
+    _idleTimer = null;
+    if (!_inFlightJob && _queue.length === 0) {
+      terminateRigWorkerNow();
+    }
+  }, RIG_WORKER_IDLE_MS);
+  (_idleTimer as unknown as { unref?: () => void }).unref?.();
+}
+
+function settleJobResolve(job: QueuedRigJob, res: RigWorkerResponse): void {
+  job.cleanupAbort?.();
+  job.cleanupAbort = undefined;
+  job.resolve(res);
+}
+
+function settleJobReject(job: QueuedRigJob, err: Error): void {
+  job.cleanupAbort?.();
+  job.cleanupAbort = undefined;
+  job.reject(err);
+}
+
+function disposeWorkerHandle(w: Worker | null): void {
+  if (!w) return;
+  w.onmessage = null;
+  w.onerror = null;
+  w.onmessageerror = null;
+  try {
+    w.terminate();
+  } catch {
+    // ignore terminate errors
+  }
+}
+
+/** Explicitly terminates the idle or active RigWorker instance (auto-respawns on next request) */
+export function terminateRigWorkerNow(): void {
+  clearIdleTimer();
+  const prev = _worker;
+  _worker = null;
+  disposeWorkerHandle(prev);
+  if (_inFlightJob) {
+    const cur = _inFlightJob;
+    _inFlightJob = null;
+    settleJobReject(
+      cur,
+      cur.cancelled || cur.signal?.aborted ? makeAbortError() : new Error('RigWorker terminated')
+    );
+  }
+}
+
+function handleWorkerCrash(crashedWorker: Worker, reason: string): void {
+  if (_worker === crashedWorker) {
+    _worker = null;
+  }
+  clearIdleTimer();
+  disposeWorkerHandle(crashedWorker);
+
+  _consecutiveFailures++;
+  if (_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+    _cooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+  }
+
+  if (_inFlightJob) {
+    const cur = _inFlightJob;
+    _inFlightJob = null;
+    const aborted =
+      cur.cancelled ||
+      Boolean(cur.signal?.aborted) ||
+      Boolean(cur.channelKey && (_latestChannelReqId.get(cur.channelKey) ?? 0) > cur.id);
+    settleJobReject(cur, aborted ? makeAbortError() : new Error(reason));
+  }
+
+  if (_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+    while (_queue.length > 0) {
+      const queued = _queue.shift()!;
+      const aborted =
+        queued.cancelled ||
+        Boolean(queued.signal?.aborted) ||
+        Boolean(queued.channelKey && (_latestChannelReqId.get(queued.channelKey) ?? 0) > queued.id);
+      settleJobReject(queued, aborted ? makeAbortError() : new Error(reason));
+    }
+    return;
+  }
+
+  pumpQueue();
+}
+
+function getOrSpawnRigWorker(): Worker | null {
+  if (_workerUnsupported || typeof Worker === 'undefined' || typeof window === 'undefined') {
+    return null;
+  }
+  if (_cooldownUntil > 0) {
+    if (Date.now() < _cooldownUntil) {
+      return null;
+    }
+    _cooldownUntil = 0;
+    _consecutiveFailures = 0;
+  }
+  if (_worker) return _worker;
+
+  try {
+    const w = new Worker(new URL('./rigWorker.ts', import.meta.url), { type: 'module' });
+    w.onmessage = (evt: MessageEvent<RigWorkerResponse>) => {
+      const res = evt.data;
+      if (res && res.ok) {
+        _consecutiveFailures = 0;
+      }
+      const active = _inFlightJob;
+      if (active && active.id === res.id) {
+        _inFlightJob = null;
+        const superseded =
+          active.cancelled ||
+          Boolean(active.signal?.aborted) ||
+          Boolean(active.channelKey && (_latestChannelReqId.get(active.channelKey) ?? 0) > active.id);
+        if (superseded) {
+          settleJobReject(active, makeAbortError());
+        } else {
+          settleJobResolve(active, res);
+        }
+      }
+      pumpQueue();
+    };
+    w.onerror = (evt) => {
+      handleWorkerCrash(w, evt?.message || 'RigWorker runtime error');
+    };
+    w.onmessageerror = () => {
+      handleWorkerCrash(w, 'RigWorker structured clone deserialization error');
+    };
+    _worker = w;
+    return w;
+  } catch {
+    _consecutiveFailures++;
+    if (_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+      _workerUnsupported = true;
+    } else {
+      _cooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+    }
+    return null;
+  }
+}
+
 function pumpQueue(): void {
   if (_inFlightJob) return;
+  if (_queue.length === 0) {
+    scheduleIdleTerminate();
+    return;
+  }
+
+  clearIdleTimer();
   const worker = getOrSpawnRigWorker();
   if (!worker) {
     while (_queue.length > 0) {
       const job = _queue.shift()!;
-      job.reject(new Error('RigWorker unavailable'));
+      const aborted = job.cancelled || Boolean(job.signal?.aborted);
+      settleJobReject(job, aborted ? makeAbortError() : new Error('RigWorker unavailable'));
     }
     return;
   }
@@ -60,11 +221,11 @@ function pumpQueue(): void {
   while (_queue.length > 0) {
     const next = _queue.shift()!;
     if (next.cancelled || next.signal?.aborted) {
-      next.reject(makeAbortError());
+      settleJobReject(next, makeAbortError());
       continue;
     }
     if (next.channelKey && (_latestChannelReqId.get(next.channelKey) ?? 0) > next.id) {
-      next.reject(makeAbortError());
+      settleJobReject(next, makeAbortError());
       continue;
     }
     _inFlightJob = next;
@@ -74,53 +235,11 @@ function pumpQueue(): void {
       return;
     } catch (err) {
       _inFlightJob = null;
-      next.reject(err instanceof Error ? err : new Error(String(err)));
+      settleJobReject(next, err instanceof Error ? err : new Error(String(err)));
     }
   }
-}
 
-function getOrSpawnRigWorker(): Worker | null {
-  if (_workerDisabled || typeof Worker === 'undefined' || typeof window === 'undefined') {
-    return null;
-  }
-  if (_worker) return _worker;
-  try {
-    const w = new Worker(new URL('./rigWorker.ts', import.meta.url), { type: 'module' });
-    w.onmessage = (evt: MessageEvent<RigWorkerResponse>) => {
-      const res = evt.data;
-      const active = _inFlightJob;
-      if (active && active.id === res.id) {
-        _inFlightJob = null;
-        const superseded =
-          active.cancelled ||
-          Boolean(active.signal?.aborted) ||
-          Boolean(active.channelKey && (_latestChannelReqId.get(active.channelKey) ?? 0) > active.id);
-        if (superseded) {
-          active.reject(makeAbortError());
-        } else {
-          active.resolve(res);
-        }
-      }
-      pumpQueue();
-    };
-    w.onerror = () => {
-      _workerDisabled = true;
-      _worker = null;
-      if (_inFlightJob) {
-        const cur = _inFlightJob;
-        _inFlightJob = null;
-        cur.reject(new Error('RigWorker failed'));
-      }
-      while (_queue.length > 0) {
-        _queue.shift()!.reject(new Error('RigWorker failed'));
-      }
-    };
-    _worker = w;
-    return w;
-  } catch {
-    _workerDisabled = true;
-    return null;
-  }
+  scheduleIdleTerminate();
 }
 
 /** Cancels any queued or in-flight rig worker requests matching `channelKey` */
@@ -131,11 +250,14 @@ export function cancelRigChannel(channelKey: string): void {
     if (_queue[i].channelKey === channelKey) {
       const [removed] = _queue.splice(i, 1);
       removed.cancelled = true;
-      removed.reject(makeAbortError());
+      settleJobReject(removed, makeAbortError());
     }
   }
   if (_inFlightJob && _inFlightJob.channelKey === channelKey) {
     _inFlightJob.cancelled = true;
+  }
+  if (!_inFlightJob && _queue.length === 0) {
+    scheduleIdleTerminate();
   }
 }
 
@@ -152,7 +274,7 @@ function enqueueWorkerRequest(
       if (_queue[i].channelKey === channelKey) {
         const [stale] = _queue.splice(i, 1);
         stale.cancelled = true;
-        stale.reject(makeAbortError());
+        settleJobReject(stale, makeAbortError());
       }
     }
     if (_inFlightJob && _inFlightJob.channelKey === channelKey) {
@@ -175,22 +297,71 @@ function enqueueWorkerRequest(
       cancelled: false,
     };
     if (opts?.signal) {
-      opts.signal.addEventListener(
-        'abort',
-        () => {
-          job.cancelled = true;
-          const qIdx = _queue.indexOf(job);
-          if (qIdx >= 0) {
-            _queue.splice(qIdx, 1);
-            reject(makeAbortError());
+      const sig = opts.signal;
+      const onAbort = () => {
+        job.cancelled = true;
+        const qIdx = _queue.indexOf(job);
+        if (qIdx >= 0) {
+          _queue.splice(qIdx, 1);
+          settleJobReject(job, makeAbortError());
+          if (!_inFlightJob && _queue.length === 0) {
+            scheduleIdleTerminate();
           }
-        },
-        { once: true }
-      );
+        }
+      };
+      sig.addEventListener('abort', onAbort, { once: true });
+      job.cleanupAbort = () => sig.removeEventListener('abort', onAbort);
     }
     _queue.push(job);
     pumpQueue();
   });
+}
+
+async function fallbackFullRigPackOnMainThread(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  anatomy: DrawingAnatomy,
+  opts?: {
+    creatureClass?: UniversalCreatureClass;
+    meshOptions?: ConformingMeshBuildOptions;
+    signal?: AbortSignal;
+  }
+): Promise<RigWorkerFullPackPayload> {
+  if (opts?.signal?.aborted) throw makeAbortError();
+  const [{ prepareRigPackBaseRGBA, resolveCreatureClassFromBaseRGBA }, conformingMod] =
+    await Promise.all([import('./skeletonSkinEngine'), import('./conformingMeshEngine')]);
+  if (opts?.signal?.aborted) throw makeAbortError();
+
+  const base = prepareRigPackBaseRGBA(rgba, width, height, anatomy);
+  const creatureClass = resolveCreatureClassFromBaseRGBA(base, opts?.creatureClass);
+  const skinnedMesh =
+    creatureClass === 'humanoid'
+      ? conformingMod.buildConformingSkinnedMeshRGBA(
+          base.filledRgba,
+          base.sw,
+          base.sh,
+          base.anatomy,
+          opts?.meshOptions
+        )
+      : (await import('./universalCreatureRig')).buildUniversalCreatureMeshRGBA(
+          base.filledRgba,
+          base.sw,
+          base.sh,
+          base.anatomy,
+          creatureClass,
+          opts?.meshOptions
+        );
+  const silhouetteMesh =
+    skinnedMesh ??
+    conformingMod.buildSilhouetteConformingMeshRGBA(base.filledRgba, base.sw, base.sh);
+
+  return {
+    base,
+    creatureClass,
+    skinnedMesh,
+    silhouetteMesh,
+  };
 }
 
 export async function buildFullRigPackInWorkerAsync(
@@ -205,8 +376,13 @@ export async function buildFullRigPackInWorkerAsync(
     signal?: AbortSignal;
   }
 ): Promise<RigWorkerFullPackPayload | null> {
+  if (opts?.signal?.aborted) {
+    throw makeAbortError();
+  }
   const worker = getOrSpawnRigWorker();
-  if (!worker) return null;
+  if (!worker) {
+    return fallbackFullRigPackOnMainThread(rgba, width, height, anatomy, opts);
+  }
 
   try {
     const res = await enqueueWorkerRequest(
@@ -234,7 +410,7 @@ export async function buildFullRigPackInWorkerAsync(
       throw err;
     }
   }
-  return null;
+  return fallbackFullRigPackOnMainThread(rgba, width, height, anatomy, opts);
 }
 
 export async function buildHumanoidMeshAsync(
@@ -245,31 +421,32 @@ export async function buildHumanoidMeshAsync(
   meshOptions?: ConformingMeshBuildOptions,
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<ConformingSkinnedMesh | null> {
+  if (opts?.signal?.aborted) throw makeAbortError();
   const worker = getOrSpawnRigWorker();
-  if (!worker) {
-    return buildConformingSkinnedMeshRGBA(rgba, width, height, anatomy, meshOptions);
+  if (worker) {
+    try {
+      const res = await enqueueWorkerRequest(
+        (id) => {
+          const copy = new Uint8ClampedArray(rgba);
+          const req: RigWorkerRequest = {
+            id,
+            kind: 'build-humanoid-mesh',
+            width,
+            height,
+            rgbaBuffer: copy.buffer,
+            anatomy,
+            meshOptions,
+          };
+          return { req, transfer: [copy.buffer] };
+        },
+        opts
+      );
+      if (res.ok) return res.mesh ?? null;
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+    }
   }
-  try {
-    const res = await enqueueWorkerRequest(
-      (id) => {
-        const copy = new Uint8ClampedArray(rgba);
-        const req: RigWorkerRequest = {
-          id,
-          kind: 'build-humanoid-mesh',
-          width,
-          height,
-          rgbaBuffer: copy.buffer,
-          anatomy,
-          meshOptions,
-        };
-        return { req, transfer: [copy.buffer] };
-      },
-      opts
-    );
-    if (res.ok) return res.mesh ?? null;
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') throw err;
-  }
+  const { buildConformingSkinnedMeshRGBA } = await import('./conformingMeshEngine');
   return buildConformingSkinnedMeshRGBA(rgba, width, height, anatomy, meshOptions);
 }
 
@@ -282,32 +459,33 @@ export async function buildCreatureMeshAsync(
   meshOptions?: ConformingMeshBuildOptions,
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<ConformingSkinnedMesh | null> {
+  if (opts?.signal?.aborted) throw makeAbortError();
   const worker = getOrSpawnRigWorker();
-  if (!worker) {
-    return buildUniversalCreatureMeshRGBA(rgba, width, height, anatomy, creatureClass, meshOptions);
+  if (worker) {
+    try {
+      const res = await enqueueWorkerRequest(
+        (id) => {
+          const copy = new Uint8ClampedArray(rgba);
+          const req: RigWorkerRequest = {
+            id,
+            kind: 'build-creature-mesh',
+            width,
+            height,
+            rgbaBuffer: copy.buffer,
+            anatomy,
+            creatureClass,
+            meshOptions,
+          };
+          return { req, transfer: [copy.buffer] };
+        },
+        opts
+      );
+      if (res.ok) return res.mesh ?? null;
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+    }
   }
-  try {
-    const res = await enqueueWorkerRequest(
-      (id) => {
-        const copy = new Uint8ClampedArray(rgba);
-        const req: RigWorkerRequest = {
-          id,
-          kind: 'build-creature-mesh',
-          width,
-          height,
-          rgbaBuffer: copy.buffer,
-          anatomy,
-          creatureClass,
-          meshOptions,
-        };
-        return { req, transfer: [copy.buffer] };
-      },
-      opts
-    );
-    if (res.ok) return res.mesh ?? null;
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') throw err;
-  }
+  const { buildUniversalCreatureMeshRGBA } = await import('./universalCreatureRig');
   return buildUniversalCreatureMeshRGBA(rgba, width, height, anatomy, creatureClass, meshOptions);
 }
 
@@ -317,29 +495,30 @@ export async function buildSilhouetteMeshAsync(
   height: number,
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<ConformingSkinnedMesh | null> {
+  if (opts?.signal?.aborted) throw makeAbortError();
   const worker = getOrSpawnRigWorker();
-  if (!worker) {
-    return buildSilhouetteConformingMeshRGBA(rgba, width, height);
+  if (worker) {
+    try {
+      const res = await enqueueWorkerRequest(
+        (id) => {
+          const copy = new Uint8ClampedArray(rgba);
+          const req: RigWorkerRequest = {
+            id,
+            kind: 'build-silhouette-mesh',
+            width,
+            height,
+            rgbaBuffer: copy.buffer,
+          };
+          return { req, transfer: [copy.buffer] };
+        },
+        opts
+      );
+      if (res.ok) return res.mesh ?? null;
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+    }
   }
-  try {
-    const res = await enqueueWorkerRequest(
-      (id) => {
-        const copy = new Uint8ClampedArray(rgba);
-        const req: RigWorkerRequest = {
-          id,
-          kind: 'build-silhouette-mesh',
-          width,
-          height,
-          rgbaBuffer: copy.buffer,
-        };
-        return { req, transfer: [copy.buffer] };
-      },
-      opts
-    );
-    if (res.ok) return res.mesh ?? null;
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') throw err;
-  }
+  const { buildSilhouetteConformingMeshRGBA } = await import('./conformingMeshEngine');
   return buildSilhouetteConformingMeshRGBA(rgba, width, height);
 }
 
@@ -349,33 +528,34 @@ export async function computeDepthAndNormalAsync(
   height: number,
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<{ depthRgba: Uint8ClampedArray; normalRgba: Uint8ClampedArray }> {
+  if (opts?.signal?.aborted) throw makeAbortError();
   const worker = getOrSpawnRigWorker();
-  if (!worker) {
-    return computeDepthAndNormalRGBA(rgba, width, height);
-  }
-  try {
-    const res = await enqueueWorkerRequest(
-      (id) => {
-        const copy = new Uint8ClampedArray(rgba);
-        const req: RigWorkerRequest = {
-          id,
-          kind: 'compute-normals',
-          width,
-          height,
-          rgbaBuffer: copy.buffer,
+  if (worker) {
+    try {
+      const res = await enqueueWorkerRequest(
+        (id) => {
+          const copy = new Uint8ClampedArray(rgba);
+          const req: RigWorkerRequest = {
+            id,
+            kind: 'compute-normals',
+            width,
+            height,
+            rgbaBuffer: copy.buffer,
+          };
+          return { req, transfer: [copy.buffer] };
+        },
+        opts
+      );
+      if (res.ok && res.depthBuffer && res.normalBuffer) {
+        return {
+          depthRgba: new Uint8ClampedArray(res.depthBuffer),
+          normalRgba: new Uint8ClampedArray(res.normalBuffer),
         };
-        return { req, transfer: [copy.buffer] };
-      },
-      opts
-    );
-    if (res.ok && res.depthBuffer && res.normalBuffer) {
-      return {
-        depthRgba: new Uint8ClampedArray(res.depthBuffer),
-        normalRgba: new Uint8ClampedArray(res.normalBuffer),
-      };
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
     }
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') throw err;
   }
+  const { computeDepthAndNormalRGBA } = await import('./normalMapEngine');
   return computeDepthAndNormalRGBA(rgba, width, height);
 }

@@ -18,9 +18,10 @@ import {
 /**
  * INKTROPE V4 Dedicated Rig Construction Web Worker
  * -------------------------------------------------
- * Runs full character base extraction (`prepareRigPackBaseRGBA`), 256-320px Ink-Watershed
- * topology, Adaptive CDT triangulation, BBW/CoR weight computation, multi-bone socket inpainting,
- * and Felzenszwalb-Huttenlocher EDT normal-map generation strictly off the UI thread!
+ * Runs full character base extraction (`prepareRigPackBaseRGBA`), 200-320px Ink-Watershed
+ * topology, Adaptive CDT triangulation, BBW/CoR weight computation, multi-bone socket mini-atlas
+ * inpainting, and Felzenszwalb-Huttenlocher EDT normal-map generation strictly off the UI thread
+ * with zero DOM dependency and zero-copy Transferable ArrayBuffers!
  */
 
 export interface RigWorkerRequest {
@@ -57,37 +58,51 @@ export interface RigWorkerResponse {
   error?: string;
 }
 
+function addNonEmptyBuffer(view: ArrayBufferView | undefined | null, into: Set<Transferable>): void {
+  if (view && view.byteLength > 0) {
+    into.add(view.buffer);
+  }
+}
+
 function collectMeshTransferables(mesh: ConformingSkinnedMesh | null, into: Set<Transferable>): void {
   if (!mesh) return;
-  into.add(mesh.restUV.buffer);
-  into.add(mesh.boneIndices.buffer);
-  into.add(mesh.boneWeights.buffer);
-  into.add(mesh.vertexShade.buffer);
-  into.add(mesh.vertexShadeMirrored.buffer);
-  into.add(mesh.vertexRegion.buffer);
-  into.add(mesh.triangles.buffer);
-  into.add(mesh.triangleLayer.buffer);
-  into.add(mesh.trianglesMirrored.buffer);
-  if (mesh.corUV) into.add(mesh.corUV.buffer);
-  if (mesh.inpaintedSocketOnlyRgba) into.add(mesh.inpaintedSocketOnlyRgba.buffer);
+  addNonEmptyBuffer(mesh.restUV, into);
+  addNonEmptyBuffer(mesh.boneIndices, into);
+  addNonEmptyBuffer(mesh.boneWeights, into);
+  addNonEmptyBuffer(mesh.vertexShade, into);
+  addNonEmptyBuffer(mesh.vertexShadeMirrored, into);
+  addNonEmptyBuffer(mesh.vertexRegion, into);
+  addNonEmptyBuffer(mesh.triangles, into);
+  addNonEmptyBuffer(mesh.triangleLayer, into);
+  addNonEmptyBuffer(mesh.trianglesMirrored, into);
+  addNonEmptyBuffer(mesh.corUV, into);
+
+  if (mesh.inpaintedMiniAtlas) {
+    addNonEmptyBuffer(mesh.inpaintedMiniAtlas.atlasRgba, into);
+  }
   if (mesh.inpaintedSubPatches) {
     for (const sp of mesh.inpaintedSubPatches) {
-      if (sp.rgba.byteLength > 0) into.add(sp.rgba.buffer);
+      addNonEmptyBuffer(sp.rgba, into);
     }
+  }
+  // Inspect own data descriptor without triggering any lazy getter
+  const socketDesc = Object.getOwnPropertyDescriptor(mesh, 'inpaintedSocketOnlyRgba');
+  if (socketDesc && 'value' in socketDesc && socketDesc.value instanceof Uint8ClampedArray) {
+    addNonEmptyBuffer(socketDesc.value, into);
   }
 }
 
 function collectBaseTransferables(base: PreparedRigPackBaseRGBA, into: Set<Transferable>): void {
-  if (base.filledRgba.byteLength > 0) into.add(base.filledRgba.buffer);
-  if (base.nightFilledRgba.byteLength > 0) into.add(base.nightFilledRgba.buffer);
+  addNonEmptyBuffer(base.filledRgba, into);
+  addNonEmptyBuffer(base.nightFilledRgba, into);
   const partIds: LimbPartId[] = ['head', 'torso', 'arm_l', 'arm_r', 'leg_l', 'leg_r'];
   for (const id of partIds) {
     const p = base.partsRgba[id];
     if (!p) continue;
-    if (p.rgba.byteLength > 0) into.add(p.rgba.buffer);
-    if (p.darkRgba.byteLength > 0) into.add(p.darkRgba.buffer);
-    if (p.nightRgba.byteLength > 0) into.add(p.nightRgba.buffer);
-    if (p.nightFarRgba.byteLength > 0) into.add(p.nightFarRgba.buffer);
+    addNonEmptyBuffer(p.rgba, into);
+    addNonEmptyBuffer(p.darkRgba, into);
+    addNonEmptyBuffer(p.nightRgba, into);
+    addNonEmptyBuffer(p.nightFarRgba, into);
   }
 }
 

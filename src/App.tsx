@@ -1,24 +1,13 @@
 import { Suspense, lazy, useEffect } from 'react';
 import { useStudioStore } from './store/useStudioStore';
 import StudioDeskHub from './components/desk/StudioDeskHub';
-import TopConsoleBar from './components/studio/TopConsoleBar';
 import { StudioTransitionOverlay } from './components/ui/StudioTransitionOverlay';
 import { useT } from './i18n/translations';
-import type { StudioMode } from './types/studio';
 
-const studioLoaders = {
-  draw: () => import('./components/studio/DrawWorkspace'),
-  paper: () => import('./components/paper/PaperCameraStudio'),
-  puppet: () => import('./components/puppet/PuppetStudio'),
-  film: () => import('./components/film/FilmDirectorStudio'),
-} as const;
+import { preloadStudioModule, studioLoaders } from './engine/studioModuleLoaders';
+export { preloadStudioModule };
 
-export function preloadStudioModule(target: StudioMode): void {
-  if (target !== 'desk') {
-    void studioLoaders[target]();
-  }
-}
-
+const TopConsoleBar = lazy(() => import('./components/studio/TopConsoleBar'));
 const DrawWorkspace = lazy(studioLoaders.draw);
 const PaperCameraStudio = lazy(studioLoaders.paper);
 const PuppetStudio = lazy(studioLoaders.puppet);
@@ -78,7 +67,11 @@ export default function App() {
         </div>
       ) : (
         <>
-          <TopConsoleBar />
+          <Suspense
+            fallback={<div className="h-14 shrink-0 border-b border-desk-border/85 bg-desk-surface/88" />}
+          >
+            <TopConsoleBar />
+          </Suspense>
 
           {mode === 'draw' && (
             <Suspense fallback={<StudioModuleLoader label={t('loadingDraw')} />}>

@@ -109,7 +109,13 @@ import {
   transcodeBroadcastMp4Remote,
   type CloudPipelineStatus,
 } from '../../engine/kagit25dPipeline';
-import { drawKagitSealStamp, triggerDownload } from '../../engine/exportEngine';
+let _exportEngineModPromise: Promise<typeof import('../../engine/exportEngine')> | null = null;
+function loadExportEngineModule() {
+  if (!_exportEngineModPromise) {
+    _exportEngineModPromise = import('../../engine/exportEngine');
+  }
+  return _exportEngineModPromise;
+}
 import {
   encodeFramesToMp4WebCodecs,
   ensureEvenDimensions,
@@ -349,7 +355,8 @@ export default function FilmDirectorStudio() {
   const [analyzingVoice, setAnalyzingVoice] = useState(false);
   const [synthesizingVoice, setSynthesizingVoice] = useState(false);
   const [aiVoiceName, setAiVoiceName] = useState('Puck');
-  const [liveVoiceVu, setLiveVoiceVu] = useState(0);
+  const voiceVuBarRef = useRef<HTMLDivElement | null>(null);
+  const liveVoiceVisemeRef = useRef<VisemeId>('closed');
   const [liveVoiceViseme, setLiveVoiceViseme] = useState<VisemeId>('closed');
 
   // Refs for smooth 60 FPS playback without React re-render churn
@@ -1347,13 +1354,23 @@ export default function FilmDirectorStudio() {
   // =========================================================================
   const stopMicVoiceResources = useCallback(() => {
     cancelAnimationFrame(voiceRafRef.current);
-    voiceStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+    voiceRafRef.current = 0;
+    voiceStreamRef.current?.getTracks().forEach((tr) => {
+      try {
+        tr.stop();
+      } catch {
+        // ignore already-stopped track
+      }
+    });
     voiceStreamRef.current = null;
     if (voiceCtxRef.current) {
       void voiceCtxRef.current.close().catch(() => {});
       voiceCtxRef.current = null;
     }
-    setLiveVoiceVu(0);
+    if (voiceVuBarRef.current) {
+      voiceVuBarRef.current.style.width = '0%';
+    }
+    liveVoiceVisemeRef.current = 'closed';
     setLiveVoiceViseme('closed');
     handleLivePoseChange(null);
   }, [handleLivePoseChange]);
@@ -1363,16 +1380,19 @@ export default function FilmDirectorStudio() {
     recordingVoiceRef.current = false;
     setRecordingVoice(false);
     setAnalyzingVoice(true);
+    const mr = voiceRecRef.current;
     try {
-      const mr = voiceRecRef.current;
-      if (mr && mr.state !== 'inactive') {
-        const stopped = new Promise<void>((res) => {
-          mr.onstop = () => res();
-        });
-        mr.stop();
-        await stopped;
+      try {
+        if (mr && mr.state !== 'inactive') {
+          const stopped = new Promise<void>((res) => {
+            mr.onstop = () => res();
+          });
+          mr.stop();
+          await stopped;
+        }
+      } finally {
+        stopMicVoiceResources();
       }
-      stopMicVoiceResources();
       if (voiceChunksRef.current.length > 0) {
         const blob = new Blob(voiceChunksRef.current, { type: mr?.mimeType || 'audio/webm' });
         const decoded = await decodeAudioBlobToMonoPCM(blob);
@@ -1415,8 +1435,10 @@ export default function FilmDirectorStudio() {
     }
 
     setPlaying(false);
+    let acquiredStream: MediaStream | null = null;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      acquiredStream = stream;
       voiceStreamRef.current = stream;
       const AC =
         window.AudioContext ||
@@ -1452,8 +1474,13 @@ export default function FilmDirectorStudio() {
           timeBins,
           actx.sampleRate
         );
-        setLiveVoiceVu(energy);
-        setLiveVoiceViseme(viseme);
+        if (voiceVuBarRef.current) {
+          voiceVuBarRef.current.style.width = `${Math.min(100, Math.round(energy * 100))}%`;
+        }
+        if (viseme !== liveVoiceVisemeRef.current) {
+          liveVoiceVisemeRef.current = viseme;
+          setLiveVoiceViseme(viseme);
+        }
         handleLivePoseChange({ viseme, mouthOpen: energy });
 
         // FIXED: calls stopMicVoiceRecording directly via ref — NEVER spawns a second recorder!
@@ -1465,6 +1492,21 @@ export default function FilmDirectorStudio() {
       };
       voiceRafRef.current = requestAnimationFrame(monitor);
     } catch {
+      if (voiceRecRef.current && voiceRecRef.current.state !== 'inactive') {
+        try {
+          voiceRecRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      voiceRecRef.current = null;
+      acquiredStream?.getTracks().forEach((tr) => {
+        try {
+          tr.stop();
+        } catch {
+          // ignore
+        }
+      });
       stopMicVoiceResources();
       notify(t('filmMicDeniedErr'), 'error');
     }
@@ -1613,7 +1655,13 @@ export default function FilmDirectorStudio() {
     setExportLabel(t('filmExportPreparing'));
 
     let exportFoley: FilmFoleyEngine | null = null;
+    let exportVideoStream: MediaStream | null = null;
+    let exportAudioStream: MediaStream | null = null;
+    let exportTracks: MediaStreamTrack[] = [];
+    let exportRecorder: MediaRecorder | null = null;
+    let exportCanvas: HTMLCanvasElement | null = null;
     try {
+      const { drawKagitSealStamp, triggerDownload } = await loadExportEngineModule();
       const { width: W, height: H } = targetExportDims;
       const fps = exportFps;
       const wantAudio = exportAudioMix !== 'muted';
@@ -1624,6 +1672,7 @@ export default function FilmDirectorStudio() {
       const off = document.createElement('canvas');
       off.width = W;
       off.height = H;
+      exportCanvas = off;
       const ctx = off.getContext('2d', { alpha: false })!;
 
       const chosen = pickBestMediaRecorderFormat(wantAudio);
@@ -1694,12 +1743,15 @@ export default function FilmDirectorStudio() {
       const mime = chosen.mime;
 
       const videoStream = off.captureStream(fps);
+      exportVideoStream = videoStream;
       const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
 
       // FIXED: monitorToSpeakers = false so silent export NEVER blasts speakers!
       exportFoley = new FilmFoleyEngine({ monitorToSpeakers: false });
       const audioStream = wantAudio ? exportFoley.attachStreamDestination() : null;
+      exportAudioStream = audioStream;
       if (audioStream) tracks.push(...audioStream.getAudioTracks());
+      exportTracks = tracks;
 
       const voiceBlobCache = new Map<string, Blob>();
       for (const sh of graph.shots) {
@@ -1714,6 +1766,7 @@ export default function FilmDirectorStudio() {
         mimeType: mime,
         videoBitsPerSecond: 6_500_000,
       });
+      exportRecorder = recorder;
       const chunks: Blob[] = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunks.push(ev.data);
@@ -1820,7 +1873,39 @@ export default function FilmDirectorStudio() {
     } catch {
       notify(t('filmErrVideoExport'), 'error');
     } finally {
+      try {
+        if (exportRecorder && exportRecorder.state !== 'inactive') {
+          exportRecorder.stop();
+        }
+      } catch {
+        // ignore inactive recorder
+      }
+      for (const tr of exportTracks) {
+        try {
+          tr.stop();
+        } catch {
+          // ignore already-stopped track
+        }
+      }
+      exportVideoStream?.getTracks().forEach((tr) => {
+        try {
+          tr.stop();
+        } catch {
+          // ignore
+        }
+      });
+      exportAudioStream?.getTracks().forEach((tr) => {
+        try {
+          tr.stop();
+        } catch {
+          // ignore
+        }
+      });
       exportFoley?.dispose();
+      if (exportCanvas) {
+        exportCanvas.width = 0;
+        exportCanvas.height = 0;
+      }
       setExportingKind(null);
       setExportPct(0);
     }
@@ -1868,12 +1953,15 @@ export default function FilmDirectorStudio() {
       if (exportAbortRef.current) return;
       setExportPct(78);
       setExportLabel(t('filmPackingGif'));
+      const { triggerDownload } = await loadExportEngineModule();
       const gifBlob = await runGifEncode({
         width: W,
         height: H,
         delayCs: Math.round(100 / fps),
         frames,
       });
+      off.width = 0;
+      off.height = 0;
       const safeName = (project?.name || 'inktrope_film').replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_');
       triggerDownload(gifBlob, `${safeName}_film.gif`);
       soundEngine.clapperSnap();
@@ -1907,10 +1995,14 @@ export default function FilmDirectorStudio() {
     });
     const safeName = (project?.name || 'inktrope_film').replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_');
     c.toBlob((blob) => {
+      c.width = 0;
+      c.height = 0;
       if (!blob) return;
-      triggerDownload(blob, `${safeName}_plan${safeShotIdx + 1}.png`);
-      soundEngine.shutter();
-      notify(t('filmPngDownloaded'));
+      void loadExportEngineModule().then(({ triggerDownload }) => {
+        triggerDownload(blob, `${safeName}_plan${safeShotIdx + 1}.png`);
+        soundEngine.shutter();
+        notify(t('filmPngDownloaded'));
+      });
     }, 'image/png');
   };
 
@@ -3695,8 +3787,9 @@ export default function FilmDirectorStudio() {
                       </div>
                       <div className="h-1.5 w-full rounded-full bg-black/40 overflow-hidden">
                         <div
+                          ref={voiceVuBarRef}
                           className="h-full bg-red-500 transition-all duration-75"
-                          style={{ width: `${Math.min(100, Math.round(liveVoiceVu * 100))}%` }}
+                          style={{ width: '0%' }}
                         />
                       </div>
                     </div>

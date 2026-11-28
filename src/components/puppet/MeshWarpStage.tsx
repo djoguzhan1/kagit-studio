@@ -76,11 +76,74 @@ import {
 } from '../../types/masterRig';
 import { extractViewAnchorsFromCanvas } from '../../engine/turnaroundSlicer';
 import { MasterRigRuntimeCache, renderMasterRigCharacter } from '../../engine/viewRigBlender';
-import { evaluateCartoonDancePose } from '../../engine/cartoonMotionEngine';
+import {
+  analyzeDrawingAnatomyFromPixels,
+  evaluateCartoonDancePose,
+} from '../../engine/cartoonMotionEngine';
+import {
+  buildRiggedCharacterPackAsync,
+  type RiggedCharacterPack,
+} from '../../engine/skeletonSkinEngine';
 import { UNIVERSAL_CREATURE_CATALOG } from '../../engine/universalCreatureRig';
 import CharacterMasterModal from '../rig/CharacterMasterModal';
 
 const MAX_UNDO = 25;
+
+const _persistentBitmapCanvasMap = new WeakMap<object, HTMLCanvasElement>();
+const _asyncRigPackMap = new WeakMap<HTMLCanvasElement, RiggedCharacterPack>();
+const _asyncRigPackInFlight = new WeakMap<HTMLCanvasElement, Promise<RiggedCharacterPack | null>>();
+
+function getOrCreatePersistentSourceCanvas(bmp: ImageBitmap): HTMLCanvasElement {
+  const w = Math.max(1, bmp.width || 1);
+  const h = Math.max(1, bmp.height || 1);
+  const existing = _persistentBitmapCanvasMap.get(bmp);
+  if (existing && existing.width === w && existing.height === h) {
+    return existing;
+  }
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  c.getContext('2d', { willReadFrequently: true })?.drawImage(bmp, 0, 0);
+  _persistentBitmapCanvasMap.set(bmp, c);
+  return c;
+}
+
+function prewarmSourceRigPackAsync(
+  srcCanvas: HTMLCanvasElement
+): Promise<RiggedCharacterPack | null> {
+  const ready = _asyncRigPackMap.get(srcCanvas);
+  if (ready) return Promise.resolve(ready);
+  const inflight = _asyncRigPackInFlight.get(srcCanvas);
+  if (inflight) return inflight;
+  const sctx = srcCanvas.getContext('2d', { willReadFrequently: true });
+  if (!sctx) {
+    const syncPack = getOrBuildCachedRigPack(srcCanvas);
+    _asyncRigPackMap.set(srcCanvas, syncPack);
+    return Promise.resolve(syncPack);
+  }
+  const rgba = sctx.getImageData(0, 0, srcCanvas.width, srcCanvas.height).data;
+  const anatomy = analyzeDrawingAnatomyFromPixels(rgba, srcCanvas.width, srcCanvas.height);
+  const job: Promise<RiggedCharacterPack | null> = buildRiggedCharacterPackAsync(
+    srcCanvas,
+    anatomy,
+    {
+      channelKey: 'mesh-warp-stage-front',
+    }
+  )
+    .then((pack) => {
+      _asyncRigPackMap.set(srcCanvas, pack);
+      return pack;
+    })
+    .catch(() => {
+      _asyncRigPackInFlight.delete(srcCanvas);
+      return null;
+    })
+    .finally(() => {
+      _asyncRigPackInFlight.delete(srcCanvas);
+    });
+  _asyncRigPackInFlight.set(srcCanvas, job);
+  return job;
+}
 
 export default function MeshWarpStage() {
   const t = useT();
@@ -342,11 +405,8 @@ export default function MeshWarpStage() {
         }
         const bmp = await getBlobBitmap(rig.sourceBlobKey);
         if (bmp) {
-          const srcC = document.createElement('canvas');
-          srcC.width = bmp.width;
-          srcC.height = bmp.height;
-          srcC.getContext('2d')?.drawImage(bmp, 0, 0);
-          const pack = getOrBuildCachedRigPack(srcC);
+          const srcC = getOrCreatePersistentSourceCanvas(bmp);
+          const pack = _asyncRigPackMap.get(srcC) ?? getOrBuildCachedRigPack(srcC);
           ctx.clearRect(0, 0, project.width, project.height);
           if (backdrop !== 'transparent') {
             ctx.fillStyle = backdrop === 'night' ? '#141316' : project.paperColor || '#F7F3E9';
@@ -400,11 +460,8 @@ export default function MeshWarpStage() {
     }
     const bmp = await getBlobBitmap(activeRig.sourceBlobKey);
     if (!bmp) return;
-    const c = document.createElement('canvas');
-    c.width = bmp.width;
-    c.height = bmp.height;
-    c.getContext('2d')?.drawImage(bmp, 0, 0);
-    const pack = getOrBuildCachedRigPack(c);
+    const c = getOrCreatePersistentSourceCanvas(bmp);
+    const pack = (await prewarmSourceRigPackAsync(c)) ?? getOrBuildCachedRigPack(c);
     const anchors = extractViewAnchorsFromCanvas(c);
     setModalInitialRig(
       createMasterRigFromFront(
@@ -418,6 +475,23 @@ export default function MeshWarpStage() {
     );
     setMasterModalOpen(true);
   }, [activeRig, activeMasterRig]);
+
+  useEffect(() => {
+    if (!activeRig?.sourceBlobKey || !isMultiAngleMaster) return;
+    let cancelled = false;
+    void (async () => {
+      const bmp = await getBlobBitmap(activeRig.sourceBlobKey);
+      if (!bmp || cancelled) return;
+      const srcC = getOrCreatePersistentSourceCanvas(bmp);
+      const warmed = await prewarmSourceRigPackAsync(srcC);
+      if (warmed && !cancelled && !playing && !liveRecording) {
+        void redrawStage(rigFrameRef.current);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRig?.sourceBlobKey, isMultiAngleMaster, playing, liveRecording, redrawStage]);
 
   useEffect(() => {
     if (!playing && !liveRecording) {
@@ -1022,6 +1096,8 @@ export default function MeshWarpStage() {
     setExportLabel(t('filmExportPreparing'));
 
     const exportPlayer = new StudioAudioPlayer();
+    let capturedVideoStream: MediaStream | null = null;
+    const capturedTracks: MediaStreamTrack[] = [];
     try {
       const W = 1280;
       const H = 720;
@@ -1097,7 +1173,9 @@ export default function MeshWarpStage() {
       const mime = chosen.mime;
 
       const videoStream = off.captureStream(fps);
+      capturedVideoStream = videoStream;
       const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
+      capturedTracks.push(...tracks);
       let startSilentAudio: (() => void) | null = null;
       if (project.audio && !project.audio.muted) {
         await exportPlayer.ensureLoaded(project.audio);
@@ -1106,7 +1184,9 @@ export default function MeshWarpStage() {
           project.audio.voiceEffect ?? 'natural'
         );
         if (attached) {
-          tracks.push(...attached.stream.getAudioTracks());
+          const audioTracks = attached.stream.getAudioTracks();
+          tracks.push(...audioTracks);
+          capturedTracks.push(...audioTracks);
           startSilentAudio = attached.start;
         }
       }
@@ -1167,6 +1247,20 @@ export default function MeshWarpStage() {
     } catch {
       notify(t('puppetErrVideoExport'), 'error');
     } finally {
+      for (const tr of capturedTracks) {
+        try {
+          tr.stop();
+        } catch {
+          // ignore
+        }
+      }
+      capturedVideoStream?.getTracks().forEach((tr) => {
+        try {
+          tr.stop();
+        } catch {
+          // ignore
+        }
+      });
       exportPlayer.dispose();
       setExportingKind(null);
       setExportPct(0);
@@ -1258,10 +1352,10 @@ export default function MeshWarpStage() {
     setPlaying(false);
     setExportingKind('draw');
     setExportPct(5);
+    const preRendered: ImageBitmap[] = [];
     try {
       // Pre-render cleanly frame-by-frame into reusable canvas via async helper
       const framesToBake = activeRig.totalFrames;
-      const preRendered: ImageBitmap[] = [];
       const work = document.createElement('canvas');
       work.width = project.width;
       work.height = project.height;
@@ -1296,11 +1390,17 @@ export default function MeshWarpStage() {
           },
         }
       );
-      preRendered.forEach((b) => b.close());
       setPuppetExportOpen(false);
       soundEngine.clapperSnap();
       notify(tf('puppetFramesSentDraw', { count: added }));
     } finally {
+      for (const b of preRendered) {
+        try {
+          b.close();
+        } catch {
+          // ignore
+        }
+      }
       setExportingKind(null);
       setExportPct(0);
     }

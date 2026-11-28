@@ -7,6 +7,7 @@ import {
   type CameraKeyframe,
   type CelFrame,
   type CelLayer,
+  type ExportPrewarmTarget,
   type FieldGuideConfig,
   type LayerRole,
   type MeshWarpRig,
@@ -54,7 +55,7 @@ import {
 } from '../engine/cloudSync';
 import { createBounceExerciseProject, createStarterFlipbookProject, createStarterFlipbookShellProject, hydrateStarterFlipbookProject } from '../engine/starterFlipbook';
 import { soundEngine } from '../engine/soundEngine';
-import { applyDocumentLocale, translate, translateFmt } from '../i18n/translations';
+import { applyDocumentLocale, registerStudioLocaleHook, translate, translateFmt } from '../i18n/translations';
 import { timelapseRecorder } from '../engine/timelapseRecorder';
 import { loadTourProgress, saveTourProgress } from '../engine/tourConfig';
 import {
@@ -65,6 +66,85 @@ import {
 
 let registeredCanvasFlusher: (() => Promise<void>) | null = null;
 let inFlightCanvasFlush: Promise<void> | null = null;
+let _navEpoch = 0;
+let _exportReqToken = 0;
+const exportPrewarmBarriers = new Map<ExportPrewarmTarget, () => Promise<void>>();
+
+/** Monotonic navigation epoch incremented on every mode/project transition to guard async races */
+export function getNavigationEpoch(): number {
+  return _navEpoch;
+}
+
+/** Registers an optional async pre-warm barrier for Draw / Puppet / Film export modals */
+export function registerExportPrewarmBarrier(
+  target: ExportPrewarmTarget,
+  fn: (() => Promise<void>) | null
+): void {
+  if (fn) {
+    exportPrewarmBarriers.set(target, fn);
+  } else {
+    exportPrewarmBarriers.delete(target);
+  }
+}
+
+function prewarmProjectBitmapsInBackground(
+  proj: StudioProject | undefined,
+  target: ExportPrewarmTarget
+): void {
+  if (!proj) return;
+  const keysToWarm = new Set<string>();
+  if (target === 'draw') {
+    if (proj.backgroundBlobKey) keysToWarm.add(proj.backgroundBlobKey);
+    for (const f of proj.frames.slice(0, 24)) {
+      for (const l of f.layers) {
+        if (l.visible && l.blobKey) keysToWarm.add(l.blobKey);
+      }
+    }
+  } else if (target === 'puppet') {
+    for (const mr of proj.meshRigs ?? []) {
+      if (mr.sourceBlobKey) keysToWarm.add(mr.sourceBlobKey);
+    }
+    for (const r of proj.rigs ?? []) {
+      if (r.sourceBlobKey) keysToWarm.add(r.sourceBlobKey);
+      for (const pt of r.parts) {
+        if (pt.blobKey) keysToWarm.add(pt.blobKey);
+      }
+    }
+  } else if (target === 'film' && proj.filmGraph) {
+    if (proj.filmGraph.actor?.sourceBlobKey) keysToWarm.add(proj.filmGraph.actor.sourceBlobKey);
+    for (const a of proj.filmGraph.actors ?? []) {
+      if (a.sourceBlobKey) keysToWarm.add(a.sourceBlobKey);
+    }
+    if (proj.filmGraph.world.customBgBlobKey) keysToWarm.add(proj.filmGraph.world.customBgBlobKey);
+  }
+  for (const k of keysToWarm) {
+    void getBlobBitmap(k).catch(() => {});
+  }
+}
+
+export async function awaitExportPrewarmBarrier(target?: ExportPrewarmTarget): Promise<void> {
+  const tasks: Promise<unknown>[] = [
+    flushActiveCanvasNow(),
+    useStudioStore.getState().ensureStarterProjectHydrated(),
+  ];
+  if (target) {
+    const fn = exportPrewarmBarriers.get(target);
+    if (fn) tasks.push(fn());
+  } else {
+    for (const fn of exportPrewarmBarriers.values()) {
+      tasks.push(fn());
+    }
+  }
+  await Promise.all(tasks);
+}
+
+function triggerIdleWebGLTrimFor2DMode(mode: StudioMode): void {
+  if (mode === 'draw' || mode === 'paper') {
+    void import('../engine/webglSkinnedRenderer')
+      .then((m) => (m as { trimWebGLIdleBuffers?: () => void }).trimWebGLIdleBuffers?.())
+      .catch(() => {});
+  }
+}
 
 /** Registers active DrawWorkspace canvas flusher so frame/scene/play/export actions NEVER lose the last stroke */
 export function registerCanvasFlusher(fn: (() => Promise<void>) | null): void {
@@ -349,6 +429,7 @@ interface StudioState {
   exportOpen: boolean;
   filmExportOpen: boolean;
   puppetExportOpen: boolean;
+  exportPrewarming: boolean;
   pendingSamplePaper: boolean;
 
   // Living Studio Guide & 10s Overview Show
@@ -569,6 +650,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   exportOpen: false,
   filmExportOpen: false,
   puppetExportOpen: false,
+  exportPrewarming: false,
   pendingSamplePaper: false,
 
   activeTourMode: null,
@@ -659,6 +741,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   toast: null,
 
   bootstrap: async () => {
+    const bootEpoch = ++_navEpoch;
     void requestPersistentStorage();
     setActiveStorageScope('guest');
     let projects = (await loadAllProjects()).map(normalizeProject);
@@ -706,9 +789,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
     }
 
+    const bootStillCurrent = _navEpoch === bootEpoch;
     set({
       ready: true,
-      mode: initialMode,
+      ...(bootStillCurrent ? { mode: initialMode } : {}),
       projects,
       activeProjectId: first?.id ?? null,
       activeFrameIndex: 0,
@@ -742,10 +826,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         })
         .catch(() => {});
     }
-    if (initialMode === 'puppet') {
+    if (bootStillCurrent && initialMode === 'puppet') {
       const hasRig = (first?.meshRigs?.length ?? 0) > 0 || (first?.rigs?.length ?? 0) > 0;
       if (!hasRig) void get().openSampleMeshPuppetDemo();
-    } else if (initialMode === 'film') {
+    } else if (bootStillCurrent && initialMode === 'film') {
       if (!first?.filmGraph) void get().openFilmDirectorDemo();
     }
 
@@ -781,6 +865,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   closeAccountModal: () => set({ accountModalOpen: false }),
 
   completeCloudSignIn: async (user, googleEnabled) => {
+    ++_navEpoch;
     await flushActiveCanvasNow();
     if (cloudSyncTimer) {
       clearTimeout(cloudSyncTimer);
@@ -932,6 +1017,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   signOutAccount: async () => {
     const user = get().cloudUser;
     if (!user) return;
+    ++_navEpoch;
     await flushActiveCanvasNow();
     if (cloudSyncTimer) {
       clearTimeout(cloudSyncTimer);
@@ -978,6 +1064,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   permanentlyDeleteAccount: async () => {
     const user = get().cloudUser;
     if (!user) return;
+    ++_navEpoch;
     await deleteCloudAccount();
     resetCloudSyncMemo(user.id);
     await clearScopedStorage(user.id);
@@ -1058,9 +1145,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setRightRailTab: (tab) => set({ rightRailTab: tab }),
 
   setMode: (mode) => {
+    ++_navEpoch;
+    ++_exportReqToken;
     if (get().mode === 'draw' && mode !== 'draw') {
       void flushActiveCanvasNow();
     }
+    triggerIdleWebGLTrimFor2DMode(mode);
     const active = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
     if (mode !== 'desk' && active?.starterPendingHydration) {
       void get().ensureStarterProjectHydrated();
@@ -1070,6 +1160,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       activeProjectId: active?.id ?? get().activeProjectId,
       isPlaying: false,
       playbackFrameIndex: null,
+      exportPrewarming: false,
       filmExportOpen: false,
       puppetExportOpen: false,
       zenMode: mode === 'draw' ? get().zenMode : false,
@@ -1086,37 +1177,93 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
   setExportOpen: (open) => {
-    if (open) {
-      set({ isPlaying: false, playbackFrameIndex: null });
-      if (registeredCanvasFlusher) {
-        void Promise.all([flushActiveCanvasNow(), get().ensureStarterProjectHydrated()]).then(() => {
-          set({ exportOpen: true });
-        });
-        return;
-      }
-      void get().ensureStarterProjectHydrated();
+    const reqToken = ++_exportReqToken;
+    if (!open) {
+      set({ exportOpen: false, exportPrewarming: false, isPlaying: false, playbackFrameIndex: null });
+      return;
     }
-    set({ exportOpen: open, isPlaying: false, playbackFrameIndex: null });
+    const reqEpoch = _navEpoch;
+    const active = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+    const drawBarrier = exportPrewarmBarriers.get('draw');
+    const needsAsyncBarrier = Boolean(
+      registeredCanvasFlusher || active?.starterPendingHydration || drawBarrier
+    );
+    prewarmProjectBitmapsInBackground(active, 'draw');
+    if (needsAsyncBarrier) {
+      set({ isPlaying: false, playbackFrameIndex: null, exportPrewarming: true });
+      void Promise.all([
+        flushActiveCanvasNow(),
+        get().ensureStarterProjectHydrated(),
+        drawBarrier ? drawBarrier() : Promise.resolve(),
+      ])
+        .catch(() => {})
+        .then(() => {
+          if (_exportReqToken === reqToken && _navEpoch === reqEpoch) {
+            set({ exportOpen: true, exportPrewarming: false });
+          }
+        });
+      return;
+    }
+    set({ exportOpen: true, exportPrewarming: false, isPlaying: false, playbackFrameIndex: null });
   },
   setFilmExportOpen: (open) => {
-    set({ filmExportOpen: open });
+    const reqToken = ++_exportReqToken;
+    if (!open) {
+      set({ filmExportOpen: false, exportPrewarming: false });
+      return;
+    }
+    const reqEpoch = _navEpoch;
+    const active = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+    prewarmProjectBitmapsInBackground(active, 'film');
+    const filmBarrier = exportPrewarmBarriers.get('film');
+    if (filmBarrier) {
+      set({ exportPrewarming: true });
+      void filmBarrier()
+        .catch(() => {})
+        .then(() => {
+          if (_exportReqToken === reqToken && _navEpoch === reqEpoch) {
+            set({ filmExportOpen: true, exportPrewarming: false });
+          }
+        });
+      return;
+    }
+    set({ filmExportOpen: true, exportPrewarming: false });
   },
   setPuppetExportOpen: (open) => {
-    if (open) {
-      const active = get().projects.find((p) => p.id === get().activeProjectId);
-      const hasAnyRig = (active?.meshRigs?.length ?? 0) > 0 || (active?.rigs?.length ?? 0) > 0;
-      if (!hasAnyRig) {
-        get().notify(translate(get().locale, 'puppetNeedRigBeforeExport'), 'info');
-        set({ puppetExportOpen: false });
-        return;
-      }
+    const reqToken = ++_exportReqToken;
+    if (!open) {
+      set({ puppetExportOpen: false, exportPrewarming: false });
+      return;
     }
-    set({ puppetExportOpen: open });
+    const active = get().projects.find((p) => p.id === get().activeProjectId);
+    const hasAnyRig = (active?.meshRigs?.length ?? 0) > 0 || (active?.rigs?.length ?? 0) > 0;
+    if (!hasAnyRig) {
+      get().notify(translate(get().locale, 'puppetNeedRigBeforeExport'), 'info');
+      set({ puppetExportOpen: false, exportPrewarming: false });
+      return;
+    }
+    const reqEpoch = _navEpoch;
+    prewarmProjectBitmapsInBackground(active, 'puppet');
+    const puppetBarrier = exportPrewarmBarriers.get('puppet');
+    if (puppetBarrier) {
+      set({ exportPrewarming: true });
+      void puppetBarrier()
+        .catch(() => {})
+        .then(() => {
+          if (_exportReqToken === reqToken && _navEpoch === reqEpoch) {
+            set({ puppetExportOpen: true, exportPrewarming: false });
+          }
+        });
+      return;
+    }
+    set({ puppetExportOpen: true, exportPrewarming: false });
   },
   clearPendingSamplePaper: () => set({ pendingSamplePaper: false }),
 
   startTour: async (targetMode) => {
+    const startEpoch = ++_navEpoch;
     await flushActiveCanvasNow();
+    if (_navEpoch !== startEpoch) return;
     const dest = targetMode ?? get().mode;
     const prev = get();
     saveTourProgress({ completed: prev.completedTours, guideSeen: true });
@@ -1127,6 +1274,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       exportOpen: false,
       filmExportOpen: false,
       puppetExportOpen: false,
+      exportPrewarming: false,
       zenMode: false,
       isPlaying: false,
       playbackFrameIndex: null,
@@ -1137,8 +1285,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (get().mode !== 'desk') get().setMode('desk');
     } else if (dest === 'puppet') {
       await get().openSampleMeshPuppetDemo();
+      if (get().mode !== 'puppet') return;
     } else if (dest === 'film') {
       await get().openFilmDirectorDemo();
+      if (get().mode !== 'film') return;
     } else if (dest === 'paper') {
       const cur = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
       if (cur) {
@@ -1302,6 +1452,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setLoopRange: (range) => set({ loopRange: range }),
 
   createProject: (name, aspect, fps) => {
+    ++_navEpoch;
     void flushActiveCanvasNow();
     const dim = ASPECT_DIMENSIONS[aspect];
     const now = new Date().toISOString();
@@ -1404,6 +1555,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     const p = get().projects.find((x) => x.id === id);
     if (!p) return;
+    ++_navEpoch;
+    triggerIdleWebGLTrimFor2DMode(targetMode);
     timelapseRecorder.setProject(p.id);
     const ink = p.frames[0]?.layers.find((l) => l.role === 'ink') ?? p.frames[0]?.layers[0] ?? null;
     set({
@@ -1419,6 +1572,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   importProject: (project) => {
+    ++_navEpoch;
+    triggerIdleWebGLTrimFor2DMode('draw');
     void flushActiveCanvasNow();
     const norm = normalizeProject(project);
     const next = [norm, ...get().projects.filter((p) => p.id !== norm.id)];
@@ -1449,6 +1604,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const fallback = remaining[0] ?? null;
     const deletedActive = get().activeProjectId === id;
     if (deletedActive) {
+      ++_navEpoch;
       timelapseRecorder.setProject(fallback?.id ?? null);
     }
     const fallbackInk =
@@ -1493,6 +1649,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (!target) {
       target = get().createProject(translate(get().locale, 'storeSamplePaperName'), '16:9', 12);
     }
+    ++_navEpoch;
+    triggerIdleWebGLTrimFor2DMode('paper');
     set({
       activeProjectId: target.id,
       mode: 'paper',
@@ -1502,26 +1660,40 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   openSampleMeshPuppetDemo: async () => {
+    let navEpoch = ++_navEpoch;
     await flushActiveCanvasNow();
+    if (_navEpoch !== navEpoch) return;
+
     let target = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
     if (!target) {
       const title = translate(get().locale, 'storeMyLivePuppetName');
       target = get().createProject(title, '16:9', 12);
+      navEpoch = _navEpoch;
     }
     const hasAnyRig = (target.meshRigs?.length ?? 0) > 0;
     if (!hasAnyRig) {
       const { createSampleMeshWarpRig } = await import('../engine/starterPresets');
+      if (_navEpoch !== navEpoch) return;
       const sampleRig = await createSampleMeshWarpRig();
-      const nextProjects = get().projects.map((p) =>
-        p.id === target!.id
-          ? {
-              ...p,
-              meshRigs: [sampleRig, ...(p.meshRigs ?? [])],
-              updatedAt: new Date().toISOString(),
-            }
-          : p
-      );
-      schedulePersist(nextProjects);
+      if (_navEpoch !== navEpoch) return;
+
+      const latestTarget = get().projects.find((p) => p.id === target!.id);
+      if (!latestTarget) return;
+      const alreadyRigged = (latestTarget.meshRigs?.length ?? 0) > 0;
+      const nextProjects = alreadyRigged
+        ? get().projects
+        : get().projects.map((p) =>
+            p.id === target!.id
+              ? {
+                  ...p,
+                  meshRigs: [sampleRig, ...(p.meshRigs ?? [])],
+                  updatedAt: new Date().toISOString(),
+                }
+              : p
+          );
+      if (!alreadyRigged) {
+        schedulePersist(nextProjects);
+      }
       set({
         projects: nextProjects,
         activeProjectId: target.id,
@@ -1529,16 +1701,18 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         isPlaying: false,
       });
       get().notify(translate(get().locale, 'storeLivePuppetReadyToast'));
-    } else {
+    } else if (_navEpoch === navEpoch) {
       set({ activeProjectId: target.id, mode: 'puppet', isPlaying: false });
     }
   },
 
   openBounceExerciseTemplate: async () => {
+    const navEpoch = ++_navEpoch;
     const locale = get().locale;
     const title = translate(locale, 'storeBounceDrillName');
     const existing = get().projects.find((p) => p.name === title);
     if (existing) {
+      triggerIdleWebGLTrimFor2DMode('draw');
       const ink =
         existing.frames[0]?.layers.find((l) => l.role === 'ink') ?? existing.frames[0]?.layers[0];
       set((s) => ({
@@ -1553,6 +1727,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
 
     const drill = normalizeProject(await createBounceExerciseProject(title));
+    if (_navEpoch !== navEpoch) return;
+    triggerIdleWebGLTrimFor2DMode('draw');
     const next = [drill, ...get().projects];
     schedulePersist(next);
     const ink = drill.frames[0]?.layers.find((l) => l.role === 'ink') ?? drill.frames[0]?.layers[0];
@@ -1570,21 +1746,32 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   openFilmDirectorDemo: async () => {
+    let navEpoch = ++_navEpoch;
     await flushActiveCanvasNow();
+    if (_navEpoch !== navEpoch) return;
+
     let target = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
     if (!target) {
       const title = translate(get().locale, 'storeMyShortFilmName');
       target = get().createProject(title, '16:9', 12);
+      navEpoch = _navEpoch;
     }
     if (!target.filmGraph) {
       const { compileDirectorPromptToFilmGraph, DIRECTOR_PRESETS } = await import('../engine/film25dEngine');
+      if (_navEpoch !== navEpoch) return;
       const graph = compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt);
-      const nextProjects = get().projects.map((p) =>
-        p.id === target!.id ? { ...p, filmGraph: graph, updatedAt: new Date().toISOString() } : p
-      );
-      schedulePersist(nextProjects);
+      const latestTarget = get().projects.find((p) => p.id === target!.id);
+      if (!latestTarget) return;
+      const nextProjects = latestTarget.filmGraph
+        ? get().projects
+        : get().projects.map((p) =>
+            p.id === target!.id ? { ...p, filmGraph: graph, updatedAt: new Date().toISOString() } : p
+          );
+      if (!latestTarget.filmGraph) {
+        schedulePersist(nextProjects);
+      }
       set({ projects: nextProjects, activeProjectId: target.id, mode: 'film', isPlaying: false });
-    } else {
+    } else if (_navEpoch === navEpoch) {
       set({ activeProjectId: target.id, mode: 'film', isPlaying: false });
     }
   },
@@ -1604,6 +1791,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (!target) {
       target = get().createProject(translate(get().locale, 'storeFirstSketchName'), '16:9', 12);
     }
+    const navEpoch = ++_navEpoch;
     const safeIdx = Math.max(0, Math.min(target.frames.length - 1, frameIndex));
     const frame = target.frames[safeIdx];
     const inkLayer = frame.layers.find((l) => l.role === 'ink') ?? frame.layers[frame.layers.length - 1];
@@ -1666,6 +1854,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }));
     });
     schedulePersist(nextProjects);
+    if (_navEpoch !== navEpoch) {
+      set({ projects: nextProjects });
+      return;
+    }
+    triggerIdleWebGLTrimFor2DMode('draw');
     set({
       projects: nextProjects,
       activeProjectId: target.id,
@@ -1685,6 +1878,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     // Crop sketch tightly around drawn pixels with generous margin for puppet/film actors
     if (destination === 'draw') {
       const proj = get().createProject(defaultTitle, '16:9', 12);
+      const navEpoch = ++_navEpoch;
       const frame = proj.frames[0];
       const inkLayer = frame.layers.find((l) => l.role === 'ink') ?? frame.layers[frame.layers.length - 1];
       const comp = document.createElement('canvas');
@@ -1721,6 +1915,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           : p
       );
       schedulePersist(nextProjects);
+      if (_navEpoch !== navEpoch) {
+        set({ projects: nextProjects });
+        return;
+      }
+      triggerIdleWebGLTrimFor2DMode('draw');
       set({
         projects: nextProjects,
         activeProjectId: proj.id,
@@ -1733,6 +1932,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       return;
     }
 
+    let navEpoch = ++_navEpoch;
     const { prepareCharacterCanvas } = await import('../engine/characterIntakeEngine');
     const prepared = prepareCharacterCanvas(sketchCanvas, { maxDim: 768, stripPaper: false });
     const cropped = prepared.canvas;
@@ -1740,9 +1940,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const blobKey = await saveBlob(await canvasToPngBlob(cropped));
 
     let target = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
-    if (!target) {
+    if (!target && _navEpoch === navEpoch) {
       target = get().createProject(defaultTitle, '16:9', 12);
+      navEpoch = ++_navEpoch;
     }
+    if (!target) return;
 
     if (destination === 'puppet') {
       const { createAnatomyMeshPins, generateMeshPresetFrames } = await import('../engine/meshWarpEngine');
@@ -1775,6 +1977,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           : p
       );
       schedulePersist(nextProjects);
+      if (_navEpoch !== navEpoch) {
+        set({ projects: nextProjects });
+        return;
+      }
       set({
         projects: nextProjects,
         activeProjectId: target.id,
@@ -1808,6 +2014,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         : p
     );
     schedulePersist(nextProjects);
+    if (_navEpoch !== navEpoch) {
+      set({ projects: nextProjects });
+      return;
+    }
     set({
       projects: nextProjects,
       activeProjectId: target.id,
@@ -2890,3 +3100,5 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ projects: nextProjects });
   },
 }));
+
+registerStudioLocaleHook(() => useStudioStore((s) => s.locale));

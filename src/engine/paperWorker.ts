@@ -1256,38 +1256,74 @@ function quantizeFrameWithLookup(
   return indexed;
 }
 
+/**
+ * Module-reused generation-stamped LZW dictionary (`4096 * 256` slots):
+ * Eliminates 4.19 MB `new Int32Array().fill(-1)` per frame and per 4096-code reset,
+ * plus eliminates boxed JS `number[]` output growth via typed `Uint8Array` sub-block buffering.
+ */
+const LZW_DICT_SLOTS = 4096 * 256;
+const _lzwDictCode = new Int32Array(LZW_DICT_SLOTS);
+const _lzwDictGen = new Int32Array(LZW_DICT_SLOTS);
+const _lzwSubBlock = new Uint8Array(256);
+let _lzwCurGen = 0;
+
+function nextLzwGeneration(): number {
+  _lzwCurGen = (_lzwCurGen + 1) | 0;
+  if (_lzwCurGen <= 0 || _lzwCurGen >= 0x7ffffff0) {
+    _lzwDictGen.fill(0);
+    _lzwCurGen = 1;
+  }
+  return _lzwCurGen;
+}
+
 function lzwEncode(indices: Uint8Array, minCodeSize = 8): Uint8Array {
   const clearCode = 1 << minCodeSize;
   const endCode = clearCode + 1;
   let nextCode = endCode + 1;
   let codeSize = minCodeSize + 1;
+  let gen = nextLzwGeneration();
 
-  const outBytes: number[] = [minCodeSize];
-  const subBlock: number[] = [];
+  let outCap = Math.max(1024, (indices.length >> 1) + 64);
+  let outBuf = new Uint8Array(outCap);
+  let outPos = 0;
+  outBuf[outPos++] = minCodeSize & 0xff;
+
+  let subLen = 0;
   let bitBuf = 0;
   let bitCount = 0;
 
+  const ensureCapacity = (extra: number) => {
+    if (outPos + extra <= outCap) return;
+    while (outPos + extra > outCap) {
+      outCap <<= 1;
+    }
+    const grown = new Uint8Array(outCap);
+    grown.set(outBuf.subarray(0, outPos), 0);
+    outBuf = grown;
+  };
+
   const flushSubBlock = () => {
-    if (subBlock.length === 0) return;
-    outBytes.push(subBlock.length);
-    for (let i = 0; i < subBlock.length; i++) outBytes.push(subBlock[i]);
-    subBlock.length = 0;
+    if (subLen === 0) return;
+    ensureCapacity(subLen + 1);
+    outBuf[outPos++] = subLen;
+    outBuf.set(_lzwSubBlock.subarray(0, subLen), outPos);
+    outPos += subLen;
+    subLen = 0;
   };
 
   const writeCode = (code: number) => {
     bitBuf |= code << bitCount;
     bitCount += codeSize;
     while (bitCount >= 8) {
-      subBlock.push(bitBuf & 0xff);
-      if (subBlock.length === 255) flushSubBlock();
+      _lzwSubBlock[subLen++] = bitBuf & 0xff;
+      if (subLen === 255) flushSubBlock();
       bitBuf >>= 8;
       bitCount -= 8;
     }
   };
 
-  const dict = new Int32Array(4096 * 256).fill(-1);
   const resetDict = () => {
-    dict.fill(-1);
+    gen = nextLzwGeneration();
     nextCode = endCode + 1;
     codeSize = minCodeSize + 1;
   };
@@ -1300,13 +1336,13 @@ function lzwEncode(indices: Uint8Array, minCodeSize = 8): Uint8Array {
     for (let i = 1; i < indices.length; i++) {
       const k = indices[i];
       const slot = (prefix << 8) | k;
-      const hit = dict[slot];
-      if (hit !== -1) {
-        prefix = hit;
+      if (_lzwDictGen[slot] === gen) {
+        prefix = _lzwDictCode[slot];
       } else {
         writeCode(prefix);
         if (nextCode < 4096) {
-          dict[slot] = nextCode++;
+          _lzwDictGen[slot] = gen;
+          _lzwDictCode[slot] = nextCode++;
           if (nextCode > 1 << codeSize && codeSize < 12) {
             codeSize++;
           }
@@ -1322,11 +1358,12 @@ function lzwEncode(indices: Uint8Array, minCodeSize = 8): Uint8Array {
   }
 
   if (bitCount > 0) {
-    subBlock.push(bitBuf & 0xff);
+    _lzwSubBlock[subLen++] = bitBuf & 0xff;
   }
   flushSubBlock();
-  outBytes.push(0);
-  return new Uint8Array(outBytes);
+  ensureCapacity(1);
+  outBuf[outPos++] = 0;
+  return outBuf.slice(0, outPos);
 }
 
 export function encodeGif89a(params: GifEncodeParams): Uint8Array {
@@ -1431,10 +1468,15 @@ if (typeof self !== 'undefined' && typeof (self as unknown as Worker).postMessag
           cells.map((c) => c.buffer)
         );
       } else if (type === 'gif') {
-        const bytes = encodeGif89a(payload as GifEncodeParams);
+        const raw = encodeGif89a(payload as GifEncodeParams);
+        const xferBuf =
+          raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+            ? raw.buffer
+            : raw.slice().buffer;
+        const bytes = new Uint8Array(xferBuf);
         (self as unknown as Worker).postMessage(
           { id, ok: true, result: { bytes } },
-          [bytes.buffer]
+          [xferBuf]
         );
       }
     } catch (err) {

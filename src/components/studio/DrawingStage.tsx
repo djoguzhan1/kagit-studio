@@ -121,6 +121,7 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
   });
 
   const persistQueueRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pickedColorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingPersistRef = useRef<{
     projectId: string;
     sceneId?: string;
@@ -288,7 +289,13 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
       soundEngine.click(1.3);
       updateBrush({ color: hex });
       setPickedColorBadge(hex);
-      setTimeout(() => setPickedColorBadge((cur) => (cur === hex ? null : cur)), 1400);
+      if (pickedColorTimerRef.current) {
+        clearTimeout(pickedColorTimerRef.current);
+      }
+      pickedColorTimerRef.current = setTimeout(() => {
+        pickedColorTimerRef.current = null;
+        setPickedColorBadge((cur) => (cur === hex ? null : cur));
+      }, 1400);
       notify(`${t('stageColorPicked')}: ${hex}`, 'info');
     };
     eng.onBlockedDraw = (reason, layerName) => {
@@ -308,6 +315,10 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
 
     engineRef.current = eng;
     return () => {
+      if (pickedColorTimerRef.current) {
+        clearTimeout(pickedColorTimerRef.current);
+        pickedColorTimerRef.current = null;
+      }
       void flushPersistNow();
       eng.dispose();
       engineRef.current = null;
@@ -442,12 +453,21 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
           height: project.height,
           frameIndexInScene: fIdx,
         });
-        if (cancelled) return null;
+        if (cancelled) {
+          c.width = 0;
+          c.height = 0;
+          return null;
+        }
         ringCache.set(fIdx, c);
         while (ringCache.size > RING_BUFFER_SIZE) {
           const oldest = ringCache.keys().next().value;
           if (oldest === undefined) break;
+          const evicted = ringCache.get(oldest);
           ringCache.delete(oldest);
+          if (evicted) {
+            evicted.width = 0;
+            evicted.height = 0;
+          }
         }
         return c;
       } finally {
@@ -566,8 +586,17 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
 
     return () => {
       cancelled = true;
-      cancelAnimationFrame(raf);
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      for (const cachedCanvas of ringCache.values()) {
+        cachedCanvas.width = 0;
+        cachedCanvas.height = 0;
+      }
       ringCache.clear();
+      canvas.width = 0;
+      canvas.height = 0;
       audioPlayerRef.current?.stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -931,7 +960,8 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
       e.pressure,
       e.pointerId,
       e.pointerType,
-      { altKey: e.altKey, shiftKey: e.shiftKey }
+      { altKey: e.altKey, shiftKey: e.shiftKey },
+      e.nativeEvent.timeStamp
     );
   };
 
@@ -987,7 +1017,7 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
     for (let i = 0; i < samples.length; i++) {
       const s = samples[i];
       const pos = clientToCanvas(s.clientX, s.clientY);
-      engineRef.current?.handlePointerMove(pos.x, pos.y, s.pressure, e.pointerId);
+      engineRef.current?.handlePointerMove(pos.x, pos.y, s.pressure, e.pointerId, s.timeStamp);
     }
   };
 
@@ -1004,7 +1034,9 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
             pendingBucket.y,
             0.5,
             e.pointerId,
-            'touch'
+            'touch',
+            undefined,
+            e.nativeEvent.timeStamp
           );
         }
         return;

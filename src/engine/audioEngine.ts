@@ -62,6 +62,7 @@ export async function renderAudioTrackOffline(opts: {
         : undefined;
 
   if (OfflineAC) {
+    let cleanupNodes: (() => void) | null = null;
     try {
       const octx = new OfflineAC(chCount, outFrames, targetSr);
       const src = octx.createBufferSource();
@@ -83,6 +84,16 @@ export async function renderAudioTrackOffline(opts: {
         modGain.connect(gain);
         gain.connect(octx.destination);
         osc.start(0);
+        cleanupNodes = () => {
+          try {
+            osc.disconnect();
+            modGain.disconnect();
+            src.disconnect();
+            gain.disconnect();
+          } catch {
+            // ignore
+          }
+        };
       } else if (effect === 'chipmunk' || effect === 'giant') {
         const eq = octx.createBiquadFilter();
         eq.type = effect === 'chipmunk' ? 'highshelf' : 'lowshelf';
@@ -91,15 +102,34 @@ export async function renderAudioTrackOffline(opts: {
         src.connect(eq);
         eq.connect(gain);
         gain.connect(octx.destination);
+        cleanupNodes = () => {
+          try {
+            eq.disconnect();
+            src.disconnect();
+            gain.disconnect();
+          } catch {
+            // ignore
+          }
+        };
       } else {
         src.connect(gain);
         gain.connect(octx.destination);
+        cleanupNodes = () => {
+          try {
+            src.disconnect();
+            gain.disconnect();
+          } catch {
+            // ignore
+          }
+        };
       }
 
       src.start(0);
       return await octx.startRendering();
     } catch {
       // Fall through to deterministic software DSP below
+    } finally {
+      cleanupNodes?.();
     }
   }
 
@@ -278,7 +308,14 @@ export class StudioAudioPlayer {
     if (effect === 'robot') {
       const stopChain = connectVoiceEffectChain(ctx, src, gain, 'robot');
       gain.connect(dest);
-      return stopChain;
+      return () => {
+        stopChain();
+        try {
+          gain.disconnect();
+        } catch {
+          // ignore
+        }
+      };
     }
     if (effect === 'chipmunk' || effect === 'giant') {
       const eq = ctx.createBiquadFilter();
@@ -291,6 +328,7 @@ export class StudioAudioPlayer {
       return () => {
         try {
           eq.disconnect();
+          gain.disconnect();
         } catch {
           // ignore
         }
@@ -298,7 +336,13 @@ export class StudioAudioPlayer {
     }
     src.connect(gain);
     gain.connect(dest);
-    return () => {};
+    return () => {
+      try {
+        gain.disconnect();
+      } catch {
+        // ignore
+      }
+    };
   }
 
   public startAt(
@@ -318,7 +362,19 @@ export class StudioAudioPlayer {
 
     const src = this.ctx.createBufferSource();
     src.buffer = this.buffer;
-    this.cleanupFx = this.connectWithEffect(src, this.ctx.destination, volume, voiceEffect);
+    const detach = this.connectWithEffect(src, this.ctx.destination, volume, voiceEffect);
+    this.cleanupFx = detach;
+    src.onended = () => {
+      if (this.source === src) {
+        this.stop();
+      } else {
+        try {
+          src.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+    };
     src.start(0, bufOffset);
     this.source = src;
   }
@@ -352,6 +408,18 @@ export class StudioAudioPlayer {
 
     src.connect(gain);
     gain.connect(this.ctx.destination);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        gain.disconnect();
+      } catch {
+        // ignore
+      }
+      if (this.source === src) {
+        this.source = null;
+        this.gainNode = null;
+      }
+    };
     src.start(now, bufOffset, Math.min(durationSec * rate, this.buffer.duration - bufOffset));
     this.source = src;
     this.gainNode = gain;
@@ -389,22 +457,34 @@ export class StudioAudioPlayer {
       this.cleanupFx = null;
     }
     if (this.source) {
+      const src = this.source;
+      this.source = null;
+      src.onended = null;
       try {
-        this.source.stop();
-        this.source.disconnect();
+        src.stop();
       } catch {
         // already stopped
       }
-      this.source = null;
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
     }
     if (this.gainNode) {
-      this.gainNode.disconnect();
+      try {
+        this.gainNode.disconnect();
+      } catch {
+        // ignore
+      }
       this.gainNode = null;
     }
   }
 
   public dispose(): void {
     this.stop();
+    this.buffer = null;
+    this.loadedKey = null;
     if (this.ctx) {
       void this.ctx.close().catch(() => {});
       this.ctx = null;
@@ -419,40 +499,72 @@ export class MicVoiceRecorder {
   private chunks: Blob[] = [];
 
   public async start(): Promise<void> {
-    this.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const supportedMime =
-      typeof MediaRecorder !== 'undefined'
-        ? ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((m) =>
-            MediaRecorder.isTypeSupported(m)
-          )
-        : undefined;
-    this.chunks = [];
-    this.recorder = supportedMime
-      ? new MediaRecorder(this.mediaStream, { mimeType: supportedMime })
-      : new MediaRecorder(this.mediaStream);
-    this.recorder.ondataavailable = (e) => {
-      if (e.data.size > 0) this.chunks.push(e.data);
-    };
-    this.recorder.start();
+    this.cleanup();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    this.mediaStream = stream;
+    try {
+      const supportedMime =
+        typeof MediaRecorder !== 'undefined'
+          ? ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((m) =>
+              MediaRecorder.isTypeSupported(m)
+            )
+          : undefined;
+      this.chunks = [];
+      this.recorder = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream);
+      this.recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) this.chunks.push(e.data);
+      };
+      this.recorder.start();
+    } catch (err) {
+      this.cleanup();
+      throw err;
+    }
   }
 
   public stop(): Promise<Blob> {
     return new Promise((resolve, reject) => {
       if (!this.recorder) {
+        this.cleanup();
         reject(new Error('Recorder inactive'));
         return;
       }
-      this.recorder.onstop = () => {
-        const mime = this.recorder?.mimeType || 'audio/webm';
+      const rec = this.recorder;
+      rec.onstop = () => {
+        const mime = rec.mimeType || 'audio/webm';
         const blob = new Blob(this.chunks, { type: mime });
         this.cleanup();
         resolve(blob);
       };
-      this.recorder.stop();
+      rec.onerror = () => {
+        this.cleanup();
+        reject(new Error('Recorder error'));
+      };
+      try {
+        if (rec.state !== 'inactive') {
+          rec.stop();
+        } else {
+          const mime = rec.mimeType || 'audio/webm';
+          const blob = new Blob(this.chunks, { type: mime });
+          this.cleanup();
+          resolve(blob);
+        }
+      } catch (err) {
+        this.cleanup();
+        reject(err);
+      }
     });
   }
 
   public cleanup(): void {
+    if (this.recorder && this.recorder.state !== 'inactive') {
+      try {
+        this.recorder.stop();
+      } catch {
+        // ignore
+      }
+    }
     if (this.mediaStream) {
       this.mediaStream.getTracks().forEach((t) => t.stop());
       this.mediaStream = null;

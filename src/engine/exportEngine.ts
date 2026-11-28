@@ -241,155 +241,190 @@ export async function exportVideoWithAudio(
   // Decode & pre-render project audio with exact `volume` and `voiceEffect` via OfflineAudioContext!
   let audioCtx: AudioContext | null = null;
   let processedAudio: AudioBuffer | null = null;
-  if (project.audio && !project.audio.muted && project.audio.volume > 0.001) {
-    const audioBlob = await loadBlob(project.audio.blobKey);
-    if (audioBlob) {
-      const AC =
-        typeof window !== 'undefined'
-          ? window.AudioContext ||
-            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-          : undefined;
-      if (AC) {
-        audioCtx = new AC();
-        const rawDecoded = await audioCtx
-          .decodeAudioData((await audioBlob.arrayBuffer()).slice(0))
-          .catch(() => null);
-        if (rawDecoded) {
-          const clipDurationSec = effectiveEncodedFrames / project.fps;
-          processedAudio = await renderAudioTrackOffline({
-            sourceBuffer: rawDecoded,
-            durationSec: clipDurationSec,
-            volume: project.audio.volume,
-            voiceEffect: project.audio.voiceEffect ?? 'natural',
-            loop: false,
-          }).catch(() => rawDecoded);
+  let canvas: HTMLCanvasElement | null = null;
+  let videoStream: MediaStream | null = null;
+  let combinedStream: MediaStream | null = null;
+  let audioSource: AudioBufferSourceNode | null = null;
+  let recorder: MediaRecorder | null = null;
+
+  try {
+    if (project.audio && !project.audio.muted && project.audio.volume > 0.001) {
+      const audioBlob = await loadBlob(project.audio.blobKey);
+      if (audioBlob) {
+        const AC =
+          typeof window !== 'undefined'
+            ? window.AudioContext ||
+              (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+            : undefined;
+        if (AC) {
+          audioCtx = new AC();
+          const rawDecoded = await audioCtx
+            .decodeAudioData((await audioBlob.arrayBuffer()).slice(0))
+            .catch(() => null);
+          if (rawDecoded) {
+            const clipDurationSec = effectiveEncodedFrames / project.fps;
+            processedAudio = await renderAudioTrackOffline({
+              sourceBuffer: rawDecoded,
+              durationSec: clipDurationSec,
+              volume: project.audio.volume,
+              voiceEffect: project.audio.voiceEffect ?? 'natural',
+              loop: false,
+            }).catch(() => rawDecoded);
+          }
         }
       }
     }
-  }
 
-  const support = detectVideoExportSupport();
-  const aspectTag =
-    aspectPreset === '9:16' ? '_9x16' : aspectPreset === '1:1' ? '_1x1' : '';
-  const suffix = `${options.allScenes ? 'tam_film' : `${project.fps}fps`}${aspectTag}`;
+    const support = detectVideoExportSupport();
+    const aspectTag =
+      aspectPreset === '9:16' ? '_9x16' : aspectPreset === '1:1' ? '_1x1' : '';
+    const suffix = `${options.allScenes ? 'tam_film' : `${project.fps}fps`}${aspectTag}`;
 
-  // PATH 1 (PRIMARY UNIVERSAL REAL MP4): Always prefer offline WebCodecs H.264 + mp4-muxer (`fastStart`, `moof = false`)!
-  if (support.webCodecsMp4) {
-    const mp4Blob = await encodeFramesToMp4WebCodecs({
-      width: w,
-      height: h,
-      fps: project.fps,
-      totalFrames: totalExposures,
-      audioBuffer: processedAudio,
-      audioVolume: 1,
-      drawFrame: async (fctx, i, fw, fh) => {
-        const frameCanvas = await getCompositeForExposure(i);
-        fctx.drawImage(frameCanvas, 0, 0, fw, fh);
-        if (options.includeSeal && i >= sealStartIdx) {
-          const progress = (i - sealStartIdx + 1) / Math.max(1, sealFrames);
-          drawKagitSealStamp(fctx, fw, fh, Math.min(0.92, progress * 1.4));
-        }
-      },
-      onProgress: (done, total) => {
-        options.onProgress?.(
-          `MP4 hazırlanıyor (${done}/${total})`,
-          16 + Math.round((done / Math.max(1, total)) * 80)
-        );
-      },
+    // PATH 1 (PRIMARY UNIVERSAL REAL MP4): Always prefer offline WebCodecs H.264 + mp4-muxer (`fastStart`, `moof = false`)!
+    if (support.webCodecsMp4) {
+      const mp4Blob = await encodeFramesToMp4WebCodecs({
+        width: w,
+        height: h,
+        fps: project.fps,
+        totalFrames: totalExposures,
+        audioBuffer: processedAudio,
+        audioVolume: 1,
+        drawFrame: async (fctx, i, fw, fh) => {
+          const frameCanvas = await getCompositeForExposure(i);
+          fctx.drawImage(frameCanvas, 0, 0, fw, fh);
+          if (options.includeSeal && i >= sealStartIdx) {
+            const progress = (i - sealStartIdx + 1) / Math.max(1, sealFrames);
+            drawKagitSealStamp(fctx, fw, fh, Math.min(0.92, progress * 1.4));
+          }
+        },
+        onProgress: (done, total) => {
+          options.onProgress?.(
+            `MP4 hazırlanıyor (${done}/${total})`,
+            16 + Math.round((done / Math.max(1, total)) * 80)
+          );
+        },
+      });
+
+      if (mp4Blob && mp4Blob.size >= 512) {
+        const filename = `${sanitizeName(project.name)}_${suffix}.mp4`;
+        triggerDownload(mp4Blob, filename);
+        options.onProgress?.('MP4 Video hazır!', 100);
+        return { filename, mimeType: 'video/mp4', blob: mp4Blob };
+      }
+    }
+
+    // PATH 2: Hardened Audio-Aware MediaRecorder Fallback
+    const hasAudio = Boolean(processedAudio && project.audio && !project.audio.muted);
+    canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { alpha: false })!;
+
+    const chosen = pickBestMediaRecorderFormat(hasAudio);
+    if (!chosen || typeof canvas.captureStream !== 'function') {
+      throw new Error(
+        'Bu uygulama içi tarayıcı video kaydını desteklemiyor — Paylaşımlık GIF indirebilir veya Chrome/Safari ile açabilirsin.'
+      );
+    }
+
+    videoStream = canvas.captureStream(project.fps);
+    combinedStream = new MediaStream(videoStream.getVideoTracks());
+
+    if (audioCtx && processedAudio && hasAudio) {
+      const dest = audioCtx.createMediaStreamDestination();
+      audioSource = audioCtx.createBufferSource();
+      audioSource.buffer = processedAudio;
+      audioSource.connect(dest);
+      dest.stream.getAudioTracks().forEach((t) => combinedStream!.addTrack(t));
+    }
+
+    recorder = new MediaRecorder(combinedStream, {
+      mimeType: chosen.mime,
+      videoBitsPerSecond: 6_000_000,
+    });
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = (e) => {
+      if (e.data.size > 0) chunks.push(e.data);
+    };
+    const stopped = new Promise<void>((resolve, reject) => {
+      recorder!.onstop = () => resolve();
+      recorder!.onerror = () => reject(new Error('Video kaydı sırasında hata oluştu.'));
     });
 
-    if (mp4Blob && mp4Blob.size >= 512) {
-      if (audioCtx) await audioCtx.close().catch(() => {});
-      const filename = `${sanitizeName(project.name)}_${suffix}.mp4`;
-      triggerDownload(mp4Blob, filename);
-      options.onProgress?.('MP4 Video hazır!', 100);
-      return { filename, mimeType: 'video/mp4', blob: mp4Blob };
+    recorder.start();
+    if (audioSource) audioSource.start(0);
+
+    const frameDurationMs = 1000 / project.fps;
+    const startMs = performance.now();
+
+    for (let i = 0; i < effectiveEncodedFrames; i++) {
+      const frameCanvas = await getCompositeForExposure(i);
+      ctx.drawImage(frameCanvas, 0, 0, w, h);
+      if (options.includeSeal && i >= sealStartIdx) {
+        const progress = (i - sealStartIdx + 1) / Math.max(1, sealFrames);
+        drawKagitSealStamp(ctx, w, h, Math.min(0.92, progress * 1.4));
+      }
+      options.onProgress?.(
+        `Video kaydediliyor (${i + 1}/${effectiveEncodedFrames})`,
+        16 + Math.round(((i + 1) / effectiveEncodedFrames) * 80)
+      );
+      const targetTime = startMs + (i + 1) * frameDurationMs;
+      const wait = Math.max(0, targetTime - performance.now());
+      await new Promise((r) => setTimeout(r, wait));
+    }
+
+    if (recorder.state !== 'inactive') {
+      recorder.stop();
+    }
+    await stopped;
+
+    const blob = new Blob(chunks, { type: chosen.mime });
+    if (blob.size < 256) {
+      throw new Error('Video kaydı boş veri üretti — lütfen GIF veya farklı tarayıcı deneyin.');
+    }
+    const filename = `${sanitizeName(project.name)}_${suffix}.${chosen.ext}`;
+    triggerDownload(blob, filename);
+    options.onProgress?.('Video hazır!', 100);
+    return { filename, mimeType: chosen.mime, blob };
+  } finally {
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (audioSource) {
+      try {
+        audioSource.stop();
+      } catch {
+        // already finished
+      }
+      try {
+        audioSource.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    if (combinedStream) {
+      combinedStream.getTracks().forEach((t) => t.stop());
+    }
+    if (videoStream) {
+      videoStream.getTracks().forEach((t) => t.stop());
+    }
+    if (audioCtx) {
+      await audioCtx.close().catch(() => {});
+    }
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    if (cachedItemCanvas) {
+      (cachedItemCanvas as HTMLCanvasElement).width = 0;
+      (cachedItemCanvas as HTMLCanvasElement).height = 0;
+      cachedItemCanvas = null;
     }
   }
-
-  // PATH 2: Hardened Audio-Aware MediaRecorder Fallback
-  const hasAudio = Boolean(processedAudio && project.audio && !project.audio.muted);
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { alpha: false })!;
-
-  const chosen = pickBestMediaRecorderFormat(hasAudio);
-  if (!chosen || typeof canvas.captureStream !== 'function') {
-    if (audioCtx) await audioCtx.close().catch(() => {});
-    throw new Error(
-      'Bu uygulama içi tarayıcı video kaydını desteklemiyor — Paylaşımlık GIF indirebilir veya Chrome/Safari ile açabilirsin.'
-    );
-  }
-
-  const videoStream = canvas.captureStream(project.fps);
-  const combinedStream = new MediaStream(videoStream.getVideoTracks());
-
-  let audioSource: AudioBufferSourceNode | null = null;
-  if (audioCtx && processedAudio && hasAudio) {
-    const dest = audioCtx.createMediaStreamDestination();
-    audioSource = audioCtx.createBufferSource();
-    audioSource.buffer = processedAudio;
-    audioSource.connect(dest);
-    dest.stream.getAudioTracks().forEach((t) => combinedStream.addTrack(t));
-  }
-
-  const recorder = new MediaRecorder(combinedStream, {
-    mimeType: chosen.mime,
-    videoBitsPerSecond: 6_000_000,
-  });
-  const chunks: Blob[] = [];
-  recorder.ondataavailable = (e) => {
-    if (e.data.size > 0) chunks.push(e.data);
-  };
-
-  recorder.start();
-  if (audioSource) audioSource.start(0);
-
-  const frameDurationMs = 1000 / project.fps;
-  const startMs = performance.now();
-
-  for (let i = 0; i < effectiveEncodedFrames; i++) {
-    const frameCanvas = await getCompositeForExposure(i);
-    ctx.drawImage(frameCanvas, 0, 0, w, h);
-    if (options.includeSeal && i >= sealStartIdx) {
-      const progress = (i - sealStartIdx + 1) / Math.max(1, sealFrames);
-      drawKagitSealStamp(ctx, w, h, Math.min(0.92, progress * 1.4));
-    }
-    options.onProgress?.(
-      `Video kaydediliyor (${i + 1}/${effectiveEncodedFrames})`,
-      16 + Math.round(((i + 1) / effectiveEncodedFrames) * 80)
-    );
-    const targetTime = startMs + (i + 1) * frameDurationMs;
-    const wait = Math.max(0, targetTime - performance.now());
-    await new Promise((r) => setTimeout(r, wait));
-  }
-
-  recorder.stop();
-  if (audioSource) {
-    try {
-      audioSource.stop();
-    } catch {
-      // already finished
-    }
-  }
-
-  await new Promise<void>((resolve) => {
-    recorder.onstop = () => resolve();
-  });
-
-  if (audioCtx) {
-    await audioCtx.close().catch(() => {});
-  }
-
-  const blob = new Blob(chunks, { type: chosen.mime });
-  if (blob.size < 256) {
-    throw new Error('Video kaydı boş veri üretti — lütfen GIF veya farklı tarayıcı deneyin.');
-  }
-  const filename = `${sanitizeName(project.name)}_${suffix}.${chosen.ext}`;
-  triggerDownload(blob, filename);
-  options.onProgress?.('Video hazır!', 100);
-  return { filename, mimeType: chosen.mime, blob };
 }
 
 /**
@@ -414,6 +449,11 @@ export async function exportBeforeAfterReel(
   if (frames.length === 0) throw new Error('Kare yok');
 
   const pairs: { before: HTMLCanvasElement; after: HTMLCanvasElement; hold: number }[] = [];
+  let canvas: HTMLCanvasElement | null = null;
+  let stream: MediaStream | null = null;
+  let recorder: MediaRecorder | null = null;
+
+  try {
   for (let i = 0; i < frames.length; i++) {
     const f = frames[i];
     const before = document.createElement('canvas');
@@ -521,7 +561,7 @@ export async function exportBeforeAfterReel(
     }
   }
 
-  const canvas = document.createElement('canvas');
+  canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d', { alpha: false })!;
@@ -531,14 +571,15 @@ export async function exportBeforeAfterReel(
     throw new Error('Bu tarayıcı video klibi kaydını desteklemiyor — GIF indirilebilir.');
   }
   const mime = chosen.mime;
-  const stream = canvas.captureStream(project.fps);
-  const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4_500_000 });
+  stream = canvas.captureStream(project.fps);
+  recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4_500_000 });
   const chunks: Blob[] = [];
   recorder.ondataavailable = (e) => {
     if (e.data.size > 0) chunks.push(e.data);
   };
-  const done = new Promise<Blob>((resolve) => {
-    recorder.onstop = () => resolve(new Blob(chunks, { type: mime }));
+  const done = new Promise<Blob>((resolve, reject) => {
+    recorder!.onstop = () => resolve(new Blob(chunks, { type: mime }));
+    recorder!.onerror = () => reject(new Error('Dönüşüm klibi kaydı başarısız oldu.'));
   });
 
   recorder.start(100);
@@ -553,12 +594,36 @@ export async function exportBeforeAfterReel(
     await new Promise((r) => setTimeout(r, frameMs));
   }
 
-  recorder.stop();
+  if (recorder.state !== 'inactive') {
+    recorder.stop();
+  }
   const outBlob = await done;
   const filename = `${sanitizeName(project.name)}_donusum_klip.${chosen.ext}`;
   triggerDownload(outBlob, filename);
   onProgress?.('Dönüşüm klibi indirildi!', 100);
   return { filename, blob: outBlob, mimeType: mime };
+  } finally {
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+    }
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    for (const p of pairs) {
+      p.before.width = 0;
+      p.before.height = 0;
+      p.after.width = 0;
+      p.after.height = 0;
+    }
+  }
 }
 
 /**

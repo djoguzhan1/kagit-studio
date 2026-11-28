@@ -171,9 +171,14 @@ export default function PerformanceMocapDeck({
   const streamRef = useRef<MediaStream | null>(null);
   const emptyCheckTimerRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaRecRef = useRef<MediaRecorder | null>(null);
   const micChunksRef = useRef<Blob[]>([]);
+  const unmountedRef = useRef(false);
+  const camReqSeqRef = useRef(0);
+  const tabRef = useRef<DeckTab>(tab);
+  tabRef.current = tab;
 
   const baselineRef = useRef<PoseCalibrationBaseline | null>(null);
   const smoothRef = useRef<MotionCaptureSample | null>(null);
@@ -182,8 +187,11 @@ export default function PerformanceMocapDeck({
   const recordingRef = useRef(false);
 
   const stopCameraResources = useCallback(() => {
+    camReqSeqRef.current += 1;
     recordingRef.current = false;
-    setRecording(false);
+    if (!unmountedRef.current) {
+      setRecording(false);
+    }
     if (emptyCheckTimerRef.current !== null) {
       window.clearTimeout(emptyCheckTimerRef.current);
       emptyCheckTimerRef.current = null;
@@ -196,6 +204,23 @@ export default function PerformanceMocapDeck({
       }
     }
     mediaRecRef.current = null;
+    micChunksRef.current = [];
+    if (micSourceRef.current) {
+      try {
+        micSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      micSourceRef.current = null;
+    }
+    if (analyserRef.current) {
+      try {
+        analyserRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      analyserRef.current = null;
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((tr) => tr.stop());
       streamRef.current = null;
@@ -203,20 +228,23 @@ export default function PerformanceMocapDeck({
     if (audioCtxRef.current) {
       void audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
-      analyserRef.current = null;
     }
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
     baselineRef.current = null;
     smoothRef.current = null;
-    setCamEmptyStream(false);
-    setCamStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
+    if (!unmountedRef.current) {
+      setCamEmptyStream(false);
+      setCamStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
+    }
   }, []);
 
   // Clean up on unmount
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
       stopCameraResources();
       onLivePoseChange(null);
     };
@@ -256,6 +284,7 @@ export default function PerformanceMocapDeck({
       return;
     }
 
+    const reqId = ++camReqSeqRef.current;
     setCamStatus('requesting');
     const videoConstraints: MediaTrackConstraints = {
       width: { ideal: 320 },
@@ -310,8 +339,16 @@ export default function PerformanceMocapDeck({
     }
 
     if (!stream) {
-      setCamError(t('capErrCamDenied'));
-      setCamStatus('error');
+      if (!unmountedRef.current) {
+        setCamError(t('capErrCamDenied'));
+        setCamStatus('error');
+      }
+      return;
+    }
+
+    // Abort & release hardware tracks immediately if unmounted or switched away mid-await!
+    if (unmountedRef.current || tabRef.current !== 'webcam' || reqId !== camReqSeqRef.current) {
+      stream.getTracks().forEach((tr) => tr.stop());
       return;
     }
 
@@ -319,6 +356,13 @@ export default function PerformanceMocapDeck({
     if (videoRef.current) {
       videoRef.current.srcObject = stream;
       await videoRef.current.play().catch(() => {});
+    }
+
+    if (unmountedRef.current || tabRef.current !== 'webcam' || reqId !== camReqSeqRef.current) {
+      stream.getTracks().forEach((tr) => tr.stop());
+      if (streamRef.current === stream) streamRef.current = null;
+      if (videoRef.current) videoRef.current.srcObject = null;
+      return;
     }
 
     if (!fellBackNoMic && withMic && stream.getAudioTracks().length > 0) {
@@ -333,6 +377,7 @@ export default function PerformanceMocapDeck({
         analyser.smoothingTimeConstant = 0.55;
         src.connect(analyser);
         audioCtxRef.current = ctx;
+        micSourceRef.current = src;
         analyserRef.current = analyser;
       }
     }
@@ -355,21 +400,24 @@ export default function PerformanceMocapDeck({
         notify(t('mocapCamEmptyStream'), 'info');
         return;
       }
+      const probe = document.createElement('canvas');
       try {
-        const probe = document.createElement('canvas');
         probe.width = 64;
         probe.height = 48;
         const pctx = probe.getContext('2d', { willReadFrequently: true });
         if (pctx) {
           pctx.drawImage(vid, 0, 0, 64, 48);
           const variance = computeFrameLuminanceVariance(pctx.getImageData(0, 0, 64, 48).data);
-          if (variance < 1e-4) {
+          if (variance < 1e-4 && !unmountedRef.current) {
             setCamEmptyStream(true);
             notify(t('mocapCamEmptyStream'), 'info');
           }
         }
       } catch {
         // ignore cross-origin/tainted canvas edge case
+      } finally {
+        probe.width = 0;
+        probe.height = 0;
       }
     }, 1000);
   };
@@ -391,13 +439,15 @@ export default function PerformanceMocapDeck({
     scratch.width = W;
     scratch.height = H;
     const sctx = scratch.getContext('2d', { willReadFrequently: true })!;
-    const freqBuf = new Uint8Array(256);
-    const timeBuf = new Uint8Array(512);
+    const freqBuf = new Float32Array(256);
+    const timeBuf = new Float32Array(512);
 
     let raf = 0;
+    let cancelled = false;
     let lastTick = 0;
 
     const loop = (now: number) => {
+      if (cancelled) return;
       if (now - lastTick >= 36) {
         lastTick = now;
         const vid = videoRef.current;
@@ -421,8 +471,8 @@ export default function PerformanceMocapDeck({
 
           // Live microphone formant viseme overrides visual mouth MAR when mic is active
           if (analyserRef.current && audioCtxRef.current) {
-            analyserRef.current.getByteFrequencyData(freqBuf);
-            analyserRef.current.getByteTimeDomainData(timeBuf);
+            analyserRef.current.getFloatFrequencyData(freqBuf);
+            analyserRef.current.getFloatTimeDomainData(timeBuf);
             const lip = classifyLiveAnalyserViseme(freqBuf, timeBuf, audioCtxRef.current.sampleRate);
             raw.mouthOpen = lip.viseme === 'closed' ? 0 : lip.energy;
             raw.viseme = lip.viseme;
@@ -460,11 +510,18 @@ export default function PerformanceMocapDeck({
           }
         }
       }
-      raf = requestAnimationFrame(loop);
+      if (!cancelled) {
+        raf = requestAnimationFrame(loop);
+      }
     };
 
     raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      scratch.width = 0;
+      scratch.height = 0;
+    };
   }, [tab, camActive, onLivePoseChange]);
 
   // Live Puppet Pad 30 FPS performance loop (Zero-camera 2.5D puppetry + live recording!)

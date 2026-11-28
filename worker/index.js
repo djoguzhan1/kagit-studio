@@ -6,6 +6,18 @@
  * - Absolute per-user data isolation: every project & blob query enforces WHERE user_id = session.user_id
  */
 
+if (typeof globalThis.crypto === 'undefined' || !globalThis.crypto?.subtle) {
+  const nodeCryptoSpec = `node:${'crypto'}`;
+  const nodeCrypto = await import(/* @vite-ignore */ nodeCryptoSpec);
+  if (nodeCrypto?.webcrypto) {
+    Object.defineProperty(globalThis, 'crypto', {
+      value: nodeCrypto.webcrypto,
+      configurable: true,
+      writable: true,
+    });
+  }
+}
+
 const SESSION_COOKIE = 'inktrope_sid';
 const OAUTH_COOKIE = 'inktrope_oauth';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days

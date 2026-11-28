@@ -1,12 +1,14 @@
 /**
  * Pure Web Audio API tactile synthesizer for KÂĞIT Studio.
  * Zero external audio assets, zero latency, subtle analog hardware & paper feedback.
+ * Reuses cached noise buffers per AudioContext and auto-disconnects one-shot nodes on `onended`.
  */
 class TactileSoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private enabled = true;
   private lastScratchMs = 0;
+  private bufferCache = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
 
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
@@ -51,6 +53,62 @@ class TactileSoundEngine {
     return this.ctx;
   }
 
+  /** Deterministic LCG PRNG for organic cached tactile noise textures */
+  private getOrCreateNoiseBuffer(
+    ctx: AudioContext,
+    key: string,
+    durSec: number,
+    shape: 'sine' | 'exp',
+    param: number,
+    amp = 1,
+    seedInit = 0x9e3779b9
+  ): AudioBuffer {
+    let map = this.bufferCache.get(ctx);
+    if (!map) {
+      map = new Map<string, AudioBuffer>();
+      this.bufferCache.set(ctx, map);
+    }
+    const cacheKey = `${key}:${ctx.sampleRate}`;
+    const existing = map.get(cacheKey);
+    if (existing) return existing;
+
+    const bufferSize = Math.max(16, Math.floor(ctx.sampleRate * durSec));
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    let seed = seedInit >>> 0;
+    for (let i = 0; i < bufferSize; i++) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      const white = ((seed >>> 0) / 4294967295) * 2 - 1;
+      const u = i / bufferSize;
+      const env = shape === 'sine' ? Math.sin(u * Math.PI) : Math.exp(-u * param);
+      data[i] = white * env * amp;
+    }
+    map.set(cacheKey, buffer);
+    return buffer;
+  }
+
+  private bindAutoDisconnect(
+    source: AudioScheduledSourceNode,
+    nodes: AudioNode[]
+  ): void {
+    source.onended = () => {
+      try {
+        source.disconnect();
+      } catch {
+        // ignore
+      }
+      for (const n of nodes) {
+        try {
+          n.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }
+
   /** Crisp physical mechanical keycap click (short damped woody transient) */
   public click(pitch = 1): void {
     const ctx = this.getContext();
@@ -68,6 +126,7 @@ class TactileSoundEngine {
 
     osc.connect(gain);
     gain.connect(ctx.destination);
+    this.bindAutoDisconnect(osc, [gain]);
     osc.start(now);
     osc.stop(now + 0.028);
   }
@@ -91,6 +150,7 @@ class TactileSoundEngine {
 
     osc.connect(gain);
     gain.connect(ctx.destination);
+    this.bindAutoDisconnect(osc, [gain]);
     osc.start(now);
     osc.stop(now + 0.042);
   }
@@ -101,13 +161,7 @@ class TactileSoundEngine {
     if (!ctx) return;
     const now = ctx.currentTime;
     const dur = 0.055;
-    const bufferSize = Math.floor(ctx.sampleRate * dur);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      const env = Math.sin((i / bufferSize) * Math.PI);
-      data[i] = (Math.random() * 2 - 1) * env * 0.45;
-    }
+    const buffer = this.getOrCreateNoiseBuffer(ctx, 'paperFlip', dur, 'sine', 1, 0.45, 0x13579bdf);
 
     const src = ctx.createBufferSource();
     src.buffer = buffer;
@@ -124,6 +178,7 @@ class TactileSoundEngine {
     src.connect(filter);
     filter.connect(gain);
     gain.connect(ctx.destination);
+    this.bindAutoDisconnect(src, [filter, gain]);
     src.start(now);
   }
 
@@ -132,15 +187,18 @@ class TactileSoundEngine {
     const ctx = this.getContext();
     if (!ctx) return;
     const now = ctx.currentTime;
+    const dur = 0.032;
 
     [0, 0.045].forEach((offset, idx) => {
-      const dur = 0.032;
-      const bufferSize = Math.floor(ctx.sampleRate * dur);
-      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < bufferSize; i++) {
-        data[i] = (Math.random() * 2 - 1) * Math.exp((-i / bufferSize) * 7);
-      }
+      const buffer = this.getOrCreateNoiseBuffer(
+        ctx,
+        `shutter_${idx}`,
+        dur,
+        'exp',
+        7,
+        1,
+        idx === 0 ? 0x2468ace1 : 0x55aa33cc
+      );
       const src = ctx.createBufferSource();
       src.buffer = buffer;
 
@@ -155,6 +213,7 @@ class TactileSoundEngine {
       src.connect(filter);
       filter.connect(gain);
       gain.connect(ctx.destination);
+      this.bindAutoDisconnect(src, [filter, gain]);
       src.start(now + offset);
     });
   }
@@ -166,12 +225,7 @@ class TactileSoundEngine {
     const now = ctx.currentTime;
 
     const dur = 0.06;
-    const bufferSize = Math.floor(ctx.sampleRate * dur);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.exp((-i / bufferSize) * 11);
-    }
+    const buffer = this.getOrCreateNoiseBuffer(ctx, 'clapper', dur, 'exp', 11, 1, 0x31415927);
     const src = ctx.createBufferSource();
     src.buffer = buffer;
 
@@ -187,6 +241,7 @@ class TactileSoundEngine {
     src.connect(bp);
     bp.connect(nGain);
     nGain.connect(ctx.destination);
+    this.bindAutoDisconnect(src, [bp, nGain]);
     src.start(now);
 
     const osc = ctx.createOscillator();
@@ -198,6 +253,7 @@ class TactileSoundEngine {
     oGain.gain.exponentialRampToValueAtTime(0.001, now + 0.048);
     osc.connect(oGain);
     oGain.connect(ctx.destination);
+    this.bindAutoDisconnect(osc, [oGain]);
     osc.start(now);
     osc.stop(now + 0.05);
   }
@@ -216,6 +272,7 @@ class TactileSoundEngine {
     gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.014);
     osc.connect(gain);
     gain.connect(ctx.destination);
+    this.bindAutoDisconnect(osc, [gain]);
     osc.start(now);
     osc.stop(now + 0.016);
   }
@@ -227,12 +284,7 @@ class TactileSoundEngine {
     const now = ctx.currentTime;
 
     const dur = 0.024;
-    const bufferSize = Math.floor(ctx.sampleRate * dur);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.exp((-i / bufferSize) * 14);
-    }
+    const buffer = this.getOrCreateNoiseBuffer(ctx, 'lampSwitch', dur, 'exp', 14, 1, 0x27182819);
     const noise = ctx.createBufferSource();
     noise.buffer = buffer;
 
@@ -248,6 +300,7 @@ class TactileSoundEngine {
     noise.connect(bp);
     bp.connect(nGain);
     nGain.connect(ctx.destination);
+    this.bindAutoDisconnect(noise, [bp, nGain]);
     noise.start(now);
 
     const osc = ctx.createOscillator();
@@ -259,6 +312,7 @@ class TactileSoundEngine {
     oGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.046);
     osc.connect(oGain);
     oGain.connect(ctx.destination);
+    this.bindAutoDisconnect(osc, [oGain]);
     osc.start(now + 0.004);
     osc.stop(now + 0.05);
   }
@@ -286,6 +340,7 @@ class TactileSoundEngine {
       osc.connect(lp);
       lp.connect(gain);
       gain.connect(ctx.destination);
+      this.bindAutoDisconnect(osc, [lp, gain]);
       osc.start(now + offset);
       osc.stop(now + offset + 0.024);
     });
@@ -297,13 +352,7 @@ class TactileSoundEngine {
     if (!ctx) return;
     const now = ctx.currentTime;
     const dur = 0.095;
-    const bufferSize = Math.floor(ctx.sampleRate * dur);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      const env = Math.sin((i / bufferSize) * Math.PI);
-      data[i] = (Math.random() * 2 - 1) * env * 0.35;
-    }
+    const buffer = this.getOrCreateNoiseBuffer(ctx, 'drawerSlide', dur, 'sine', 1, 0.35, 0x7f4a7c15);
     const src = ctx.createBufferSource();
     src.buffer = buffer;
 
@@ -320,6 +369,7 @@ class TactileSoundEngine {
     src.connect(filter);
     filter.connect(gain);
     gain.connect(ctx.destination);
+    this.bindAutoDisconnect(src, [filter, gain]);
     src.start(now);
   }
 
@@ -333,16 +383,11 @@ class TactileSoundEngine {
     if (!ctx) return;
     const now = ctx.currentTime;
     const dur = 0.044;
-    const bufferSize = Math.floor(ctx.sampleRate * dur);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      const env = Math.sin((i / bufferSize) * Math.PI);
-      data[i] = (Math.random() * 2 - 1) * env * 0.28;
-    }
+    const buffer = this.getOrCreateNoiseBuffer(ctx, 'pencilScratch', dur, 'sine', 1, 0.28, 0x6c8e9cf5);
 
     const src = ctx.createBufferSource();
     src.buffer = buffer;
+    src.playbackRate.value = 0.94 + Math.random() * 0.12;
 
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
@@ -358,6 +403,7 @@ class TactileSoundEngine {
     src.connect(bp);
     bp.connect(gain);
     gain.connect(ctx.destination);
+    this.bindAutoDisconnect(src, [bp, gain]);
     src.start(now);
   }
 
@@ -379,6 +425,7 @@ class TactileSoundEngine {
 
       osc.connect(gain);
       gain.connect(ctx.destination);
+      this.bindAutoDisconnect(osc, [gain]);
       osc.start(t);
       osc.stop(t + 0.4);
     });
@@ -390,14 +437,18 @@ class TactileSoundEngine {
     if (!ctx) return;
     const now = ctx.currentTime;
     const dur = wet ? 0.052 : 0.036;
-    const bufferSize = Math.floor(ctx.sampleRate * dur);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.exp((-i / bufferSize) * (wet ? 7.5 : 11));
-    }
+    const buffer = this.getOrCreateNoiseBuffer(
+      ctx,
+      wet ? 'footstep_wet' : 'footstep_dry',
+      dur,
+      'exp',
+      wet ? 7.5 : 11,
+      1,
+      wet ? 0x45d9f3b1 : 0x119de1f3
+    );
     const src = ctx.createBufferSource();
     src.buffer = buffer;
+    src.playbackRate.value = 0.92 + Math.random() * 0.16;
 
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
@@ -411,6 +462,7 @@ class TactileSoundEngine {
     src.connect(bp);
     bp.connect(gain);
     gain.connect(this.masterGain ?? ctx.destination);
+    this.bindAutoDisconnect(src, [bp, gain]);
     src.start(now);
   }
 
@@ -428,6 +480,7 @@ class TactileSoundEngine {
     gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.16);
     osc.connect(gain);
     gain.connect(this.masterGain ?? ctx.destination);
+    this.bindAutoDisconnect(osc, [gain]);
     osc.start(now);
     osc.stop(now + 0.17);
   }
@@ -446,6 +499,7 @@ class TactileSoundEngine {
     gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.095);
     osc.connect(gain);
     gain.connect(this.masterGain ?? ctx.destination);
+    this.bindAutoDisconnect(osc, [gain]);
     osc.start(now);
     osc.stop(now + 0.1);
   }
@@ -466,6 +520,7 @@ class TactileSoundEngine {
     gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.26);
     osc.connect(gain);
     gain.connect(this.masterGain ?? ctx.destination);
+    this.bindAutoDisconnect(osc, [gain]);
     osc.start(now);
     osc.stop(now + 0.27);
   }
@@ -484,6 +539,7 @@ class TactileSoundEngine {
       gain.gain.exponentialRampToValueAtTime(0.0008, now + i * 0.025 + 0.22);
       osc.connect(gain);
       gain.connect(this.masterGain ?? ctx.destination);
+      this.bindAutoDisconnect(osc, [gain]);
       osc.start(now + i * 0.025);
       osc.stop(now + i * 0.025 + 0.24);
     });

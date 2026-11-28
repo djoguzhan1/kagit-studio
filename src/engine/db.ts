@@ -169,17 +169,162 @@ export async function clearAllLocalStudioData(): Promise<void> {
   }
 }
 
-/** Device-aware memory budget for decoded ImageBitmaps & Object URLs */
-function getBitmapLimit(): number {
-  const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
-  if (typeof mem === 'number' && mem <= 4) return 14;
-  return 28;
+/**
+ * Device-aware byte + entry budget for decoded ImageBitmaps:
+ * - Mobile / <= 2 GB RAM: 32 MB RGBA budget, 128 entry cap (e.g. twenty 96x96 bitmaps = 0.70 MB << 32 MB!)
+ * - Mid-tier <= 4 GB RAM: 64 MB RGBA budget, 192 entry cap
+ * - Desktop / > 4 GB RAM: 128 MB RGBA budget, 320 entry cap
+ */
+function getBitmapBudget(): { maxBytes: number; maxEntries: number } {
+  const mem =
+    typeof navigator !== 'undefined'
+      ? (navigator as unknown as { deviceMemory?: number }).deviceMemory
+      : undefined;
+  if (typeof mem === 'number' && mem <= 2) {
+    return { maxBytes: 32 * 1024 * 1024, maxEntries: 128 };
+  }
+  if (typeof mem === 'number' && mem <= 4) {
+    return { maxBytes: 64 * 1024 * 1024, maxEntries: 192 };
+  }
+  return { maxBytes: 128 * 1024 * 1024, maxEntries: 320 };
 }
 
-const MAX_OBJECT_URLS = 48;
+const MAX_OBJECT_URLS = 64;
+const DEFERRED_BITMAP_CLOSE_MS = 2_000;
 
-const bitmapLRU = new Map<string, ImageBitmap>();
+interface CachedBitmapEntry {
+  key: string;
+  bmp: ImageBitmap;
+  bytes: number;
+  pinCount: number;
+  evicted: boolean;
+}
+
+export interface BitmapLease {
+  readonly key: string;
+  readonly bitmap: ImageBitmap;
+  readonly byteLength: number;
+  release(): void;
+}
+
+export class BitmapLeaseScope {
+  private readonly leases: BitmapLease[] = [];
+  private disposed = false;
+
+  async acquire(key: string | null | undefined): Promise<ImageBitmap | null> {
+    if (this.disposed || !key) return null;
+    const lease = await acquireBitmapLease(key);
+    if (!lease) return null;
+    if (this.disposed) {
+      lease.release();
+      return null;
+    }
+    this.leases.push(lease);
+    return lease.bitmap;
+  }
+
+  async acquireMany(
+    blobKeys: ReadonlyArray<string | null | undefined>
+  ): Promise<(ImageBitmap | null)[]> {
+    return Promise.all(blobKeys.map((k) => this.acquire(k)));
+  }
+
+  releaseAll(): void {
+    this.disposed = true;
+    while (this.leases.length > 0) {
+      const lease = this.leases.pop()!;
+      lease.release();
+    }
+  }
+
+  dispose(): void {
+    this.releaseAll();
+  }
+}
+
+const bitmapLRU = new Map<string, CachedBitmapEntry>();
+let bitmapTotalBytes = 0;
+const inFlightBitmaps = new Map<string, Promise<CachedBitmapEntry | null>>();
+const pendingCloseBitmaps = new Map<ImageBitmap, ReturnType<typeof setTimeout>>();
 const objectUrlLRU = new Map<string, string>();
+let cacheGeneration = 0;
+
+function estimateBitmapBytes(bmp: ImageBitmap): number {
+  const w = Math.max(1, Number(bmp.width) || 1);
+  const h = Math.max(1, Number(bmp.height) || 1);
+  return w * h * 4;
+}
+
+function closeBitmapNowSafely(bmp: ImageBitmap): void {
+  const timer = pendingCloseBitmaps.get(bmp);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingCloseBitmaps.delete(bmp);
+  }
+  try {
+    bmp.close();
+  } catch {
+    // already closed
+  }
+}
+
+/**
+ * Defers `.close()` on evicted unpinned ImageBitmaps so callers holding raw `getBlobBitmap()`
+ * references in the active microtask/animation frame never hit synchronous `InvalidStateError`!
+ */
+function scheduleDeferredBitmapClose(bmp: ImageBitmap): void {
+  if (pendingCloseBitmaps.has(bmp)) return;
+  const timer = setTimeout(() => {
+    pendingCloseBitmaps.delete(bmp);
+    try {
+      bmp.close();
+    } catch {
+      // ignore
+    }
+  }, DEFERRED_BITMAP_CLOSE_MS);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  pendingCloseBitmaps.set(bmp, timer);
+}
+
+function enforceBitmapCacheBudget(): void {
+  const { maxBytes, maxEntries } = getBitmapBudget();
+  if (bitmapTotalBytes <= maxBytes && bitmapLRU.size <= maxEntries) return;
+
+  for (const [k, entry] of bitmapLRU) {
+    if (bitmapTotalBytes <= maxBytes && bitmapLRU.size <= maxEntries) break;
+    if (entry.pinCount > 0) {
+      // Pinned bitmaps (`pinCount > 0`) are strictly immune to LRU eviction & `.close()`!
+      continue;
+    }
+    bitmapLRU.delete(k);
+    bitmapTotalBytes = Math.max(0, bitmapTotalBytes - entry.bytes);
+    entry.evicted = true;
+    scheduleDeferredBitmapClose(entry.bmp);
+  }
+}
+
+export function getBitmapCacheStats(): {
+  entries: number;
+  pinnedEntries: number;
+  totalBytes: number;
+  maxBytes: number;
+  maxEntries: number;
+  pendingCloseCount: number;
+} {
+  let pinnedEntries = 0;
+  for (const entry of bitmapLRU.values()) {
+    if (entry.pinCount > 0) pinnedEntries++;
+  }
+  const { maxBytes, maxEntries } = getBitmapBudget();
+  return {
+    entries: bitmapLRU.size,
+    pinnedEntries,
+    totalBytes: bitmapTotalBytes,
+    maxBytes,
+    maxEntries,
+    pendingCloseCount: pendingCloseBitmaps.size,
+  };
+}
 
 export function makeId(prefix = 'k'): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -259,14 +404,15 @@ export async function deleteBlob(key: string): Promise<void> {
 }
 
 export function evictCacheKey(key: string): void {
-  const existingBmp = bitmapLRU.get(key);
-  if (existingBmp) {
-    try {
-      existingBmp.close();
-    } catch {
-      // already closed
-    }
+  inFlightBitmaps.delete(key);
+  const existingEntry = bitmapLRU.get(key);
+  if (existingEntry) {
     bitmapLRU.delete(key);
+    bitmapTotalBytes = Math.max(0, bitmapTotalBytes - existingEntry.bytes);
+    existingEntry.evicted = true;
+    if (existingEntry.pinCount === 0) {
+      scheduleDeferredBitmapClose(existingEntry.bmp);
+    }
   }
   const existingUrl = objectUrlLRU.get(key);
   if (existingUrl) {
@@ -276,14 +422,30 @@ export function evictCacheKey(key: string): void {
 }
 
 export function clearAllMediaCaches(): void {
-  for (const bmp of bitmapLRU.values()) {
+  cacheGeneration++;
+  inFlightBitmaps.clear();
+
+  for (const [bmp, timer] of pendingCloseBitmaps) {
+    clearTimeout(timer);
     try {
       bmp.close();
     } catch {
       // ignore
     }
   }
-  bitmapLRU.clear();
+  pendingCloseBitmaps.clear();
+
+  for (const [key, entry] of bitmapLRU) {
+    if (entry.pinCount > 0) {
+      // Never detach an actively leased (`pinCount > 0`) ImageBitmap!
+      continue;
+    }
+    bitmapLRU.delete(key);
+    bitmapTotalBytes = Math.max(0, bitmapTotalBytes - entry.bytes);
+    entry.evicted = true;
+    closeBitmapNowSafely(entry.bmp);
+  }
+
   for (const url of objectUrlLRU.values()) {
     URL.revokeObjectURL(url);
   }
@@ -334,8 +496,13 @@ async function decodeBlobToBitmapSafely(blob: Blob): Promise<ImageBitmap | null>
         c.getContext('2d')?.drawImage(img, 0, 0);
         URL.revokeObjectURL(url);
         if (typeof createImageBitmap === 'function') {
-          resolve(await createImageBitmap(c));
+          const decoded = await createImageBitmap(c);
+          c.width = 0;
+          c.height = 0;
+          resolve(decoded);
         } else {
+          c.width = 0;
+          c.height = 0;
           resolve(null);
         }
       } catch {
@@ -351,41 +518,128 @@ async function decodeBlobToBitmapSafely(blob: Blob): Promise<ImageBitmap | null>
   });
 }
 
-/** LRU-cached GPU-decoded ImageBitmap for zero-stutter 60fps canvas rendering */
-export async function getBlobBitmap(key: string | null | undefined): Promise<ImageBitmap | null> {
-  if (!key) return null;
-  const cached = bitmapLRU.get(key);
-  if (cached) {
+async function resolveCachedBitmapEntry(key: string): Promise<CachedBitmapEntry | null> {
+  const existing = bitmapLRU.get(key);
+  if (existing && !existing.evicted) {
     bitmapLRU.delete(key);
-    bitmapLRU.set(key, cached);
-    return cached;
+    bitmapLRU.set(key, existing);
+    return existing;
   }
-  const blob = await loadBlob(key);
-  if (!blob) return null;
-  const bmp = await decodeBlobToBitmapSafely(blob);
-  if (!bmp) return null;
-  bitmapLRU.set(key, bmp);
-  const limit = getBitmapLimit();
-  while (bitmapLRU.size > limit) {
-    const oldestKey = bitmapLRU.keys().next().value;
-    if (!oldestKey) break;
-    const oldBmp = bitmapLRU.get(oldestKey);
-    if (oldBmp) {
-      try {
-        oldBmp.close();
-      } catch {
-        // ignore
+
+  const inFlight = inFlightBitmaps.get(key);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const startGen = cacheGeneration;
+  let flightPromise: Promise<CachedBitmapEntry | null> | null = null;
+  flightPromise = (async (): Promise<CachedBitmapEntry | null> => {
+    try {
+      const blob = await loadBlob(key);
+      if (!blob) return null;
+      const bmp = await decodeBlobToBitmapSafely(blob);
+      if (!bmp) return null;
+
+      const bytes = estimateBitmapBytes(bmp);
+      const entry: CachedBitmapEntry = {
+        key,
+        bmp,
+        bytes,
+        pinCount: 0,
+        evicted: false,
+      };
+
+      // If cache was cleared or key was overwritten while decoding, don't pollute live LRU with stale entry
+      if (cacheGeneration !== startGen || inFlightBitmaps.get(key) !== flightPromise) {
+        entry.evicted = true;
+        scheduleDeferredBitmapClose(bmp);
+        return entry;
+      }
+
+      const superseded = bitmapLRU.get(key);
+      if (superseded && superseded !== entry) {
+        bitmapLRU.delete(key);
+        bitmapTotalBytes = Math.max(0, bitmapTotalBytes - superseded.bytes);
+        superseded.evicted = true;
+        if (superseded.pinCount === 0) {
+          scheduleDeferredBitmapClose(superseded.bmp);
+        }
+      }
+
+      bitmapLRU.set(key, entry);
+      bitmapTotalBytes += bytes;
+      enforceBitmapCacheBudget();
+      return entry;
+    } finally {
+      if (inFlightBitmaps.get(key) === flightPromise) {
+        inFlightBitmaps.delete(key);
       }
     }
-    bitmapLRU.delete(oldestKey);
+  })();
+
+  inFlightBitmaps.set(key, flightPromise);
+  return flightPromise;
+}
+
+/** Acquires a pinned `BitmapLease` (`pinCount > 0` guarantees zero eviction and zero `.close()` until released) */
+export async function acquireBitmapLease(
+  key: string | null | undefined
+): Promise<BitmapLease | null> {
+  if (!key) return null;
+  const entry = await resolveCachedBitmapEntry(key);
+  if (!entry) return null;
+
+  entry.pinCount++;
+  //Cancel any pending deferred close if this bitmap was just re-acquired right on the boundary
+  const pendingTimer = pendingCloseBitmaps.get(entry.bmp);
+  if (pendingTimer !== undefined) {
+    clearTimeout(pendingTimer);
+    pendingCloseBitmaps.delete(entry.bmp);
   }
-  return bmp;
+
+  let released = false;
+  return {
+    key: entry.key,
+    bitmap: entry.bmp,
+    byteLength: entry.bytes,
+    release: () => {
+      if (released) return;
+      released = true;
+      entry.pinCount = Math.max(0, entry.pinCount - 1);
+      if (entry.pinCount === 0) {
+        if (entry.evicted) {
+          scheduleDeferredBitmapClose(entry.bmp);
+        } else {
+          enforceBitmapCacheBudget();
+        }
+      }
+    },
+  };
+}
+
+/** Executes `fn` inside an automatic RAII `BitmapLeaseScope` that releases all pinned bitmaps in `finally` */
+export async function withBitmapLeaseScope<T>(
+  fn: (scope: BitmapLeaseScope) => Promise<T> | T
+): Promise<T> {
+  const scope = new BitmapLeaseScope();
+  try {
+    return await fn(scope);
+  } finally {
+    scope.releaseAll();
+  }
+}
+
+/** Byte-budgeted, single-flight coalesced GPU-decoded ImageBitmap cache for zero-stutter 60fps rendering */
+export async function getBlobBitmap(key: string | null | undefined): Promise<ImageBitmap | null> {
+  if (!key) return null;
+  const entry = await resolveCachedBitmapEntry(key);
+  return entry ? entry.bmp : null;
 }
 
 /**
  * Exhaustive collector of EVERY binary blob referenced anywhere in any project
  * (including multi-scene frames, paper originals, fixed backgrounds, FK rigs,
- * 2D Mesh Warp rigs, 1..6 multi-actor Film casts, audio tracks, and reference sheets).
+ * 2D Mesh Warp rigs, V4 MasterRigs, 1..6 multi-actor Film casts, audio tracks, and reference sheets).
  */
 export function collectAllReferencedBlobKeys(projects: StudioProject[]): Set<string> {
   const refs = new Set<string>();
@@ -431,6 +685,25 @@ export function collectAllReferencedBlobKeys(projects: StudioProject[]): Set<str
     if (project.meshRigs) {
       for (const mr of project.meshRigs) {
         if (mr.sourceBlobKey) refs.add(mr.sourceBlobKey);
+      }
+    }
+    if (project.masterRig) {
+      const views = project.masterRig.views;
+      if (views) {
+        for (const slot of Object.values(views)) {
+          if (slot?.blobKey) refs.add(slot.blobKey);
+        }
+      }
+      const fs = project.masterRig.faceSprites;
+      if (fs?.mouthBlobKeys) {
+        for (const k of Object.values(fs.mouthBlobKeys)) {
+          if (k) refs.add(k);
+        }
+      }
+      if (fs?.eyeBlobKeys) {
+        for (const k of Object.values(fs.eyeBlobKeys)) {
+          if (k) refs.add(k);
+        }
       }
     }
     if (project.filmGraph) {
