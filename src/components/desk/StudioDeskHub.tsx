@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Volume2, VolumeX, X } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
-import { ASPECT_DIMENSIONS, type AspectPreset } from '../../types/studio';
+import { ASPECT_DIMENSIONS, type AspectPreset, type StudioMode } from '../../types/studio';
 import { KeycapButton } from '../ui/KeycapButton';
 import { BrandEmblem } from '../ui/BrandEmblem';
 import {
@@ -22,6 +22,26 @@ import { useModalA11y } from '../../hooks/useModalA11y';
 import { preloadStudioModule } from '../../engine/studioModuleLoaders';
 
 const AWAKEN_SESSION_KEY = 'kagit:desk-awakened:v3';
+
+function consumeFirstAwakenSessionFlag(): boolean {
+  try {
+    if (typeof sessionStorage === 'undefined') return false;
+    if (sessionStorage.getItem(AWAKEN_SESSION_KEY)) return false;
+    sessionStorage.setItem(AWAKEN_SESSION_KEY, '1');
+    return true;
+  } catch {
+    // SecurityError / QuotaExceededError in strict private windows or sandboxed frames
+    return false;
+  }
+}
+
+function safePreloadStudio(target: StudioMode): void {
+  try {
+    void preloadStudioModule(target).catch(() => false);
+  } catch {
+    // ignore preload errors when offline
+  }
+}
 
 export default function StudioDeskHub() {
   const {
@@ -66,15 +86,7 @@ export default function StudioDeskHub() {
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   // Run the 1.0s non-blocking opening awakening stagger only on first visit per browser session
-  const [firstAwaken] = useState(() => {
-    try {
-      if (sessionStorage.getItem(AWAKEN_SESSION_KEY)) return false;
-      sessionStorage.setItem(AWAKEN_SESSION_KEY, '1');
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  const [firstAwaken] = useState(consumeFirstAwakenSessionFlag);
 
   const showcaseProject = projects[0] ?? null;
 
@@ -87,21 +99,114 @@ export default function StudioDeskHub() {
     return () => window.removeEventListener('keydown', onKey);
   }, [showSpecPopover]);
 
-  const handleCreate = (targetMode: 'draw' | 'paper' | 'puppet' = 'draw') => {
-    const customName = newName.trim();
-    const fallbackName =
-      targetMode === 'paper' ? t('deskPaperFlipbookName') : t('deskNewAnimationName');
-    const project =
-      targetMode === 'draw'
-        ? openOrCreateBlankProject(customName, newAspect, newFps)
-        : createProject(customName || fallbackName, newAspect, newFps);
-    setNewName('');
-    setShowSpecPopover(false);
-    if (targetMode !== 'draw') {
-      openProject(project.id, targetMode);
+  const safeOpenExistingProject = useCallback(
+    (projectId: string, targetMode: 'draw' | 'paper' | 'puppet' | 'film') => {
+      safePreloadStudio(targetMode);
+      try {
+        openProject(projectId, targetMode);
+      } catch (err) {
+        console.warn('[INKTROPE Desk Open Project Guard]', err);
+        notify(t('errWorkspaceDesc'), 'error');
+      }
+    },
+    [notify, openProject, t]
+  );
+
+  const handleCreate = useCallback(
+    (targetMode: 'draw' | 'paper' | 'puppet' = 'draw') => {
+      safePreloadStudio(targetMode);
+      try {
+        const customName = newName.trim();
+        const fallbackName =
+          targetMode === 'paper' ? t('deskPaperFlipbookName') : t('deskNewAnimationName');
+        const project =
+          targetMode === 'draw'
+            ? openOrCreateBlankProject(customName, newAspect, newFps)
+            : createProject(customName || fallbackName, newAspect, newFps);
+        setNewName('');
+        setShowSpecPopover(false);
+        if (targetMode !== 'draw') {
+          openProject(project.id, targetMode);
+        }
+        notify(tf('deskProjectOpenedToast', { name: localizeProjectName(project.name, locale) }));
+      } catch (err) {
+        console.warn('[INKTROPE Desk Create Project Guard]', err);
+        notify(t('errWorkspaceDesc'), 'error');
+      }
+    },
+    [
+      createProject,
+      locale,
+      newAspect,
+      newFps,
+      newName,
+      notify,
+      openOrCreateBlankProject,
+      openProject,
+      t,
+      tf,
+    ]
+  );
+
+  const handleOpenPaperDemo = useCallback(() => {
+    safePreloadStudio('paper');
+    try {
+      openSamplePaperDemo();
+    } catch (err) {
+      console.warn('[INKTROPE Desk Paper Demo Guard]', err);
+      notify(t('errWorkspaceDesc'), 'error');
     }
-    notify(tf('deskProjectOpenedToast', { name: localizeProjectName(project.name, locale) }));
-  };
+  }, [notify, openSamplePaperDemo, t]);
+
+  const handleOpenPuppetDemo = useCallback(async (): Promise<void> => {
+    safePreloadStudio('puppet');
+    try {
+      await openSampleMeshPuppetDemo();
+    } catch (err) {
+      console.warn('[INKTROPE Desk Puppet Demo Guard]', err);
+      notify(t('errWorkspaceDesc'), 'error');
+    }
+  }, [notify, openSampleMeshPuppetDemo, t]);
+
+  const handleOpenFilmDemo = useCallback(async (): Promise<void> => {
+    safePreloadStudio('film');
+    try {
+      await openFilmDirectorDemo();
+    } catch (err) {
+      console.warn('[INKTROPE Desk Film Demo Guard]', err);
+      notify(t('errWorkspaceDesc'), 'error');
+    }
+  }, [notify, openFilmDirectorDemo, t]);
+
+  const handleCommitSketch = useCallback(
+    async (sketchCanvas: HTMLCanvasElement, frameIndex: number): Promise<void> => {
+      safePreloadStudio('draw');
+      try {
+        await commitDeskSketchToProject(sketchCanvas, frameIndex);
+      } catch (err) {
+        console.warn('[INKTROPE Desk Commit Sketch Guard]', err);
+        notify(t('errWorkspaceDesc'), 'error');
+      }
+    },
+    [commitDeskSketchToProject, notify, t]
+  );
+
+  const handleSendSketchToStudio = useCallback(
+    async (
+      sketchCanvas: HTMLCanvasElement,
+      destination: 'draw' | 'puppet' | 'film',
+      title?: string
+    ): Promise<void> => {
+      safePreloadStudio(destination);
+      try {
+        await commitDeskSketchToStudio(sketchCanvas, destination, title);
+      } catch (err) {
+        console.warn('[INKTROPE Desk Send Sketch Guard]', err);
+        notify(t('errWorkspaceDesc'), 'error');
+      }
+    },
+    [commitDeskSketchToStudio, notify, t]
+  );
 
   const awakenStyle = (delayMs: number): React.CSSProperties | undefined =>
     firstAwaken ? { animationDelay: `${delayMs}ms` } : undefined;
@@ -198,13 +303,15 @@ export default function StudioDeskHub() {
               paused={anyOverlayOpen}
               onPreviewModeChange={setPreviewMode}
               onOpenDraw={() =>
-                showcaseProject ? openProject(showcaseProject.id, 'draw') : handleCreate('draw')
+                showcaseProject
+                  ? safeOpenExistingProject(showcaseProject.id, 'draw')
+                  : handleCreate('draw')
               }
-              onCommitSketch={commitDeskSketchToProject}
-              onSendSketchToStudio={commitDeskSketchToStudio}
-              onOpenPaperDemo={openSamplePaperDemo}
-              onOpenPuppetDemo={openSampleMeshPuppetDemo}
-              onOpenFilmDemo={openFilmDirectorDemo}
+              onCommitSketch={handleCommitSketch}
+              onSendSketchToStudio={handleSendSketchToStudio}
+              onOpenPaperDemo={handleOpenPaperDemo}
+              onOpenPuppetDemo={handleOpenPuppetDemo}
+              onOpenFilmDemo={handleOpenFilmDemo}
             />
           </div>
 
@@ -220,7 +327,7 @@ export default function StudioDeskHub() {
                 activeBadge={t('clapperOpen')}
                 settingsTitle={t('sceneSettingsTitle')}
                 onHover={() => {
-                  preloadStudioModule('draw');
+                  safePreloadStudio('draw');
                   setPreviewMode('draw');
                   setHoveredObj('draw');
                 }}
@@ -322,13 +429,13 @@ export default function StudioDeskHub() {
                 title={t('paperCardTitle')}
                 subtitle={t('paperCardSub')}
                 onHover={() => {
-                  preloadStudioModule('paper');
+                  safePreloadStudio('paper');
                   setPreviewMode('paper');
                   setHoveredObj('paper');
                 }}
                 onClick={() =>
                   showcaseProject
-                    ? openProject(showcaseProject.id, 'paper')
+                    ? safeOpenExistingProject(showcaseProject.id, 'paper')
                     : handleCreate('paper')
                 }
               />
@@ -339,11 +446,11 @@ export default function StudioDeskHub() {
                 title={t('puppetCardTitle')}
                 subtitle={t('puppetCardSub')}
                 onHover={() => {
-                  preloadStudioModule('puppet');
+                  safePreloadStudio('puppet');
                   setPreviewMode('puppet');
                   setHoveredObj('puppet');
                 }}
-                onClick={() => void openSampleMeshPuppetDemo()}
+                onClick={() => void handleOpenPuppetDemo()}
               />
             </div>
 
@@ -354,11 +461,11 @@ export default function StudioDeskHub() {
                 title={t('projectorTitle')}
                 subtitle={t('projectorSub')}
                 onHover={() => {
-                  preloadStudioModule('film');
+                  safePreloadStudio('film');
                   setPreviewMode('film');
                   setHoveredObj('film');
                 }}
-                onClick={() => void openFilmDirectorDemo()}
+                onClick={() => void handleOpenFilmDemo()}
               />
             </div>
           </div>

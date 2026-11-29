@@ -9,8 +9,25 @@ import type {
   StyleDNA,
 } from '../types/film';
 import type { StudioLocale } from '../types/studio';
-import { canvasToPngBlob, loadBlob, makeId, saveBlob } from './db';
-import { buildZipBlob, parseZipBytes, type ZipEntryInput } from './zipBuilder';
+import {
+  isCanonicalAllowedMediaMime,
+  normalizeDeclaredMediaMime,
+  type CanonicalAllowedMediaMime,
+} from './canonicalMediaMime';
+import {
+  ArchiveValidationError,
+  MAX_ARCHIVE_COMPRESSED_BYTES,
+  parseSafeJson,
+  preflightVerifyZipCentralDir,
+  toLocalizedArchiveError,
+  validateArchiveEntryBlob,
+  validateZipFilePreflight,
+} from './archiveValidator';
+import { remapMasterRigBlobs, triggerArchiveDownload } from './portableVaultArchive';
+import { collectMasterRigBlobKeys, sanitizeBlobKeyOrNull } from './projectSchemaValidator';
+import { scopeEpochGuard } from './scopeEpochGuard';
+import { canvasToPngBlob, loadBlob, makeId, saveBlob, withTransientBlobLease } from './db';
+import { buildZipBlob, extractZipEntries, type ZipEntryInput } from './zipBuilder';
 import { analyzeCanvasAnatomy } from './cartoonMotionEngine';
 import {
   blitCroppedPartFromFullSourceRect,
@@ -19,28 +36,13 @@ import {
 } from './skeletonSkinEngine';
 import { computeDepthAndNormalAsync } from './rigWorkerClient';
 import { stripPaperBackgroundBfsRGBA } from './characterIntakeEngine';
-import { translate } from '../i18n/translations';
-import { useStudioStore } from '../store/useStudioStore';
 
-const SAFE_PACKAGE_MIMES = new Set<string>([
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'audio/webm',
-  'audio/wav',
-  'audio/x-wav',
-  'audio/wave',
-  'audio/mpeg',
-  'audio/mp3',
-  'audio/ogg',
-  'audio/mp4',
-  'audio/aac',
-]);
-
-function sanitizePackageMime(mime: string | undefined | null, fallback: string): string {
-  if (!mime || typeof mime !== 'string') return fallback;
-  const normalized = mime.split(';')[0].trim().toLowerCase();
-  return SAFE_PACKAGE_MIMES.has(normalized) ? normalized : fallback;
+function sanitizePackageMime(
+  mime: string | undefined | null,
+  fallback: CanonicalAllowedMediaMime
+): CanonicalAllowedMediaMime {
+  const normalized = normalizeDeclaredMediaMime(mime);
+  return isCanonicalAllowedMediaMime(normalized) ? normalized : fallback;
 }
 
 export type CinemaLookId =
@@ -65,26 +67,180 @@ export interface CloudPipelineStatus {
 }
 
 const CLOUD_URL_KEY = 'kagit:cloud-gpu-url:v1';
+const LEGACY_CLOUD_URL_KEY = 'kagit_25d_pipeline_url';
+
+let cachedSessionCloudUrl: string | null = null;
+const pingStatusCache = new Map<string, { status: CloudPipelineStatus; ts: number }>();
+const inFlightPipelineControllers = new Set<AbortController>();
+
+function isLoopbackOrLocalHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local')
+  ) {
+    return true;
+  }
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) {
+    return true;
+  }
+  return false;
+}
 
 /**
- * Returns user-configured remote GPU pipeline URL ONLY if explicitly saved in localStorage.
- * Never falls back to offline `http://localhost:8090` — empty string runs 100% zero-latency local CV!
+ * Validates a user-configured 2.5D pipeline endpoint under strict production CSP (`VETO-S2-11`):
+ * - NEVER defaults to `http://localhost:8090` or `http://127.0.0.1`.
+ * - When the page runs on `https:`, strictly refuses ALL `http:` URLs, ALL loopback/localhost
+ *   addresses, and any cross-origin endpoint that would violate `connect-src 'self' blob: data:;`!
  */
-export function loadSavedCloudUrl(): string {
+export function isSafeCloudPipelineEndpoint(
+  rawUrl: string | null | undefined,
+  currentLoc?: { protocol?: string; origin?: string; hostname?: string }
+): string {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+
+  let parsed: URL;
   try {
-    return (localStorage.getItem(CLOUD_URL_KEY) || '').trim();
+    const baseOrigin =
+      currentLoc?.origin ||
+      (typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : undefined);
+    parsed = baseOrigin ? new URL(trimmed, baseOrigin) : new URL(trimmed);
   } catch {
     return '';
   }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return '';
+  }
+  if (parsed.username || parsed.password) {
+    return '';
+  }
+
+  const pageProtocol =
+    currentLoc?.protocol ??
+    (typeof window !== 'undefined' && window.location?.protocol
+      ? window.location.protocol
+      : '');
+  const pageOrigin =
+    currentLoc?.origin ??
+    (typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : '');
+
+  if (pageProtocol === 'https:') {
+    // VETO-S2-11: On HTTPS pages, NEVER call `http:` or `localhost` / `127.0.0.1`,
+    // and enforce same-origin compliance with `connect-src 'self' blob: data:;`!
+    if (parsed.protocol !== 'https:') {
+      return '';
+    }
+    if (isLoopbackOrLocalHostname(parsed.hostname)) {
+      return '';
+    }
+    if (pageOrigin && parsed.origin !== pageOrigin) {
+      return '';
+    }
+  }
+
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+}
+
+/**
+ * Clears in-memory 2.5D pipeline endpoint/status caches and aborts any in-flight remote requests
+ * during account sign-out / user switch (`VETO-S2-12`).
+ */
+export function clear25dRuntimeCaches(): void {
+  cachedSessionCloudUrl = null;
+  pingStatusCache.clear();
+  for (const ctrl of Array.from(inFlightPipelineControllers)) {
+    try {
+      ctrl.abort();
+    } catch {
+      // ignore abort errors
+    }
+  }
+  inFlightPipelineControllers.clear();
+
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(CLOUD_URL_KEY);
+      sessionStorage.removeItem(LEGACY_CLOUD_URL_KEY);
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(LEGACY_CLOUD_URL_KEY);
+    }
+  } catch {
+    // ignore storage access errors
+  }
+}
+
+scopeEpochGuard.registerSessionPurgeHook(() => {
+  clear25dRuntimeCaches();
+});
+
+function createTrackedController(timeoutMs?: number): {
+  ctrl: AbortController;
+  release: () => void;
+} {
+  const ctrl = new AbortController();
+  inFlightPipelineControllers.add(ctrl);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  if (timeoutMs && timeoutMs > 0) {
+    timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    if (typeof (timer as unknown as { unref?: () => void })?.unref === 'function') {
+      (timer as unknown as { unref: () => void }).unref();
+    }
+  }
+  return {
+    ctrl,
+    release: () => {
+      if (timer) clearTimeout(timer);
+      inFlightPipelineControllers.delete(ctrl);
+    },
+  };
+}
+
+/**
+ * Returns user-configured remote GPU pipeline URL ONLY if explicitly saved AND CSP-safe.
+ * Never falls back to offline `http://localhost:8090` — empty string runs 100% zero-latency local CV!
+ */
+export function loadSavedCloudUrl(): string {
+  if (cachedSessionCloudUrl !== null) {
+    return isSafeCloudPipelineEndpoint(cachedSessionCloudUrl);
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = (localStorage.getItem(CLOUD_URL_KEY) || '').trim();
+      const safe = isSafeCloudPipelineEndpoint(raw);
+      cachedSessionCloudUrl = safe;
+      return safe;
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+  return '';
 }
 
 export function saveCloudUrl(url: string): void {
+  const trimmed = url.trim();
+  const safe = trimmed ? isSafeCloudPipelineEndpoint(trimmed) : '';
+  cachedSessionCloudUrl = safe;
+  pingStatusCache.clear();
   try {
-    const clean = url.trim();
-    if (!clean) {
-      localStorage.removeItem(CLOUD_URL_KEY);
-    } else {
-      localStorage.setItem(CLOUD_URL_KEY, clean);
+    if (typeof localStorage !== 'undefined') {
+      if (!safe) {
+        localStorage.removeItem(CLOUD_URL_KEY);
+      } else {
+        localStorage.setItem(CLOUD_URL_KEY, safe);
+      }
     }
   } catch {
     // ignore storage restrictions
@@ -93,21 +249,25 @@ export function saveCloudUrl(url: string): void {
 
 function resolveConfiguredCloudUrl(explicitUrl?: string): string {
   const raw = explicitUrl !== undefined ? explicitUrl : loadSavedCloudUrl();
-  return raw.trim().replace(/\/+$/, '');
+  return isSafeCloudPipelineEndpoint(raw);
 }
 
 export async function pingCloudPipeline(baseUrl: string): Promise<CloudPipelineStatus> {
-  const clean = baseUrl.trim().replace(/\/+$/, '');
+  const clean = isSafeCloudPipelineEndpoint(baseUrl);
   if (!clean) {
     return { online: false, url: '', device: 'browser', mode: 'offline', models: [] };
   }
+
+  const cached = pingStatusCache.get(clean);
+  if (cached && Date.now() - cached.ts < 5_000) {
+    return cached.status;
+  }
+
+  const { ctrl, release } = createTrackedController(2_500);
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 2500);
     const res = await fetch(`${clean}/health`, { signal: ctrl.signal });
-    clearTimeout(timer);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as {
+    const data = parseSafeJson<{
       device?: string;
       mode?: 'gpu-neural' | 'local-cv';
       models?: string[];
@@ -116,21 +276,33 @@ export async function pingCloudPipeline(baseUrl: string): Promise<CloudPipelineS
       ffmpeg?: boolean;
       gemini?: boolean;
       voices?: Record<string, string>;
-    };
-    return {
+    }>(await res.text(), { maxBytes: 256 * 1024, maxDepth: 8 });
+    const status: CloudPipelineStatus = {
       online: true,
       url: clean,
-      device: data.device || 'cpu',
-      mode: data.mode || 'local-cv',
-      models: Array.isArray(data.models) ? data.models : [],
+      device: typeof data.device === 'string' ? data.device : 'cpu',
+      mode: data.mode === 'gpu-neural' ? 'gpu-neural' : 'local-cv',
+      models: Array.isArray(data.models) ? data.models.map(String) : [],
       cuda: Boolean(data.cuda),
       opencv: Boolean(data.opencv),
       ffmpeg: Boolean(data.ffmpeg),
       gemini: Boolean(data.gemini),
       voices: data.voices,
     };
+    pingStatusCache.set(clean, { status, ts: Date.now() });
+    return status;
   } catch {
-    return { online: false, url: clean, device: 'browser', mode: 'offline', models: [] };
+    const offline: CloudPipelineStatus = {
+      online: false,
+      url: clean,
+      device: 'browser',
+      mode: 'offline',
+      models: [],
+    };
+    pingStatusCache.set(clean, { status: offline, ts: Date.now() });
+    return offline;
+  } finally {
+    release();
   }
 }
 
@@ -145,7 +317,7 @@ export async function refineCinemaFrameRemote(
     styleDna: StyleDNA;
   }
 ): Promise<{ blob: Blob; objectUrl: string; engine: string; look: string; elapsedMs: number }> {
-  const clean = opts.cloudUrl.trim().replace(/\/+$/, '');
+  const clean = isSafeCloudPipelineEndpoint(opts.cloudUrl);
   if (!clean) {
     throw new Error('Sinema dokusu sunucu adresi tanımlı değil');
   }
@@ -157,24 +329,33 @@ export async function refineCinemaFrameRemote(
   form.append('light_angle_deg', String(opts.lightAngleDeg));
   form.append('style_dna_json', JSON.stringify(opts.styleDna));
 
-  const res = await fetch(`${clean}/api/v1/refine-frame`, { method: 'POST', body: form });
-  if (!res.ok) {
-    throw new Error('Sinema dokusu uygulanamadı');
+  const { ctrl, release } = createTrackedController(30_000);
+  try {
+    const res = await fetch(`${clean}/api/v1/refine-frame`, {
+      method: 'POST',
+      body: form,
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      throw new Error('Sinema dokusu uygulanamadı');
+    }
+    const json = parseSafeJson<{
+      refined_png_b64: string;
+      engine: string;
+      look: string;
+      elapsed_ms: number;
+    }>(await res.text(), { maxBytes: 24 * 1024 * 1024, maxDepth: 8 });
+    const blob = base64PngToBlob(json.refined_png_b64);
+    return {
+      blob,
+      objectUrl: URL.createObjectURL(blob),
+      engine: json.engine,
+      look: json.look,
+      elapsedMs: json.elapsed_ms,
+    };
+  } finally {
+    release();
   }
-  const json = (await res.json()) as {
-    refined_png_b64: string;
-    engine: string;
-    look: string;
-    elapsed_ms: number;
-  };
-  const blob = base64PngToBlob(json.refined_png_b64);
-  return {
-    blob,
-    objectUrl: URL.createObjectURL(blob),
-    engine: json.engine,
-    look: json.look,
-    elapsedMs: json.elapsed_ms,
-  };
 }
 
 /** Synthesizes character voice on an explicitly configured remote server */
@@ -184,21 +365,27 @@ export async function synthesizeCharacterVoiceRemote(
   emotion: string,
   voiceName = 'Puck'
 ): Promise<{ blob: Blob; engine: string }> {
-  const clean = cloudUrl.trim().replace(/\/+$/, '');
+  const clean = isSafeCloudPipelineEndpoint(cloudUrl);
   if (!clean) {
     throw new Error('Ses sunucusu tanımlı değil');
   }
-  const res = await fetch(`${clean}/api/v1/synthesize-voice`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, emotion, voice_name: voiceName }),
-  });
-  if (!res.ok) {
-    throw new Error('Seslendirme oluşturulamadı');
+  const { ctrl, release } = createTrackedController(25_000);
+  try {
+    const res = await fetch(`${clean}/api/v1/synthesize-voice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, emotion, voice_name: voiceName }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      throw new Error('Seslendirme oluşturulamadı');
+    }
+    const engine = res.headers.get('X-Voice-Engine') || 'studio-voice';
+    const blob = await res.blob();
+    return { blob, engine };
+  } finally {
+    release();
   }
-  const engine = res.headers.get('X-Voice-Engine') || 'studio-voice';
-  const blob = await res.blob();
-  return { blob, engine };
 }
 
 /** Transcodes recorded video into broadcast-ready MP4 via remote server when configured */
@@ -208,7 +395,7 @@ export async function transcodeBroadcastMp4Remote(
   inputExt: string,
   cinemaLook: CinemaLookId | 'none' = 'none'
 ): Promise<Blob> {
-  const clean = cloudUrl.trim().replace(/\/+$/, '');
+  const clean = isSafeCloudPipelineEndpoint(cloudUrl);
   if (!clean) {
     throw new Error('Dönüştürme sunucusu tanımlı değil');
   }
@@ -216,11 +403,20 @@ export async function transcodeBroadcastMp4Remote(
   form.append('file', rawVideoBlob, `movie.${inputExt}`);
   form.append('cinema_look', cinemaLook);
 
-  const res = await fetch(`${clean}/api/v1/transcode-mp4`, { method: 'POST', body: form });
-  if (!res.ok) {
-    throw new Error('MP4 dışa aktarma tamamlanamadı');
+  const { ctrl, release } = createTrackedController(60_000);
+  try {
+    const res = await fetch(`${clean}/api/v1/transcode-mp4`, {
+      method: 'POST',
+      body: form,
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      throw new Error('MP4 dışa aktarma tamamlanamadı');
+    }
+    return await res.blob();
+  } finally {
+    release();
   }
-  return await res.blob();
 }
 
 function base64PngToBlob(b64: string): Blob {
@@ -228,7 +424,10 @@ function base64PngToBlob(b64: string): Blob {
   const bin = atob(clean);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new Blob([bytes], { type: 'image/png' });
+  const validated = validateArchiveEntryBlob('blobs/remote_frame.png', bytes, 'image/png', {
+    defaultKind: 'image',
+  });
+  return new Blob([bytes], { type: validated.safeMime });
 }
 
 // ============================================================================
@@ -293,7 +492,9 @@ export async function decomposeCharacterLocally(
   const cropC = document.createElement('canvas');
   cropC.width = bw;
   cropC.height = bh;
-  cropC.getContext('2d', { willReadFrequently: true })!.drawImage(clean, minX, minY, bw, bh, 0, 0, bw, bh);
+  cropC
+    .getContext('2d', { willReadFrequently: true })!
+    .drawImage(clean, minX, minY, bw, bh, 0, 0, bw, bh);
   const anatomy = analyzeCanvasAnatomy(cropC);
   const pack = await buildRiggedCharacterPackAsync(cropC, anatomy);
 
@@ -423,14 +624,19 @@ export async function decomposeCharacterPipeline(
 ): Promise<DecomposedCharacterRig25D> {
   const clean = resolveConfiguredCloudUrl(cloudUrl);
   if (clean) {
+    const { ctrl, release } = createTrackedController(25_000);
     try {
       const srcCanvas = ensureTransparentCharacterCanvas(source);
       const pngBlob = await canvasToPngBlob(srcCanvas);
       const form = new FormData();
       form.append('file', pngBlob, 'character.png');
-      const res = await fetch(`${clean}/api/v1/decompose-character`, { method: 'POST', body: form });
+      const res = await fetch(`${clean}/api/v1/decompose-character`, {
+        method: 'POST',
+        body: form,
+        signal: ctrl.signal,
+      });
       if (res.ok) {
-        const json = (await res.json()) as {
+        const json = parseSafeJson<{
           source_engine?: 'cloud-gpu' | 'local-cv';
           depth_png_b64?: string;
           normal_png_b64?: string;
@@ -447,41 +653,53 @@ export async function decomposeCharacterPipeline(
             z_index: number;
             rigidity: number;
           }[];
-        };
-        const parts: DecomposedPart25D[] = [];
-        for (const p of json.parts) {
-          const blobKey = await saveBlob(base64PngToBlob(p.png_b64));
-          parts.push({
-            id: makeId('p25'),
-            role: p.role,
-            label: p.label,
-            blobKey,
-            x: p.x,
-            y: p.y,
-            w: p.w,
-            h: p.h,
-            pivotX: p.pivot_x,
-            pivotY: p.pivot_y,
-            zIndex: p.z_index,
-            rigidity: p.rigidity,
-          });
-        }
-        const depthBlobKey = json.depth_png_b64
-          ? await saveBlob(base64PngToBlob(json.depth_png_b64))
-          : null;
-        const normalBlobKey = json.normal_png_b64
-          ? await saveBlob(base64PngToBlob(json.normal_png_b64))
-          : null;
-        return {
-          parts,
-          depthBlobKey,
-          normalBlobKey,
-          sourceEngine: json.source_engine === 'local-cv' ? 'local-cv' : 'cloud-gpu',
-          createdAt: new Date().toISOString(),
-        };
+        }>(await res.text(), { maxBytes: 24 * 1024 * 1024, maxDepth: 12 });
+
+        return await withTransientBlobLease(
+          async (lease) => {
+            const parts: DecomposedPart25D[] = [];
+            for (const p of json.parts) {
+              const blobKey = await lease.saveLeasedBlob(
+                base64PngToBlob(p.png_b64),
+                makeId('blob')
+              );
+              parts.push({
+                id: makeId('p25'),
+                role: p.role,
+                label: p.label,
+                blobKey,
+                x: p.x,
+                y: p.y,
+                w: p.w,
+                h: p.h,
+                pivotX: p.pivot_x,
+                pivotY: p.pivot_y,
+                zIndex: p.z_index,
+                rigidity: p.rigidity,
+              });
+            }
+            const depthBlobKey = json.depth_png_b64
+              ? await lease.saveLeasedBlob(base64PngToBlob(json.depth_png_b64), makeId('blob'))
+              : null;
+            const normalBlobKey = json.normal_png_b64
+              ? await lease.saveLeasedBlob(base64PngToBlob(json.normal_png_b64), makeId('blob'))
+              : null;
+            lease.commit();
+            return {
+              parts,
+              depthBlobKey,
+              normalBlobKey,
+              sourceEngine: json.source_engine === 'local-cv' ? 'local-cv' : 'cloud-gpu',
+              createdAt: new Date().toISOString(),
+            };
+          },
+          { rollbackOnError: true }
+        );
       }
     } catch {
       // Gracefully fall back to local CV engine below
+    } finally {
+      release();
     }
   }
   return decomposeCharacterLocally(source, styleDna);
@@ -853,7 +1071,7 @@ export function analyzeSmartBackgroundDepthRGBA(
       let wAcc = 0;
       for (let dy = -1; dy <= 1; dy++) {
         const ny = Math.max(0, Math.min(H - 1, y + dy));
-        for (let dx = -1; dy !== 99 && dx <= 1; dx++) {
+        for (let dx = -1; dx !== 99 && dx <= 1; dx++) {
           const nx = Math.max(0, Math.min(W - 1, x + dx));
           const nIdx = ny * W + nx;
           const spatialW = dx === 0 && dy === 0 ? 2.0 : dx === 0 || dy === 0 ? 1.0 : 0.6;
@@ -1049,17 +1267,14 @@ export async function decomposeBackgroundLocally(
   const z0 = await applyMaskPlane('z0', 'Z0 Gökyüzü', 0.06, () => 1, (ctx) => {
     const pad = 24;
     ctx.drawImage(src, pad, pad, W - pad * 2, H - pad * 2);
-    // Extend top, bottom, left, right 1px border strips outward so camera pan/tilt never exposes empty seams
     ctx.drawImage(src, 0, 0, W, 2, pad, 0, W - pad * 2, pad + 1);
     ctx.drawImage(src, 0, H - 2, W, 2, pad, H - pad - 1, W - pad * 2, pad + 1);
     ctx.drawImage(src, 0, 0, 2, H, 0, pad, pad + 1, H - pad * 2);
     ctx.drawImage(src, W - 2, 0, 2, H, W - pad - 1, pad, pad + 1, H - pad * 2);
-    // Corner texel fills
     ctx.drawImage(src, 0, 0, 2, 2, 0, 0, pad + 1, pad + 1);
     ctx.drawImage(src, W - 2, 0, 2, 2, W - pad - 1, 0, pad + 1, pad + 1);
     ctx.drawImage(src, 0, H - 2, 2, 2, 0, H - pad - 1, pad + 1, pad + 1);
     ctx.drawImage(src, W - 2, H - 2, 2, 2, W - pad - 1, H - pad - 1, pad + 1, pad + 1);
-    // Draw crisp center source and seamlessly patch Z5 foreground disocclusion zones via neighbor extension
     ctx.drawImage(src, 0, 0, W, H);
     if (z0Patch.hasMask) {
       const inpaintSmall = document.createElement('canvas');
@@ -1083,7 +1298,7 @@ export async function decomposeBackgroundLocally(
     const vNorm = y / Math.max(1, AH - 1);
     const band =
       smoothstep(0.12, 0.22, d) *
-      (1 - smoothstep(0.40, 0.54, d)) *
+      (1 - smoothstep(0.4, 0.54, d)) *
       (1 - smoothstep(resolvedHorizonY + 0.06, resolvedHorizonY + 0.18, vNorm));
     return band * (1 - analysis.skyProb[i] * 0.75);
   });
@@ -1092,7 +1307,7 @@ export async function decomposeBackgroundLocally(
   const z2 = await applyMaskPlane('z2', 'Z2 Orta Plan', 0.58, (i) => {
     if (analysis.z5Alpha[i] > 0.35) return 0;
     const d = analysis.depthField[i];
-    return smoothstep(0.30, 0.42, d) * (1 - smoothstep(0.60, 0.74, d)) * (1 - analysis.skyProb[i] * 0.9);
+    return smoothstep(0.3, 0.42, d) * (1 - smoothstep(0.6, 0.74, d)) * (1 - analysis.skyProb[i] * 0.9);
   });
 
   // Z3: Sharp Focal-Plane Walkable Ground (1.0x parallax, below detected horizon)
@@ -1100,7 +1315,7 @@ export async function decomposeBackgroundLocally(
     if (analysis.z5Alpha[i] > 0.45) return 0;
     const vNorm = y / Math.max(1, AH - 1);
     const groundRamp = smoothstep(resolvedHorizonY - 0.035, resolvedHorizonY + 0.055, vNorm);
-    const dRamp = smoothstep(0.38, 0.50, analysis.depthField[i]);
+    const dRamp = smoothstep(0.38, 0.5, analysis.depthField[i]);
     return Math.max(groundRamp * (1 - analysis.skyProb[i] * 0.85), dRamp * groundRamp);
   });
 
@@ -1147,6 +1362,7 @@ export async function decomposeBackgroundPipeline(
 ): Promise<DecomposedBackgroundSet25D> {
   const clean = resolveConfiguredCloudUrl(cloudUrl);
   if (clean) {
+    const { ctrl, release } = createTrackedController(25_000);
     try {
       const c = document.createElement('canvas');
       c.width = 1280;
@@ -1158,9 +1374,10 @@ export async function decomposeBackgroundPipeline(
       const res = await fetch(`${clean}/api/v1/decompose-background`, {
         method: 'POST',
         body: form,
+        signal: ctrl.signal,
       });
       if (res.ok) {
-        const json = (await res.json()) as {
+        const json = parseSafeJson<{
           source_engine?: 'cloud-gpu' | 'local-cv';
           horizon_y: number;
           light_angle_deg: number;
@@ -1171,46 +1388,67 @@ export async function decomposeBackgroundPipeline(
             parallax: number;
             png_b64: string;
           }[];
-        };
-        const planes: BackgroundPlane25D[] = [];
-        for (const pl of json.planes) {
-          planes.push({
-            zLayer: pl.z_layer,
-            label: pl.label,
-            parallax: pl.parallax,
-            blobKey: await saveBlob(base64PngToBlob(pl.png_b64)),
-          });
-        }
-        const depthBlobKey = json.depth_png_b64
-          ? await saveBlob(base64PngToBlob(json.depth_png_b64))
-          : null;
-        return {
-          planes,
-          depthBlobKey,
-          horizonY: json.horizon_y ?? horizonY,
-          lightAngleDeg: json.light_angle_deg ?? 20,
-          sourceEngine: json.source_engine ?? 'cloud-gpu',
-          createdAt: new Date().toISOString(),
-        };
+        }>(await res.text(), { maxBytes: 24 * 1024 * 1024, maxDepth: 12 });
+
+        return await withTransientBlobLease(
+          async (lease) => {
+            const planes: BackgroundPlane25D[] = [];
+            for (const pl of json.planes) {
+              planes.push({
+                zLayer: pl.z_layer,
+                label: pl.label,
+                parallax: pl.parallax,
+                blobKey: await lease.saveLeasedBlob(
+                  base64PngToBlob(pl.png_b64),
+                  makeId('blob')
+                ),
+              });
+            }
+            const depthBlobKey = json.depth_png_b64
+              ? await lease.saveLeasedBlob(base64PngToBlob(json.depth_png_b64), makeId('blob'))
+              : null;
+            lease.commit();
+            return {
+              planes,
+              depthBlobKey,
+              horizonY: json.horizon_y ?? horizonY,
+              lightAngleDeg: json.light_angle_deg ?? 20,
+              sourceEngine: json.source_engine ?? 'cloud-gpu',
+              createdAt: new Date().toISOString(),
+            };
+          },
+          { rollbackOnError: true }
+        );
       }
     } catch {
       // Gracefully fall back to local smart multi-plane slicer
+    } finally {
+      release();
     }
   }
   return decomposeBackgroundLocally(bgSource, horizonY);
 }
 
 // ============================================================================
-// 3. PORTABLE .KAGIT25D BINARY ZIP PACKAGE EXPORT & IMPORT (Multi-Actor Safe!)
+// 3. PORTABLE .KAGIT25D BINARY ZIP PACKAGE EXPORT & IMPORT (Multi-Actor + MasterRig Safe!)
 // ============================================================================
 
 function getActiveLocale(explicit?: StudioLocale): StudioLocale {
-  if (explicit) return explicit;
+  if (explicit === 'tr' || explicit === 'en') return explicit;
   try {
-    return useStudioStore.getState().locale;
+    if (typeof document !== 'undefined' && document.documentElement?.lang === 'en') {
+      return 'en';
+    }
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem('kagit:prefs:v1');
+      if (raw && raw.includes('"en"')) {
+        return 'en';
+      }
+    }
   } catch {
-    return 'tr';
+    // ignore
   }
+  return 'tr';
 }
 
 export async function exportKagit25dPackage(
@@ -1223,12 +1461,23 @@ export async function exportKagit25dPackage(
 
   const collectActorBlobs = (actor: FilmActor | null | undefined) => {
     if (!actor) return;
-    if (actor.sourceBlobKey) blobKeys.add(actor.sourceBlobKey);
+    if (actor.sourceBlobKey) {
+      const clean = sanitizeBlobKeyOrNull(actor.sourceBlobKey);
+      if (clean) blobKeys.add(clean);
+    }
+    collectMasterRigBlobKeys(actor.masterRig, blobKeys);
     if (actor.decomposed) {
-      if (actor.decomposed.depthBlobKey) blobKeys.add(actor.decomposed.depthBlobKey);
-      if (actor.decomposed.normalBlobKey) blobKeys.add(actor.decomposed.normalBlobKey);
+      if (actor.decomposed.depthBlobKey) {
+        const clean = sanitizeBlobKeyOrNull(actor.decomposed.depthBlobKey);
+        if (clean) blobKeys.add(clean);
+      }
+      if (actor.decomposed.normalBlobKey) {
+        const clean = sanitizeBlobKeyOrNull(actor.decomposed.normalBlobKey);
+        if (clean) blobKeys.add(clean);
+      }
       for (const p of actor.decomposed.parts) {
-        if (p.blobKey) blobKeys.add(p.blobKey);
+        const clean = sanitizeBlobKeyOrNull(p.blobKey);
+        if (clean) blobKeys.add(clean);
       }
     }
   };
@@ -1240,11 +1489,18 @@ export async function exportKagit25dPackage(
     }
   }
 
-  if (graph.world.customBgBlobKey) blobKeys.add(graph.world.customBgBlobKey);
+  if (graph.world.customBgBlobKey) {
+    const clean = sanitizeBlobKeyOrNull(graph.world.customBgBlobKey);
+    if (clean) blobKeys.add(clean);
+  }
   if (graph.world.decomposedBg) {
-    if (graph.world.decomposedBg.depthBlobKey) blobKeys.add(graph.world.decomposedBg.depthBlobKey);
+    if (graph.world.decomposedBg.depthBlobKey) {
+      const clean = sanitizeBlobKeyOrNull(graph.world.decomposedBg.depthBlobKey);
+      if (clean) blobKeys.add(clean);
+    }
     for (const pl of graph.world.decomposedBg.planes) {
-      if (pl.blobKey) blobKeys.add(pl.blobKey);
+      const clean = sanitizeBlobKeyOrNull(pl.blobKey);
+      if (clean) blobKeys.add(clean);
     }
   }
 
@@ -1259,7 +1515,8 @@ export async function exportKagit25dPackage(
   const audioMimes: Record<string, string> = {};
   const audioKeys = new Set<string>();
   for (const sh of graph.shots) {
-    if (sh.voiceTrack?.audioBlobKey) audioKeys.add(sh.voiceTrack.audioBlobKey);
+    const cleanAudio = sanitizeBlobKeyOrNull(sh.voiceTrack?.audioBlobKey);
+    if (cleanAudio) audioKeys.add(cleanAudio);
   }
   for (const key of audioKeys) {
     const blob = await loadBlob(key);
@@ -1287,136 +1544,239 @@ export async function exportKagit25dPackage(
     .replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_')
     .slice(0, 50);
   const filename = `${safe}.kagit25d`;
-  const { triggerDownload } = await import('./exportEngine');
-  triggerDownload(zip, filename);
+  triggerArchiveDownload(zip, filename);
   return filename;
 }
 
 export async function importKagit25dPackage(
-  file: File,
+  file: File | Blob,
   locale?: StudioLocale
 ): Promise<FilmProjectGraph> {
   const loc = getActiveLocale(locale);
-  if (file.size > 150 * 1024 * 1024) {
-    throw new Error(translate(loc, 'backupTooLargeErr'));
-  }
-
-  let files: Map<string, Uint8Array>;
   try {
+    validateZipFilePreflight(file, MAX_ARCHIVE_COMPRESSED_BYTES);
     const bytes = new Uint8Array(await file.arrayBuffer());
-    files = parseZipBytes(bytes);
-  } catch {
-    throw new Error(translate(loc, 'backupCorruptDataErr'));
-  }
+    preflightVerifyZipCentralDir(bytes);
+    const files = extractZipEntries(bytes);
 
-  const manifestBytes = files.get('manifest.json');
-  if (!manifestBytes) {
-    throw new Error(translate(loc, 'backupInvalidErr'));
-  }
+    const manifestBytes = files.get('manifest.json');
+    if (!manifestBytes || manifestBytes.byteLength === 0) {
+      throw new ArchiveValidationError(
+        'INVALID_FORMAT',
+        'archiveErrInvalidFormat',
+        'Missing manifest.json in .kagit25d package'
+      );
+    }
 
-  let parsed: {
-    format?: string;
-    imageMimes?: Record<string, string>;
-    audioMimes?: Record<string, string>;
-    graph?: FilmProjectGraph;
-  };
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(manifestBytes));
-  } catch {
-    throw new Error(translate(loc, 'backupCorruptDataErr'));
-  }
+    let manifestText: string;
+    try {
+      manifestText = new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes);
+    } catch {
+      throw new ArchiveValidationError(
+        'INVALID_FORMAT',
+        'archiveErrInvalidFormat',
+        'Invalid UTF-8 in .kagit25d manifest'
+      );
+    }
 
-  if (parsed.format !== 'kagit25d' || !parsed.graph) {
-    throw new Error(translate(loc, 'backupInvalidErr'));
-  }
+    const parsed = parseSafeJson<{
+      format?: string;
+      imageMimes?: Record<string, string>;
+      audioMimes?: Record<string, string>;
+      graph?: FilmProjectGraph;
+    }>(manifestText, {
+      maxBytes: 24 * 1024 * 1024,
+      maxDepth: 32,
+    });
 
-  const keyMap = new Map<string, string>();
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.format !== 'kagit25d' ||
+      !parsed.graph ||
+      typeof parsed.graph !== 'object' ||
+      !parsed.graph.actor ||
+      !parsed.graph.world ||
+      !Array.isArray(parsed.graph.shots)
+    ) {
+      throw new ArchiveValidationError(
+        'INVALID_FORMAT',
+        'archiveErrInvalidFormat',
+        'Invalid .kagit25d manifest schema'
+      );
+    }
 
-  const remapImage = async (oldKey: string | null | undefined): Promise<string | null> => {
-    if (!oldKey) return null;
-    if (keyMap.has(oldKey)) return keyMap.get(oldKey)!;
-    const data = files.get(`blobs/${oldKey}.png`) ?? files.get(`blobs/${oldKey}`);
-    if (!data) return null;
-    const copy = new Uint8Array(data.byteLength);
-    copy.set(data);
-    const safeMime = sanitizePackageMime(parsed.imageMimes?.[oldKey], 'image/png');
-    const newKey = await saveBlob(new Blob([copy], { type: safeMime }));
-    keyMap.set(oldKey, newKey);
-    return newKey;
-  };
+    // Pre-validate every binary entry inside `.kagit25d` (`blobs/*` & `audio/*`)
+    for (const [entryPath, entryBytes] of files.entries()) {
+      if (entryPath === 'manifest.json') continue;
+      if (entryPath.startsWith('blobs/')) {
+        const stem = entryPath.slice('blobs/'.length).replace(/\.png$/i, '');
+        if (!sanitizeBlobKeyOrNull(stem)) {
+          throw new ArchiveValidationError(
+            'UNSAFE_CONTENT',
+            'archiveErrUnsafeContent',
+            `Invalid image blob key in .kagit25d: ${entryPath}`
+          );
+        }
+        validateArchiveEntryBlob(entryPath, entryBytes, parsed.imageMimes?.[stem], {
+          defaultKind: 'image',
+        });
+      } else if (entryPath.startsWith('audio/')) {
+        const stem = entryPath.slice('audio/'.length).replace(/\.bin$/i, '');
+        if (!sanitizeBlobKeyOrNull(stem)) {
+          throw new ArchiveValidationError(
+            'UNSAFE_CONTENT',
+            'archiveErrUnsafeContent',
+            `Invalid audio blob key in .kagit25d: ${entryPath}`
+          );
+        }
+        validateArchiveEntryBlob(entryPath, entryBytes, parsed.audioMimes?.[stem], {
+          defaultKind: 'audio',
+        });
+      } else {
+        throw new ArchiveValidationError(
+          'UNSAFE_CONTENT',
+          'archiveErrUnsafeContent',
+          `Unexpected file entry in .kagit25d: ${entryPath}`
+        );
+      }
+    }
 
-  const remapAudio = async (oldKey: string | null | undefined): Promise<string | null> => {
-    if (!oldKey) return null;
-    if (keyMap.has(oldKey)) return keyMap.get(oldKey)!;
-    const data = files.get(`audio/${oldKey}.bin`) ?? files.get(`audio/${oldKey}`);
-    if (!data) return null;
-    const copy = new Uint8Array(data.byteLength);
-    copy.set(data);
-    const safeMime = sanitizePackageMime(parsed.audioMimes?.[oldKey], 'audio/webm');
-    const newKey = await saveBlob(new Blob([copy], { type: safeMime }));
-    keyMap.set(oldKey, newKey);
-    return newKey;
-  };
+    return await withTransientBlobLease(
+      async (lease) => {
+        const keyMap = new Map<string, string>();
 
-  const remapActor = async (actor: FilmActor): Promise<FilmActor> => ({
-    ...actor,
-    sourceBlobKey: await remapImage(actor.sourceBlobKey),
-    decomposed: actor.decomposed
-      ? {
-          ...actor.decomposed,
-          depthBlobKey: await remapImage(actor.decomposed.depthBlobKey),
-          normalBlobKey: await remapImage(actor.decomposed.normalBlobKey),
-          parts: await Promise.all(
-            actor.decomposed.parts.map(async (pt) => ({
-              ...pt,
-              blobKey: (await remapImage(pt.blobKey)) ?? '',
+        const remapImage = async (oldKey: string | null | undefined): Promise<string | null> => {
+          const safeOld = sanitizeBlobKeyOrNull(oldKey);
+          if (!safeOld) return null;
+          if (keyMap.has(safeOld)) return keyMap.get(safeOld)!;
+
+          const entryName = files.has(`blobs/${safeOld}.png`)
+            ? `blobs/${safeOld}.png`
+            : `blobs/${safeOld}`;
+          const data = files.get(entryName);
+          if (!data) return null;
+
+          const validated = validateArchiveEntryBlob(
+            entryName,
+            data,
+            parsed.imageMimes?.[safeOld],
+            { defaultKind: 'image' }
+          );
+          const copy = new Uint8Array(data.byteLength);
+          copy.set(data);
+          const freshKey = makeId('blob');
+          const newKey = await lease.saveLeasedBlob(
+            new Blob([copy], { type: validated.safeMime }),
+            freshKey
+          );
+          keyMap.set(safeOld, newKey);
+          return newKey;
+        };
+
+        const remapAudio = async (oldKey: string | null | undefined): Promise<string | null> => {
+          const safeOld = sanitizeBlobKeyOrNull(oldKey);
+          if (!safeOld) return null;
+          if (keyMap.has(safeOld)) return keyMap.get(safeOld)!;
+
+          const entryName = files.has(`audio/${safeOld}.bin`)
+            ? `audio/${safeOld}.bin`
+            : `audio/${safeOld}`;
+          const data = files.get(entryName);
+          if (!data) return null;
+
+          const validated = validateArchiveEntryBlob(
+            entryName,
+            data,
+            parsed.audioMimes?.[safeOld],
+            { defaultKind: 'audio' }
+          );
+          const copy = new Uint8Array(data.byteLength);
+          copy.set(data);
+          const freshKey = makeId('blob');
+          const newKey = await lease.saveLeasedBlob(
+            new Blob([copy], { type: validated.safeMime }),
+            freshKey
+          );
+          keyMap.set(safeOld, newKey);
+          return newKey;
+        };
+
+        const remapAny = (oldKey: string | null | undefined, kind: 'image' | 'audio' = 'image') =>
+          kind === 'audio' ? remapAudio(oldKey) : remapImage(oldKey);
+
+        const remapActor = async (actor: FilmActor): Promise<FilmActor> => {
+          const remappedMasterRig = await remapMasterRigBlobs(actor.masterRig, remapAny);
+          return {
+            ...actor,
+            ...(remappedMasterRig ? { masterRig: remappedMasterRig } : {}),
+            sourceBlobKey: await remapImage(actor.sourceBlobKey),
+            decomposed: actor.decomposed
+              ? {
+                  ...actor.decomposed,
+                  depthBlobKey: await remapImage(actor.decomposed.depthBlobKey),
+                  normalBlobKey: await remapImage(actor.decomposed.normalBlobKey),
+                  parts: await Promise.all(
+                    (actor.decomposed.parts ?? []).map(async (pt) => ({
+                      ...pt,
+                      blobKey: (await remapImage(pt.blobKey)) ?? '',
+                    }))
+                  ),
+                }
+              : actor.decomposed ?? null,
+          };
+        };
+
+        const graph = parsed.graph!;
+        const remappedPrimary = await remapActor(graph.actor);
+        const remappedActors =
+          graph.actors && graph.actors.length > 0
+            ? await Promise.all(
+                graph.actors.map(async (a, idx) =>
+                  idx === 0 && a.id === graph.actor.id ? remappedPrimary : remapActor(a)
+                )
+              )
+            : undefined;
+
+        const restoredGraph: FilmProjectGraph = {
+          ...graph,
+          actor: remappedPrimary,
+          ...(remappedActors ? { actors: remappedActors } : {}),
+          world: {
+            ...graph.world,
+            customBgBlobKey: await remapImage(graph.world.customBgBlobKey),
+            decomposedBg: graph.world.decomposedBg
+              ? {
+                  ...graph.world.decomposedBg,
+                  depthBlobKey: await remapImage(graph.world.decomposedBg.depthBlobKey),
+                  planes: await Promise.all(
+                    (graph.world.decomposedBg.planes ?? []).map(async (pl) => ({
+                      ...pl,
+                      blobKey: (await remapImage(pl.blobKey)) ?? '',
+                    }))
+                  ),
+                }
+              : graph.world.decomposedBg ?? null,
+          },
+          shots: await Promise.all(
+            graph.shots.map(async (sh) => ({
+              ...sh,
+              voiceTrack: sh.voiceTrack
+                ? {
+                    ...sh.voiceTrack,
+                    audioBlobKey: (await remapAudio(sh.voiceTrack.audioBlobKey)) ?? '',
+                  }
+                : sh.voiceTrack ?? null,
             }))
           ),
-        }
-      : actor.decomposed ?? null,
-  });
+        };
 
-  const graph = parsed.graph;
-  const remappedPrimary = await remapActor(graph.actor);
-  const remappedActors =
-    graph.actors && graph.actors.length > 0
-      ? await Promise.all(
-          graph.actors.map(async (a, idx) =>
-            idx === 0 && a.id === graph.actor.id ? remappedPrimary : remapActor(a)
-          )
-        )
-      : undefined;
-
-  return {
-    ...graph,
-    actor: remappedPrimary,
-    ...(remappedActors ? { actors: remappedActors } : {}),
-    world: {
-      ...graph.world,
-      customBgBlobKey: await remapImage(graph.world.customBgBlobKey),
-      decomposedBg: graph.world.decomposedBg
-        ? {
-            ...graph.world.decomposedBg,
-            depthBlobKey: await remapImage(graph.world.decomposedBg.depthBlobKey),
-            planes: await Promise.all(
-              graph.world.decomposedBg.planes.map(async (pl) => ({
-                ...pl,
-                blobKey: (await remapImage(pl.blobKey)) ?? '',
-              }))
-            ),
-          }
-        : graph.world.decomposedBg ?? null,
-    },
-    shots: await Promise.all(
-      graph.shots.map(async (sh) => ({
-        ...sh,
-        voiceTrack: sh.voiceTrack
-          ? {
-              ...sh.voiceTrack,
-              audioBlobKey: (await remapAudio(sh.voiceTrack.audioBlobKey)) ?? '',
-            }
-          : sh.voiceTrack ?? null,
-      }))
-    ),
-  };
+        lease.commit();
+        return restoredGraph;
+      },
+      { rollbackOnError: true }
+    );
+  } catch (err) {
+    throw toLocalizedArchiveError(err, loc);
+  }
 }

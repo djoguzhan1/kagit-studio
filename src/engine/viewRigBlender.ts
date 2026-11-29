@@ -12,7 +12,15 @@ import {
   type CharacterLiveAnchors,
   type RiggedIKOverrides,
 } from './cartoonMotionEngine';
+import { disposeCharacterIntakeCaches } from './characterIntakeEngine';
 import type { KlausLightConfig } from './cpuRasterizer';
+import {
+  DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+  DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+  releaseCanvasMemory,
+  sniffCanonicalMediaMime,
+} from './mediaIntakeGate';
+import { scopeEpochGuard } from './scopeEpochGuard';
 import type { UniversalActionId } from './universalCreatureRig';
 
 /**
@@ -317,40 +325,132 @@ function parseRgbString(rgb: string): [number, number, number] {
   return [Number(m[1]), Number(m[2]), Number(m[3])];
 }
 
+const MAX_RIG_VIEW_CANVAS_DIM = 1024;
+const MAX_MOUTH_SPRITE_DIM = 256;
+
+function decodeBase64PrefixBytes(b64: string, maxBytes: number): Uint8Array | null {
+  const clean = b64.slice(0, Math.min(b64.length, Math.ceil((maxBytes * 4) / 3) + 16)).replace(/\s+/g, '');
+  const alignedLen = clean.length - (clean.length % 4);
+  if (alignedLen <= 0) return new Uint8Array(0);
+  const slice = clean.slice(0, alignedLen);
+  try {
+    if (typeof atob === 'function') {
+      const bin = atob(slice);
+      const out = new Uint8Array(Math.min(maxBytes, bin.length));
+      for (let i = 0; i < out.byteLength; i++) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    }
+    const gBuf = (globalThis as { Buffer?: { from(s: string, e: string): Uint8Array } }).Buffer;
+    if (gBuf) {
+      const buf = gBuf.from(slice, 'base64');
+      return new Uint8Array(buf.buffer, buf.byteOffset, Math.min(maxBytes, buf.byteLength));
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Validates `data:` / `blob:` rig image URLs BEFORE assigning `img.src`, blocking external tracking URLs,
+ * `image/svg+xml` XSS vectors, `HEIC`/`AVIF`, and `> 8192 px` / `> 25 MP` base64 decompression bombs in `0 ms`.
+ */
+function isSafeRigImageSourceUrl(url: string | undefined | null): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (trimmed.startsWith('blob:')) {
+    return true;
+  }
+  if (!trimmed.startsWith('data:')) {
+    return false;
+  }
+  const comma = trimmed.indexOf(',');
+  if (comma < 5) return false;
+  const meta = trimmed.slice(5, comma).toLowerCase();
+  if (!meta.includes(';base64')) return false;
+  if (meta.includes('svg') || meta.includes('xml') || meta.includes('html')) return false;
+
+  const semi = meta.indexOf(';');
+  const declaredMime = semi >= 0 ? meta.slice(0, semi) : meta;
+  const headBytes = decodeBase64PrefixBytes(trimmed.slice(comma + 1), 65_536);
+  if (!headBytes || headBytes.byteLength === 0) return false;
+
+  const res = sniffCanonicalMediaMime(headBytes, declaredMime || undefined, {
+    allowLocalVideo: false,
+    maxDimension: DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+    maxPixels: DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+  });
+  return res.ok && res.kind === 'image';
+}
+
 function harmonizeMouthSpriteToInk(
   img: HTMLImageElement,
   inkColor: string,
   autoInkStyle: boolean
-): HTMLCanvasElement {
-  const c = document.createElement('canvas');
-  c.width = Math.max(16, img.naturalWidth || 96);
-  c.height = Math.max(16, img.naturalHeight || 96);
-  const ctx = c.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return c;
-  ctx.drawImage(img, 0, 0, c.width, c.height);
-  if (!autoInkStyle) return c;
-
-  const [ir, ig, ib] = parseRgbString(inkColor);
-  const im = ctx.getImageData(0, 0, c.width, c.height);
-  const d = im.data;
-  for (let i = 0; i < d.length; i += 4) {
-    if (d[i + 3] < 24) continue;
-    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    if (lum < 110) {
-      const k = 0.72;
-      d[i] = Math.round(d[i] * (1 - k) + ir * k);
-      d[i + 1] = Math.round(d[i + 1] * (1 - k) + ig * k);
-      d[i + 2] = Math.round(d[i + 2] * (1 - k) + ib * k);
-    }
+): HTMLCanvasElement | null {
+  const rawW = img.naturalWidth || img.width || 96;
+  const rawH = img.naturalHeight || img.height || 96;
+  if (
+    rawW <= 0 ||
+    rawH <= 0 ||
+    rawW > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+    rawH > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+    rawW * rawH > DEFAULT_MAX_INTAKE_IMAGE_PIXELS
+  ) {
+    return null;
   }
-  ctx.putImageData(im, 0, 0);
-  return c;
+  const scale = Math.min(1, MAX_MOUTH_SPRITE_DIM / Math.max(1, rawW, rawH));
+  const targetW = Math.max(16, Math.round(rawW * scale));
+  const targetH = Math.max(16, Math.round(rawH * scale));
+
+  const out = document.createElement('canvas');
+  out.width = targetW;
+  out.height = targetH;
+  const outCtx = out.getContext('2d');
+  if (!outCtx) {
+    releaseCanvasMemory(out);
+    return null;
+  }
+
+  if (!autoInkStyle) {
+    outCtx.drawImage(img, 0, 0, targetW, targetH);
+    return out;
+  }
+
+  const scratch = document.createElement('canvas');
+  scratch.width = targetW;
+  scratch.height = targetH;
+  try {
+    const sctx = scratch.getContext('2d', { willReadFrequently: true });
+    if (!sctx) {
+      outCtx.drawImage(img, 0, 0, targetW, targetH);
+      return out;
+    }
+    sctx.drawImage(img, 0, 0, targetW, targetH);
+    const [ir, ig, ib] = parseRgbString(inkColor);
+    const im = sctx.getImageData(0, 0, targetW, targetH);
+    const d = im.data;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] < 24) continue;
+      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      if (lum < 110) {
+        const k = 0.72;
+        d[i] = Math.round(d[i] * (1 - k) + ir * k);
+        d[i + 1] = Math.round(d[i + 1] * (1 - k) + ig * k);
+        d[i + 2] = Math.round(d[i + 2] * (1 - k) + ib * k);
+      }
+    }
+    outCtx.putImageData(im, 0, 0);
+    return out;
+  } finally {
+    releaseCanvasMemory(scratch);
+  }
 }
 
 function zeroCanvasBuffer(c: HTMLCanvasElement | null | undefined): void {
-  if (!c) return;
-  c.width = 0;
-  c.height = 0;
+  releaseCanvasMemory(c);
 }
 
 /**
@@ -449,6 +549,7 @@ const ALL_VIEW_ANGLES: CharacterViewAngle[] = ['front', 'threeQuarter', 'side', 
 const _activeRuntimeCaches = new Map<string, Set<MasterRigRuntimeCache>>();
 const _sharedPrewarmedBank = new Map<string, PrewarmedBankRecord>();
 const _inFlightPrewarms = new Map<string, Promise<void>>();
+let _cachePurgeEpoch = 0;
 
 function evictBankRecordResources(rec: PrewarmedBankRecord): void {
   for (const entry of rec.angles.values()) {
@@ -534,18 +635,34 @@ function decodeDataUrlToCanvasAsync(
   fallbackH = 512
 ): Promise<HTMLCanvasElement | null> {
   if (typeof document === 'undefined') return Promise.resolve(null);
+  if (!isSafeRigImageSourceUrl(dataUrl)) return Promise.resolve(null);
   if (typeof Image === 'undefined') {
+    const safeW = Math.max(16, Math.min(MAX_RIG_VIEW_CANVAS_DIM, fallbackW || 512));
+    const safeH = Math.max(16, Math.min(MAX_RIG_VIEW_CANVAS_DIM, fallbackH || 512));
     const c = document.createElement('canvas');
-    c.width = Math.max(16, fallbackW);
-    c.height = Math.max(16, fallbackH);
+    c.width = safeW;
+    c.height = safeH;
     return Promise.resolve(c);
   }
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
+      const rawW = img.naturalWidth || fallbackW || 512;
+      const rawH = img.naturalHeight || fallbackH || 512;
+      if (
+        rawW <= 0 ||
+        rawH <= 0 ||
+        rawW > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+        rawH > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+        rawW * rawH > DEFAULT_MAX_INTAKE_IMAGE_PIXELS
+      ) {
+        resolve(null);
+        return;
+      }
+      const scale = Math.min(1, MAX_RIG_VIEW_CANVAS_DIM / Math.max(1, rawW, rawH));
       const c = document.createElement('canvas');
-      c.width = Math.max(16, img.naturalWidth || fallbackW || 512);
-      c.height = Math.max(16, img.naturalHeight || fallbackH || 512);
+      c.width = Math.max(16, Math.round(rawW * scale));
+      c.height = Math.max(16, Math.round(rawH * scale));
       const ctx = c.getContext('2d', { willReadFrequently: true });
       if (!ctx) {
         zeroCanvasBuffer(c);
@@ -574,7 +691,7 @@ function decodeMouthSpritesAsync(
     (key) =>
       new Promise<[CustomMouthKey, CanvasImageSource | null]>((resolve) => {
         const url = mouths[key];
-        if (!url) {
+        if (!url || !isSafeRigImageSourceUrl(url)) {
           resolve([key, null]);
           return;
         }
@@ -675,14 +792,17 @@ export class MasterRigRuntimeCache {
     const autoInk = rig.faceSprites?.autoInkStyle ?? true;
     const nextMap: Partial<Record<CustomMouthKey, CanvasImageSource>> = {};
     const keys: CustomMouthKey[] = ['closed', 'A', 'E', 'O'];
+    const purgeSnap = _cachePurgeEpoch;
     for (const key of keys) {
       const url = mouths[key];
-      if (!url) continue;
+      if (!url || !isSafeRigImageSourceUrl(url)) continue;
       const img = new Image();
       img.onload = () => {
-        if (this.customMouthSig !== nextSig) return;
+        if (this.customMouthSig !== nextSig || _cachePurgeEpoch !== purgeSnap) return;
         const refInk = this.cache.get('front')?.pack.inkColor ?? '#1C1917';
-        nextMap[key] = harmonizeMouthSpriteToInk(img, refInk, autoInk);
+        const sprite = harmonizeMouthSpriteToInk(img, refInk, autoInk);
+        if (!sprite) return;
+        nextMap[key] = sprite;
         this.customMouths = { ...nextMap };
         for (const entry of this.cache.values()) {
           entry.pack.customMouthBitmaps = this.customMouths;
@@ -758,9 +878,10 @@ export class MasterRigRuntimeCache {
       const url = slot.dataUrl;
       const keySnap = this.rigKey;
       const rigSnap = this.rig;
+      const purgeSnap = _cachePurgeEpoch;
       void decodeDataUrlToCanvasAsync(url, slot.width || 512, slot.height || 512)
         .then((c) => {
-          if (!c || this.rigKey !== keySnap) {
+          if (!c || this.rigKey !== keySnap || _cachePurgeEpoch !== purgeSnap) {
             zeroCanvasBuffer(c);
             this.loading.delete(angle);
             return;
@@ -786,7 +907,7 @@ export class MasterRigRuntimeCache {
         .then((pack) => {
           this.loading.delete(angle);
           if (!pack) return;
-          if (this.rigKey !== keySnap) {
+          if (this.rigKey !== keySnap || _cachePurgeEpoch !== purgeSnap) {
             if (!isPackStillReferenced(pack)) releaseRiggedCharacterPackCanvases(pack);
             return;
           }
@@ -892,6 +1013,7 @@ export async function prewarmMasterRigViewsAsync(
   cache.syncRig(rig);
 
   const rigKey = computeMasterRigKey(rig);
+  const purgeSnap = _cachePurgeEpoch;
   let pending = _inFlightPrewarms.get(rigKey);
   if (!pending) {
     pending = (async () => {
@@ -911,6 +1033,10 @@ export async function prewarmMasterRigViewsAsync(
             slot.height || 512
           );
           if (!canvas) return;
+          if (_cachePurgeEpoch !== purgeSnap) {
+            zeroCanvasBuffer(canvas);
+            return;
+          }
           const ctx = canvas.getContext('2d', { willReadFrequently: true });
           if (!ctx) {
             zeroCanvasBuffer(canvas);
@@ -927,6 +1053,11 @@ export async function prewarmMasterRigViewsAsync(
             },
             channelKey: `master-prewarm:${rig.id}:${angle}`,
           });
+          if (_cachePurgeEpoch !== purgeSnap) {
+            releaseRiggedCharacterPackCanvases(pack);
+            zeroCanvasBuffer(canvas);
+            return;
+          }
           bank!.angles.set(angle, {
             dataUrl: slot.dataUrl,
             pack,
@@ -935,10 +1066,21 @@ export async function prewarmMasterRigViewsAsync(
         })
       );
 
+      if (_cachePurgeEpoch !== purgeSnap) return;
+
       const mouthSig = computeMasterMouthSig(rig);
       if (mouthSig && bank.mouthSig !== mouthSig) {
         const refInk = bank.angles.get('front')?.pack.inkColor ?? '#1C1917';
-        bank.mouths = await decodeMouthSpritesAsync(rig, refInk);
+        const decodedMouths = await decodeMouthSpritesAsync(rig, refInk);
+        if (_cachePurgeEpoch !== purgeSnap) {
+          for (const m of Object.values(decodedMouths)) {
+            if (m && typeof (m as HTMLCanvasElement).width === 'number') {
+              zeroCanvasBuffer(m as HTMLCanvasElement);
+            }
+          }
+          return;
+        }
+        bank.mouths = decodedMouths;
         bank.mouthSig = mouthSig;
       }
       for (const entry of bank.angles.values()) {
@@ -1085,6 +1227,17 @@ export function disposeMasterRigRuntimeCache(rigId?: string): void {
     return;
   }
 
+  _cachePurgeEpoch += 1;
+  for (const key of Array.from(_inFlightPrewarms.keys())) {
+    const idPart = key.split('|')[0];
+    if (idPart) {
+      for (const ang of ALL_VIEW_ANGLES) {
+        cancelRigChannel(`master-prewarm:${idPart}:${ang}`);
+      }
+    }
+  }
+  _inFlightPrewarms.clear();
+
   for (const id of Array.from(_activeRuntimeCaches.keys())) {
     disposeMasterRigRuntimeCache(id);
   }
@@ -1105,7 +1258,12 @@ export function disposeMasterRigRuntimeCache(rigId?: string): void {
   _blendCanvasLo = null;
   _blendCanvasHi = null;
   _blendCanvasComp = null;
+  disposeCharacterIntakeCaches();
 }
+
+scopeEpochGuard.registerSessionPurgeHook(() => {
+  disposeMasterRigRuntimeCache();
+});
 
 export interface RenderMasterRigOptions {
   boilTick?: number;

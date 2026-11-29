@@ -6,7 +6,13 @@ import type {
   PuppetPart,
   PuppetRig,
 } from '../types/studio';
-import { canvasToPngBlob, getBlobBitmap, makeId, saveBlob } from './db';
+import {
+  canvasToPngBlob,
+  makeId,
+  withBitmapLeaseScope,
+  withTransientBlobLease,
+  type TransientBlobLeaseContext,
+} from './db';
 import { localizePinOrPartLabel, type StudioLocale } from '../i18n/translations';
 import { getVoiceEffectRate, rmsToMouthViseme, type MouthViseme } from './audioEngine';
 import { drawCartoonMouth, type PrestonBlairViseme } from './cartoonMotionEngine';
@@ -575,17 +581,19 @@ export async function renderPuppetFrame(
   if (options?.partBitmaps && renderPuppetFrameSync(ctx, rig, frameIndex, canvasW, canvasH, options.partBitmaps, options)) {
     return;
   }
-  const loaded = new Map<string, CanvasImageSource>();
-  for (const part of rig.parts) {
-    const cached = options?.partBitmaps?.get(part.blobKey);
-    if (cached) {
-      loaded.set(part.blobKey, cached);
-    } else {
-      const bmp = await getBlobBitmap(part.blobKey);
-      if (bmp) loaded.set(part.blobKey, bmp);
+  await withBitmapLeaseScope(async (leaseScope) => {
+    const loaded = new Map<string, CanvasImageSource>();
+    for (const part of rig.parts) {
+      const cached = options?.partBitmaps?.get(part.blobKey);
+      if (cached) {
+        loaded.set(part.blobKey, cached);
+      } else {
+        const bmp = await leaseScope.acquire(part.blobKey);
+        if (bmp) loaded.set(part.blobKey, bmp);
+      }
     }
-  }
-  drawPuppetFrameCore(ctx, rig, frameIndex, canvasW, canvasH, loaded, options);
+    drawPuppetFrameCore(ctx, rig, frameIndex, canvasW, canvasH, loaded, options);
+  });
 }
 
 /** 1-Click Editable Physical Motion Presets honoring the real bone hierarchy */
@@ -867,211 +875,254 @@ function sampleLocalBodyFillStyle(
   return `rgb(${Math.round(sr / cnt)}, ${Math.round(sg / cnt)}, ${Math.round(sb / cnt)})`;
 }
 
+export interface AutoSplitPuppetOptions {
+  lease?: TransientBlobLeaseContext;
+  signal?: AbortSignal;
+}
+
 /**
- * 1-Click Geodesic Auto-Splitter for Parçalı Kukla (Cutout Puppet Mode)
+ * 1-Click Geodesic Auto-Splitter for Parçalı Kukla (Cutout Puppet Mode).
+ * Wraps multi-limb blob writes in `withTransientBlobLease` (`rollbackOnError: true`)
+ * so mid-loop quota/encode errors automatically roll back partial limb blobs (`VETO-S1-05`),
+ * and zeros all temporary `<canvas>` buffers in `finally`.
  */
 export async function autoSplitCanvasToPuppetParts(
   sourceCanvas: HTMLCanvasElement,
-  locale: StudioLocale = 'tr'
+  locale: StudioLocale = 'tr',
+  opts?: AutoSplitPuppetOptions
 ): Promise<PuppetPart[]> {
   const sw = sourceCanvas.width;
   const sh = sourceCanvas.height;
   if (sw < 16 || sh < 16) return [];
 
-  const pack = getOrBuildCachedRigPack(sourceCanvas);
-  const rootId = makeId('prt');
+  const runWithLease = async (lease: TransientBlobLeaseContext): Promise<PuppetPart[]> => {
+    if (opts?.signal?.aborted) {
+      const abortErr = new Error('Auto-split aborted.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
 
-  const specs: {
-    id: LimbPartId;
-    nameTr: string;
-    nameEn: string;
-    zIndex: number;
-    isRoot: boolean;
-  }[] = [
-    { id: 'torso', nameTr: 'Gövde', nameEn: 'Torso', zIndex: 3, isRoot: true },
-    { id: 'leg_l', nameTr: 'Sol Bacak', nameEn: 'Left Leg', zIndex: 1, isRoot: false },
-    { id: 'leg_r', nameTr: 'Sağ Bacak', nameEn: 'Right Leg', zIndex: 2, isRoot: false },
-    { id: 'arm_l', nameTr: 'Sol Kol', nameEn: 'Left Arm', zIndex: 4, isRoot: false },
-    { id: 'head', nameTr: 'Baş', nameEn: 'Head', zIndex: 5, isRoot: false },
-    { id: 'arm_r', nameTr: 'Sağ Kol', nameEn: 'Right Arm', zIndex: 6, isRoot: false },
-  ];
+    const pack = getOrBuildCachedRigPack(sourceCanvas);
+    const rootId = makeId('prt');
 
-  const distinctLimbCount = (['head', 'arm_l', 'arm_r', 'leg_l', 'leg_r'] as LimbPartId[]).filter(
-    (id) => (pack.parts[id]?.pixelCount ?? 0) >= 24
-  ).length;
-  if (!pack.useMultiPart && distinctLimbCount < 2) {
-    const blobKey = await saveBlob(await canvasToPngBlob(pack.filledCanvas));
-    return [
-      {
-        id: rootId,
-        name: localizePinOrPartLabel('Gövde', locale),
-        parentId: null,
-        blobKey,
-        x: 0,
-        y: 0,
-        w: sw,
-        h: sh,
-        pivotX: Math.round(pack.anatomy.centerX * sw),
-        pivotY: Math.round(pack.anatomy.hipV * sh),
-        zIndex: 1,
-        mouthSlot: null,
-      },
+    const specs: {
+      id: LimbPartId;
+      nameTr: string;
+      nameEn: string;
+      zIndex: number;
+      isRoot: boolean;
+    }[] = [
+      { id: 'torso', nameTr: 'Gövde', nameEn: 'Torso', zIndex: 3, isRoot: true },
+      { id: 'leg_l', nameTr: 'Sol Bacak', nameEn: 'Left Leg', zIndex: 1, isRoot: false },
+      { id: 'leg_r', nameTr: 'Sağ Bacak', nameEn: 'Right Leg', zIndex: 2, isRoot: false },
+      { id: 'arm_l', nameTr: 'Sol Kol', nameEn: 'Left Arm', zIndex: 4, isRoot: false },
+      { id: 'head', nameTr: 'Baş', nameEn: 'Head', zIndex: 5, isRoot: false },
+      { id: 'arm_r', nameTr: 'Sağ Kol', nameEn: 'Right Arm', zIndex: 6, isRoot: false },
     ];
-  }
 
-  let socketCanvas: HTMLCanvasElement | null = null;
-  const socketRgba = pack.skinnedMesh?.inpaintedSocketOnlyRgba;
-  if (socketRgba && socketRgba.length === sw * sh * 4) {
-    socketCanvas = document.createElement('canvas');
-    socketCanvas.width = sw;
-    socketCanvas.height = sh;
-    socketCanvas.getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(socketRgba), sw, sh), 0, 0);
-  }
-
-  const jointCapsuleByPart = new Map<LimbPartId, { pivX: number; pivY: number; rJoint: number }>();
-  for (const sp of specs) {
-    const seg = pack.parts[sp.id];
-    if (!seg || seg.pixelCount < 6) continue;
-    const rawW = Math.max(8, (seg.u1 - seg.u0) * sw);
-    const rawH = Math.max(8, (seg.v1 - seg.v0) * sh);
-    const limbWidth =
-      sp.id === 'head'
-        ? Math.max(14, rawW * 0.34)
-        : sp.id === 'torso'
-          ? Math.max(14, rawW * 0.3)
-          : Math.max(12, Math.min(rawW, rawH));
-    const rJoint = Math.max(8, Math.min(Math.round(Math.min(sw, sh) * 0.075), Math.round(0.55 * limbWidth)));
-    jointCapsuleByPart.set(sp.id, {
-      pivX: seg.root.x * sw,
-      pivY: seg.root.y * sh,
-      rJoint,
-    });
-  }
-
-  const parts: PuppetPart[] = [];
-  for (const sp of specs) {
-    const seg = pack.parts[sp.id];
-    if (!seg || seg.pixelCount < 6) continue;
-    const cap = jointCapsuleByPart.get(sp.id)!;
-    const pad = 6;
-
-    let minPxX = Math.floor(seg.u0 * sw) - pad;
-    let minPxY = Math.floor(seg.v0 * sh) - pad;
-    let maxPxX = Math.ceil(seg.u1 * sw) + pad;
-    let maxPxY = Math.ceil(seg.v1 * sh) + pad;
-
-    minPxX = Math.min(minPxX, Math.floor(cap.pivX - cap.rJoint - 2));
-    minPxY = Math.min(minPxY, Math.floor(cap.pivY - cap.rJoint - 2));
-    maxPxX = Math.max(maxPxX, Math.ceil(cap.pivX + cap.rJoint + 2));
-    maxPxY = Math.max(maxPxY, Math.ceil(cap.pivY + cap.rJoint + 2));
-
-    if (sp.isRoot) {
-      for (const [childId, cCap] of jointCapsuleByPart.entries()) {
-        if (childId === 'torso') continue;
-        minPxX = Math.min(minPxX, Math.floor(cCap.pivX - cCap.rJoint - 2));
-        minPxY = Math.min(minPxY, Math.floor(cCap.pivY - cCap.rJoint - 2));
-        maxPxX = Math.max(maxPxX, Math.ceil(cCap.pivX + cCap.rJoint + 2));
-        maxPxY = Math.max(maxPxY, Math.ceil(cCap.pivY + cCap.rJoint + 2));
-      }
+    const distinctLimbCount = (['head', 'arm_l', 'arm_r', 'leg_l', 'leg_r'] as LimbPartId[]).filter(
+      (id) => (pack.parts[id]?.pixelCount ?? 0) >= 24
+    ).length;
+    if (!pack.useMultiPart && distinctLimbCount < 2) {
+      const blobKey = await lease.saveLeasedBlob(await canvasToPngBlob(pack.filledCanvas));
+      return [
+        {
+          id: rootId,
+          name: localizePinOrPartLabel('Gövde', locale),
+          parentId: null,
+          blobKey,
+          x: 0,
+          y: 0,
+          w: sw,
+          h: sh,
+          pivotX: Math.round(pack.anatomy.centerX * sw),
+          pivotY: Math.round(pack.anatomy.hipV * sh),
+          zIndex: 1,
+          mouthSlot: null,
+        },
+      ];
     }
 
-    const x0 = Math.max(0, minPxX);
-    const y0 = Math.max(0, minPxY);
-    const x1 = Math.min(sw, maxPxX);
-    const y1 = Math.min(sh, maxPxY);
-    const pw = Math.max(8, x1 - x0);
-    const ph = Math.max(8, y1 - y0);
-
-    const pc = document.createElement('canvas');
-    pc.width = pw;
-    pc.height = ph;
-    const pctx = pc.getContext('2d')!;
-
-    if (sp.isRoot) {
-      for (const childId of ['leg_l', 'leg_r', 'arm_l', 'arm_r', 'head'] as LimbPartId[]) {
-        const cCap = jointCapsuleByPart.get(childId);
-        if (!cCap) continue;
-        const sampleY =
-          childId === 'leg_l' || childId === 'leg_r'
-            ? Math.max(0, cCap.pivY - cCap.rJoint * 0.45)
-            : childId === 'head'
-              ? Math.min(sh - 1, cCap.pivY + cCap.rJoint * 0.45)
-              : cCap.pivY;
-        const sampleX =
-          childId === 'arm_l'
-            ? Math.min(sw - 1, cCap.pivX + cCap.rJoint * 0.45)
-            : childId === 'arm_r'
-              ? Math.max(0, cCap.pivX - cCap.rJoint * 0.45)
-              : cCap.pivX;
-        const fillStyle = sampleLocalBodyFillStyle(pack.filledCanvas, sampleX, sampleY, pack.faceFillColor);
-
-        pctx.save();
-        pctx.beginPath();
-        pctx.arc(cCap.pivX - x0, cCap.pivY - y0, cCap.rJoint * 0.92, 0, Math.PI * 2);
-        pctx.clip();
-        pctx.fillStyle = fillStyle;
-        pctx.fillRect(0, 0, pw, ph);
-        pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
-        pctx.restore();
+    let socketCanvas: HTMLCanvasElement | null = null;
+    try {
+      const socketRgba = pack.skinnedMesh?.inpaintedSocketOnlyRgba;
+      if (socketRgba && socketRgba.length === sw * sh * 4) {
+        socketCanvas = document.createElement('canvas');
+        socketCanvas.width = sw;
+        socketCanvas.height = sh;
+        socketCanvas
+          .getContext('2d')
+          ?.putImageData(new ImageData(new Uint8ClampedArray(socketRgba), sw, sh), 0, 0);
       }
+
+      const jointCapsuleByPart = new Map<LimbPartId, { pivX: number; pivY: number; rJoint: number }>();
+      for (const sp of specs) {
+        const seg = pack.parts[sp.id];
+        if (!seg || seg.pixelCount < 6) continue;
+        const rawW = Math.max(8, (seg.u1 - seg.u0) * sw);
+        const rawH = Math.max(8, (seg.v1 - seg.v0) * sh);
+        const limbWidth =
+          sp.id === 'head'
+            ? Math.max(14, rawW * 0.34)
+            : sp.id === 'torso'
+              ? Math.max(14, rawW * 0.3)
+              : Math.max(12, Math.min(rawW, rawH));
+        const rJoint = Math.max(8, Math.min(Math.round(Math.min(sw, sh) * 0.075), Math.round(0.55 * limbWidth)));
+        jointCapsuleByPart.set(sp.id, {
+          pivX: seg.root.x * sw,
+          pivY: seg.root.y * sh,
+          rJoint,
+        });
+      }
+
+      const parts: PuppetPart[] = [];
+      for (const sp of specs) {
+        if (opts?.signal?.aborted) {
+          const abortErr = new Error('Auto-split aborted.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+
+        const seg = pack.parts[sp.id];
+        if (!seg || seg.pixelCount < 6) continue;
+        const cap = jointCapsuleByPart.get(sp.id)!;
+        const pad = 6;
+
+        let minPxX = Math.floor(seg.u0 * sw) - pad;
+        let minPxY = Math.floor(seg.v0 * sh) - pad;
+        let maxPxX = Math.ceil(seg.u1 * sw) + pad;
+        let maxPxY = Math.ceil(seg.v1 * sh) + pad;
+
+        minPxX = Math.min(minPxX, Math.floor(cap.pivX - cap.rJoint - 2));
+        minPxY = Math.min(minPxY, Math.floor(cap.pivY - cap.rJoint - 2));
+        maxPxX = Math.max(maxPxX, Math.ceil(cap.pivX + cap.rJoint + 2));
+        maxPxY = Math.max(maxPxY, Math.ceil(cap.pivY + cap.rJoint + 2));
+
+        if (sp.isRoot) {
+          for (const [childId, cCap] of jointCapsuleByPart.entries()) {
+            if (childId === 'torso') continue;
+            minPxX = Math.min(minPxX, Math.floor(cCap.pivX - cCap.rJoint - 2));
+            minPxY = Math.min(minPxY, Math.floor(cCap.pivY - cCap.rJoint - 2));
+            maxPxX = Math.max(maxPxX, Math.ceil(cCap.pivX + cCap.rJoint + 2));
+            maxPxY = Math.max(maxPxY, Math.ceil(cCap.pivY + cCap.rJoint + 2));
+          }
+        }
+
+        const x0 = Math.max(0, minPxX);
+        const y0 = Math.max(0, minPxY);
+        const x1 = Math.min(sw, maxPxX);
+        const y1 = Math.min(sh, maxPxY);
+        const pw = Math.max(8, x1 - x0);
+        const ph = Math.max(8, y1 - y0);
+
+        const pc = document.createElement('canvas');
+        pc.width = pw;
+        pc.height = ph;
+        try {
+          const pctx = pc.getContext('2d')!;
+
+          if (sp.isRoot) {
+            for (const childId of ['leg_l', 'leg_r', 'arm_l', 'arm_r', 'head'] as LimbPartId[]) {
+              const cCap = jointCapsuleByPart.get(childId);
+              if (!cCap) continue;
+              const sampleY =
+                childId === 'leg_l' || childId === 'leg_r'
+                  ? Math.max(0, cCap.pivY - cCap.rJoint * 0.45)
+                  : childId === 'head'
+                    ? Math.min(sh - 1, cCap.pivY + cCap.rJoint * 0.45)
+                    : cCap.pivY;
+              const sampleX =
+                childId === 'arm_l'
+                  ? Math.min(sw - 1, cCap.pivX + cCap.rJoint * 0.45)
+                  : childId === 'arm_r'
+                    ? Math.max(0, cCap.pivX - cCap.rJoint * 0.45)
+                    : cCap.pivX;
+              const fillStyle = sampleLocalBodyFillStyle(pack.filledCanvas, sampleX, sampleY, pack.faceFillColor);
+
+              pctx.save();
+              pctx.beginPath();
+              pctx.arc(cCap.pivX - x0, cCap.pivY - y0, cCap.rJoint * 0.92, 0, Math.PI * 2);
+              pctx.clip();
+              pctx.fillStyle = fillStyle;
+              pctx.fillRect(0, 0, pw, ph);
+              pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
+              pctx.restore();
+            }
+            if (socketCanvas) {
+              pctx.drawImage(socketCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
+            }
+          } else {
+            const pivLx = cap.pivX - x0;
+            const pivLy = cap.pivY - y0;
+            const limbFill = sampleLocalBodyFillStyle(pack.filledCanvas, cap.pivX, cap.pivY, pack.faceFillColor);
+            pctx.save();
+            pctx.beginPath();
+            pctx.arc(pivLx, pivLy, cap.rJoint, 0, Math.PI * 2);
+            pctx.clip();
+            pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
+            pctx.globalCompositeOperation = 'destination-over';
+            pctx.fillStyle = limbFill;
+            pctx.beginPath();
+            pctx.arc(pivLx, pivLy, cap.rJoint * 0.78, 0, Math.PI * 2);
+            pctx.fill();
+            pctx.restore();
+          }
+
+          pctx.drawImage(seg.canvas, x0, y0, pw, ph, 0, 0, pw, ph);
+          pctx.save();
+          pctx.globalCompositeOperation = 'destination-in';
+          pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
+          pctx.restore();
+
+          const blobKey = await lease.saveLeasedBlob(await canvasToPngBlob(pc));
+
+          parts.push({
+            id: sp.isRoot ? rootId : makeId('prt'),
+            name: localizePinOrPartLabel(sp.nameTr, locale),
+            parentId: sp.isRoot ? null : rootId,
+            blobKey,
+            x: x0,
+            y: y0,
+            w: pw,
+            h: ph,
+            pivotX: Math.max(0, Math.min(pw, Math.round(cap.pivX - x0))),
+            pivotY: Math.max(0, Math.min(ph, Math.round(cap.pivY - y0))),
+            zIndex: sp.zIndex,
+            mouthSlot: null,
+          });
+        } finally {
+          pc.width = 0;
+          pc.height = 0;
+        }
+      }
+
+      if (parts.length > 0 && !parts.some((p) => p.parentId === null)) {
+        parts[0].parentId = null;
+        const fallbackRoot = parts[0].id;
+        for (let i = 1; i < parts.length; i++) {
+          parts[i].parentId = fallbackRoot;
+        }
+      }
+
+      return parts;
+    } finally {
       if (socketCanvas) {
-        pctx.drawImage(socketCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
+        socketCanvas.width = 0;
+        socketCanvas.height = 0;
       }
-    } else {
-      const pivLx = cap.pivX - x0;
-      const pivLy = cap.pivY - y0;
-      const limbFill = sampleLocalBodyFillStyle(pack.filledCanvas, cap.pivX, cap.pivY, pack.faceFillColor);
-      pctx.save();
-      pctx.beginPath();
-      pctx.arc(pivLx, pivLy, cap.rJoint, 0, Math.PI * 2);
-      pctx.clip();
-      pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
-      pctx.globalCompositeOperation = 'destination-over';
-      pctx.fillStyle = limbFill;
-      pctx.beginPath();
-      pctx.arc(pivLx, pivLy, cap.rJoint * 0.78, 0, Math.PI * 2);
-      pctx.fill();
-      pctx.restore();
     }
+  };
 
-    pctx.drawImage(seg.canvas, x0, y0, pw, ph, 0, 0, pw, ph);
-    pctx.save();
-    pctx.globalCompositeOperation = 'destination-in';
-    pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
-    pctx.restore();
-
-    const blobKey = await saveBlob(await canvasToPngBlob(pc));
-    pc.width = 0;
-    pc.height = 0;
-
-    parts.push({
-      id: sp.isRoot ? rootId : makeId('prt'),
-      name: localizePinOrPartLabel(sp.nameTr, locale),
-      parentId: sp.isRoot ? null : rootId,
-      blobKey,
-      x: x0,
-      y: y0,
-      w: pw,
-      h: ph,
-      pivotX: Math.max(0, Math.min(pw, Math.round(cap.pivX - x0))),
-      pivotY: Math.max(0, Math.min(ph, Math.round(cap.pivY - y0))),
-      zIndex: sp.zIndex,
-      mouthSlot: null,
-    });
+  if (opts?.lease) {
+    return runWithLease(opts.lease);
   }
 
-  if (socketCanvas) {
-    socketCanvas.width = 0;
-    socketCanvas.height = 0;
-  }
-
-  if (parts.length > 0 && !parts.some((p) => p.parentId === null)) {
-    parts[0].parentId = null;
-    const fallbackRoot = parts[0].id;
-    for (let i = 1; i < parts.length; i++) {
-      parts[i].parentId = fallbackRoot;
-    }
-  }
-
-  return parts;
+  return withTransientBlobLease(
+    async (lease) => {
+      const parts = await runWithLease(lease);
+      lease.commit();
+      return parts;
+    },
+    { rollbackOnError: true }
+  );
 }

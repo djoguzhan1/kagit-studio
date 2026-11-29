@@ -12,8 +12,14 @@ import {
   canvasToPngBlob,
   canvasToWebpOrJpegBlob,
   getBlobBitmap,
-  saveBlob,
+  saveBlobForExactScope,
 } from './db';
+import {
+  StaleScopeEpochError,
+  scopeEpochGuard,
+  type ScopeEpochTicket,
+} from './scopeEpochGuard';
+import { releaseCanvasMemory } from './mediaIntakeGate';
 import { runSmartFloodFill } from './paperWorkerClient';
 import {
   GRAIN_TILE_SIZE,
@@ -25,6 +31,30 @@ import { renderUnderlayGuide } from './underlayGuides';
 import { applySceneAtmosphere, evaluateCameraAtFrame } from './cameraEngine';
 import { convertMultiplySourceToTransparentCanvas } from './frameComposite';
 import { timelapseRecorder } from './timelapseRecorder';
+
+export interface PersistSnapshotOptions {
+  ticket?: ScopeEpochTicket;
+  canCommit?: () => boolean;
+}
+
+export function isStalePersistAbortError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof StaleScopeEpochError) return true;
+  if (
+    typeof DOMException !== 'undefined' &&
+    err instanceof DOMException &&
+    err.name === 'AbortError'
+  ) {
+    return true;
+  }
+  if (typeof err === 'object') {
+    const rec = err as { name?: unknown; code?: unknown };
+    if (rec.name === 'AbortError' || rec.code === 'STALE_SCOPE_EPOCH') {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface DirtyRect {
   x: number;
@@ -343,6 +373,8 @@ export class StudioCanvasEngine {
   private dirty = false;
   private rafId: number | null = null;
   private disposed = false;
+  private bgLoadSeq = 0;
+  private frameLoadSeq = 0;
 
   public onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
   public onFloatingChange?: (hasFloating: boolean) => void;
@@ -484,6 +516,18 @@ export class StudioCanvasEngine {
     return this.frame?.id ?? null;
   }
 
+  public isCurrentlyDrawing(): boolean {
+    return this.isDrawing || this.hasStrokeBuffer || this.floatMode !== 'none';
+  }
+
+  public hasFloatingSelection(): boolean {
+    return this.floating !== null;
+  }
+
+  public hasInternalClipboard(): boolean {
+    return sharedClipboard !== null;
+  }
+
   public cancelActiveStroke(): boolean {
     if (!this.isDrawing) return false;
     if (this.hasStrokeBuffer) {
@@ -505,6 +549,7 @@ export class StudioCanvasEngine {
     const key = blobKey ?? null;
     if (key === this.bgBlobKeyLoaded) return;
     this.bgBlobKeyLoaded = key;
+    const seq = ++this.bgLoadSeq;
     if (!key) {
       if (this.bgCanvas) {
         this.bgCanvas.width = 0;
@@ -515,7 +560,7 @@ export class StudioCanvasEngine {
       return;
     }
     const bmp = await getBlobBitmap(key);
-    if (!bmp || this.disposed) return;
+    if (!bmp || bmp.width <= 0 || bmp.height <= 0 || this.disposed || seq !== this.bgLoadSeq) return;
     const c = document.createElement('canvas');
     c.width = this.width;
     c.height = this.height;
@@ -579,6 +624,7 @@ export class StudioCanvasEngine {
       this.hasStrokeBuffer = false;
       this.strokeLayerId = null;
     }
+    const seq = ++this.frameLoadSeq;
     this.frame = frame;
     this.activeLayerId = activeLayerId;
     this.activeFrameIndex = frameIndex;
@@ -587,40 +633,61 @@ export class StudioCanvasEngine {
     const hist = this.getOrCreateFrameHistory(frame.id);
     this.onHistoryChange?.(hist.undo.length > 0, hist.redo.length > 0);
 
-    for (const oldCanvas of this.layerCanvases.values()) {
-      oldCanvas.width = 0;
-      oldCanvas.height = 0;
-    }
-    this.layerCanvases.clear();
+    const nextLayers = new Map<string, HTMLCanvasElement>();
     for (const layer of frame.layers) {
       const c = this.createLayerCanvas();
       const ctx = c.getContext('2d', { willReadFrequently: true })!;
       if (layer.blobKey) {
         const bmp = await getBlobBitmap(layer.blobKey);
-        if (bmp && !this.disposed) {
+        if (this.disposed || seq !== this.frameLoadSeq) {
+          releaseCanvasMemory(c);
+          for (const nc of nextLayers.values()) releaseCanvasMemory(nc);
+          return;
+        }
+        if (bmp && bmp.width > 0 && bmp.height > 0) {
           ctx.drawImage(bmp, 0, 0, this.width, this.height);
         }
       }
-      this.layerCanvases.set(layer.id, c);
+      nextLayers.set(layer.id, c);
     }
 
+    const [nextPrevCanvases, nextNextCanvases] = await Promise.all([
+      this.buildOnionComposites(prevFrames, seq),
+      this.buildOnionComposites(nextFrames, seq),
+    ]);
+    if (this.disposed || seq !== this.frameLoadSeq) {
+      for (const nc of nextLayers.values()) releaseCanvasMemory(nc);
+      for (const oc of nextPrevCanvases) releaseCanvasMemory(oc);
+      for (const oc of nextNextCanvases) releaseCanvasMemory(oc);
+      return;
+    }
+
+    for (const oldCanvas of this.layerCanvases.values()) {
+      releaseCanvasMemory(oldCanvas);
+    }
+    this.layerCanvases = nextLayers;
+
     for (const oldOnion of this.onionPrevCanvases) {
-      oldOnion.width = 0;
-      oldOnion.height = 0;
+      releaseCanvasMemory(oldOnion);
     }
     for (const oldOnion of this.onionNextCanvases) {
-      oldOnion.width = 0;
-      oldOnion.height = 0;
+      releaseCanvasMemory(oldOnion);
     }
-    this.onionPrevCanvases = await this.buildOnionComposites(prevFrames);
-    this.onionNextCanvases = await this.buildOnionComposites(nextFrames);
+    this.onionPrevCanvases = nextPrevCanvases;
+    this.onionNextCanvases = nextNextCanvases;
 
     this.requestRender();
   }
 
-  private async buildOnionComposites(frames: CelFrame[]): Promise<HTMLCanvasElement[]> {
+  private async buildOnionComposites(
+    frames: CelFrame[],
+    expectedSeq?: number
+  ): Promise<HTMLCanvasElement[]> {
     const out: HTMLCanvasElement[] = [];
     for (const f of frames) {
+      if (this.disposed || (expectedSeq !== undefined && expectedSeq !== this.frameLoadSeq)) {
+        break;
+      }
       const c = document.createElement('canvas');
       c.width = this.width;
       c.height = this.height;
@@ -628,15 +695,21 @@ export class StudioCanvasEngine {
       for (const l of f.layers) {
         if (!l.visible || !l.blobKey) continue;
         const bmp = await getBlobBitmap(l.blobKey);
-        if (!bmp || this.disposed) continue;
+        if (!bmp || this.disposed || (expectedSeq !== undefined && expectedSeq !== this.frameLoadSeq)) {
+          continue;
+        }
         ctx.save();
         ctx.globalAlpha = l.opacity;
         // Convert opaque scanned `multiply` paper layers into ink-only silhouettes so Onion Skin never turns into a solid red/blue box!
-        const drawable =
-          l.blendMode === 'multiply'
-            ? convertMultiplySourceToTransparentCanvas(bmp, this.width, this.height)
-            : bmp;
-        ctx.drawImage(drawable, 0, 0, this.width, this.height);
+        // NOTE (DBT-KAPI2B-01): Never call releaseCanvasMemory(clean) — `clean` is shared via `multiplyTransparentCache` WeakMap in frameComposite.ts!
+        if (l.blendMode === 'multiply') {
+          const clean = convertMultiplySourceToTransparentCanvas(bmp, this.width, this.height);
+          if (clean.width > 0 && clean.height > 0) {
+            ctx.drawImage(clean, 0, 0, this.width, this.height);
+          }
+        } else if (bmp.width > 0 && bmp.height > 0) {
+          ctx.drawImage(bmp, 0, 0, this.width, this.height);
+        }
         ctx.restore();
       }
       out.push(c);
@@ -2129,6 +2202,60 @@ export class StudioCanvasEngine {
     return true;
   }
 
+  public placeExternalCanvasAsFloating(source: HTMLCanvasElement): boolean {
+    if (this.disposed || source.width < 1 || source.height < 1) return false;
+    if (!this.frame || !this.activeLayerId) {
+      this.onBlockedDraw?.('no-layer');
+      return false;
+    }
+    const meta = this.frame.layers.find((l) => l.id === this.activeLayerId);
+    if (!meta) {
+      this.onBlockedDraw?.('no-layer');
+      return false;
+    }
+    if (meta.locked) {
+      this.onBlockedDraw?.('locked', meta.name);
+      return false;
+    }
+    if (!meta.visible) {
+      this.onBlockedDraw?.('hidden', meta.name);
+      return false;
+    }
+    if (!this.layerCanvases.has(meta.id)) return false;
+
+    if (this.floating) {
+      this.commitFloatingSelection();
+    }
+    this.floatingOriginPatch = null;
+
+    const maxW = Math.max(16, Math.round(this.width * 0.88));
+    const maxH = Math.max(16, Math.round(this.height * 0.88));
+    const fit = Math.min(1, maxW / source.width, maxH / source.height);
+    const w = Math.max(1, Math.round(source.width * fit));
+    const h = Math.max(1, Math.round(source.height * fit));
+
+    const clone = document.createElement('canvas');
+    clone.width = w;
+    clone.height = h;
+    clone.getContext('2d')!.drawImage(source, 0, 0, w, h);
+
+    this.floating = {
+      canvas: clone,
+      x: Math.max(0, Math.round((this.width - w) * 0.5)),
+      y: Math.max(0, Math.round((this.height - h) * 0.5)),
+      w,
+      h,
+      dx: 0,
+      dy: 0,
+      rotation: 0,
+      scale: 1,
+      flipX: false,
+    };
+    this.onFloatingChange?.(true);
+    this.requestRender();
+    return true;
+  }
+
   public transformFloating(delta: { rotation?: number; scale?: number; flipX?: boolean }): void {
     if (!this.floating) return;
     if (delta.rotation) this.floating.rotation += delta.rotation;
@@ -2334,36 +2461,98 @@ export class StudioCanvasEngine {
   public async persistSnapshot(
     snap: { layerSnap: HTMLCanvasElement; thumbSnap: HTMLCanvasElement },
     existingLayerBlobKey: string | null,
-    existingThumbKey: string | null | undefined
-  ): Promise<{ layerBlobKey: string; thumbKey: string }> {
-    const [pngBlob, thumbBlob] = await Promise.all([
-      canvasToPngBlob(snap.layerSnap),
-      canvasToWebpOrJpegBlob(snap.thumbSnap, 0.86),
-    ]);
-    const [layerBlobKey, thumbKey] = await Promise.all([
-      saveBlob(pngBlob, existingLayerBlobKey ?? undefined),
-      saveBlob(thumbBlob, existingThumbKey ?? undefined),
-    ]);
-    return { layerBlobKey, thumbKey };
+    existingThumbKey: string | null | undefined,
+    opts?: PersistSnapshotOptions
+  ): Promise<{ layerBlobKey: string; thumbKey: string } | null> {
+    const ticket = opts?.ticket ?? scopeEpochGuard.captureTicket('scope');
+    try {
+      if (this.disposed || !ticket.isCurrentScope() || (opts?.canCommit && !opts.canCommit())) {
+        return null;
+      }
+      const [pngBlob, thumbBlob] = await Promise.all([
+        canvasToPngBlob(snap.layerSnap),
+        canvasToWebpOrJpegBlob(snap.thumbSnap, 0.86),
+      ]);
+      if (!ticket.isCurrentScope() || (opts?.canCommit && !opts.canCommit())) {
+        return null;
+      }
+      const saveOpts = {
+        expectedAuthEpoch: ticket.authEpoch,
+        signal: ticket.signal,
+      };
+      const [layerBlobKey, thumbKey] = await Promise.all([
+        saveBlobForExactScope(
+          ticket.activeScope,
+          pngBlob,
+          existingLayerBlobKey ?? undefined,
+          saveOpts
+        ),
+        saveBlobForExactScope(
+          ticket.activeScope,
+          thumbBlob,
+          existingThumbKey ?? undefined,
+          saveOpts
+        ),
+      ]);
+      if (!ticket.isCurrentScope() || (opts?.canCommit && !opts.canCommit())) {
+        return null;
+      }
+      return { layerBlobKey, thumbKey };
+    } catch (err) {
+      if (isStalePersistAbortError(err)) {
+        return null;
+      }
+      throw err;
+    } finally {
+      releaseCanvasMemory(snap.layerSnap);
+      releaseCanvasMemory(snap.thumbSnap);
+    }
   }
 
   public async persistThumbOnly(
-    existingThumbKey: string | null | undefined
+    existingThumbKey: string | null | undefined,
+    opts?: PersistSnapshotOptions
   ): Promise<string | null> {
-    if (!this.frame) return null;
+    if (!this.frame || this.disposed) return null;
+    const ticket = opts?.ticket ?? scopeEpochGuard.captureTicket('scope');
     const tc = this.createCompositeThumbCanvas();
-    const thumbBlob = await canvasToWebpOrJpegBlob(tc, 0.86);
-    return saveBlob(thumbBlob, existingThumbKey ?? undefined);
+    try {
+      if (!ticket.isCurrentScope() || (opts?.canCommit && !opts.canCommit())) {
+        return null;
+      }
+      const thumbBlob = await canvasToWebpOrJpegBlob(tc, 0.86);
+      if (!ticket.isCurrentScope() || (opts?.canCommit && !opts.canCommit())) {
+        return null;
+      }
+      return await saveBlobForExactScope(
+        ticket.activeScope,
+        thumbBlob,
+        existingThumbKey ?? undefined,
+        { expectedAuthEpoch: ticket.authEpoch, signal: ticket.signal }
+      );
+    } catch (err) {
+      if (isStalePersistAbortError(err)) {
+        return null;
+      }
+      throw err;
+    } finally {
+      releaseCanvasMemory(tc);
+    }
   }
 
   public async persistLayerAndThumb(
     layerId: string,
     existingLayerBlobKey: string | null,
-    existingThumbKey: string | null | undefined
+    existingThumbKey: string | null | undefined,
+    opts?: PersistSnapshotOptions
   ): Promise<{ layerBlobKey: string; thumbKey: string } | null> {
+    const ticket = opts?.ticket ?? scopeEpochGuard.captureTicket('scope');
     const snap = this.snapshotLayerAndThumbSync(layerId);
     if (!snap) return null;
-    return this.persistSnapshot(snap, existingLayerBlobKey, existingThumbKey);
+    return this.persistSnapshot(snap, existingLayerBlobKey, existingThumbKey, {
+      ...opts,
+      ticket,
+    });
   }
 
   public dispose(): void {

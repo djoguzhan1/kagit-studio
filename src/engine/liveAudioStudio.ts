@@ -1,8 +1,29 @@
 import type { StorybookWorldId } from './cartoonMotionEngine';
+import {
+  acquireManagedUserMedia,
+  pickSupportedMediaRecorderMime,
+  stopMediaStreamSafely,
+  type ManagedMediaLease,
+} from './mediaCaptureGuard';
+import { sanitizePcmFloat32Samples } from './mediaAudioVideoGate';
+import { scopeEpochGuard } from './scopeEpochGuard';
 import { soundEngine } from './soundEngine';
 import { pickBestMediaRecorderFormat } from './videoExportEngine';
 
 export type VoiceEffectId = 'natural' | 'chipmunk' | 'giant' | 'robot';
+
+const _activeLiveStudioDisposers = new Set<() => void>();
+
+scopeEpochGuard.registerSessionPurgeHook(() => {
+  for (const dispose of [..._activeLiveStudioDisposers]) {
+    try {
+      dispose();
+    } catch {
+      // ignore cleanup error
+    }
+  }
+  _activeLiveStudioDisposers.clear();
+});
 
 const _dualDelayModCache = new WeakMap<
   BaseAudioContext,
@@ -110,14 +131,15 @@ function getOrCreateProceduralNoiseBed(ctx: AudioContext): AudioBuffer {
  * Pure deterministic Dual-Delay 180°-Out-Of-Phase Raised-Cosine (Hann) Pitch-Shifter DSP!
  * Guarantees `gainA[n] + gainB[n] === 1.000000` at every sample and `gain === 0` at every
  * delay wrap boundary -> ZERO 9.5 / 5.2 Hz sawtooth reset clicks!
+ * Scrubs any `NaN` / `±Infinity` samples and clamps output safely into `[-1, 1]`.
  */
 export function processDualDelayPitchShiftPCM(
   input: Float32Array,
   sampleRate: number,
   effect: 'chipmunk' | 'giant'
 ): Float32Array {
-  const sr = Math.max(8000, sampleRate);
-  const n = input.length;
+  const sr = Math.max(8000, Number.isFinite(sampleRate) ? sampleRate : 24000);
+  const n = input ? input.length : 0;
   const out = new Float32Array(n);
   if (n === 0) return out;
 
@@ -128,12 +150,17 @@ export function processDualDelayPitchShiftPCM(
   const sweepSec = Math.abs(1 - pitchRatio) * grainSec;
   const baseDelaySec = 0.008;
 
+  const safeSampleAt = (idx: number): number => {
+    const raw = input[idx];
+    return Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+  };
+
   const readSample = (pos: number): number => {
-    if (pos <= 0) return input[0];
-    if (pos >= n - 1) return input[n - 1];
+    if (pos <= 0) return safeSampleAt(0);
+    if (pos >= n - 1) return safeSampleAt(n - 1);
     const i0 = Math.floor(pos);
     const frac = pos - i0;
-    return input[i0] * (1 - frac) + input[i0 + 1] * frac;
+    return safeSampleAt(i0) * (1 - frac) + safeSampleAt(i0 + 1) * frac;
   };
 
   for (let i = 0; i < n; i++) {
@@ -154,6 +181,8 @@ export function processDualDelayPitchShiftPCM(
     const sigB = readSample(i - delaySamplesB);
     out[i] = sigA * gainA + sigB * gainB;
   }
+
+  sanitizePcmFloat32Samples(out);
   return out;
 }
 
@@ -468,7 +497,8 @@ export async function renderProceduralSoundtrackOffline(
   voiceFx: VoiceEffectId = 'natural'
 ): Promise<AudioBuffer | null> {
   const sr = 48_000;
-  const frames = Math.max(1, Math.ceil(durationSec * sr));
+  const safeDur = Math.max(0.05, Number.isFinite(durationSec) ? durationSec : 1);
+  const frames = Math.max(1, Math.ceil(safeDur * sr));
   const OfflineAC =
     typeof OfflineAudioContext !== 'undefined'
       ? OfflineAudioContext
@@ -513,7 +543,7 @@ export async function renderProceduralSoundtrackOffline(
           : [261.63, 329.63, 392.0, 523.25, 392.0, 329.63];
 
     const stepSec = mode === 'talk' ? 0.22 : 0.25;
-    const totalNotes = Math.floor(durationSec / stepSec);
+    const totalNotes = Math.floor(safeDur / stepSec);
     for (let n = 0; n < totalNotes; n++) {
       const startSample = Math.floor(n * stepSec * sr);
       const noteLen = Math.floor(0.2 * sr);
@@ -527,6 +557,9 @@ export async function renderProceduralSoundtrackOffline(
       }
     }
 
+    sanitizePcmFloat32Samples(left);
+    sanitizePcmFloat32Samples(right);
+
     const buf = octx.createBuffer(2, frames, sr);
     buf.getChannelData(0).set(left);
     buf.getChannelData(1).set(right);
@@ -534,7 +567,11 @@ export async function renderProceduralSoundtrackOffline(
     srcNode.buffer = buf;
     srcNode.connect(octx.destination);
     srcNode.start(0);
-    return await octx.startRendering();
+    const rendered = await octx.startRendering();
+    for (let c = 0; c < rendered.numberOfChannels; c++) {
+      sanitizePcmFloat32Samples(rendered.getChannelData(c));
+    }
+    return rendered;
   } catch {
     return null;
   } finally {
@@ -554,6 +591,7 @@ export async function recordSoundtrackVideo(
     world: StorybookWorldId;
     micStream?: MediaStream | null;
     voiceFx?: VoiceEffectId;
+    signal?: AbortSignal;
   }
 ): Promise<{ blob: Blob; ext: string }> {
   const durationMs = opts.durationMs ?? 3000;
@@ -567,8 +605,38 @@ export async function recordSoundtrackVideo(
 
   let cleanupAudio = () => {};
   let rec: MediaRecorder | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const stopSessionNow = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    cleanupAudio();
+    ownedDestTracks.forEach((tr) => {
+      try {
+        tr.stop();
+      } catch {
+        // ignore
+      }
+    });
+    stopMediaStreamSafely(videoStream);
+  };
+
+  _activeLiveStudioDisposers.add(stopSessionNow);
 
   try {
+    if (opts.signal?.aborted) {
+      throw new Error('Video kaydı iptal edildi.');
+    }
+
     try {
       const ctx = soundEngine.getAudioContext();
       const masterOut = soundEngine.getMasterOutput();
@@ -627,43 +695,64 @@ export async function recordSoundtrackVideo(
     rec.ondataavailable = (ev) => {
       if (ev.data.size > 0) chunks.push(ev.data);
     };
-    const done = new Promise<void>((res, rej) => {
-      rec!.onstop = () => res();
-      rec!.onerror = () => rej(new Error('Video kaydı sırasında hata oluştu.'));
-    });
-    rec.start();
-    await new Promise((r) => setTimeout(r, durationMs));
-    if (rec.state !== 'inactive') {
-      rec.stop();
-    }
-    await done;
-    return { blob: new Blob(chunks, { type: chosen.mime }), ext: chosen.ext };
-  } finally {
-    if (rec && rec.state !== 'inactive') {
-      try {
+
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      stopSessionNow();
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const done = new Promise<void>((res, rej) => {
+        rec!.onstop = () => res();
+        rec!.onerror = () => rej(new Error('Video kaydı sırasında hata oluştu.'));
+      });
+      rec.start();
+      await new Promise<void>((r) => {
+        timer = setTimeout(() => {
+          timer = null;
+          r();
+        }, durationMs);
+      });
+      if (rec.state !== 'inactive') {
         rec.stop();
-      } catch {
-        // ignore
       }
+      await done;
+      if (aborted || opts.signal?.aborted) {
+        throw new Error('Video kaydı iptal edildi.');
+      }
+      return { blob: new Blob(chunks, { type: chosen.mime }), ext: chosen.ext };
+    } finally {
+      opts.signal?.removeEventListener('abort', onAbort);
     }
-    cleanupAudio();
-    ownedDestTracks.forEach((tr) => tr.stop());
-    videoStream.getTracks().forEach((tr) => tr.stop());
+  } finally {
+    _activeLiveStudioDisposers.delete(stopSessionNow);
+    stopSessionNow();
   }
 }
 
 /**
  * Talking-Tom style instant 2.8s Voice Echo ($0, pure Web Audio API!):
- * Records user's mic for ~2.8s, then plays it right back through crack-free dual-delay pitch-shift
- * or clean playbackRate / ring-mod while streaming live RMS amplitude for character lip-sync!
+ * Records user's mic for ~2.8s (negotiating cross-browser audio MIME via `mediaCaptureGuard`),
+ * sanitizes decoded PCM (`NaN`/`±Infinity` -> `0`), then plays it right back while streaming
+ * live RMS amplitude for character lip-sync!
  */
 export async function recordAndEchoVoiceFx(opts: {
   micStream: MediaStream | null;
   effect: VoiceEffectId;
   recordMs?: number;
+  signal?: AbortSignal;
+  acquireIfMissing?: boolean;
   onPhaseChange: (phase: 'recording' | 'playing' | 'idle') => void;
   onPlaybackLevel: (amp: number) => void;
 }): Promise<void> {
+  if (opts.signal?.aborted) {
+    opts.onPlaybackLevel(0);
+    opts.onPhaseChange('idle');
+    return;
+  }
+
   const ctx = soundEngine.getAudioContext();
   const master = soundEngine.getMasterOutput();
   if (!ctx || !master) {
@@ -671,8 +760,31 @@ export async function recordAndEchoVoiceFx(opts: {
     return;
   }
 
-  if (!opts.micStream || typeof MediaRecorder === 'undefined') {
+  let ownedLease: ManagedMediaLease | null = null;
+  let activeMicStream: MediaStream | null = opts.micStream;
+  if (!activeMicStream && opts.acquireIfMissing) {
+    try {
+      ownedLease = await acquireManagedUserMedia(
+        { audio: true },
+        { signal: opts.signal, bindNavEpoch: true }
+      );
+      activeMicStream = ownedLease.stream;
+    } catch {
+      ownedLease = null;
+      activeMicStream = null;
+    }
+  }
+
+  if (!activeMicStream || typeof MediaRecorder === 'undefined') {
+    ownedLease?.release();
     opts.onPhaseChange('playing');
+    let synthCancelled = false;
+    const cancelSynth = () => {
+      synthCancelled = true;
+    };
+    _activeLiveStudioDisposers.add(cancelSynth);
+    opts.signal?.addEventListener('abort', cancelSynth, { once: true });
+
     try {
       const baseFreq =
         opts.effect === 'chipmunk'
@@ -685,6 +797,7 @@ export async function recordAndEchoVoiceFx(opts: {
       const syllables = [1, 1.18, 0.92, 1.25, 1.05, 0.88];
       const startMs = performance.now();
       for (let i = 0; i < syllables.length; i++) {
+        if (synthCancelled || opts.signal?.aborted) break;
         const now = ctx.currentTime;
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
@@ -707,7 +820,7 @@ export async function recordAndEchoVoiceFx(opts: {
         osc.start(now);
         osc.stop(now + 0.19);
         const tEnd = startMs + (i + 1) * 210;
-        while (performance.now() < tEnd) {
+        while (!synthCancelled && !opts.signal?.aborted && performance.now() < tEnd) {
           opts.onPlaybackLevel(0.75);
           await new Promise((r) => setTimeout(r, 32));
         }
@@ -715,6 +828,8 @@ export async function recordAndEchoVoiceFx(opts: {
         await new Promise((r) => setTimeout(r, 40));
       }
     } finally {
+      opts.signal?.removeEventListener('abort', cancelSynth);
+      _activeLiveStudioDisposers.delete(cancelSynth);
       opts.onPlaybackLevel(0);
       opts.onPhaseChange('idle');
     }
@@ -726,12 +841,88 @@ export async function recordAndEchoVoiceFx(opts: {
   let analyser: AnalyserNode | null = null;
   let cleanupChain = () => {};
   let rafId = 0;
+  let recTimer: ReturnType<typeof setTimeout> | null = null;
   let playing = false;
+  let cancelled = false;
+
+  const abortActiveEcho = () => {
+    cancelled = true;
+    playing = false;
+    if (recTimer !== null) {
+      clearTimeout(recTimer);
+      recTimer = null;
+    }
+    if (rafId !== 0 && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    cleanupChain();
+    cleanupChain = () => {};
+    if (src) {
+      src.onended = null;
+      try {
+        src.stop();
+      } catch {
+        // ignore
+      }
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+      src = null;
+    }
+    if (analyser) {
+      try {
+        analyser.disconnect();
+      } catch {
+        // ignore
+      }
+      analyser = null;
+    }
+    if (ownedLease) {
+      ownedLease.release();
+      ownedLease = null;
+    }
+  };
+
+  _activeLiveStudioDisposers.add(abortActiveEcho);
+  opts.signal?.addEventListener('abort', abortActiveEcho, { once: true });
+
+  const audioTracks = activeMicStream.getAudioTracks();
+  const onTrackEnded = () => {
+    abortActiveEcho();
+  };
+  for (const tr of audioTracks) {
+    tr.addEventListener('ended', onTrackEnded, { once: true });
+  }
 
   try {
+    if (audioTracks.length === 0 || audioTracks.every((t) => t.readyState === 'ended')) {
+      return;
+    }
+
     opts.onPhaseChange('recording');
-    const audioStream = new MediaStream(opts.micStream.getAudioTracks());
-    rec = new MediaRecorder(audioStream);
+    const audioStream = new MediaStream(audioTracks);
+    const preferredMime = pickSupportedMediaRecorderMime('audio');
+    rec = preferredMime
+      ? (() => {
+          try {
+            return new MediaRecorder(audioStream, { mimeType: preferredMime });
+          } catch {
+            return new MediaRecorder(audioStream);
+          }
+        })()
+      : new MediaRecorder(audioStream);
+
+    const resolvedMime = rec.mimeType || preferredMime || 'audio/webm';
     const chunks: Blob[] = [];
     rec.ondataavailable = (ev) => {
       if (ev.data.size > 0) chunks.push(ev.data);
@@ -740,14 +931,38 @@ export async function recordAndEchoVoiceFx(opts: {
       rec!.onstop = () => res();
       rec!.onerror = () => res();
     });
-    rec.start();
-    await new Promise((r) => setTimeout(r, opts.recordMs ?? 2600));
-    if (rec.state !== 'inactive') rec.stop();
+    rec.start(100);
+    await new Promise<void>((r) => {
+      recTimer = setTimeout(() => {
+        recTimer = null;
+        r();
+      }, opts.recordMs ?? 2600);
+    });
+    if (rec && rec.state !== 'inactive') {
+      rec.stop();
+    }
     await stopped;
 
-    const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+    if (ownedLease) {
+      ownedLease.release();
+      ownedLease = null;
+    }
+
+    if (cancelled || opts.signal?.aborted || chunks.length === 0) {
+      return;
+    }
+
+    const blob = new Blob(chunks, { type: resolvedMime });
+    if (blob.size <= 0) return;
     const arr = await blob.arrayBuffer();
-    const audioBuf = await ctx.decodeAudioData(arr);
+    if (cancelled || opts.signal?.aborted) return;
+
+    const audioBuf = await ctx.decodeAudioData(arr.slice(0));
+    if (cancelled || opts.signal?.aborted || audioBuf.length <= 0) return;
+
+    for (let c = 0; c < audioBuf.numberOfChannels; c++) {
+      sanitizePcmFloat32Samples(audioBuf.getChannelData(c));
+    }
 
     opts.onPhaseChange('playing');
     src = ctx.createBufferSource();
@@ -776,15 +991,16 @@ export async function recordAndEchoVoiceFx(opts: {
     src.start();
 
     const pump = () => {
-      if (!playing || !analyser) return;
+      if (!playing || cancelled || !analyser) return;
       analyser.getByteTimeDomainData(data);
       let sum = 0;
       for (let i = 0; i < data.length; i++) {
         const v = (data[i] - 128) / 128;
         sum += v * v;
       }
-      opts.onPlaybackLevel(Math.min(1, Math.sqrt(sum / data.length) * 5.8));
-      if (playing && typeof requestAnimationFrame === 'function') {
+      const level = Math.sqrt(sum / data.length) * 5.8;
+      opts.onPlaybackLevel(Number.isFinite(level) ? Math.min(1, level) : 0);
+      if (playing && !cancelled && typeof requestAnimationFrame === 'function') {
         rafId = requestAnimationFrame(pump);
       }
     };
@@ -794,39 +1010,12 @@ export async function recordAndEchoVoiceFx(opts: {
   } catch {
     // Graceful cleanup if decode fails on silent virtual mic
   } finally {
-    playing = false;
-    if (rafId !== 0 && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
+    opts.signal?.removeEventListener('abort', abortActiveEcho);
+    for (const tr of audioTracks) {
+      tr.removeEventListener('ended', onTrackEnded);
     }
-    if (rec && rec.state !== 'inactive') {
-      try {
-        rec.stop();
-      } catch {
-        // ignore
-      }
-    }
-    cleanupChain();
-    if (src) {
-      src.onended = null;
-      try {
-        src.stop();
-      } catch {
-        // ignore
-      }
-      try {
-        src.disconnect();
-      } catch {
-        // ignore
-      }
-    }
-    if (analyser) {
-      try {
-        analyser.disconnect();
-      } catch {
-        // ignore
-      }
-    }
+    _activeLiveStudioDisposers.delete(abortActiveEcho);
+    abortActiveEcho();
     opts.onPlaybackLevel(0);
     opts.onPhaseChange('idle');
   }

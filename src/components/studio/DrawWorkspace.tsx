@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Minimize2, Plus } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
-import type { StudioCanvasEngine } from '../../engine/canvasEngine';
+import { isStalePersistAbortError, type StudioCanvasEngine } from '../../engine/canvasEngine';
+import { StorageQuotaError } from '../../engine/db';
+import { scopeEpochGuard } from '../../engine/scopeEpochGuard';
 import { soundEngine } from '../../engine/soundEngine';
 import { useT } from '../../i18n/translations';
 import { MotionPlayIcon } from '../ui/AnimatedStudioIcons';
@@ -25,9 +27,11 @@ export default function DrawWorkspace() {
     zenMode,
     toggleZenMode,
     setZenMode,
+    notify,
   } = useStudioStore();
   const t = useT();
   const engineRef = useRef<StudioCanvasEngine | null>(null);
+  const historyPersistChainRef = useRef<Promise<void> | null>(null);
   const lastPointerRef = useRef({ x: 480, y: 340 });
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -80,6 +84,7 @@ export default function DrawWorkspace() {
   const persistAfterHistory = (layerId: string | null) => {
     const eng = engineRef.current;
     if (!layerId || !eng) return;
+    const ticket = scopeEpochGuard.captureTicket('scope');
     const st = useStudioStore.getState();
     const proj = st.projects.find((p) => p.id === st.activeProjectId);
     const frame = proj?.frames[st.activeFrameIndex];
@@ -92,16 +97,43 @@ export default function DrawWorkspace() {
     const capturedProjId = proj.id;
     const capturedSceneId = proj.activeSceneId;
     const capturedFrameId = frame.id;
-    void eng.persistSnapshot(snap, layer.blobKey, frame.thumbKey).then((res) => {
-      updateLayerBlobAndThumb(
-        capturedFrameId,
-        layerId,
-        res.layerBlobKey,
-        res.thumbKey,
-        capturedProjId,
-        capturedSceneId
-      );
-    });
+    const existingLayerBlobKey = layer.blobKey;
+    const existingThumbKey = frame.thumbKey;
+    const canCommit = () =>
+      ticket.isCurrentScope() &&
+      useStudioStore.getState().projects.some((p) => p.id === capturedProjId);
+
+    const safePrev = (historyPersistChainRef.current ?? Promise.resolve()).catch(() => undefined);
+    const run = safePrev
+      .then(() =>
+        eng.persistSnapshot(snap, existingLayerBlobKey, existingThumbKey, {
+          ticket,
+          canCommit,
+        })
+      )
+      .then((res) => {
+        if (!res || !canCommit()) return;
+        updateLayerBlobAndThumb(
+          capturedFrameId,
+          layerId,
+          res.layerBlobKey,
+          res.thumbKey,
+          capturedProjId,
+          capturedSceneId
+        );
+      })
+      .catch((err: unknown) => {
+        if (isStalePersistAbortError(err)) return;
+        if (err instanceof StorageQuotaError) {
+          notify(t('storageQuotaExceededTitle'), 'error');
+        }
+      })
+      .finally(() => {
+        if (historyPersistChainRef.current === run) {
+          historyPersistChainRef.current = null;
+        }
+      });
+    historyPersistChainRef.current = run;
   };
 
   const handleUndo = () => persistAfterHistory(engineRef.current?.undo() ?? null);

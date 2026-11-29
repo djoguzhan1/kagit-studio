@@ -9,8 +9,21 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { flushActiveCanvasNow, registerCanvasFlusher, useStudioStore } from '../../store/useStudioStore';
-import { StudioCanvasEngine } from '../../engine/canvasEngine';
+import {
+  flushActiveCanvasNow,
+  registerCanvasActivityProbe,
+  registerCanvasFlusher,
+  useStudioStore,
+} from '../../store/useStudioStore';
+import { StudioCanvasEngine, isStalePersistAbortError } from '../../engine/canvasEngine';
+import { StorageQuotaError } from '../../engine/db';
+import {
+  isMediaIntakeAbortError,
+  mediaErrorToTranslationKey,
+  prepareValidatedStudioImage,
+  releaseCanvasMemory,
+} from '../../engine/mediaIntakeGate';
+import { scopeEpochGuard, type ScopeEpochTicket } from '../../engine/scopeEpochGuard';
 import { renderFrameComposite } from '../../engine/frameComposite';
 import { StudioAudioPlayer } from '../../engine/audioEngine';
 import { soundEngine } from '../../engine/soundEngine';
@@ -122,11 +135,18 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
 
   const persistQueueRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pickedColorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stageIntakeAbortRef = useRef<AbortController | null>(null);
+  const liveProjIdRef = useRef<string | null>(activeProjectId);
+  liveProjIdRef.current = activeProjectId;
+  const liveFrameIdRef = useRef<string | null>(frame?.id ?? null);
+  liveFrameIdRef.current = frame?.id ?? null;
+
   const pendingPersistRef = useRef<{
     projectId: string;
     sceneId?: string;
     frameId: string;
     layerId: string;
+    ticket: ScopeEpochTicket;
   } | null>(null);
   const inFlightPersistRef = useRef<Promise<void> | null>(null);
 
@@ -136,6 +156,7 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
       sceneId?: string;
       frameId: string;
       layerId: string;
+      ticket?: ScopeEpochTicket;
     }): Promise<void> => {
       if (persistQueueRef.current) {
         clearTimeout(persistQueueRef.current);
@@ -143,8 +164,16 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
       }
       const target = explicit ?? pendingPersistRef.current;
       pendingPersistRef.current = null;
+      const safeInFlight = (inFlightPersistRef.current ?? Promise.resolve()).catch(
+        () => undefined
+      );
       if (!target) {
-        return inFlightPersistRef.current ?? Promise.resolve();
+        return safeInFlight;
+      }
+
+      const ticket = target.ticket ?? scopeEpochGuard.captureTicket('scope');
+      if (!ticket.isCurrentScope()) {
+        return safeInFlight;
       }
 
       const eng = engineRef.current;
@@ -157,26 +186,35 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
       const curFrame = framesPool.find((f) => f.id === target.frameId);
       const curLayer = curFrame?.layers.find((l) => l.id === target.layerId);
       if (!eng || !curProj || !curFrame || !curLayer || eng.getLoadedFrameId() !== curFrame.id) {
-        return inFlightPersistRef.current ?? Promise.resolve();
+        return safeInFlight;
       }
 
       // Synchronously snapshot layer + composite thumbnail BEFORE any await so frame/scene/project transitions NEVER race!
       const snap = eng.snapshotLayerAndThumbSync(curLayer.id);
       if (!snap) {
-        return inFlightPersistRef.current ?? Promise.resolve();
+        return safeInFlight;
       }
 
-      const prevPromise = inFlightPersistRef.current ?? Promise.resolve();
       const capturedProjId = curProj.id;
       const capturedSceneId = targetSceneId;
       const capturedFrameId = curFrame.id;
       const capturedLayerId = curLayer.id;
       const existingLayerBlobKey = curLayer.blobKey;
       const existingThumbKey = curFrame.thumbKey;
+      const canCommit = () =>
+        ticket.isCurrentScope() &&
+        useStudioStore.getState().projects.some((projItem) => projItem.id === capturedProjId);
 
-      const p = prevPromise
-        .then(() => eng.persistSnapshot(snap, existingLayerBlobKey, existingThumbKey))
+      // Fault-isolated non-poisoning chain: a single null toBlob or quota error NEVER blocks subsequent strokes!
+      const p = safeInFlight
+        .then(() =>
+          eng.persistSnapshot(snap, existingLayerBlobKey, existingThumbKey, {
+            ticket,
+            canCommit,
+          })
+        )
         .then((res) => {
+          if (!res || !canCommit()) return;
           updateLayerBlobAndThumb(
             capturedFrameId,
             capturedLayerId,
@@ -186,17 +224,24 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
             capturedSceneId
           );
         })
+        .catch((err: unknown) => {
+          if (isStalePersistAbortError(err)) return;
+          if (err instanceof StorageQuotaError) {
+            notify(t('storageQuotaExceededTitle'), 'error');
+          }
+        })
         .finally(() => {
           if (inFlightPersistRef.current === p) inFlightPersistRef.current = null;
         });
       inFlightPersistRef.current = p;
       return p;
     },
-    [engineRef, updateLayerBlobAndThumb]
+    [engineRef, notify, t, updateLayerBlobAndThumb]
   );
 
   const flushPersistLayer = useCallback(
     (layerId: string, targetFrameId?: string) => {
+      const ticket = scopeEpochGuard.captureTicket('scope');
       const state = useStudioStore.getState();
       const curProj = state.projects.find((p) => p.id === state.activeProjectId);
       const fid = targetFrameId ?? curProj?.frames[state.activeFrameIndex]?.id;
@@ -206,6 +251,7 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
         sceneId: curProj.activeSceneId,
         frameId: fid,
         layerId,
+        ticket,
       };
       if (persistQueueRef.current) clearTimeout(persistQueueRef.current);
       persistQueueRef.current = setTimeout(() => {
@@ -216,14 +262,83 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
     [flushPersistNow]
   );
 
-  // Register synchronous flusher so frame switches, duplicate, play, scenes, and export NEVER lose the latest stroke!
+  const importExternalStageImage = useCallback(
+    async (file: Blob) => {
+      if (useStudioStore.getState().isPlaying) return;
+      const ticket = scopeEpochGuard.captureTicket('nav');
+      stageIntakeAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      stageIntakeAbortRef.current = ctrl;
+      const onScopeAbort = () => ctrl.abort();
+      ticket.signal.addEventListener('abort', onScopeAbort, { once: true });
+
+      try {
+        const prepared = await prepareValidatedStudioImage(file, {
+          maxDimension: 2048,
+          preserveAlpha: true,
+          signal: ctrl.signal,
+        });
+        try {
+          if (!ticket.isCurrentNav() || ctrl.signal.aborted || !engineRef.current) {
+            return;
+          }
+          if (engineRef.current.placeExternalCanvasAsFloating(prepared.canvas)) {
+            setHasSessionStroke(true);
+            soundEngine.paperFlip();
+            notify(t('stageSelectionPasted'), 'info');
+          }
+        } finally {
+          releaseCanvasMemory(prepared.canvas);
+        }
+      } catch (err) {
+        if (isMediaIntakeAbortError(err) || isStalePersistAbortError(err)) return;
+        notify(t(mediaErrorToTranslationKey(err)), 'error');
+      } finally {
+        ticket.signal.removeEventListener('abort', onScopeAbort);
+        if (stageIntakeAbortRef.current === ctrl) {
+          stageIntakeAbortRef.current = null;
+        }
+      }
+    },
+    [engineRef, notify, t]
+  );
+
+  // Register synchronous flusher + live drawing/dirty probe so transitions & sign-out NEVER lose or leak strokes!
   useEffect(() => {
     registerCanvasFlusher(() => flushPersistNow());
+    registerCanvasActivityProbe(() => {
+      const eng = engineRef.current;
+      const drawingNow = Boolean(eng?.isCurrentlyDrawing());
+      const persistPending =
+        persistQueueRef.current !== null ||
+        pendingPersistRef.current !== null ||
+        inFlightPersistRef.current !== null;
+      return {
+        busy: drawingNow || persistPending,
+        dirty: drawingNow || persistPending || Boolean(eng?.hasFloatingSelection()),
+        projectId: liveProjIdRef.current,
+        frameId: eng?.getLoadedFrameId() ?? liveFrameIdRef.current,
+      };
+    });
     return () => {
+      stageIntakeAbortRef.current?.abort();
+      stageIntakeAbortRef.current = null;
+      if (persistQueueRef.current) {
+        clearTimeout(persistQueueRef.current);
+        persistQueueRef.current = null;
+      }
       void flushPersistNow();
       registerCanvasFlusher(null);
+      registerCanvasActivityProbe(null);
     };
-  }, [flushPersistNow]);
+  }, [flushPersistNow, engineRef]);
+
+  useEffect(() => {
+    return () => {
+      stageIntakeAbortRef.current?.abort();
+      stageIntakeAbortRef.current = null;
+    };
+  }, [activeProjectId]);
 
   // Trigger 115ms paper flip micro-animation on manual frame changes + 85ms Audio Scrub!
   useEffect(() => {
@@ -280,7 +395,13 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
       const cp = st.projects.find((p) => p.id === st.activeProjectId);
       const cf = cp?.frames.find((f) => f.id === committedFrameId);
       if (cf && !cf.thumbKey) {
-        void flushPersistNow({ frameId: committedFrameId, layerId });
+        void flushPersistNow({
+          projectId: cp?.id,
+          sceneId: cp?.activeSceneId,
+          frameId: committedFrameId,
+          layerId,
+          ticket: scopeEpochGuard.captureTicket('scope'),
+        });
       } else {
         flushPersistLayer(layerId, committedFrameId);
       }
@@ -796,16 +917,38 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
       }
     };
 
+    const onPaste = (e: ClipboardEvent) => {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const files = e.clipboardData?.files;
+      if (files && files.length > 0) {
+        e.preventDefault();
+        void importExternalStageImage(files[0]);
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('paste', onPaste);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('paste', onPaste);
     };
   }, [
     engineRef,
     flushPersistLayer,
     flushPersistNow,
+    importExternalStageImage,
     selectFrame,
     setPlaying,
     updateOnion,
@@ -1093,9 +1236,25 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
 
   const isPortraitOrSquare = project.height >= project.width;
 
+  const handleStageDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    const types = e.dataTransfer?.types ? Array.from(e.dataTransfer.types) : [];
+    if (!types.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleStageDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    const files = e.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    e.preventDefault();
+    void importExternalStageImage(files[0]);
+  };
+
   return (
     <div
       ref={stageRef}
+      onDragOver={handleStageDragOver}
+      onDrop={handleStageDrop}
       className="relative flex-1 desk-surface-mat overflow-hidden flex items-center justify-center px-3 pb-7 pt-11 sm:px-5 sm:pb-8 sm:pt-10 select-none"
     >
       {/* Live 120 FPS Dual-Contrast Brush Size Ring Cursor (stage-relative at all breakpoints!) */}

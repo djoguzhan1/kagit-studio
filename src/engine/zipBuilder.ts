@@ -3,9 +3,20 @@
  * - Zero-copy Blob assembly (no 2-3x `.buffer.slice()` RAM duplication)
  * - Valid MS-DOS modification timestamps (>= 1980-01-01)
  * - Strict IEEE CRC-32 integrity verification + buffer bounds safety on read
- * - Full Method 0 (Store) AND Method 8 (Deflate) decompression support so `.inktrope.zip` /
- *   `.kagit.zip` / `.kagit25d` archives re-compressed by Finder, Explorer, or 7-Zip open cleanly!
+ * - Full Method 0 (Store) AND Method 8 (Deflate) decompression support with streaming
+ *   `runningActualBytes` (`250 MB` total / `32 MB` single-entry) zip-bomb cutoff (`VETO-S2-08`)!
  */
+
+import {
+  ArchiveValidationError,
+  DEFAULT_COMPRESSION_RATIO_MIN_BYTES,
+  MAX_ARCHIVE_ENTRIES,
+  MAX_ARCHIVE_SINGLE_ENTRY_BYTES,
+  MAX_ARCHIVE_TOTAL_UNCOMPRESSED,
+  MAX_COMPRESSION_RATIO,
+  preflightVerifyZipCentralDir,
+  type ZipCentralDirPreflightOptions,
+} from './archiveValidator';
 
 const CRC_TABLE = new Uint32Array(256);
 for (let i = 0; i < 256; i++) {
@@ -104,8 +115,26 @@ function buildHuffmanDecoder(lengths: Uint8Array): HuffmanTable {
   return { counts, symbols, maxBits };
 }
 
-/** Pure-TS RFC 1951 raw Inflate decoder with strict uncompressed size cap */
-export function inflateRawSync(src: Uint8Array, maxOutBytes = 250 * 1024 * 1024): Uint8Array {
+class InflateBudgetExceededError extends Error {
+  readonly requestedBytes: number;
+  readonly limitBytes: number;
+
+  constructor(requestedBytes: number, limitBytes: number) {
+    super(`ZIP decompression size (${requestedBytes} B) exceeds safety limit (${limitBytes} B)`);
+    this.name = 'InflateBudgetExceededError';
+    this.requestedBytes = requestedBytes;
+    this.limitBytes = limitBytes;
+  }
+}
+
+/** Pure-TS RFC 1951 raw Inflate decoder with strict streaming uncompressed size cap */
+export function inflateRawSync(
+  src: Uint8Array,
+  maxOutBytes = MAX_ARCHIVE_TOTAL_UNCOMPRESSED
+): Uint8Array {
+  if (maxOutBytes < 0 || !Number.isFinite(maxOutBytes)) {
+    throw new InflateBudgetExceededError(1, 0);
+  }
   let bitPos = 0;
   const totalBits = src.length * 8;
 
@@ -139,13 +168,16 @@ export function inflateRawSync(src: Uint8Array, maxOutBytes = 250 * 1024 * 1024)
     throw new Error('Corrupt Deflate Huffman code');
   };
 
-  let out = new Uint8Array(Math.min(Math.max(256, src.length * 3), 65536));
+  const initialCap = Math.min(maxOutBytes, Math.min(Math.max(256, src.length * 3), 65_536));
+  let out = new Uint8Array(Math.max(0, initialCap));
   let outLen = 0;
   const ensureCap = (extra: number) => {
     const needed = outLen + extra;
-    if (needed > maxOutBytes) throw new Error('ZIP decompression size exceeds safety limit');
+    if (needed > maxOutBytes) {
+      throw new InflateBudgetExceededError(needed, maxOutBytes);
+    }
     if (needed <= out.length) return;
-    let nextCap = out.length * 2;
+    let nextCap = Math.max(256, out.length * 2);
     while (nextCap < needed) nextCap *= 2;
     const next = new Uint8Array(Math.min(maxOutBytes, nextCap));
     next.set(out.subarray(0, outLen));
@@ -181,22 +213,26 @@ export function inflateRawSync(src: Uint8Array, maxOutBytes = 250 * 1024 * 1024)
         for (let i = 0; i < hclen; i++) clLens[CL_ORDER[i]] = readBits(3);
         const clTree = buildHuffmanDecoder(clLens);
 
-        const allLens = new Uint8Array(hlit + hdist);
+        const totalCodeLens = hlit + hdist;
+        const allLens = new Uint8Array(totalCodeLens);
         let idx = 0;
-        while (idx < hlit + hdist) {
+        while (idx < totalCodeLens) {
           const sym = decodeSym(clTree);
           if (sym < 16) {
             allLens[idx++] = sym;
           } else if (sym === 16) {
             if (idx === 0) throw new Error('Invalid Deflate repeat');
             const rep = readBits(2) + 3;
+            if (idx + rep > totalCodeLens) throw new Error('Deflate code-length overflow');
             const prev = allLens[idx - 1];
             for (let r = 0; r < rep; r++) allLens[idx++] = prev;
           } else if (sym === 17) {
             const rep = readBits(3) + 3;
+            if (idx + rep > totalCodeLens) throw new Error('Deflate zero-run overflow');
             idx += rep;
           } else {
             const rep = readBits(7) + 11;
+            if (idx + rep > totalCodeLens) throw new Error('Deflate long zero-run overflow');
             idx += rep;
           }
         }
@@ -246,10 +282,22 @@ const FIXED_LIT_CODES = (() => {
     for (let i = 0; i < n; i++) r = (r << 1) | ((v >>> i) & 1);
     return r;
   };
-  for (let i = 0; i <= 143; i++) { bits[i] = 8; codes[i] = rev(0x30 + i, 8); }
-  for (let i = 144; i <= 255; i++) { bits[i] = 9; codes[i] = rev(0x190 + (i - 144), 9); }
-  for (let i = 256; i <= 279; i++) { bits[i] = 7; codes[i] = rev(i - 256, 7); }
-  for (let i = 280; i <= 287; i++) { bits[i] = 8; codes[i] = rev(0xc0 + (i - 280), 8); }
+  for (let i = 0; i <= 143; i++) {
+    bits[i] = 8;
+    codes[i] = rev(0x30 + i, 8);
+  }
+  for (let i = 144; i <= 255; i++) {
+    bits[i] = 9;
+    codes[i] = rev(0x190 + (i - 144), 9);
+  }
+  for (let i = 256; i <= 279; i++) {
+    bits[i] = 7;
+    codes[i] = rev(i - 256, 7);
+  }
+  for (let i = 280; i <= 287; i++) {
+    bits[i] = 8;
+    codes[i] = rev(0xc0 + (i - 280), 8);
+  }
   return { codes, bits, rev };
 })();
 
@@ -299,7 +347,7 @@ export function deflateRawSync(src: Uint8Array): Uint8Array {
     let bestDist = 0;
 
     if (pos + 3 <= src.length) {
-      const h = (((src[pos] << 10) ^ (src[pos + 1] << 5) ^ src[pos + 2]) & 0x7fff);
+      const h = ((src[pos] << 10) ^ (src[pos + 1] << 5) ^ src[pos + 2]) & 0x7fff;
       let match = head[h];
       prev[pos] = match;
       head[h] = pos;
@@ -333,7 +381,7 @@ export function deflateRawSync(src: Uint8Array): Uint8Array {
       for (let step = 1; step < bestLen; step++) {
         const p = pos + step;
         if (p + 3 <= src.length) {
-          const hh = (((src[p] << 10) ^ (src[p + 1] << 5) ^ src[p + 2]) & 0x7fff);
+          const hh = ((src[p] << 10) ^ (src[p + 1] << 5) ^ src[p + 2]) & 0x7fff;
           prev[p] = head[hh];
           head[hh] = p;
         }
@@ -435,105 +483,153 @@ export function buildZipBlob(entries: ZipEntryInput[], modDate = new Date()): Bl
   return new Blob(blobParts, { type: 'application/zip' });
 }
 
+export type ZipExtractBudgetOptions = ZipCentralDirPreflightOptions;
+
 /**
  * Safely parses Store (`method=0`) AND Deflate (`method=8`) entries from a ZIP archive
- * with strict buffer bounds checking, 250 MB zip-bomb guard, and IEEE CRC-32 verification!
+ * with authentic EOCD -> Central Directory validation, streaming `runningActualBytes`
+ * (`250 MB` total / `32 MB` single-entry) zip-bomb cutoff, and IEEE CRC-32 verification!
  */
-export function parseZipBytes(buf: Uint8Array): Map<string, Uint8Array> {
-  if (buf.byteLength < 22) {
-    throw new Error('Invalid or truncated ZIP archive');
-  }
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const dec = new TextDecoder();
+export function extractZipEntries(
+  buf: Uint8Array,
+  opts?: ZipExtractBudgetOptions
+): Map<string, Uint8Array> {
+  const maxTotalUncompressed =
+    opts?.maxTotalUncompressedBytes ?? MAX_ARCHIVE_TOTAL_UNCOMPRESSED;
+  const maxSingleEntryBytes =
+    opts?.maxSingleEntryBytes ?? MAX_ARCHIVE_SINGLE_ENTRY_BYTES;
+  const maxEntries = opts?.maxEntries ?? MAX_ARCHIVE_ENTRIES;
+  const maxCompressionRatio = opts?.maxCompressionRatio ?? MAX_COMPRESSION_RATIO;
+  const ratioMinBytes =
+    opts?.compressionRatioMinBytes ?? DEFAULT_COMPRESSION_RATIO_MIN_BYTES;
+
+  const summary = preflightVerifyZipCentralDir(buf, {
+    ...opts,
+    maxTotalUncompressedBytes: maxTotalUncompressed,
+    maxSingleEntryBytes,
+    maxEntries,
+    maxCompressionRatio,
+    compressionRatioMinBytes: ratioMinBytes,
+  });
+
   const map = new Map<string, Uint8Array>();
+  let runningActualBytes = 0;
 
-  // Locate EOCD record from tail
-  let eocdPos = -1;
-  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 65557); i--) {
-    if (dv.getUint32(i, true) === 0x06054b50) {
-      eocdPos = i;
-      break;
+  for (const entry of summary.entries) {
+    if (entry.isDirectory) continue;
+
+    const rawSlice = buf.subarray(entry.dataStart, entry.dataEnd);
+    const remainingTotalBudget = maxTotalUncompressed - runningActualBytes;
+    if (remainingTotalBudget < 0) {
+      throw new ArchiveValidationError(
+        'ARCHIVE_TOO_LARGE',
+        'archiveErrTooLarge',
+        'ZIP archive exceeds maximum safe uncompressed size'
+      );
     }
-  }
-  if (eocdPos < 0) throw new Error('Invalid ZIP archive (missing EOCD)');
 
-  const count = dv.getUint16(eocdPos + 10, true);
-  let ptr = dv.getUint32(eocdPos + 16, true);
-  if (ptr > buf.byteLength) {
-    throw new Error('Corrupt ZIP central directory offset');
-  }
-
-  let totalUncompressed = 0;
-  const maxTotalUncompressed = 250 * 1024 * 1024;
-
-  for (let i = 0; i < count; i++) {
-    if (ptr + 46 > buf.byteLength) {
-      throw new Error('Truncated ZIP central directory entry');
-    }
-    if (dv.getUint32(ptr, true) !== 0x02014b50) {
-      throw new Error('Invalid ZIP central directory signature');
-    }
-    const method = dv.getUint16(ptr + 10, true);
-    const expectedCrc = dv.getUint32(ptr + 16, true);
-    const compSize = dv.getUint32(ptr + 20, true);
-    const uncompSize = dv.getUint32(ptr + 24, true);
-    const nameLen = dv.getUint16(ptr + 28, true);
-    const extraLen = dv.getUint16(ptr + 30, true);
-    const commentLen = dv.getUint16(ptr + 32, true);
-    const localOffset = dv.getUint32(ptr + 42, true);
-
-    if (ptr + 46 + nameLen + extraLen + commentLen > buf.byteLength) {
-      throw new Error('Truncated ZIP central directory filename');
-    }
-    const name = dec.decode(buf.subarray(ptr + 46, ptr + 46 + nameLen));
-
-    // Skip directory pseudo-entries cleanly
-    if (!name.endsWith('/')) {
-      if (localOffset + 30 > buf.byteLength) {
-        throw new Error(`Truncated ZIP local header for ${name}`);
+    let extracted: Uint8Array;
+    if (entry.method === 0) {
+      if (rawSlice.byteLength > maxSingleEntryBytes) {
+        throw new ArchiveValidationError(
+          'ENTRY_TOO_LARGE',
+          'archiveErrEntryTooLarge',
+          `ZIP single entry "${entry.name}" exceeds ${maxSingleEntryBytes} B limit`
+        );
       }
-      if (dv.getUint32(localOffset, true) !== 0x04034b50) {
-        throw new Error(`Invalid ZIP local header signature for ${name}`);
+      if (runningActualBytes + rawSlice.byteLength > maxTotalUncompressed) {
+        throw new ArchiveValidationError(
+          'ARCHIVE_TOO_LARGE',
+          'archiveErrTooLarge',
+          'ZIP archive exceeds maximum safe uncompressed size'
+        );
       }
-      const lNameLen = dv.getUint16(localOffset + 26, true);
-      const lExtraLen = dv.getUint16(localOffset + 28, true);
-      const dataStart = localOffset + 30 + lNameLen + lExtraLen;
-      const dataEnd = dataStart + compSize;
-      if (dataStart < 0 || dataEnd > buf.byteLength) {
-        throw new Error(`Truncated ZIP entry payload for ${name}`);
-      }
-
-      const rawSlice = buf.subarray(dataStart, dataEnd);
-      let extracted: Uint8Array;
-      if (method === 0) {
-        extracted = new Uint8Array(rawSlice.byteLength);
-        extracted.set(rawSlice);
-      } else if (method === 8) {
-        const inflated = inflateRawSync(rawSlice, maxTotalUncompressed - totalUncompressed);
+      extracted = new Uint8Array(rawSlice.byteLength);
+      extracted.set(rawSlice);
+    } else if (entry.method === 8) {
+      const streamBudget = Math.min(maxSingleEntryBytes, remainingTotalBudget);
+      try {
+        const inflated = inflateRawSync(rawSlice, streamBudget);
         extracted = new Uint8Array(inflated.byteLength);
         extracted.set(inflated);
-      } else {
-        throw new Error(`Unsupported ZIP compression method (${method}) for ${name}`);
+      } catch (err) {
+        if (err instanceof InflateBudgetExceededError) {
+          if (remainingTotalBudget < maxSingleEntryBytes) {
+            throw new ArchiveValidationError(
+              'ARCHIVE_TOO_LARGE',
+              'archiveErrTooLarge',
+              `Streaming ZIP decompression exceeded ${maxTotalUncompressed} B total budget`
+            );
+          }
+          throw new ArchiveValidationError(
+            'ENTRY_TOO_LARGE',
+            'archiveErrEntryTooLarge',
+            `Streaming ZIP single entry "${entry.name}" exceeded ${maxSingleEntryBytes} B limit`
+          );
+        }
+        throw new ArchiveValidationError(
+          'INVALID_FORMAT',
+          'archiveErrInvalidFormat',
+          err instanceof Error ? err.message : 'Corrupt Deflate stream in ZIP'
+        );
       }
-
-      if (uncompSize !== 0xffffffff && extracted.byteLength !== uncompSize) {
-        throw new Error(`ZIP entry size mismatch for ${name}`);
-      }
-      totalUncompressed += extracted.byteLength;
-      if (totalUncompressed > maxTotalUncompressed) {
-        throw new Error('ZIP archive exceeds maximum safe uncompressed size');
-      }
-
-      const actualCrc = crc32(extracted);
-      if (actualCrc !== expectedCrc) {
-        throw new Error(`ZIP CRC-32 integrity check failed for ${name}`);
-      }
-
-      map.set(name, extracted);
+    } else {
+      throw new ArchiveValidationError(
+        'INVALID_FORMAT',
+        'archiveErrInvalidFormat',
+        `Unsupported ZIP compression method (${entry.method}) for ${entry.name}`
+      );
     }
 
-    ptr += 46 + nameLen + extraLen + commentLen;
+    // Enforce actual post-inflate compression ratio against lying Data-Descriptor (`flag & 8`) streams
+    if (
+      extracted.byteLength >= ratioMinBytes &&
+      (rawSlice.byteLength === 0 || extracted.byteLength / rawSlice.byteLength > maxCompressionRatio)
+    ) {
+      throw new ArchiveValidationError(
+        'UNSAFE_CONTENT',
+        'archiveErrUnsafeContent',
+        `Actual inflated ZIP entry "${entry.name}" exceeded ${maxCompressionRatio}:1 ratio`
+      );
+    }
+
+    // Verify Central Directory declared size (allowing streaming `flag & 8` ONLY if declared was 0 in custom writers)
+    const isStreamingDescriptor = (entry.flags & 0x0008) !== 0 && entry.uncompSize === 0;
+    if (!isStreamingDescriptor && extracted.byteLength !== entry.uncompSize) {
+      throw new ArchiveValidationError(
+        'INVALID_FORMAT',
+        'archiveErrInvalidFormat',
+        `ZIP entry size mismatch for ${entry.name}`
+      );
+    }
+
+    runningActualBytes += extracted.byteLength;
+    if (runningActualBytes > maxTotalUncompressed) {
+      throw new ArchiveValidationError(
+        'ARCHIVE_TOO_LARGE',
+        'archiveErrTooLarge',
+        'ZIP archive exceeds maximum safe uncompressed size'
+      );
+    }
+
+    const actualCrc = crc32(extracted);
+    if (actualCrc !== entry.expectedCrc) {
+      throw new ArchiveValidationError(
+        'INVALID_FORMAT',
+        'archiveErrInvalidFormat',
+        `ZIP CRC-32 integrity check failed for ${entry.name}`
+      );
+    }
+
+    map.set(entry.name, extracted);
   }
 
   return map;
+}
+
+export function parseZipBytes(
+  buf: Uint8Array,
+  opts?: ZipExtractBudgetOptions
+): Map<string, Uint8Array> {
+  return extractZipEntries(buf, opts);
 }

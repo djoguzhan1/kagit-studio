@@ -5,6 +5,14 @@ import {
   stripPaperBackgroundBfsRGBA,
   type LocalPaperMap,
 } from './characterIntakeEngine';
+import {
+  DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+  DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+  MediaIntakeError,
+  decodeValidatedImageToCanvas,
+  releaseCanvasMemory,
+  sniffAndValidateImageHeader,
+} from './mediaIntakeGate';
 
 /**
  * INKTROPE V4 — 5-Line Anchor Calibration, A4 Multi-Pose Turnaround Slicer & Style-Lock Filter.
@@ -976,11 +984,70 @@ export function rgbaToCanvas(rgba: Uint8ClampedArray, w: number, h: number): HTM
   return c;
 }
 
+/**
+ * Reads RGBA pixels from a bounded temporary CPU analysis canvas (`willReadFrequently: true` ONLY
+ * on the disposable scratch surface, zeroed via `releaseCanvasMemory` — `VETO-S3-12`), preventing
+ * `> 8192 px` / `> 25 MP` `getImageData` memory spikes and preserving caller GPU scene acceleration.
+ */
+function readBoundedCanvasRgba(
+  srcCanvas: HTMLCanvasElement,
+  maxAnalysisDim: number
+): { data: Uint8ClampedArray; width: number; height: number } | null {
+  if (!srcCanvas || srcCanvas.width <= 0 || srcCanvas.height <= 0) {
+    return null;
+  }
+  const rawW = srcCanvas.width;
+  const rawH = srcCanvas.height;
+  if (
+    rawW > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+    rawH > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+    rawW * rawH > DEFAULT_MAX_INTAKE_IMAGE_PIXELS
+  ) {
+    throw new MediaIntakeError(
+      'DIMENSIONS_EXCEEDED',
+      'intakeErrDimensionsExceeded',
+      `Turnaround canvas dimensions (${rawW}x${rawH}) exceed safe limit.`,
+      { width: rawW, height: rawH }
+    );
+  }
+
+  const scale = Math.min(1, Math.max(16, maxAnalysisDim) / Math.max(1, rawW, rawH));
+  const tw = Math.max(1, Math.round(rawW * scale));
+  const th = Math.max(1, Math.round(rawH * scale));
+
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    const tmp = document.createElement('canvas');
+    tmp.width = tw;
+    tmp.height = th;
+    try {
+      const tctx = tmp.getContext('2d', { willReadFrequently: true });
+      if (!tctx) return null;
+      tctx.clearRect(0, 0, tw, th);
+      tctx.drawImage(srcCanvas, 0, 0, tw, th);
+      return {
+        data: tctx.getImageData(0, 0, tw, th).data,
+        width: tw,
+        height: th,
+      };
+    } finally {
+      releaseCanvasMemory(tmp);
+    }
+  }
+
+  const fallbackCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+  if (!fallbackCtx) return null;
+  return {
+    data: fallbackCtx.getImageData(0, 0, rawW, rawH).data,
+    width: rawW,
+    height: rawH,
+  };
+}
+
 export function extractViewAnchorsFromCanvas(canvas: HTMLCanvasElement): ViewAnchors {
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx || canvas.width < 8 || canvas.height < 8) return defaultViewAnchors();
-  const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-  return extractViewAnchorsRGBA(data, canvas.width, canvas.height);
+  if (!canvas || canvas.width < 8 || canvas.height < 8) return defaultViewAnchors();
+  const sample = readBoundedCanvasRgba(canvas, 1024);
+  if (!sample || sample.width < 8 || sample.height < 8) return defaultViewAnchors();
+  return extractViewAnchorsRGBA(sample.data, sample.width, sample.height);
 }
 
 export function alignViewCanvasToReference(
@@ -990,8 +1057,9 @@ export function alignViewCanvasToReference(
   source: ViewSourceKind,
   outSize = 512
 ): RigViewSlot {
-  const ctx = srcCanvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) {
+  const safeOutSize = Math.max(32, Math.min(2048, Math.round(outSize)));
+  const sample = readBoundedCanvasRgba(srcCanvas, 1536);
+  if (!sample) {
     return {
       angle,
       dataUrl: srcCanvas.toDataURL('image/png'),
@@ -1002,19 +1070,21 @@ export function alignViewCanvasToReference(
       createdAt: Date.now(),
     };
   }
-  const srcData = ctx.getImageData(0, 0, srcCanvas.width, srcCanvas.height).data;
   const aligned = alignViewToReferenceRGBA(
-    srcData,
-    srcCanvas.width,
-    srcCanvas.height,
+    sample.data,
+    sample.width,
+    sample.height,
     refAnchors,
-    outSize,
-    outSize
+    safeOutSize,
+    safeOutSize
   );
   const outCanvas = rgbaToCanvas(aligned.rgba, aligned.width, aligned.height);
-  const dataUrl = outCanvas.toDataURL('image/png');
-  outCanvas.width = 0;
-  outCanvas.height = 0;
+  let dataUrl = '';
+  try {
+    dataUrl = outCanvas.toDataURL('image/png');
+  } finally {
+    releaseCanvasMemory(outCanvas);
+  }
   return {
     angle,
     dataUrl,
@@ -1031,37 +1101,40 @@ export function applyStyleLockToCanvas(
   refCanvas: HTMLCanvasElement,
   strength = 0.78
 ): HTMLCanvasElement {
-  const aiCtx = aiCanvas.getContext('2d', { willReadFrequently: true });
-  const refCtx = refCanvas.getContext('2d', { willReadFrequently: true });
-  if (!aiCtx || !refCtx) return aiCanvas;
-  const aiData = aiCtx.getImageData(0, 0, aiCanvas.width, aiCanvas.height).data;
-  const refData = refCtx.getImageData(0, 0, refCanvas.width, refCanvas.height).data;
+  const aiSample = readBoundedCanvasRgba(aiCanvas, 1536);
+  const refSample = readBoundedCanvasRgba(refCanvas, 1024);
+  if (!aiSample || !refSample) return aiCanvas;
   const locked = applyStyleLockFilterRGBA(
-    aiData,
-    aiCanvas.width,
-    aiCanvas.height,
-    refData,
-    refCanvas.width,
-    refCanvas.height,
+    aiSample.data,
+    aiSample.width,
+    aiSample.height,
+    refSample.data,
+    refSample.width,
+    refSample.height,
     strength
   );
-  return rgbaToCanvas(locked, aiCanvas.width, aiCanvas.height);
+  return rgbaToCanvas(locked, aiSample.width, aiSample.height);
 }
 
 export function splitMultiPoseSheetCanvas(
   sheetCanvas: HTMLCanvasElement,
   targetSize = 512
 ): { slots: RigViewSlot[]; layout: MultiPoseSliceResult['layout'] } {
-  const ctx = sheetCanvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return { slots: [], layout: 'single' };
-  const data = ctx.getImageData(0, 0, sheetCanvas.width, sheetCanvas.height).data;
-  const res = splitMultiPoseSheetRGBA(data, sheetCanvas.width, sheetCanvas.height, { targetSize });
+  const safeTargetSize = Math.max(32, Math.min(2048, Math.round(targetSize)));
+  const sample = readBoundedCanvasRgba(sheetCanvas, 2048);
+  if (!sample) return { slots: [], layout: 'single' };
+  const res = splitMultiPoseSheetRGBA(sample.data, sample.width, sample.height, {
+    targetSize: safeTargetSize,
+  });
   const now = Date.now();
   const slots: RigViewSlot[] = res.poses.map((p) => {
     const c = rgbaToCanvas(p.rgba, p.width, p.height);
-    const dataUrl = c.toDataURL('image/png');
-    c.width = 0;
-    c.height = 0;
+    let dataUrl = '';
+    try {
+      dataUrl = c.toDataURL('image/png');
+    } finally {
+      releaseCanvasMemory(c);
+    }
     return {
       angle: p.angle,
       dataUrl,
@@ -1073,6 +1146,33 @@ export function splitMultiPoseSheetCanvas(
     };
   });
   return { slots, layout: res.layout };
+}
+
+/**
+ * Validated Blob-to-Turnaround pipeline: enforces `0 ms` header validation + `<= 2048 px` decode
+ * before slicing an A4 multi-pose turnaround sheet, releasing temporary canvases in `finally`.
+ */
+export async function splitMultiPoseSheetBlob(
+  fileOrBlob: Blob,
+  targetSize = 512,
+  opts?: { maxDimension?: number; maxBytes?: number; signal?: AbortSignal }
+): Promise<{ slots: RigViewSlot[]; layout: MultiPoseSliceResult['layout'] }> {
+  await sniffAndValidateImageHeader(fileOrBlob, {
+    maxBytes: opts?.maxBytes,
+    maxDimension: DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+    maxPixels: DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+    signal: opts?.signal,
+  });
+  const decoded = await decodeValidatedImageToCanvas(fileOrBlob, {
+    maxDimension: Math.max(64, Math.min(2048, opts?.maxDimension ?? 2048)),
+    maxBytes: opts?.maxBytes,
+    signal: opts?.signal,
+  });
+  try {
+    return splitMultiPoseSheetCanvas(decoded.canvas, targetSize);
+  } finally {
+    releaseCanvasMemory(decoded.canvas);
+  }
 }
 
 const CANONICAL_ANGLE_ORDER: CharacterViewAngle[] = ['front', 'side', 'back', 'threeQuarter'];

@@ -1,3 +1,4 @@
+import { scopeEpochGuard } from './scopeEpochGuard';
 import type { DrawingAnatomy } from './cartoonMotionEngine';
 import type {
   ConformingMeshBuildOptions,
@@ -11,14 +12,21 @@ import type {
 } from './rigWorker';
 
 /**
- * Cancellable, Self-Healing, Idle-Reclaiming Client Queue for INKTROPE V4 Rig Web Worker.
+ * Non-Preemptive, Livelock-Free, Watchdog-Protected Client Queue for INKTROPE V4 Rig Web Worker.
  * - Zero static value imports of heavy rigging engines (`import type` only; main-thread fallbacks
- *   are loaded lazily via dynamic `await import(...)` only if Worker execution is unavailable or fails).
- * - Self-healing crash recovery (`consecutiveFailures` with temporary cooldown instead of permanent lockup).
- * - `AbortSignal` listener cleanup + `channelKey` superseding.
- * - Automatic `45_000 ms` idle `terminate()` to reclaim background Worker heap & JIT memory.
+ *   are loaded lazily via dynamic `await import(...)` only when `Worker` is unavailable or fails).
+ * - Non-preemptive channel coalescing (`VETO-S1-08`): During `60 Hz` pin/skeleton dragging on the
+ *   same `channelKey`, the currently running `inFlightByChannel` Worker job is NEVER killed via
+ *   `worker.terminate()`; intermediate unstarted updates coalesce into `pendingLatestByChannel`
+ *   and execute immediately on the already-warm Worker as soon as the active frame finishes.
+ * - True hang protection: Only if a single in-flight job fails to respond within `8_000 ms`
+ *   (`RIG_WORKER_WATCHDOG_MS`), or `onerror`/`onmessageerror` fires, is the Worker terminated
+ *   and cleanly respawned.
+ * - Call-time synchronous pixel snapshots (`rgba.slice()`) prevent mutated/detached buffer races.
+ * - Purges queued jobs on session/account transitions via `scopeEpochGuard.registerSessionPurgeHook`.
  */
 
+export const RIG_WORKER_WATCHDOG_MS = 8_000;
 const RIG_WORKER_IDLE_MS = 45_000;
 const MAX_CONSECUTIVE_FAILURES = 3;
 const FAILURE_COOLDOWN_MS = 5_000;
@@ -32,6 +40,7 @@ interface QueuedRigJob {
   reject: (err: Error) => void;
   cleanupAbort?: () => void;
   cancelled: boolean;
+  settled: boolean;
 }
 
 let _worker: Worker | null = null;
@@ -39,8 +48,15 @@ let _workerUnsupported = false;
 let _consecutiveFailures = 0;
 let _cooldownUntil = 0;
 let _idleTimer: ReturnType<typeof setTimeout> | null = null;
+let _watchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let _nextId = 1;
 let _inFlightJob: QueuedRigJob | null = null;
+
+/** Tracks currently executing job by `channelKey` (at most 1 in-flight job on the Worker). */
+const inFlightByChannel = new Map<string, QueuedRigJob>();
+/** Single-slot latest coalesced waiting job per `channelKey` (`O(1)` 60 Hz coalescing). */
+const pendingLatestByChannel = new Map<string, QueuedRigJob>();
+/** Fair FIFO dispatch queue containing unchanneled jobs and at most one entry per `channelKey`. */
 const _queue: QueuedRigJob[] = [];
 const _latestChannelReqId = new Map<string, number>();
 
@@ -50,10 +66,32 @@ function makeAbortError(): Error {
   return err;
 }
 
+function makeWorkerTimeoutError(): Error {
+  const err = new Error('workerErrTimeout');
+  err.name = 'TimeoutError';
+  return err;
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === 'AbortError' ||
+    err.name === 'TimeoutError' ||
+    err.message === 'workerErrTimeout'
+  );
+}
+
 function clearIdleTimer(): void {
   if (_idleTimer !== null) {
     clearTimeout(_idleTimer);
     _idleTimer = null;
+  }
+}
+
+function clearWatchdogTimer(): void {
+  if (_watchdogTimer !== null) {
+    clearTimeout(_watchdogTimer);
+    _watchdogTimer = null;
   }
 }
 
@@ -70,15 +108,50 @@ function scheduleIdleTerminate(): void {
 }
 
 function settleJobResolve(job: QueuedRigJob, res: RigWorkerResponse): void {
+  if (job.settled) return;
+  job.settled = true;
   job.cleanupAbort?.();
   job.cleanupAbort = undefined;
   job.resolve(res);
 }
 
 function settleJobReject(job: QueuedRigJob, err: Error): void {
+  if (job.settled) return;
+  job.settled = true;
   job.cleanupAbort?.();
   job.cleanupAbort = undefined;
   job.reject(err);
+}
+
+function clearInFlightTracking(job: QueuedRigJob | null): void {
+  clearWatchdogTimer();
+  if (job?.channelKey && inFlightByChannel.get(job.channelKey) === job) {
+    inFlightByChannel.delete(job.channelKey);
+  }
+  if (_inFlightJob === job) {
+    _inFlightJob = null;
+  }
+}
+
+function removeJobFromPendingQueue(job: QueuedRigJob): boolean {
+  if (job.channelKey && pendingLatestByChannel.get(job.channelKey) === job) {
+    pendingLatestByChannel.delete(job.channelKey);
+  }
+  const idx = _queue.indexOf(job);
+  if (idx >= 0) {
+    _queue.splice(idx, 1);
+    return true;
+  }
+  return false;
+}
+
+function drainAndRejectPendingQueue(makeErr: (job: QueuedRigJob) => Error): void {
+  pendingLatestByChannel.clear();
+  while (_queue.length > 0) {
+    const queued = _queue.shift()!;
+    queued.cancelled = true;
+    settleJobReject(queued, makeErr(queued));
+  }
 }
 
 function disposeWorkerHandle(w: Worker | null): void {
@@ -96,12 +169,13 @@ function disposeWorkerHandle(w: Worker | null): void {
 /** Explicitly terminates the idle or active RigWorker instance (auto-respawns on next request) */
 export function terminateRigWorkerNow(): void {
   clearIdleTimer();
+  clearWatchdogTimer();
   const prev = _worker;
   _worker = null;
   disposeWorkerHandle(prev);
   if (_inFlightJob) {
     const cur = _inFlightJob;
-    _inFlightJob = null;
+    clearInFlightTracking(cur);
     settleJobReject(
       cur,
       cur.cancelled || cur.signal?.aborted ? makeAbortError() : new Error('RigWorker terminated')
@@ -109,11 +183,35 @@ export function terminateRigWorkerNow(): void {
   }
 }
 
+function armInFlightWatchdog(activeWorker: Worker, job: QueuedRigJob): void {
+  clearWatchdogTimer();
+  _watchdogTimer = setTimeout(() => {
+    _watchdogTimer = null;
+    if (_inFlightJob !== job) return;
+    if (_worker === activeWorker) {
+      _worker = null;
+    }
+    clearIdleTimer();
+    disposeWorkerHandle(activeWorker);
+    clearInFlightTracking(job);
+
+    const aborted =
+      job.cancelled ||
+      Boolean(job.signal?.aborted) ||
+      Boolean(job.channelKey && (_latestChannelReqId.get(job.channelKey) ?? 0) > job.id);
+    // Watchdog timeouts do NOT increment `_consecutiveFailures` (prevents permanent fallback lockup)
+    settleJobReject(job, aborted ? makeAbortError() : makeWorkerTimeoutError());
+    pumpQueue();
+  }, RIG_WORKER_WATCHDOG_MS);
+  (_watchdogTimer as unknown as { unref?: () => void }).unref?.();
+}
+
 function handleWorkerCrash(crashedWorker: Worker, reason: string): void {
   if (_worker === crashedWorker) {
     _worker = null;
   }
   clearIdleTimer();
+  clearWatchdogTimer();
   disposeWorkerHandle(crashedWorker);
 
   _consecutiveFailures++;
@@ -123,7 +221,7 @@ function handleWorkerCrash(crashedWorker: Worker, reason: string): void {
 
   if (_inFlightJob) {
     const cur = _inFlightJob;
-    _inFlightJob = null;
+    clearInFlightTracking(cur);
     const aborted =
       cur.cancelled ||
       Boolean(cur.signal?.aborted) ||
@@ -132,14 +230,13 @@ function handleWorkerCrash(crashedWorker: Worker, reason: string): void {
   }
 
   if (_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-    while (_queue.length > 0) {
-      const queued = _queue.shift()!;
+    drainAndRejectPendingQueue((queued) => {
       const aborted =
         queued.cancelled ||
         Boolean(queued.signal?.aborted) ||
         Boolean(queued.channelKey && (_latestChannelReqId.get(queued.channelKey) ?? 0) > queued.id);
-      settleJobReject(queued, aborted ? makeAbortError() : new Error(reason));
-    }
+      return aborted ? makeAbortError() : new Error(reason);
+    });
     return;
   }
 
@@ -167,8 +264,8 @@ function getOrSpawnRigWorker(): Worker | null {
         _consecutiveFailures = 0;
       }
       const active = _inFlightJob;
-      if (active && active.id === res.id) {
-        _inFlightJob = null;
+      if (active && res && active.id === res.id) {
+        clearInFlightTracking(active);
         const superseded =
           active.cancelled ||
           Boolean(active.signal?.aborted) ||
@@ -179,6 +276,7 @@ function getOrSpawnRigWorker(): Worker | null {
           settleJobResolve(active, res);
         }
       }
+      // Immediately dispatch any coalesced `pendingLatestByChannel` job onto the warm Worker!
       pumpQueue();
     };
     w.onerror = (evt) => {
@@ -210,16 +308,19 @@ function pumpQueue(): void {
   clearIdleTimer();
   const worker = getOrSpawnRigWorker();
   if (!worker) {
-    while (_queue.length > 0) {
-      const job = _queue.shift()!;
-      const aborted = job.cancelled || Boolean(job.signal?.aborted);
-      settleJobReject(job, aborted ? makeAbortError() : new Error('RigWorker unavailable'));
-    }
+    drainAndRejectPendingQueue((job) =>
+      job.cancelled || Boolean(job.signal?.aborted)
+        ? makeAbortError()
+        : new Error('RigWorker unavailable')
+    );
     return;
   }
 
   while (_queue.length > 0) {
     const next = _queue.shift()!;
+    if (next.channelKey && pendingLatestByChannel.get(next.channelKey) === next) {
+      pendingLatestByChannel.delete(next.channelKey);
+    }
     if (next.cancelled || next.signal?.aborted) {
       settleJobReject(next, makeAbortError());
       continue;
@@ -229,12 +330,16 @@ function pumpQueue(): void {
       continue;
     }
     _inFlightJob = next;
+    if (next.channelKey) {
+      inFlightByChannel.set(next.channelKey, next);
+    }
     try {
       const { req, transfer } = next.buildRequest();
+      armInFlightWatchdog(worker, next);
       worker.postMessage(req, transfer);
       return;
     } catch (err) {
-      _inFlightJob = null;
+      clearInFlightTracking(next);
       settleJobReject(next, err instanceof Error ? err : new Error(String(err)));
     }
   }
@@ -242,10 +347,20 @@ function pumpQueue(): void {
   scheduleIdleTerminate();
 }
 
-/** Cancels any queued or in-flight rig worker requests matching `channelKey` */
+/**
+ * Cancels queued or superseded rig worker requests matching `channelKey` WITHOUT killing
+ * the running Worker (`VETO-S1-08` non-preemptive guarantee).
+ */
 export function cancelRigChannel(channelKey: string): void {
   const bumpId = _nextId++;
   _latestChannelReqId.set(channelKey, bumpId);
+
+  const pendingJob = pendingLatestByChannel.get(channelKey);
+  if (pendingJob) {
+    removeJobFromPendingQueue(pendingJob);
+    pendingJob.cancelled = true;
+    settleJobReject(pendingJob, makeAbortError());
+  }
   for (let i = _queue.length - 1; i >= 0; i--) {
     if (_queue[i].channelKey === channelKey) {
       const [removed] = _queue.splice(i, 1);
@@ -253,40 +368,56 @@ export function cancelRigChannel(channelKey: string): void {
       settleJobReject(removed, makeAbortError());
     }
   }
-  if (_inFlightJob && _inFlightJob.channelKey === channelKey) {
+
+  const activeOnChannel = inFlightByChannel.get(channelKey);
+  if (activeOnChannel) {
+    activeOnChannel.cancelled = true;
+    // Settle caller promise immediately while allowing the warm Worker to finish in-flight frame naturally!
+    settleJobReject(activeOnChannel, makeAbortError());
+  } else if (_inFlightJob && _inFlightJob.channelKey === channelKey) {
     _inFlightJob.cancelled = true;
+    settleJobReject(_inFlightJob, makeAbortError());
   }
+
   if (!_inFlightJob && _queue.length === 0) {
     scheduleIdleTerminate();
   }
 }
 
+function purgePendingRigJobsOnSessionChange(): void {
+  _latestChannelReqId.clear();
+  drainAndRejectPendingQueue(() => makeAbortError());
+  if (_inFlightJob) {
+    const active = _inFlightJob;
+    active.cancelled = true;
+    clearInFlightTracking(active);
+    settleJobReject(active, makeAbortError());
+  }
+  inFlightByChannel.clear();
+  terminateRigWorkerNow();
+}
+
+scopeEpochGuard.registerSessionPurgeHook(() => {
+  purgePendingRigJobsOnSessionChange();
+});
+
 function enqueueWorkerRequest(
   buildRequest: (id: number) => { req: RigWorkerRequest; transfer: Transferable[] },
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<RigWorkerResponse> {
+  if (opts?.signal?.aborted) {
+    return Promise.reject(makeAbortError());
+  }
+
   const id = _nextId++;
   const channelKey = opts?.channelKey;
-  if (channelKey) {
-    _latestChannelReqId.set(channelKey, id);
-    // Drop any unstarted older jobs on the same channel immediately!
-    for (let i = _queue.length - 1; i >= 0; i--) {
-      if (_queue[i].channelKey === channelKey) {
-        const [stale] = _queue.splice(i, 1);
-        stale.cancelled = true;
-        settleJobReject(stale, makeAbortError());
-      }
-    }
-    if (_inFlightJob && _inFlightJob.channelKey === channelKey) {
-      _inFlightJob.cancelled = true;
-    }
-  }
 
   return new Promise<RigWorkerResponse>((resolve, reject) => {
     if (opts?.signal?.aborted) {
       reject(makeAbortError());
       return;
     }
+
     const job: QueuedRigJob = {
       id,
       channelKey,
@@ -295,23 +426,58 @@ function enqueueWorkerRequest(
       resolve,
       reject,
       cancelled: false,
+      settled: false,
     };
+
     if (opts?.signal) {
       const sig = opts.signal;
       const onAbort = () => {
         job.cancelled = true;
-        const qIdx = _queue.indexOf(job);
-        if (qIdx >= 0) {
-          _queue.splice(qIdx, 1);
+        if (removeJobFromPendingQueue(job)) {
           settleJobReject(job, makeAbortError());
           if (!_inFlightJob && _queue.length === 0) {
             scheduleIdleTerminate();
           }
+          return;
+        }
+        // Job is currently in-flight: settle caller immediately WITHOUT calling `worker.terminate()`!
+        if (_inFlightJob === job) {
+          settleJobReject(job, makeAbortError());
         }
       };
       sig.addEventListener('abort', onAbort, { once: true });
       job.cleanupAbort = () => sig.removeEventListener('abort', onAbort);
     }
+
+    if (channelKey) {
+      _latestChannelReqId.set(channelKey, id);
+
+      // Mark any in-flight job on the same channel as superseded WITHOUT terminating the warm Worker!
+      const runningSameChannel = inFlightByChannel.get(channelKey);
+      if (runningSameChannel) {
+        runningSameChannel.cancelled = true;
+        settleJobReject(runningSameChannel, makeAbortError());
+      }
+
+      // Single-slot pending coalescing: replace older unstarted job in-place (`0` queue bloat!)
+      const existingPending = pendingLatestByChannel.get(channelKey);
+      if (existingPending) {
+        existingPending.cancelled = true;
+        const qIdx = _queue.indexOf(existingPending);
+        if (qIdx >= 0) {
+          _queue[qIdx] = job;
+        } else {
+          _queue.push(job);
+        }
+        pendingLatestByChannel.set(channelKey, job);
+        settleJobReject(existingPending, makeAbortError());
+        pumpQueue();
+        return;
+      }
+
+      pendingLatestByChannel.set(channelKey, job);
+    }
+
     _queue.push(job);
     pumpQueue();
   });
@@ -379,26 +545,36 @@ export async function buildFullRigPackInWorkerAsync(
   if (opts?.signal?.aborted) {
     throw makeAbortError();
   }
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  const expectedLen = Math.floor(width) * Math.floor(height) * 4;
+  if (rgba.length < expectedLen) {
+    return null;
+  }
+  // Synchronous call-time snapshot (`VETO-S1-08` Clause 3: never read mutated/detached caller buffer later!)
+  const snapshotRgba = rgba.slice(0, expectedLen);
+
   const worker = getOrSpawnRigWorker();
   if (!worker) {
-    return fallbackFullRigPackOnMainThread(rgba, width, height, anatomy, opts);
+    return fallbackFullRigPackOnMainThread(snapshotRgba, width, height, anatomy, opts);
   }
 
   try {
     const res = await enqueueWorkerRequest(
       (id) => {
-        const copy = new Uint8ClampedArray(rgba);
+        const xferCopy = snapshotRgba.slice();
         const req: RigWorkerRequest = {
           id,
           kind: 'build-full-pack',
           width,
           height,
-          rgbaBuffer: copy.buffer,
+          rgbaBuffer: xferCopy.buffer,
           anatomy,
           creatureClass: opts?.creatureClass,
           meshOptions: opts?.meshOptions,
         };
-        return { req, transfer: [copy.buffer] };
+        return { req, transfer: [xferCopy.buffer] };
       },
       { channelKey: opts?.channelKey, signal: opts?.signal }
     );
@@ -406,11 +582,11 @@ export async function buildFullRigPackInWorkerAsync(
       return res.fullPack;
     }
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
+    if (isAbortOrTimeoutError(err)) {
       throw err;
     }
   }
-  return fallbackFullRigPackOnMainThread(rgba, width, height, anatomy, opts);
+  return fallbackFullRigPackOnMainThread(snapshotRgba, width, height, anatomy, opts);
 }
 
 export async function buildHumanoidMeshAsync(
@@ -422,32 +598,39 @@ export async function buildHumanoidMeshAsync(
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<ConformingSkinnedMesh | null> {
   if (opts?.signal?.aborted) throw makeAbortError();
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  const expectedLen = Math.floor(width) * Math.floor(height) * 4;
+  if (rgba.length < expectedLen) return null;
+  const snapshotRgba = rgba.slice(0, expectedLen);
+
   const worker = getOrSpawnRigWorker();
   if (worker) {
     try {
       const res = await enqueueWorkerRequest(
         (id) => {
-          const copy = new Uint8ClampedArray(rgba);
+          const xferCopy = snapshotRgba.slice();
           const req: RigWorkerRequest = {
             id,
             kind: 'build-humanoid-mesh',
             width,
             height,
-            rgbaBuffer: copy.buffer,
+            rgbaBuffer: xferCopy.buffer,
             anatomy,
             meshOptions,
           };
-          return { req, transfer: [copy.buffer] };
+          return { req, transfer: [xferCopy.buffer] };
         },
         opts
       );
       if (res.ok) return res.mesh ?? null;
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') throw err;
+      if (isAbortOrTimeoutError(err)) throw err;
     }
   }
   const { buildConformingSkinnedMeshRGBA } = await import('./conformingMeshEngine');
-  return buildConformingSkinnedMeshRGBA(rgba, width, height, anatomy, meshOptions);
+  return buildConformingSkinnedMeshRGBA(snapshotRgba, width, height, anatomy, meshOptions);
 }
 
 export async function buildCreatureMeshAsync(
@@ -460,33 +643,47 @@ export async function buildCreatureMeshAsync(
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<ConformingSkinnedMesh | null> {
   if (opts?.signal?.aborted) throw makeAbortError();
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  const expectedLen = Math.floor(width) * Math.floor(height) * 4;
+  if (rgba.length < expectedLen) return null;
+  const snapshotRgba = rgba.slice(0, expectedLen);
+
   const worker = getOrSpawnRigWorker();
   if (worker) {
     try {
       const res = await enqueueWorkerRequest(
         (id) => {
-          const copy = new Uint8ClampedArray(rgba);
+          const xferCopy = snapshotRgba.slice();
           const req: RigWorkerRequest = {
             id,
             kind: 'build-creature-mesh',
             width,
             height,
-            rgbaBuffer: copy.buffer,
+            rgbaBuffer: xferCopy.buffer,
             anatomy,
             creatureClass,
             meshOptions,
           };
-          return { req, transfer: [copy.buffer] };
+          return { req, transfer: [xferCopy.buffer] };
         },
         opts
       );
       if (res.ok) return res.mesh ?? null;
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') throw err;
+      if (isAbortOrTimeoutError(err)) throw err;
     }
   }
   const { buildUniversalCreatureMeshRGBA } = await import('./universalCreatureRig');
-  return buildUniversalCreatureMeshRGBA(rgba, width, height, anatomy, creatureClass, meshOptions);
+  return buildUniversalCreatureMeshRGBA(
+    snapshotRgba,
+    width,
+    height,
+    anatomy,
+    creatureClass,
+    meshOptions
+  );
 }
 
 export async function buildSilhouetteMeshAsync(
@@ -496,30 +693,37 @@ export async function buildSilhouetteMeshAsync(
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<ConformingSkinnedMesh | null> {
   if (opts?.signal?.aborted) throw makeAbortError();
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  const expectedLen = Math.floor(width) * Math.floor(height) * 4;
+  if (rgba.length < expectedLen) return null;
+  const snapshotRgba = rgba.slice(0, expectedLen);
+
   const worker = getOrSpawnRigWorker();
   if (worker) {
     try {
       const res = await enqueueWorkerRequest(
         (id) => {
-          const copy = new Uint8ClampedArray(rgba);
+          const xferCopy = snapshotRgba.slice();
           const req: RigWorkerRequest = {
             id,
             kind: 'build-silhouette-mesh',
             width,
             height,
-            rgbaBuffer: copy.buffer,
+            rgbaBuffer: xferCopy.buffer,
           };
-          return { req, transfer: [copy.buffer] };
+          return { req, transfer: [xferCopy.buffer] };
         },
         opts
       );
       if (res.ok) return res.mesh ?? null;
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') throw err;
+      if (isAbortOrTimeoutError(err)) throw err;
     }
   }
   const { buildSilhouetteConformingMeshRGBA } = await import('./conformingMeshEngine');
-  return buildSilhouetteConformingMeshRGBA(rgba, width, height);
+  return buildSilhouetteConformingMeshRGBA(snapshotRgba, width, height);
 }
 
 export async function computeDepthAndNormalAsync(
@@ -529,20 +733,29 @@ export async function computeDepthAndNormalAsync(
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<{ depthRgba: Uint8ClampedArray; normalRgba: Uint8ClampedArray }> {
   if (opts?.signal?.aborted) throw makeAbortError();
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return { depthRgba: new Uint8ClampedArray(0), normalRgba: new Uint8ClampedArray(0) };
+  }
+  const expectedLen = Math.floor(width) * Math.floor(height) * 4;
+  if (rgba.length < expectedLen) {
+    return { depthRgba: new Uint8ClampedArray(0), normalRgba: new Uint8ClampedArray(0) };
+  }
+  const snapshotRgba = rgba.slice(0, expectedLen);
+
   const worker = getOrSpawnRigWorker();
   if (worker) {
     try {
       const res = await enqueueWorkerRequest(
         (id) => {
-          const copy = new Uint8ClampedArray(rgba);
+          const xferCopy = snapshotRgba.slice();
           const req: RigWorkerRequest = {
             id,
             kind: 'compute-normals',
             width,
             height,
-            rgbaBuffer: copy.buffer,
+            rgbaBuffer: xferCopy.buffer,
           };
-          return { req, transfer: [copy.buffer] };
+          return { req, transfer: [xferCopy.buffer] };
         },
         opts
       );
@@ -553,9 +766,9 @@ export async function computeDepthAndNormalAsync(
         };
       }
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') throw err;
+      if (isAbortOrTimeoutError(err)) throw err;
     }
   }
   const { computeDepthAndNormalRGBA } = await import('./normalMapEngine');
-  return computeDepthAndNormalRGBA(rgba, width, height);
+  return computeDepthAndNormalRGBA(snapshotRgba, width, height);
 }

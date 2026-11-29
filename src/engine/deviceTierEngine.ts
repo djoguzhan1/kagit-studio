@@ -12,6 +12,12 @@
  *         0.000px seams, identical 2.5D Klaus lighting — only trimming secondary ambient particles!)
  *  - Offline Exports (MP4 / GIF / PNG / PDF):
  *      -> 100% pixel-identical Full-HD studio output across EVERY device!
+ *
+ * F2-06 Cold-Boot TDR & Hidden-Tab Recovery (`VETO-S1-09`, `VETO-S2-12`):
+ *  - Never permanently locks `cachedWebGL2Caps` on transient GPU resets (`getContext('webgl2') === null`)
+ *    or background/hidden tab initialization (`document.visibilityState === 'hidden'`).
+ *  - Applies exponential cooldown (`1_500 ms -> 3_000 ms -> 6_000 ms -> 12_000 ms -> max 15_000 ms`)
+ *    and resets cooldown counters immediately when a hidden tab becomes `'visible'`.
  */
 
 export type PerformancePref = 'auto' | 'high' | 'eco';
@@ -56,9 +62,34 @@ export const EXPORT_QUALITY_PROFILE = Object.freeze({
   particleScale: 1 as const,
 });
 
+export const WEBGL2_RETRY_BASE_MS = 1_500;
+export const WEBGL2_RETRY_MAX_MS = 15_000;
+
 const PERF_PREF_KEY = 'kagit:perf-pref:v1';
 const SOFTWARE_GPU_REGEX =
   /swiftshader|llvmpipe|softpipe|software|microsoft basic render|mesa offscreen|angle.*warp/i;
+
+const NODE_HEADLESS_SNAPSHOT: WebGL2CapabilitySnapshot = Object.freeze({
+  supported: false,
+  softwareRenderer: false,
+  maxSamples: 0,
+  maxTextureSize: 0,
+  rendererString: '',
+});
+
+const TRANSIENT_CPU_FALLBACK_SNAPSHOT: WebGL2CapabilitySnapshot = Object.freeze({
+  supported: false,
+  softwareRenderer: true,
+  maxSamples: 0,
+  maxTextureSize: 0,
+  rendererString: '',
+});
+
+export function computeWebGL2RetryCooldownMs(failureAttempt: number): number {
+  const step = Math.max(0, Math.floor(failureAttempt) - 1);
+  const raw = WEBGL2_RETRY_BASE_MS * Math.pow(2, Math.min(step, 4));
+  return Math.min(WEBGL2_RETRY_MAX_MS, raw);
+}
 
 export function loadPerformancePref(): PerformancePref {
   try {
@@ -84,24 +115,82 @@ export function isSoftwareGpuRendererString(renderer: string | null | undefined)
 }
 
 let cachedWebGL2Caps: WebGL2CapabilitySnapshot | null = null;
+let _probeFailCount = 0;
+let _probeRetryAfterMs = 0;
+let _visibilityHookInstalled = false;
+
+function isDocumentHiddenSafe(): boolean {
+  try {
+    return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  } catch {
+    return false;
+  }
+}
+
+function ensureProbeVisibilityListener(): void {
+  if (_visibilityHookInstalled || typeof document === 'undefined') return;
+  if (typeof document.addEventListener !== 'function') return;
+  _visibilityHookInstalled = true;
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (!isDocumentHiddenSafe()) {
+        const hadCooldown = _probeRetryAfterMs > 0 || _probeFailCount > 0;
+        _probeFailCount = 0;
+        _probeRetryAfterMs = 0;
+        if (hadCooldown && cachedWebGL2Caps === null) {
+          listeners.forEach((fn) => fn());
+        }
+      }
+    },
+    false
+  );
+}
+
+function recordTransientProbeFailure(): void {
+  if (isDocumentHiddenSafe()) {
+    // Hidden-tab failure MUST NOT increment failure backoff counters; retry immediately on visible
+    _probeRetryAfterMs = Date.now() + WEBGL2_RETRY_BASE_MS;
+    return;
+  }
+  _probeFailCount += 1;
+  _probeRetryAfterMs = Date.now() + computeWebGL2RetryCooldownMs(_probeFailCount);
+}
 
 /**
  * Strictly pure WebGL2 (`getContext('webgl2')` ONLY — never requests WebGL1 `webgl` or
  * `experimental-webgl`!) 1x1 capability probe that inspects `UNMASKED_RENDERER_WEBGL`,
  * `MAX_SAMPLES`, and `MAX_TEXTURE_SIZE`, then immediately releases the probe context.
+ *
+ * Permanently locks CPU mode ONLY when `typeof WebGL2RenderingContext === 'undefined'`.
+ * Transient GPU TDRs (`gl === null` or `gl.isContextLost()`) enter exponential cooldown
+ * (`1.5s -> 3s -> 6s -> 12s -> 15s max`) so hardware acceleration self-heals automatically!
  */
 export function probeWebGL2Capabilities(): WebGL2CapabilitySnapshot {
   if (cachedWebGL2Caps !== null) return cachedWebGL2Caps;
+
   if (typeof document === 'undefined') {
+    return NODE_HEADLESS_SNAPSHOT;
+  }
+
+  // Genuine API absence in browser runtime -> permanent CPU scanline mode
+  if (typeof WebGL2RenderingContext === 'undefined') {
     cachedWebGL2Caps = {
       supported: false,
-      softwareRenderer: false,
+      softwareRenderer: true,
       maxSamples: 0,
       maxTextureSize: 0,
       rendererString: '',
     };
     return cachedWebGL2Caps;
   }
+
+  ensureProbeVisibilityListener();
+
+  if (Date.now() < _probeRetryAfterMs) {
+    return TRANSIENT_CPU_FALLBACK_SNAPSHOT;
+  }
+
   try {
     const c = document.createElement('canvas');
     c.width = 1;
@@ -113,24 +202,34 @@ export function probeWebGL2Capabilities(): WebGL2CapabilitySnapshot {
       stencil: false,
       powerPreference: 'high-performance',
     }) as WebGL2RenderingContext | null;
-    if (!gl) {
-      cachedWebGL2Caps = {
-        supported: false,
-        softwareRenderer: true,
-        maxSamples: 0,
-        maxTextureSize: 0,
-        rendererString: '',
-      };
-      return cachedWebGL2Caps;
+
+    if (!gl || (typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+      recordTransientProbeFailure();
+      c.width = 0;
+      c.height = 0;
+      return TRANSIENT_CPU_FALLBACK_SNAPSHOT;
     }
+
     const debugExt = gl.getExtension('WEBGL_debug_renderer_info');
     const renderer = debugExt
       ? String(gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) ?? '')
       : String(gl.getParameter(gl.RENDERER) ?? '');
     const maxSamples = Number(gl.getParameter(gl.MAX_SAMPLES) ?? 0) | 0;
     const maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE) ?? 2048) | 0;
+    const lostDuringQuery = typeof gl.isContextLost === 'function' && gl.isContextLost();
+
     const lose = gl.getExtension('WEBGL_lose_context');
     lose?.loseContext();
+    c.width = 0;
+    c.height = 0;
+
+    if (lostDuringQuery || maxTextureSize <= 0) {
+      recordTransientProbeFailure();
+      return TRANSIENT_CPU_FALLBACK_SNAPSHOT;
+    }
+
+    _probeFailCount = 0;
+    _probeRetryAfterMs = 0;
     cachedWebGL2Caps = {
       supported: true,
       softwareRenderer: isSoftwareGpuRendererString(renderer),
@@ -140,20 +239,14 @@ export function probeWebGL2Capabilities(): WebGL2CapabilitySnapshot {
     };
     return cachedWebGL2Caps;
   } catch {
-    cachedWebGL2Caps = {
-      supported: false,
-      softwareRenderer: false,
-      maxSamples: 0,
-      maxTextureSize: 0,
-      rendererString: '',
-    };
-    return cachedWebGL2Caps;
+    recordTransientProbeFailure();
+    return TRANSIENT_CPU_FALLBACK_SNAPSHOT;
   }
 }
 
 /**
- * Lightweight 1x1 one-shot capability probe to detect GPU-free / software renderers
- * (SwiftShader, llvmpipe, Microsoft Basic Render) or missing WebGL2 support.
+ * Lightweight 1x1 capability probe to detect GPU-free / software renderers
+ * (SwiftShader, llvmpipe, Microsoft Basic Render) or active TDR cooldown.
  */
 export function probeSoftwareRenderer(): boolean {
   return probeWebGL2Capabilities().softwareRenderer;
@@ -295,7 +388,9 @@ const slowSampleWindow: number[] = [];
 let slowStreak = 0;
 const listeners = new Set<() => void>();
 
-export function getLiveDeviceProfile(pref: PerformancePref = loadPerformancePref()): DeviceRuntimeProfile {
+export function getLiveDeviceProfile(
+  pref: PerformancePref = loadPerformancePref()
+): DeviceRuntimeProfile {
   const nav = typeof navigator !== 'undefined' ? navigator : null;
   const cores = nav?.hardwareConcurrency;
   const memoryGb = (nav as unknown as { deviceMemory?: number } | null)?.deviceMemory;
@@ -343,4 +438,6 @@ export function resetAdaptiveTierForTests(): void {
   slowSampleWindow.length = 0;
   slowStreak = 0;
   cachedWebGL2Caps = null;
+  _probeFailCount = 0;
+  _probeRetryAfterMs = 0;
 }

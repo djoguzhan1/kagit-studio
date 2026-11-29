@@ -1,6 +1,14 @@
-import { useEffect, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type ReactNode } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ButtonHTMLAttributes,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
 import { soundEngine } from '../../engine/soundEngine';
-import { getBlobObjectUrl } from '../../engine/db';
+import { getActiveStorageScope, loadBlobForScope } from '../../engine/db';
+import { scopeEpochGuard } from '../../engine/scopeEpochGuard';
 
 export type KeycapVariant = 'graphite' | 'vermilion' | 'brass' | 'ivory' | 'emerald' | 'blue';
 export type KeycapSize = 'sm' | 'md' | 'lg';
@@ -65,7 +73,12 @@ export function KeycapButton({
   const [ripple, setRipple] = useState<{ id: number; x: number; y: number } | null>(null);
 
   const variantClass = variant === 'graphite' ? '' : `k3d-${variant}`;
-  const sizeOuterClass = size === 'sm' ? 'k3d-sm min-w-[44px]' : size === 'lg' ? 'k3d-lg min-w-[44px]' : 'min-w-[44px]';
+  const sizeOuterClass =
+    size === 'sm'
+      ? 'k3d-sm min-w-[44px]'
+      : size === 'lg'
+        ? 'k3d-lg min-w-[44px]'
+        : 'min-w-[44px]';
   // Raise + cap min-height guarantees >= 44x44 CSS px WCAG 2.2 SC 2.5.5 touch target across all sizes!
   const sizeCapClass =
     size === 'sm'
@@ -85,7 +98,12 @@ export function KeycapButton({
   const handlePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
     onPointerMove?.(e);
     if (!tilt || e.pointerType === 'touch' || rest.disabled) return;
-    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return;
+    }
     const el = btnRef.current;
     if (!el) return;
 
@@ -201,7 +219,56 @@ export function KeycapButton({
   return <span className={`keycap-socket ${outer}`}>{buttonEl}</span>;
 }
 
-/** Memory-safe LRU-backed image preview for IndexedDB blobs */
+interface RefCountedBlobUrlEntry {
+  cacheKey: string;
+  url: string;
+  refCount: number;
+}
+
+const activeBlobImageUrls = new Map<string, RefCountedBlobUrlEntry>();
+const inFlightBlobImageLoads = new Map<string, Promise<string | null>>();
+
+function releaseRefCountedBlobImageUrl(cacheKey: string): void {
+  const entry = activeBlobImageUrls.get(cacheKey);
+  if (!entry) return;
+  entry.refCount = Math.max(0, entry.refCount - 1);
+  if (entry.refCount === 0) {
+    activeBlobImageUrls.delete(cacheKey);
+    try {
+      URL.revokeObjectURL(entry.url);
+    } catch {
+      // ignore URL revoke errors in synthetic test environments
+    }
+  }
+}
+
+/**
+ * Revokes 100% of active `<BlobImage>` `blob:` ObjectURLs across the UI (`VETO-S2-12`).
+ * Automatically invoked via `scopeEpochGuard.registerSessionPurgeHook` on sign-out / account switch.
+ */
+export function revokeAllBlobImageUrls(): number {
+  const count = activeBlobImageUrls.size;
+  inFlightBlobImageLoads.clear();
+  for (const entry of activeBlobImageUrls.values()) {
+    try {
+      URL.revokeObjectURL(entry.url);
+    } catch {
+      // ignore
+    }
+  }
+  activeBlobImageUrls.clear();
+  return count;
+}
+
+scopeEpochGuard.registerSessionPurgeHook(() => {
+  revokeAllBlobImageUrls();
+});
+
+/**
+ * Reference-counted, unmount-safe `ObjectURL` preview for dual-mode (`RAM Mirror -> IDB`) blobs.
+ * Immediately calls `URL.revokeObjectURL` when the last `<BlobImage>` referencing a `blobKey`
+ * unmounts or switches `blobKey`, eliminating `blob:` URL memory retention across frame scrubbing.
+ */
 export function BlobImage({
   blobKey,
   alt = '',
@@ -214,19 +281,97 @@ export function BlobImage({
   const [url, setUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    let active = true;
     if (!blobKey) {
       setUrl(null);
       return;
     }
-    void getBlobObjectUrl(blobKey).then((resolved) => {
-      if (active) setUrl(resolved);
+
+    const startScope = getActiveStorageScope();
+    const ticket = scopeEpochGuard.captureTicket('scope');
+    const cacheKey = `${startScope}::${blobKey}`;
+    let cancelled = false;
+    let acquired = false;
+
+    const existing = activeBlobImageUrls.get(cacheKey);
+    if (existing) {
+      existing.refCount++;
+      acquired = true;
+      setUrl(existing.url);
+      return () => {
+        cancelled = true;
+        if (acquired) {
+          releaseRefCountedBlobImageUrl(cacheKey);
+        }
+      };
+    }
+
+    let loadPromise = inFlightBlobImageLoads.get(cacheKey);
+    if (!loadPromise) {
+      loadPromise = (async (): Promise<string | null> => {
+        try {
+          const blob = await loadBlobForScope(startScope, blobKey);
+          if (!blob) return null;
+          if (!scopeEpochGuard.isScopeCurrent(ticket) && getActiveStorageScope() !== startScope) {
+            return null;
+          }
+          const alreadyCreated = activeBlobImageUrls.get(cacheKey);
+          if (alreadyCreated) {
+            return alreadyCreated.url;
+          }
+          const createdUrl = URL.createObjectURL(blob);
+          activeBlobImageUrls.set(cacheKey, {
+            cacheKey,
+            url: createdUrl,
+            refCount: 0,
+          });
+          return createdUrl;
+        } finally {
+          inFlightBlobImageLoads.delete(cacheKey);
+        }
+      })();
+      inFlightBlobImageLoads.set(cacheKey, loadPromise);
+    }
+
+    void loadPromise.then((resolvedUrl) => {
+      if (!resolvedUrl) {
+        if (!cancelled) setUrl(null);
+        return;
+      }
+      const entry = activeBlobImageUrls.get(cacheKey);
+      if (cancelled || (!scopeEpochGuard.isScopeCurrent(ticket) && getActiveStorageScope() !== startScope)) {
+        if (entry && entry.refCount === 0) {
+          activeBlobImageUrls.delete(cacheKey);
+          try {
+            URL.revokeObjectURL(entry.url);
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      if (entry) {
+        entry.refCount++;
+        acquired = true;
+        setUrl(entry.url);
+      }
     });
+
     return () => {
-      active = false;
+      cancelled = true;
+      if (acquired) {
+        releaseRefCountedBlobImageUrl(cacheKey);
+      }
     };
   }, [blobKey]);
 
   if (!url) return null;
-  return <img src={url} alt={alt} className={className} draggable={false} />;
+  return (
+    <img
+      src={url}
+      alt={alt}
+      className={className}
+      draggable={false}
+      onError={() => setUrl(null)}
+    />
+  );
 }

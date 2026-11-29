@@ -18,6 +18,100 @@ export const ASPECT_DIMENSIONS: Record<AspectPreset, { w: number; h: number; lab
   '4:3': { w: 1024, h: 768, label: '4:3 Klasik TV' },
 };
 
+/**
+ * Per-account isolated local vault scope matching `db.ts` (`'guest'` or raw `userId`, e.g. `'usr_...'`).
+ */
+export type VaultScope = 'guest' | string;
+
+/**
+ * Normalizes a user identifier into the canonical `VaultScope` used by `db.ts`
+ * (`'guest'` when signed out/empty; raw `userId` such as `'usr_abc'` when signed in,
+ * stripping any accidental `'user:'` prefix so `kagit:u:${scope}:...` keys never double-prefix).
+ */
+export function toUserVaultScope(userId: string | null | undefined): VaultScope {
+  if (typeof userId !== 'string') return 'guest';
+  const trimmed = userId.trim();
+  if (!trimmed || trimmed === 'guest') return 'guest';
+  if (trimmed.startsWith('user:')) {
+    const bare = trimmed.slice(5).trim();
+    return bare || 'guest';
+  }
+  return trimmed;
+}
+
+export function isGuestVaultScope(scope: VaultScope | null | undefined): scope is 'guest' {
+  return !scope || scope === 'guest';
+}
+
+export type StorageMode = 'idb' | 'memory-fallback';
+
+export type StorageHealthReason =
+  | 'healthy'
+  | 'quota-exceeded'
+  | 'idb-unavailable'
+  | 'idb-corrupt'
+  | 'security-restricted'
+  | 'write-failed'
+  | (string & {});
+
+export interface StorageHealthSnapshot {
+  mode: StorageMode;
+  scope: VaultScope;
+  reason: StorageHealthReason | null;
+  dirtyProjectCount: number;
+  pendingBlobCount: number;
+  quarantinedCount: number;
+  unsavedRamMirrorActive?: boolean;
+  updatedAt: string;
+}
+
+export interface QuarantinedProjectSummary {
+  id: string;
+  name: string;
+  reason: string;
+  quarantinedAt: string;
+  rawBytesLength: number;
+}
+
+export interface LocalProjectTombstone {
+  id: string;
+  deletedAt: string;
+}
+
+export type CloudSyncStatus =
+  | 'guest'
+  | 'idle'
+  | 'syncing'
+  | 'synced'
+  | 'offline'
+  | 'offline-pending'
+  | 'auth-expired'
+  | 'quota-exceeded'
+  | 'conflict-recovered'
+  | 'error';
+
+export type CloudSyncDetailedStatus = CloudSyncStatus;
+
+export interface CloudSyncState {
+  status: CloudSyncStatus;
+  lastSyncedAt?: string | null;
+  errorMessage?: string | null;
+  dirtyProjectCount?: number;
+  pendingLogout?: boolean;
+}
+
+export interface CloudApiSessionMismatch409 {
+  error: string;
+  code: 'session_user_mismatch' | 'account_mismatch';
+}
+
+export interface GoogleOAuthLinkPromptState {
+  pending: boolean;
+  emailHint?: string;
+  hasExistingProjects?: boolean;
+  expiresInSec?: number;
+}
+
 export type BrushToolId =
   | 'gpen'
   | 'pencil'
@@ -212,6 +306,8 @@ export interface StudioProject {
   paperGrain: number;
   /** True when lightweight starter metadata is in memory awaiting idle/on-demand blob hydration */
   starterPendingHydration?: boolean;
+  /** True while the project remains an unedited starter flipbook demo (never auto-migrated to cloud) */
+  isUntouchedStarterDemo?: boolean;
   /** Active scene's frames (always kept in sync with scenes[activeSceneIndex].frames) */
   frames: CelFrame[];
   /** Multi-scene storyboard array (auto-migrated cleanly for legacy single-scene projects) */

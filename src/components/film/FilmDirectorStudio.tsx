@@ -77,9 +77,15 @@ import {
   type CharacterMasterRig,
 } from '../../types/masterRig';
 import { extractViewAnchorsFromCanvas } from '../../engine/turnaroundSlicer';
-import { MasterRigRuntimeCache } from '../../engine/viewRigBlender';
+import {
+  MasterRigRuntimeCache,
+  disposeMasterRigRuntimeCache,
+  prewarmMasterRigViewsAsync,
+} from '../../engine/viewRigBlender';
+import { cancelRigChannel } from '../../engine/rigWorkerClient';
 import { UNIVERSAL_CREATURE_CATALOG, type UniversalActionId } from '../../engine/universalCreatureRig';
 import CharacterMasterModal from '../rig/CharacterMasterModal';
+import { ModalErrorBoundary } from '../ui/ModalErrorBoundary';
 import {
   FilmFoleyEngine,
   renderFilmSoundtrackOffline,
@@ -90,10 +96,8 @@ import {
   SAMPLE_HERO_NAME_TR,
 } from '../../engine/sampleHeroAsset';
 import {
-  analyzeAudioBlobToLipSyncTrack,
   analyzePCMToLipSyncTrack,
   classifyLiveAnalyserViseme,
-  decodeAudioBlobToMonoPCM,
   isAudioBufferSilent,
   synthesizeCartoonDialogueWav,
 } from '../../engine/filmMocapLipSync';
@@ -117,15 +121,57 @@ function loadExportEngineModule() {
   return _exportEngineModPromise;
 }
 import {
+  ExportCancelledError,
+  detectVideoExportSupport,
   encodeFramesToMp4WebCodecs,
   ensureEvenDimensions,
+  isExportCancelledError,
   pickBestMediaRecorderFormat,
   resolveExportDimensions,
   type ExportAspectPreset,
 } from '../../engine/videoExportEngine';
 import { runGifEncode } from '../../engine/paperWorkerClient';
 import { renderFrameComposite } from '../../engine/frameComposite';
-import { canvasToPngBlob, getBlobBitmap, loadBlob, makeId, saveBlob } from '../../engine/db';
+import {
+  KeyedBitmapLeaseBag,
+  StorageQuotaError,
+  getActiveStorageScope,
+  loadBlob,
+  makeId,
+  saveBlobForExactScope,
+  withTransientBlobLease,
+} from '../../engine/db';
+import type { VaultScope } from '../../engine/scopeEpochGuard';
+import {
+  MediaIntakeError,
+  decodeValidatedImageToCanvas,
+  encodeCanvasToCloudSafeBlob,
+  isMediaIntakeAbortError,
+  mediaErrorToTranslationKey,
+  releaseCanvasMemory,
+  resetFileInput,
+} from '../../engine/mediaIntakeGate';
+import {
+  MediaAudioVideoError,
+  audioVideoErrorToTranslationKey,
+  decodeAudioBlobSafely,
+  isMediaAudioVideoAbortError,
+  sniffAndValidateAudioBlob,
+} from '../../engine/mediaAudioVideoGate';
+import {
+  acquireManagedUserMedia,
+  classifyMediaCaptureError,
+  mediaFailureToTranslationKey,
+  pickSupportedMediaRecorderMime,
+  stopMediaStreamSafely,
+  type ManagedMediaLease,
+} from '../../engine/mediaCaptureGuard';
+import {
+  archiveErrorToTranslationKey,
+  isArchiveValidationError,
+  validateZipFilePreflight,
+} from '../../engine/archiveValidator';
+import { importPortableBackupZip } from '../../engine/portableVaultArchive';
 import { soundEngine } from '../../engine/soundEngine';
 import { BlobImage, KeycapButton } from '../ui/KeycapButton';
 import { ToggleLeverSwitch } from '../ui/Studio3DControls';
@@ -133,13 +179,17 @@ import { MotionPlayIcon } from '../ui/AnimatedStudioIcons';
 import PerformanceMocapDeck from './PerformanceMocapDeck';
 import { getOrBuildCachedRigPack, prepareCharacterCanvas } from '../../engine/characterIntakeEngine';
 
-function loadImageElement(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Image failed to load'));
-    img.src = src;
-  });
+function isArchiveUploadCandidate(file: File): boolean {
+  const lowerName = (file.name || '').trim().toLowerCase();
+  const lowerMime = (file.type || '').trim().toLowerCase();
+  return (
+    lowerName.endsWith('.kagit25d') ||
+    lowerName.endsWith('.inktrope.zip') ||
+    lowerName.endsWith('.kagit.zip') ||
+    lowerName.endsWith('.zip') ||
+    lowerMime === 'application/zip' ||
+    lowerMime === 'application/x-zip-compressed'
+  );
 }
 
 const CINEMA_LOOK_SWATCHES: Record<CinemaLookId, string> = {
@@ -163,6 +213,7 @@ export default function FilmDirectorStudio() {
     soundEnabled,
     filmExportOpen,
     setFilmExportOpen,
+    importProject,
     updateFilmGraph,
     bakeRenderedShotToFrames,
     notify,
@@ -313,6 +364,10 @@ export default function FilmDirectorStudio() {
   const [exportPct, setExportPct] = useState(0);
   const [exportLabel, setExportLabel] = useState('');
   const exportAbortRef = useRef(false);
+  const exportAbortCtrlRef = useRef<AbortController | null>(null);
+  const intakeAbortRef = useRef<AbortController | null>(null);
+  const unmountedRef = useRef(false);
+  const [stageDragOver, setStageDragOver] = useState(false);
   const [exportAspect, setExportAspect] = useState<ExportAspectPreset>('native');
   const [exportQuality, setExportQuality] = useState<'720p' | '1080p'>('720p');
   const [exportFps, setExportFps] = useState<24 | 30>(24);
@@ -379,6 +434,7 @@ export default function FilmDirectorStudio() {
   const pkgImportRef = useRef<HTMLInputElement | null>(null);
   const voiceFileRef = useRef<HTMLInputElement | null>(null);
 
+  const bitmapLeaseBagRef = useRef<KeyedBitmapLeaseBag | null>(null);
   const actorBitmapRef = useRef<HTMLCanvasElement | ImageBitmap>(getDefaultHeroActorCanvas());
   const customBgBitmapRef = useRef<ImageBitmap | null>(null);
   const decomposedPartsMapRef = useRef<Map<string, ImageBitmap>>(new Map());
@@ -405,8 +461,12 @@ export default function FilmDirectorStudio() {
   const gazeLabelRef = useRef(t('filmGazeLabel'));
   gazeLabelRef.current = t('filmGazeLabel');
 
-  // Fixed Mic Recording Refs (ZERO stale closure bug!)
+  // Managed Mic Recording Refs (ZERO stale closure or zombie mic track!)
   const recordingVoiceRef = useRef(false);
+  const voiceRequestingRef = useRef(false);
+  const voiceAbortRef = useRef<AbortController | null>(null);
+  const voiceLeaseRef = useRef<ManagedMediaLease | null>(null);
+  const voiceScopeRef = useRef<VaultScope>(getActiveStorageScope());
   const voiceRecRef = useRef<MediaRecorder | null>(null);
   const voiceStreamRef = useRef<MediaStream | null>(null);
   const voiceCtxRef = useRef<AudioContext | null>(null);
@@ -511,19 +571,28 @@ export default function FilmDirectorStudio() {
     });
   }, []);
 
-  // Decode Actor, Custom BG, Decomposed Parts & 5-Plane BG Bitmaps cleanly
+  // Decode & lease Actor, Custom BG, Decomposed Parts, 5-Plane BG & Multi-Cast Bitmaps via KeyedBitmapLeaseBag
   useEffect(() => {
     let cancelled = false;
+    if (!bitmapLeaseBagRef.current) {
+      bitmapLeaseBagRef.current = new KeyedBitmapLeaseBag();
+    }
+    const bag = bitmapLeaseBagRef.current;
+
     (async () => {
+      const activeBlobKeys = new Set<string>();
+
       if (graph.actor.sourceBlobKey) {
-        const bmp = await getBlobBitmap(graph.actor.sourceBlobKey);
+        activeBlobKeys.add(graph.actor.sourceBlobKey);
+        const bmp = await bag.acquireKey(graph.actor.sourceBlobKey);
         if (!cancelled) actorBitmapRef.current = bmp ?? getDefaultHeroActorCanvas();
       } else {
         actorBitmapRef.current = getDefaultHeroActorCanvas();
       }
 
       if (graph.world.customBgBlobKey) {
-        const bgBmp = await getBlobBitmap(graph.world.customBgBlobKey);
+        activeBlobKeys.add(graph.world.customBgBlobKey);
+        const bgBmp = await bag.acquireKey(graph.world.customBgBlobKey);
         if (!cancelled) customBgBitmapRef.current = bgBmp;
       } else {
         customBgBitmapRef.current = null;
@@ -532,7 +601,9 @@ export default function FilmDirectorStudio() {
       const partMap = new Map<string, ImageBitmap>();
       if (graph.actor.decomposed?.parts) {
         for (const pt of graph.actor.decomposed.parts) {
-          const bmp = await getBlobBitmap(pt.blobKey);
+          if (!pt.blobKey) continue;
+          activeBlobKeys.add(pt.blobKey);
+          const bmp = await bag.acquireKey(pt.blobKey);
           if (bmp && !cancelled) partMap.set(pt.blobKey, bmp);
         }
       }
@@ -541,7 +612,9 @@ export default function FilmDirectorStudio() {
       const planeMap = new Map<string, ImageBitmap>();
       if (graph.world.decomposedBg?.planes) {
         for (const pl of graph.world.decomposedBg.planes) {
-          const bmp = await getBlobBitmap(pl.blobKey);
+          if (!pl.blobKey) continue;
+          activeBlobKeys.add(pl.blobKey);
+          const bmp = await bag.acquireKey(pl.blobKey);
           if (bmp && !cancelled) planeMap.set(pl.blobKey, bmp);
         }
       }
@@ -549,13 +622,16 @@ export default function FilmDirectorStudio() {
         bgPlanesMapRef.current = planeMap;
       }
 
-      // Decode secondary 2..6 cast bitmaps & sync 360° MasterRig runtime caches
+      // Decode secondary 2..6 cast bitmaps & sync/evict 360° MasterRig runtime caches
       const extraMap = new Map<string, HTMLCanvasElement | ImageBitmap>();
       const allCast = getGraphActors(graph);
+      const validActorIds = new Set<string>();
       for (const act of allCast) {
+        validActorIds.add(act.id);
         if (act.id !== graph.actor.id) {
           if (act.sourceBlobKey) {
-            const b = await getBlobBitmap(act.sourceBlobKey);
+            activeBlobKeys.add(act.sourceBlobKey);
+            const b = await bag.acquireKey(act.sourceBlobKey);
             if (b && !cancelled) extraMap.set(act.id, b);
           } else {
             extraMap.set(act.id, getDefaultHeroActorCanvas());
@@ -565,9 +641,23 @@ export default function FilmDirectorStudio() {
           const existing = actorMasterCachesRef.current.get(act.id);
           if (existing) existing.syncRig(act.masterRig);
           else actorMasterCachesRef.current.set(act.id, new MasterRigRuntimeCache(act.masterRig));
+        } else {
+          const staleCache = actorMasterCachesRef.current.get(act.id);
+          if (staleCache) {
+            staleCache.dispose();
+            actorMasterCachesRef.current.delete(act.id);
+          }
         }
       }
+
       if (!cancelled) {
+        for (const [cachedId, cache] of Array.from(actorMasterCachesRef.current.entries())) {
+          if (!validActorIds.has(cachedId)) {
+            cache.dispose();
+            actorMasterCachesRef.current.delete(cachedId);
+          }
+        }
+        bag.retainOnlyKeys(activeBlobKeys);
         extraActorBitmapsRef.current = extraMap;
         setAssetVersion((v) => v + 1);
       }
@@ -756,13 +846,56 @@ export default function FilmDirectorStudio() {
     };
   }, [playing, drawFrameAt]);
 
-  // Clean up mic & foley on unmount
+  // Clean up mic, bitmap leases, worker channels, MasterRig caches, export & foley on unmount
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      intakeAbortRef.current?.abort();
+      intakeAbortRef.current = null;
+      exportAbortRef.current = true;
+      exportAbortCtrlRef.current?.abort();
+      exportAbortCtrlRef.current = null;
+      voiceAbortRef.current?.abort();
+      voiceAbortRef.current = null;
+      recordingVoiceRef.current = false;
+      voiceRequestingRef.current = false;
       cancelAnimationFrame(voiceRafRef.current);
-      voiceStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-      if (voiceCtxRef.current) void voiceCtxRef.current.close().catch(() => {});
+      voiceRafRef.current = 0;
+      if (voiceRecRef.current) {
+        const mr = voiceRecRef.current;
+        voiceRecRef.current = null;
+        mr.ondataavailable = null;
+        mr.onstop = null;
+        if (mr.state !== 'inactive') {
+          try {
+            mr.stop();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      voiceLeaseRef.current?.release();
+      voiceLeaseRef.current = null;
+      stopMediaStreamSafely(voiceStreamRef.current);
+      voiceStreamRef.current = null;
+      if (voiceCtxRef.current && voiceCtxRef.current.state !== 'closed') {
+        void voiceCtxRef.current.close().catch(() => {});
+      }
+      voiceCtxRef.current = null;
+      for (const cache of actorMasterCachesRef.current.values()) {
+        cache.dispose();
+      }
+      actorMasterCachesRef.current.clear();
+      cancelRigChannel('film-lead-rig');
+      bitmapLeaseBagRef.current?.dispose();
+      bitmapLeaseBagRef.current = null;
+      decomposedPartsMapRef.current.clear();
+      bgPlanesMapRef.current.clear();
+      extraActorBitmapsRef.current.clear();
+      customBgBitmapRef.current = null;
       foleyRef.current?.dispose();
+      foleyRef.current = null;
     };
   }, []);
 
@@ -922,78 +1055,290 @@ export default function FilmDirectorStudio() {
     notify(tf('filmShotUpdatedToast', { shot: safeShotIdx + 1, num: safeShotIdx + 1 }));
   };
 
-  // --- V4 1..6 Cast Helpers (Multi-File Batch Add!) & 2.5D Master Modal ---
-  const handleAddExtraActorFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selected = Array.from(e.target.files ?? []).filter((f) => f.type.startsWith('image/'));
-    e.target.value = '';
-    if (selected.length === 0) return;
-    const cast = getGraphActors(graph);
+  // --- Unified 10-MIME, OOM & Orphan-Blob Shield for Archive / Image / Audio Intakes ---
+  const beginIntakeSignal = () => {
+    intakeAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    intakeAbortRef.current = ctrl;
+    return ctrl;
+  };
+
+  const importArchiveFileIntoStudio = async (file: File) => {
+    validateZipFilePreflight(file);
+    const lowerName = (file.name || '').trim().toLowerCase();
+
+    const applyBackupProject = (restoredProj: ReturnType<typeof importPortableBackupZip> extends Promise<infer P> ? P : never) => {
+      importProject(restoredProj);
+      if (restoredProj.filmGraph) {
+        useStudioStore.setState({ mode: 'film' });
+        setPromptDraft(localizeSceneOrNote(restoredProj.filmGraph.prompt, locale));
+        setSelectedShotIdx(0);
+        setGlobalSec(0);
+      }
+      soundEngine.clapperSnap();
+      notify(t('archiveImportSuccessToast'));
+    };
+
+    if (lowerName.endsWith('.inktrope.zip') || lowerName.endsWith('.kagit.zip')) {
+      const restoredProj = await importPortableBackupZip(file, locale);
+      if (unmountedRef.current) return;
+      applyBackupProject(restoredProj);
+      return;
+    }
+
+    if (lowerName.endsWith('.kagit25d')) {
+      const restoredGraph = await importKagit25dPackage(file, locale);
+      if (unmountedRef.current) return;
+      commitGraph(restoredGraph);
+      setPromptDraft(localizeSceneOrNote(restoredGraph.prompt, locale));
+      setSelectedShotIdx(0);
+      setGlobalSec(0);
+      soundEngine.clapperSnap();
+      notify(t('filmPkgLoadedToast'));
+      return;
+    }
+
+    try {
+      const restoredGraph = await importKagit25dPackage(file, locale);
+      if (unmountedRef.current) return;
+      commitGraph(restoredGraph);
+      setPromptDraft(localizeSceneOrNote(restoredGraph.prompt, locale));
+      setSelectedShotIdx(0);
+      setGlobalSec(0);
+      soundEngine.clapperSnap();
+      notify(t('filmPkgLoadedToast'));
+    } catch (firstErr) {
+      if (isArchiveValidationError(firstErr) && firstErr.code === 'INVALID_FORMAT') {
+        const restoredProj = await importPortableBackupZip(file, locale);
+        if (unmountedRef.current) return;
+        applyBackupProject(restoredProj);
+        return;
+      }
+      throw firstErr;
+    }
+  };
+
+  const ingestExtraActorFiles = async (rawFiles: File[]) => {
+    if (rawFiles.length === 0) return;
+
+    const archiveFiles = rawFiles.filter(isArchiveUploadCandidate);
+    const imageCandidates = rawFiles.filter((f) => !isArchiveUploadCandidate(f));
+
+    if (archiveFiles.length > 0) {
+      try {
+        await importArchiveFileIntoStudio(archiveFiles[0]);
+      } catch (err) {
+        if (!unmountedRef.current) {
+          if (err instanceof StorageQuotaError) {
+            notify(t('storageQuotaExceededDesc'), 'error');
+          } else if (isArchiveValidationError(err)) {
+            notify(t(archiveErrorToTranslationKey(err)), 'error');
+          } else {
+            notify(t('filmErrPkgRead'), 'error');
+          }
+        }
+      }
+      if (imageCandidates.length === 0) return;
+    }
+
+    const cast = getGraphActors(graphRef.current);
     const slotsLeft = 6 - cast.length;
     if (slotsLeft <= 0) {
       notify(t('filmMaxActorsNote'), 'info');
       return;
     }
-    const batch = selected.slice(0, slotsLeft);
-    const added: FilmActor[] = [];
+
+    const batch = imageCandidates.slice(0, slotsLeft);
+    const abortCtrl = beginIntakeSignal();
+    const capturedScope = getActiveStorageScope();
+    let firstErrorKey: TranslationKey | null = null;
+
     try {
-      for (let i = 0; i < batch.length; i++) {
-        const file = batch[i];
-        const url = URL.createObjectURL(file);
-        try {
-          const img = await loadImageElement(url);
-          const c = document.createElement('canvas');
-          c.width = img.naturalWidth || 512;
-          c.height = img.naturalHeight || 512;
-          c.getContext('2d')?.drawImage(img, 0, 0);
-          const prepared = prepareCharacterCanvas(c, { maxDim: 768, stripPaper: true });
-          if (prepared.empty) continue;
-          const blob = await canvasToPngBlob(prepared.canvas);
-          const sourceBlobKey = await saveBlob(blob);
-          const styleDna = extractStyleDNAFromCanvas(prepared.canvas);
-          added.push({
-            id: makeId('act'),
-            name:
-              file.name.replace(/\.[^.]+$/, '').slice(0, 18) ||
-              `Oyuncu ${cast.length + added.length + 1}`,
-            sourceBlobKey,
-            sourceW: prepared.width,
-            sourceH: prepared.height,
-            styleDna,
-            rigidHeadEndY: prepared.anatomy.headEndV,
-            secondaryPhysics: false,
-            scale: 0.96,
-            creatureClass:
-              prepared.archetype === 'quadruped'
-                ? 'quadruped'
-                : prepared.archetype === 'floater'
-                  ? 'amorphous_vehicle'
-                  : 'humanoid',
-          });
-        } finally {
-          URL.revokeObjectURL(url);
-        }
-      }
-      if (added.length === 0) {
-        notify(t('filmErrReadDrawing'), 'error');
+      const added = await withTransientBlobLease(
+        async (lease) => {
+          const builtActors: FilmActor[] = [];
+          for (let i = 0; i < batch.length; i++) {
+            const file = batch[i];
+            let decodedCanvas: HTMLCanvasElement | null = null;
+            let preparedCanvas: HTMLCanvasElement | null = null;
+            try {
+              const decoded = await decodeValidatedImageToCanvas(file, {
+                maxDimension: 4096,
+                signal: abortCtrl.signal,
+              });
+              decodedCanvas = decoded.canvas;
+              const prepared = prepareCharacterCanvas(decoded.canvas, {
+                maxDim: 768,
+                stripPaper: true,
+              });
+              releaseCanvasMemory(decodedCanvas);
+              decodedCanvas = null;
+              preparedCanvas = prepared.canvas;
+
+              if (prepared.empty) {
+                firstErrorKey ??= 'puppetEmptyUploadError';
+                continue;
+              }
+
+              const styleDna = extractStyleDNAFromCanvas(prepared.canvas);
+              const { blob } = await encodeCanvasToCloudSafeBlob(prepared.canvas, {
+                hasAlpha: true,
+                signal: abortCtrl.signal,
+              });
+              const pw = prepared.width;
+              const ph = prepared.height;
+              const headEndV = prepared.anatomy.headEndV;
+              const archetype = prepared.archetype;
+              releaseCanvasMemory(preparedCanvas);
+              preparedCanvas = null;
+
+              if (
+                unmountedRef.current ||
+                abortCtrl.signal.aborted ||
+                getActiveStorageScope() !== capturedScope
+              ) {
+                throw new DOMException('Actor batch aborted', 'AbortError');
+              }
+
+              const sourceBlobKey = await lease.saveLeasedBlob(blob);
+              builtActors.push({
+                id: makeId('act'),
+                name:
+                  file.name.replace(/\.[^.]+$/, '').slice(0, 18) ||
+                  `Oyuncu ${cast.length + builtActors.length + 1}`,
+                sourceBlobKey,
+                sourceW: pw,
+                sourceH: ph,
+                styleDna,
+                rigidHeadEndY: headEndV,
+                secondaryPhysics: false,
+                scale: 0.96,
+                creatureClass:
+                  archetype === 'quadruped'
+                    ? 'quadruped'
+                    : archetype === 'floater'
+                      ? 'amorphous_vehicle'
+                      : 'humanoid',
+              });
+            } catch (itemErr) {
+              if (
+                isMediaIntakeAbortError(itemErr) ||
+                abortCtrl.signal.aborted ||
+                unmountedRef.current
+              ) {
+                throw itemErr;
+              }
+              if (itemErr instanceof StorageQuotaError) {
+                throw itemErr;
+              }
+              if (itemErr instanceof MediaIntakeError) {
+                firstErrorKey ??= mediaErrorToTranslationKey(itemErr);
+              } else {
+                firstErrorKey ??= 'filmErrReadDrawing';
+              }
+            } finally {
+              releaseCanvasMemory(decodedCanvas);
+              releaseCanvasMemory(preparedCanvas);
+            }
+          }
+
+          if (
+            builtActors.length > 0 &&
+            !unmountedRef.current &&
+            !abortCtrl.signal.aborted &&
+            getActiveStorageScope() === capturedScope
+          ) {
+            lease.commit();
+          }
+          return builtActors;
+        },
+        { scope: capturedScope, rollbackOnError: true }
+      );
+
+      if (
+        unmountedRef.current ||
+        abortCtrl.signal.aborted ||
+        getActiveStorageScope() !== capturedScope
+      ) {
         return;
       }
-      const nextCast = [...cast, ...added];
-      commitGraph({ ...graph, actors: nextCast });
+
+      if (added.length === 0) {
+        notify(t(firstErrorKey ?? 'filmErrReadDrawing'), 'error');
+        return;
+      }
+
+      const curGraph = graphRef.current;
+      const latestCast = getGraphActors(curGraph);
+      const nextCast = [...latestCast, ...added].slice(0, 6);
+      commitGraph({ ...curGraph, actors: nextCast });
       setSelectedActorId(added[added.length - 1].id);
       soundEngine.clapperSnap();
       notify(
         added.length === 1
-          ? tf('filmActorJoinedOne', { name: localizeActorName(added[0].name, locale), total: nextCast.length })
-          : tf('filmActorJoinedMany', { count: added.length, total: nextCast.length })
+          ? tf('filmActorJoinedOne', {
+              name: localizeActorName(added[0].name, locale),
+              total: nextCast.length,
+            })
+          : tf('filmActorJoinedMany', {
+              added: added.length,
+              count: added.length,
+              total: nextCast.length,
+            })
       );
-    } catch {
-      notify(t('filmErrReadDrawing'), 'error');
+    } catch (err) {
+      if (isMediaIntakeAbortError(err) || abortCtrl.signal.aborted || unmountedRef.current) {
+        return;
+      }
+      if (err instanceof StorageQuotaError) {
+        notify(t('storageQuotaExceededDesc'), 'error');
+      } else if (err instanceof MediaIntakeError) {
+        notify(t(mediaErrorToTranslationKey(err)), 'error');
+      } else {
+        notify(t('filmErrReadDrawing'), 'error');
+      }
+    } finally {
+      if (intakeAbortRef.current === abortCtrl) {
+        intakeAbortRef.current = null;
+      }
+    }
+  };
+
+  // --- V4 1..6 Cast Helpers (Multi-File Batch Add!) & 2.5D Master Modal ---
+  const handleAddExtraActorFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const rawFiles = Array.from(e.target.files ?? []);
+    try {
+      await ingestExtraActorFiles(rawFiles);
+    } finally {
+      resetFileInput(extraActorFileRef.current);
     }
   };
 
   const handleRemoveCastActor = (actorId: string) => {
     if (actorId === graph.actor.id) return;
-    const nextCast = getGraphActors(graph).filter((a) => a.id !== actorId);
+    const allCast = getGraphActors(graph);
+    const removed = allCast.find((a) => a.id === actorId);
+    const nextCast = allCast.filter((a) => a.id !== actorId);
+
+    const existingCache = actorMasterCachesRef.current.get(actorId);
+    if (existingCache) {
+      existingCache.dispose();
+      actorMasterCachesRef.current.delete(actorId);
+    }
+    if (removed?.masterRig?.id) {
+      disposeMasterRigRuntimeCache(removed.masterRig.id);
+    }
+    cancelRigChannel(`actor:${actorId}`);
+    extraActorBitmapsRef.current.delete(actorId);
+
+    if (
+      removed?.sourceBlobKey &&
+      removed.sourceBlobKey !== graph.world.customBgBlobKey &&
+      !nextCast.some((a) => a.sourceBlobKey === removed.sourceBlobKey)
+    ) {
+      bitmapLeaseBagRef.current?.releaseKey(removed.sourceBlobKey);
+    }
+
     commitGraph({ ...graph, actors: nextCast });
     if (selectedActorId === actorId) setSelectedActorId(graph.actor.id);
     soundEngine.click(0.95);
@@ -1012,21 +1357,25 @@ export default function FilmDirectorStudio() {
         ? actorBitmapRef.current
         : extraActorBitmapsRef.current.get(target.id) ?? actorBitmapRef.current;
     const c = document.createElement('canvas');
-    c.width = src.width || 512;
-    c.height = src.height || 512;
-    c.getContext('2d')?.drawImage(src, 0, 0, c.width, c.height);
-    const anchors = extractViewAnchorsFromCanvas(c);
-    setMasterModalInitialRig(
-      createMasterRigFromFront(
-        c.toDataURL('image/png'),
-        target.creatureClass ?? 'humanoid',
-        target.name,
-        anchors,
-        c.width,
-        c.height
-      )
-    );
-    setMasterModalOpen(true);
+    try {
+      c.width = src.width || 512;
+      c.height = src.height || 512;
+      c.getContext('2d')?.drawImage(src, 0, 0, c.width, c.height);
+      const anchors = extractViewAnchorsFromCanvas(c);
+      setMasterModalInitialRig(
+        createMasterRigFromFront(
+          c.toDataURL('image/png'),
+          target.creatureClass ?? 'humanoid',
+          target.name,
+          anchors,
+          c.width,
+          c.height
+        )
+      );
+      setMasterModalOpen(true);
+    } finally {
+      releaseCanvasMemory(c);
+    }
   };
 
   const handleSaveActorMasterRig = (saved: CharacterMasterRig) => {
@@ -1098,43 +1447,122 @@ export default function FilmDirectorStudio() {
   };
 
   // =========================================================================
-  // ACTOR & WORLD MANAGEMENT (FIXED: ALWAYS CLEARS DECOMPOSED ON SWITCH!)
+  // ACTOR & WORLD MANAGEMENT (10-MIME + OOM + SCOPE-SEALED BLOB SHIELD)
   // =========================================================================
+  const ingestLeadActorImageFile = async (file: File) => {
+    const abortCtrl = beginIntakeSignal();
+    const capturedScope = getActiveStorageScope();
+    let decodedCanvas: HTMLCanvasElement | null = null;
+    let preparedCanvas: HTMLCanvasElement | null = null;
+
+    try {
+      const decoded = await decodeValidatedImageToCanvas(file, {
+        maxDimension: 4096,
+        signal: abortCtrl.signal,
+      });
+      decodedCanvas = decoded.canvas;
+
+      // Unified BFS paper removal (preserves white eyes/teeth!) + ground-locked tight auto-crop + anatomy!
+      const prepared = prepareCharacterCanvas(decoded.canvas, { maxDim: 768, stripPaper: true });
+      releaseCanvasMemory(decodedCanvas);
+      decodedCanvas = null;
+      preparedCanvas = prepared.canvas;
+
+      if (prepared.empty) {
+        notify(t('puppetEmptyUploadError'), 'error');
+        return;
+      }
+
+      const dna = extractStyleDNAFromCanvas(prepared.canvas);
+      const { blob } = await encodeCanvasToCloudSafeBlob(prepared.canvas, {
+        hasAlpha: true,
+      });
+      const pw = prepared.width;
+      const ph = prepared.height;
+      const headEndV = prepared.anatomy.headEndV;
+      const isolatedPrimary = prepared.isolatedPrimary;
+      const cleanedPockets = prepared.cleanedPockets;
+      releaseCanvasMemory(preparedCanvas);
+      preparedCanvas = null;
+
+      if (
+        unmountedRef.current ||
+        abortCtrl.signal.aborted ||
+        getActiveStorageScope() !== capturedScope
+      ) {
+        return;
+      }
+
+      const key = await saveBlobForExactScope(capturedScope, blob);
+      if (
+        unmountedRef.current ||
+        abortCtrl.signal.aborted ||
+        getActiveStorageScope() !== capturedScope
+      ) {
+        return;
+      }
+
+      const curGraph = graphRef.current;
+      cancelRigChannel('film-lead-rig');
+      const prevLeadCache = actorMasterCachesRef.current.get(curGraph.actor.id);
+      if (prevLeadCache) {
+        prevLeadCache.dispose();
+        actorMasterCachesRef.current.delete(curGraph.actor.id);
+      }
+
+      const nextLead: FilmActor = {
+        ...curGraph.actor,
+        name: file.name.replace(/\.[^.]+$/, '').slice(0, 26) || 'Oyuncu',
+        sourceBlobKey: key,
+        sourceW: pw,
+        sourceH: ph,
+        rigidHeadEndY: headEndV,
+        secondaryPhysics: false,
+        styleDna: dna,
+        masterRig: undefined,
+        decomposed: null,
+      };
+      const nextActors = curGraph.actors
+        ? curGraph.actors.map((a, idx) =>
+            idx === 0 || a.id === curGraph.actor.id ? nextLead : a
+          )
+        : undefined;
+
+      commitGraph({
+        ...curGraph,
+        actor: nextLead,
+        ...(nextActors ? { actors: nextActors } : {}),
+      });
+      soundEngine.shutter();
+      const extraClean = isolatedPrimary || cleanedPockets > 0 ? t('filmCleanExtraNote') : '';
+      notify(tf('filmExtractedOnStage', { extra: extraClean }));
+    } catch (err) {
+      if (isMediaIntakeAbortError(err) || abortCtrl.signal.aborted || unmountedRef.current) {
+        return;
+      }
+      if (err instanceof StorageQuotaError) {
+        notify(t('storageQuotaExceededDesc'), 'error');
+      } else if (err instanceof MediaIntakeError) {
+        notify(t(mediaErrorToTranslationKey(err)), 'error');
+      } else {
+        notify(t('filmErrReadImage'), 'error');
+      }
+    } finally {
+      releaseCanvasMemory(decodedCanvas);
+      releaseCanvasMemory(preparedCanvas);
+      if (intakeAbortRef.current === abortCtrl) {
+        intakeAbortRef.current = null;
+      }
+    }
+  };
+
   const handleUploadActor = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const url = URL.createObjectURL(file);
-      const img = await loadImageElement(url);
-      URL.revokeObjectURL(url);
-      // Unified BFS paper removal (preserves white eyes/teeth!) + ground-locked tight auto-crop + anatomy!
-      const prepared = prepareCharacterCanvas(img, { maxDim: 768, stripPaper: true });
-      const dna = extractStyleDNAFromCanvas(prepared.canvas);
-      const blob = await canvasToPngBlob(prepared.canvas);
-      const key = await saveBlob(blob);
-
-      commitGraph({
-        ...graph,
-        actor: {
-          ...graph.actor,
-          name: file.name.replace(/\.[^.]+$/, '').slice(0, 26) || 'Oyuncu',
-          sourceBlobKey: key,
-          sourceW: prepared.width,
-          sourceH: prepared.height,
-          rigidHeadEndY: prepared.anatomy.headEndV,
-          secondaryPhysics: false, // Never bolt an unwanted red scarf onto user's custom art!
-          styleDna: dna,
-          decomposed: null, // ALWAYS clear stale decomposed parts!
-        },
-      });
-      soundEngine.shutter();
-      const extraClean =
-        prepared.isolatedPrimary || prepared.cleanedPockets > 0 ? t('filmCleanExtraNote') : '';
-      notify(tf('filmExtractedOnStage', { extra: extraClean }));
-    } catch {
-      notify(t('filmErrReadImage'), 'error');
+      await ingestLeadActorImageFile(file);
     } finally {
-      if (actorFileRef.current) actorFileRef.current.value = '';
+      resetFileInput(actorFileRef.current);
     }
   };
 
@@ -1142,47 +1570,103 @@ export default function FilmDirectorStudio() {
     if (!project) return;
     const frame = project.frames[activeFrameIndex] ?? project.frames[0];
     if (!frame) return;
-    const raw = await renderFrameComposite(project, frame, {
-      width: 960,
-      height: Math.round((project.height / project.width) * 960),
-      hideRoughBlue: true,
-      transparentBg: true,
-    });
-    const prepared = prepareCharacterCanvas(raw, { maxDim: 768, stripPaper: false });
-    const dna = extractStyleDNAFromCanvas(prepared.canvas);
-    const key = await saveBlob(await canvasToPngBlob(prepared.canvas));
-    commitGraph({
-      ...graph,
-      actor: {
-        ...graph.actor,
+    const capturedScope = getActiveStorageScope();
+    let raw: HTMLCanvasElement | null = null;
+    let preparedCanvas: HTMLCanvasElement | null = null;
+    try {
+      raw = await renderFrameComposite(project, frame, {
+        width: 960,
+        height: Math.round((project.height / project.width) * 960),
+        hideRoughBlue: true,
+        transparentBg: true,
+      });
+      const prepared = prepareCharacterCanvas(raw, { maxDim: 768, stripPaper: false });
+      releaseCanvasMemory(raw);
+      raw = null;
+      preparedCanvas = prepared.canvas;
+
+      if (prepared.empty) {
+        notify(t('puppetBlankFrameInfo'), 'info');
+        return;
+      }
+
+      const dna = extractStyleDNAFromCanvas(prepared.canvas);
+      const { blob } = await encodeCanvasToCloudSafeBlob(prepared.canvas, {
+        hasAlpha: true,
+      });
+      const pw = prepared.width;
+      const ph = prepared.height;
+      const headEndV = prepared.anatomy.headEndV;
+      releaseCanvasMemory(preparedCanvas);
+      preparedCanvas = null;
+
+      if (unmountedRef.current || getActiveStorageScope() !== capturedScope) return;
+      const key = await saveBlobForExactScope(capturedScope, blob);
+      if (unmountedRef.current || getActiveStorageScope() !== capturedScope) return;
+
+      const curGraph = graphRef.current;
+      const nextLead: FilmActor = {
+        ...curGraph.actor,
         name: `${localizeProjectName(project.name, locale)} #${activeFrameIndex + 1}`,
         sourceBlobKey: key,
-        sourceW: prepared.width,
-        sourceH: prepared.height,
-        rigidHeadEndY: prepared.anatomy.headEndV,
-        secondaryPhysics: false, // Preserve user's own outfit cleanly!
+        sourceW: pw,
+        sourceH: ph,
+        rigidHeadEndY: headEndV,
+        secondaryPhysics: false,
         styleDna: dna,
-        decomposed: null, // ALWAYS clear stale decomposed parts!
-      },
-    });
-    soundEngine.clapperSnap();
-    notify(t('filmActiveCroppedToast'));
+        masterRig: undefined,
+        decomposed: null,
+      };
+      const nextActors = curGraph.actors
+        ? curGraph.actors.map((a, idx) =>
+            idx === 0 || a.id === curGraph.actor.id ? nextLead : a
+          )
+        : undefined;
+
+      commitGraph({
+        ...curGraph,
+        actor: nextLead,
+        ...(nextActors ? { actors: nextActors } : {}),
+      });
+      soundEngine.clapperSnap();
+      notify(t('filmActiveCroppedToast'));
+    } catch (err) {
+      if (err instanceof StorageQuotaError) {
+        notify(t('storageQuotaExceededDesc'), 'error');
+      } else {
+        notify(t('filmErrReadDrawing'), 'error');
+      }
+    } finally {
+      releaseCanvasMemory(raw);
+      releaseCanvasMemory(preparedCanvas);
+    }
   };
 
   const handleRestoreDefaultHero = () => {
     const hero = getDefaultHeroActorCanvas();
+    const prevCache = actorMasterCachesRef.current.get(graph.actor.id);
+    if (prevCache) {
+      prevCache.dispose();
+      actorMasterCachesRef.current.delete(graph.actor.id);
+    }
+    const nextLead: FilmActor = {
+      ...graph.actor,
+      name: localizeActorName(SAMPLE_HERO_NAME_TR, locale),
+      sourceBlobKey: null,
+      sourceW: hero.width,
+      sourceH: hero.height,
+      rigidHeadEndY: 0.31,
+      secondaryPhysics: false,
+      masterRig: undefined,
+      decomposed: null,
+    };
+    const nextActors = graph.actors
+      ? graph.actors.map((a, idx) => (idx === 0 || a.id === graph.actor.id ? nextLead : a))
+      : undefined;
     commitGraph({
       ...graph,
-      actor: {
-        ...graph.actor,
-        name: localizeActorName(SAMPLE_HERO_NAME_TR, locale),
-        sourceBlobKey: null,
-        sourceW: hero.width,
-        sourceH: hero.height,
-        rigidHeadEndY: 0.31,
-        secondaryPhysics: false,
-        decomposed: null, // FIXED: always clears decomposed rig!
-      },
+      actor: nextLead,
+      ...(nextActors ? { actors: nextActors } : {}),
     });
     soundEngine.click(1.04);
   };
@@ -1196,56 +1680,129 @@ export default function FilmDirectorStudio() {
         graph.actor.styleDna,
         cloudStatus.online ? cloudStatus.url : undefined
       );
+      if (unmountedRef.current) return;
       commitGraph({
-        ...graph,
+        ...graphRef.current,
         actor: {
-          ...graph.actor,
+          ...graphRef.current.actor,
           decomposed: rig,
         },
       });
       soundEngine.clapperSnap();
       notify(tf('filmLimbsSplitToast', { count: rig.parts.length }));
-    } catch {
-      notify(t('filmErrSplitLimbs'), 'error');
+    } catch (err) {
+      if (!unmountedRef.current) {
+        if (err instanceof StorageQuotaError) {
+          notify(t('storageQuotaExceededDesc'), 'error');
+        } else {
+          notify(t('filmErrSplitLimbs'), 'error');
+        }
+      }
     } finally {
-      setDecomposingActor(false);
+      if (!unmountedRef.current) {
+        setDecomposingActor(false);
+      }
+    }
+  };
+
+  const ingestCustomBgImageFile = async (file: File) => {
+    const abortCtrl = beginIntakeSignal();
+    const capturedScope = getActiveStorageScope();
+    setDecomposingBg(true);
+    let decodedCanvas: HTMLCanvasElement | null = null;
+    let stageCanvas: HTMLCanvasElement | null = null;
+
+    try {
+      const decoded = await decodeValidatedImageToCanvas(file, {
+        maxDimension: 2560,
+        signal: abortCtrl.signal,
+      });
+      decodedCanvas = decoded.canvas;
+
+      const c = document.createElement('canvas');
+      c.width = 1280;
+      c.height = 720;
+      c.getContext('2d')!.drawImage(decoded.canvas, 0, 0, 1280, 720);
+      releaseCanvasMemory(decodedCanvas);
+      decodedCanvas = null;
+      stageCanvas = c;
+
+      const { blob } = await encodeCanvasToCloudSafeBlob(c, {
+        hasAlpha: decoded.hasAlpha,
+        signal: abortCtrl.signal,
+      });
+
+      const result = await withTransientBlobLease(
+        async (lease) => {
+          const key = await lease.saveLeasedBlob(blob);
+          const decomposedBg = await decomposeBackgroundPipeline(
+            c,
+            graphRef.current.world.horizonY,
+            cloudStatus.online ? cloudStatus.url : undefined
+          );
+          if (
+            unmountedRef.current ||
+            abortCtrl.signal.aborted ||
+            getActiveStorageScope() !== capturedScope
+          ) {
+            throw new DOMException('Custom BG upload aborted', 'AbortError');
+          }
+          lease.commit();
+          return { key, decomposedBg };
+        },
+        { scope: capturedScope, rollbackOnError: true }
+      );
+
+      if (
+        unmountedRef.current ||
+        abortCtrl.signal.aborted ||
+        getActiveStorageScope() !== capturedScope
+      ) {
+        return;
+      }
+
+      const curGraph = graphRef.current;
+      commitGraph({
+        ...curGraph,
+        world: {
+          ...curGraph.world,
+          setId: 'custom',
+          customBgBlobKey: result.key,
+          decomposedBg: result.decomposedBg,
+        },
+      });
+      soundEngine.shutter();
+      notify(t('filmBgSlicedToast'));
+    } catch (err) {
+      if (isMediaIntakeAbortError(err) || abortCtrl.signal.aborted || unmountedRef.current) {
+        return;
+      }
+      if (err instanceof StorageQuotaError) {
+        notify(t('storageQuotaExceededDesc'), 'error');
+      } else if (err instanceof MediaIntakeError) {
+        notify(t(mediaErrorToTranslationKey(err)), 'error');
+      } else {
+        notify(t('filmErrBgUpload'), 'error');
+      }
+    } finally {
+      releaseCanvasMemory(decodedCanvas);
+      releaseCanvasMemory(stageCanvas);
+      if (intakeAbortRef.current === abortCtrl) {
+        intakeAbortRef.current = null;
+      }
+      if (!unmountedRef.current) {
+        setDecomposingBg(false);
+      }
     }
   };
 
   const handleUploadCustomBg = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setDecomposingBg(true);
     try {
-      const url = URL.createObjectURL(file);
-      const img = await loadImageElement(url);
-      URL.revokeObjectURL(url);
-      const c = document.createElement('canvas');
-      c.width = 1280;
-      c.height = 720;
-      c.getContext('2d')!.drawImage(img, 0, 0, 1280, 720);
-      const key = await saveBlob(await canvasToPngBlob(c));
-      const decomposedBg = await decomposeBackgroundPipeline(
-        c,
-        graph.world.horizonY,
-        cloudStatus.online ? cloudStatus.url : undefined
-      );
-      commitGraph({
-        ...graph,
-        world: {
-          ...graph.world,
-          setId: 'custom',
-          customBgBlobKey: key,
-          decomposedBg,
-        },
-      });
-      soundEngine.shutter();
-      notify(t('filmBgSlicedToast'));
-    } catch {
-      notify(t('filmErrBgUpload'), 'error');
+      await ingestCustomBgImageFile(file);
     } finally {
-      setDecomposingBg(false);
-      if (bgFileRef.current) bgFileRef.current.value = '';
+      resetFileInput(bgFileRef.current);
     }
   };
 
@@ -1266,22 +1823,26 @@ export default function FilmDirectorStudio() {
         };
     const renderLookUrl = (lookOverride: CinemaLookId) => {
       const c = document.createElement('canvas');
-      c.width = W;
-      c.height = H;
-      const ctx = c.getContext('2d')!;
-      render25DFilmFrame(ctx, graph, resolved.shot, resolved.localSec, W, H, {
-        actorSource: actorBitmapRef.current,
-        extraActorSources: extraActorBitmapsRef.current,
-        actorMasterCaches: actorMasterCachesRef.current,
-        decomposedPartBitmaps: decomposedPartsMapRef.current,
-        customBgSource: customBgBitmapRef.current,
-        bgPlaneBitmaps: bgPlanesMapRef.current,
-        liveOverride: liveOverrideRef.current,
-        showDirectorGizmos: false,
-        showLetterbox: graph.world.letterbox ?? graph.world.cinemaGrade,
-        cinemaLookOverride: lookOverride,
-      });
-      return c.toDataURL('image/png');
+      try {
+        c.width = W;
+        c.height = H;
+        const ctx = c.getContext('2d')!;
+        render25DFilmFrame(ctx, graph, resolved.shot, resolved.localSec, W, H, {
+          actorSource: actorBitmapRef.current,
+          extraActorSources: extraActorBitmapsRef.current,
+          actorMasterCaches: actorMasterCachesRef.current,
+          decomposedPartBitmaps: decomposedPartsMapRef.current,
+          customBgSource: customBgBitmapRef.current,
+          bgPlaneBitmaps: bgPlanesMapRef.current,
+          liveOverride: liveOverrideRef.current,
+          showDirectorGizmos: false,
+          showLetterbox: graph.world.letterbox ?? graph.world.cinemaGrade,
+          cinemaLookOverride: lookOverride,
+        });
+        return c.toDataURL('image/png');
+      } finally {
+        releaseCanvasMemory(c);
+      }
     };
 
     const chosenLook: CinemaLookId =
@@ -1335,72 +1896,147 @@ export default function FilmDirectorStudio() {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const restored = await importKagit25dPackage(file);
-      commitGraph(restored);
-      setPromptDraft(restored.prompt);
-      setSelectedShotIdx(0);
-      setGlobalSec(0);
-      soundEngine.clapperSnap();
-      notify(t('filmPkgLoadedToast'));
+      await importArchiveFileIntoStudio(file);
     } catch (err) {
-      notify(err instanceof Error ? err.message : t('filmErrPkgRead'), 'error');
+      if (!unmountedRef.current) {
+        if (err instanceof StorageQuotaError) {
+          notify(t('storageQuotaExceededDesc'), 'error');
+        } else if (isArchiveValidationError(err)) {
+          notify(t(archiveErrorToTranslationKey(err)), 'error');
+        } else {
+          notify(t('filmErrPkgRead'), 'error');
+        }
+      }
     } finally {
-      if (pkgImportRef.current) pkgImportRef.current.value = '';
+      resetFileInput(pkgImportRef.current);
     }
   };
 
   // =========================================================================
-  // VOICE RECORDING (FIXED 6.4s AUTO-STOP VIA REF!) & $0 CARTOON VOICE SYNTH
+  // DUBBING MICROPHONE (MANAGED LEASE + USB DISCONNECT) & AUDIO FILE SHIELD
   // =========================================================================
   const stopMicVoiceResources = useCallback(() => {
+    voiceAbortRef.current?.abort();
+    voiceAbortRef.current = null;
+    voiceRequestingRef.current = false;
     cancelAnimationFrame(voiceRafRef.current);
     voiceRafRef.current = 0;
-    voiceStreamRef.current?.getTracks().forEach((tr) => {
-      try {
-        tr.stop();
-      } catch {
-        // ignore already-stopped track
-      }
-    });
-    voiceStreamRef.current = null;
+    if (voiceLeaseRef.current) {
+      voiceLeaseRef.current.release();
+      voiceLeaseRef.current = null;
+    }
+    if (voiceStreamRef.current) {
+      stopMediaStreamSafely(voiceStreamRef.current);
+      voiceStreamRef.current = null;
+    }
     if (voiceCtxRef.current) {
-      void voiceCtxRef.current.close().catch(() => {});
+      const ctx = voiceCtxRef.current;
       voiceCtxRef.current = null;
+      if (ctx.state !== 'closed') {
+        void ctx.close().catch(() => {});
+      }
     }
     if (voiceVuBarRef.current) {
       voiceVuBarRef.current.style.width = '0%';
     }
     liveVoiceVisemeRef.current = 'closed';
-    setLiveVoiceViseme('closed');
-    handleLivePoseChange(null);
+    if (!unmountedRef.current) {
+      setLiveVoiceViseme('closed');
+      handleLivePoseChange(null);
+    }
   }, [handleLivePoseChange]);
+
+  // Abort pending mic permission dialog or active recording if tab hides / unloads
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const onVisibility = () => {
+      if (
+        document.visibilityState === 'hidden' &&
+        (voiceRequestingRef.current || recordingVoiceRef.current)
+      ) {
+        recordingVoiceRef.current = false;
+        if (voiceRecRef.current) {
+          const mr = voiceRecRef.current;
+          voiceRecRef.current = null;
+          mr.ondataavailable = null;
+          mr.onstop = null;
+          if (mr.state !== 'inactive') {
+            try {
+              mr.stop();
+            } catch {
+              // ignore
+            }
+          }
+        }
+        voiceChunksRef.current = [];
+        stopMicVoiceResources();
+        if (!unmountedRef.current) {
+          setRecordingVoice(false);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onVisibility);
+    };
+  }, [stopMicVoiceResources]);
 
   const stopMicVoiceRecording = useCallback(async () => {
     if (!recordingVoiceRef.current) return;
     recordingVoiceRef.current = false;
     setRecordingVoice(false);
     setAnalyzingVoice(true);
+    const capturedScope = voiceScopeRef.current;
     const mr = voiceRecRef.current;
+    voiceRecRef.current = null;
+    const resolvedMime = mr?.mimeType || pickSupportedMediaRecorderMime('audio') || 'audio/webm';
+
     try {
       try {
         if (mr && mr.state !== 'inactive') {
-          const stopped = new Promise<void>((res) => {
-            mr.onstop = () => res();
+          await new Promise<void>((res) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              window.clearTimeout(safetyTimer);
+              res();
+            };
+            const safetyTimer = window.setTimeout(finish, 2500);
+            mr.onstop = finish;
+            try {
+              mr.stop();
+            } catch {
+              finish();
+            }
           });
-          mr.stop();
-          await stopped;
         }
       } finally {
         stopMicVoiceResources();
       }
-      if (voiceChunksRef.current.length > 0) {
-        const blob = new Blob(voiceChunksRef.current, { type: mr?.mimeType || 'audio/webm' });
-        const decoded = await decodeAudioBlobToMonoPCM(blob);
+
+      const chunks = voiceChunksRef.current;
+      voiceChunksRef.current = [];
+      if (
+        chunks.length > 0 &&
+        !unmountedRef.current &&
+        getActiveStorageScope() === capturedScope
+      ) {
+        const blob = new Blob(chunks, { type: resolvedMime });
+        if (blob.size < 200) {
+          notify(t('micSilentWarning'), 'info');
+          return;
+        }
+        const decoded = await decodeAudioBlobSafely(blob);
         if (isAudioBufferSilent(decoded.pcm)) {
           notify(t('micSilentWarning'), 'info');
           return;
         }
-        const blobKey = await saveBlob(blob);
+        if (unmountedRef.current || getActiveStorageScope() !== capturedScope) return;
+        const blobKey = await saveBlobForExactScope(capturedScope, blob);
+        if (unmountedRef.current || getActiveStorageScope() !== capturedScope) return;
         const track = analyzePCMToLipSyncTrack(decoded.pcm, decoded.sampleRate, {
           audioBlobKey: blobKey,
           label: `${t('filmShotWord')} #${selectedShotIdxRef.current + 1}`,
@@ -1415,31 +2051,84 @@ export default function FilmDirectorStudio() {
         soundEngine.clapperSnap();
         notify(tf('filmVoiceLipReady', { sec: track.durationSec }));
       }
-    } catch {
-      notify(t('filmErrVoiceAnalyze'), 'error');
+    } catch (err) {
+      if (!unmountedRef.current) {
+        if (err instanceof StorageQuotaError) {
+          notify(t('storageQuotaExceededDesc'), 'error');
+        } else if (err instanceof MediaAudioVideoError) {
+          notify(t(audioVideoErrorToTranslationKey(err)), 'error');
+        } else {
+          notify(t('filmErrVoiceAnalyze'), 'error');
+        }
+      }
     } finally {
-      voiceRecRef.current = null;
-      setAnalyzingVoice(false);
+      if (!unmountedRef.current) {
+        setAnalyzingVoice(false);
+      }
     }
-  }, [locale, notify, patchActiveShot, stopMicVoiceResources, t]);
+  }, [notify, patchActiveShot, stopMicVoiceResources, t, tf]);
 
   const handleToggleMicVoice = async () => {
     if (recordingVoiceRef.current) {
       await stopMicVoiceRecording();
       return;
     }
+    if (voiceRequestingRef.current) {
+      stopMicVoiceResources();
+      return;
+    }
 
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
       notify(t('filmMicUnavailableInfo'), 'info');
       return;
     }
 
     setPlaying(false);
-    let acquiredStream: MediaStream | null = null;
+    voiceScopeRef.current = getActiveStorageScope();
+    const abortCtrl = new AbortController();
+    voiceAbortRef.current = abortCtrl;
+    voiceRequestingRef.current = true;
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      acquiredStream = stream;
+      const lease = await acquireManagedUserMedia(
+        { audio: { echoCancellation: true, noiseSuppression: true } },
+        {
+          signal: abortCtrl.signal,
+          timeoutMs: 12_000,
+          bindNavEpoch: true,
+          onHardwareTrackEnded: () => {
+            if (unmountedRef.current) return;
+            if (recordingVoiceRef.current) {
+              void stopMicVoiceRecording();
+            } else {
+              stopMicVoiceResources();
+              setRecordingVoice(false);
+            }
+            notify(t(mediaFailureToTranslationKey('disconnected', 'mic')), 'error');
+          },
+        }
+      );
+
+      if (
+        unmountedRef.current ||
+        abortCtrl.signal.aborted ||
+        voiceAbortRef.current !== abortCtrl ||
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+      ) {
+        lease.release();
+        voiceRequestingRef.current = false;
+        return;
+      }
+
+      voiceRequestingRef.current = false;
+      voiceLeaseRef.current = lease;
+      const stream = lease.stream;
       voiceStreamRef.current = stream;
+
       const AC =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -1455,7 +2144,10 @@ export default function FilmDirectorStudio() {
       const startTime = performance.now();
 
       voiceChunksRef.current = [];
-      const mr = new MediaRecorder(stream);
+      const preferredMime = pickSupportedMediaRecorderMime('audio');
+      const mr = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
       mr.ondataavailable = (ev) => {
         if (ev.data.size > 0) voiceChunksRef.current.push(ev.data);
       };
@@ -1483,7 +2175,7 @@ export default function FilmDirectorStudio() {
         }
         handleLivePoseChange({ viseme, mouthOpen: energy });
 
-        // FIXED: calls stopMicVoiceRecording directly via ref — NEVER spawns a second recorder!
+        // Calls stopMicVoiceRecording directly via ref — NEVER spawns a second recorder!
         if (performance.now() - startTime > 6400) {
           void stopMicVoiceRecording();
           return;
@@ -1491,7 +2183,7 @@ export default function FilmDirectorStudio() {
         voiceRafRef.current = requestAnimationFrame(monitor);
       };
       voiceRafRef.current = requestAnimationFrame(monitor);
-    } catch {
+    } catch (err) {
       if (voiceRecRef.current && voiceRecRef.current.state !== 'inactive') {
         try {
           voiceRecRef.current.stop();
@@ -1500,30 +2192,80 @@ export default function FilmDirectorStudio() {
         }
       }
       voiceRecRef.current = null;
-      acquiredStream?.getTracks().forEach((tr) => {
-        try {
-          tr.stop();
-        } catch {
-          // ignore
-        }
-      });
       stopMicVoiceResources();
-      notify(t('filmMicDeniedErr'), 'error');
+      if (!unmountedRef.current) {
+        setRecordingVoice(false);
+      }
+      if (classifyMediaCaptureError(err) === 'aborted' || abortCtrl.signal.aborted || unmountedRef.current) {
+        return;
+      }
+      const kind = classifyMediaCaptureError(err);
+      const errKey =
+        kind === 'unsupported'
+          ? 'filmMicUnavailableInfo'
+          : kind === 'permission-denied' || kind === 'device-not-found' || kind === 'device-busy' || kind === 'disconnected'
+            ? mediaFailureToTranslationKey(kind, 'mic')
+            : 'filmMicDeniedErr';
+      notify(t(errKey), kind === 'unsupported' ? 'info' : 'error');
     }
   };
 
-  const handleUploadVoiceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  // ZERO-ORPHAN AUDIO INTAKE: Sniff & decode PCM BEFORE writing a single byte to IndexedDB!
+  const ingestVoiceAudioFile = async (file: File) => {
+    const abortCtrl = beginIntakeSignal();
+    const capturedScope = getActiveStorageScope();
     setAnalyzingVoice(true);
+
     try {
-      const blobKey = await saveBlob(file);
-      const track = await analyzeAudioBlobToLipSyncTrack(
-        file,
-        blobKey,
-        file.name.replace(/\.[^.]+$/, '').slice(0, 22),
-        'file'
-      );
+      await sniffAndValidateAudioBlob(file, { signal: abortCtrl.signal });
+      const decoded = await decodeAudioBlobSafely(file, {
+        maxDurationSec: 600,
+        signal: abortCtrl.signal,
+      });
+
+      if (isAudioBufferSilent(decoded.pcm)) {
+        notify(t('micSilentWarning'), 'info');
+        return;
+      }
+
+      if (
+        unmountedRef.current ||
+        abortCtrl.signal.aborted ||
+        getActiveStorageScope() !== capturedScope
+      ) {
+        return;
+      }
+
+      const safeAudioBlob =
+        file.type === decoded.mime
+          ? file
+          : new Blob([await file.arrayBuffer()], { type: decoded.mime });
+
+      if (
+        unmountedRef.current ||
+        abortCtrl.signal.aborted ||
+        getActiveStorageScope() !== capturedScope
+      ) {
+        return;
+      }
+
+      const blobKey = await saveBlobForExactScope(capturedScope, safeAudioBlob);
+      if (
+        unmountedRef.current ||
+        abortCtrl.signal.aborted ||
+        getActiveStorageScope() !== capturedScope
+      ) {
+        return;
+      }
+
+      const label = file.name.replace(/\.[^.]+$/, '').slice(0, 22) || 'Ses';
+      const track = analyzePCMToLipSyncTrack(decoded.pcm, decoded.sampleRate, {
+        audioBlobKey: blobKey,
+        label,
+        source: 'file',
+        fps: 24,
+      });
+
       patchActiveShot((sh) => ({
         ...sh,
         voiceTrack: track,
@@ -1531,15 +2273,97 @@ export default function FilmDirectorStudio() {
       }));
       soundEngine.clapperSnap();
       notify(tf('filmAudioLipReady', { sec: track.durationSec }));
-    } catch {
-      notify(t('filmErrAudioRead'), 'error');
+    } catch (err) {
+      if (
+        isMediaAudioVideoAbortError(err) ||
+        abortCtrl.signal.aborted ||
+        unmountedRef.current
+      ) {
+        return;
+      }
+      if (err instanceof StorageQuotaError) {
+        notify(t('storageQuotaExceededDesc'), 'error');
+      } else if (err instanceof MediaAudioVideoError) {
+        notify(t(audioVideoErrorToTranslationKey(err)), 'error');
+      } else {
+        notify(t('filmErrAudioRead'), 'error');
+      }
     } finally {
-      setAnalyzingVoice(false);
-      if (voiceFileRef.current) voiceFileRef.current.value = '';
+      if (intakeAbortRef.current === abortCtrl) {
+        intakeAbortRef.current = null;
+      }
+      if (!unmountedRef.current) {
+        setAnalyzingVoice(false);
+      }
     }
   };
 
-  // 100% $0 Browser Expressive Cartoon Voice Synth (uses optional server ONLY if connected!)
+  const handleUploadVoiceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      await ingestVoiceAudioFile(file);
+    } finally {
+      resetFileInput(voiceFileRef.current);
+    }
+  };
+
+  const handleStageDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!stageDragOver) setStageDragOver(true);
+  };
+
+  const handleStageDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setStageDragOver(false);
+  };
+
+  const handleStageDrop = async (e: React.DragEvent<HTMLElement>) => {
+    setStageDragOver(false);
+    const dropped = Array.from(e.dataTransfer?.files ?? []);
+    if (dropped.length === 0) return;
+    e.preventDefault();
+
+    const first = dropped[0];
+    const lowerName = (first.name || '').trim().toLowerCase();
+    const lowerType = (first.type || '').trim().toLowerCase();
+
+    if (isArchiveUploadCandidate(first)) {
+      try {
+        await importArchiveFileIntoStudio(first);
+      } catch (err) {
+        if (!unmountedRef.current) {
+          if (err instanceof StorageQuotaError) {
+            notify(t('storageQuotaExceededDesc'), 'error');
+          } else if (isArchiveValidationError(err)) {
+            notify(t(archiveErrorToTranslationKey(err)), 'error');
+          } else {
+            notify(t('filmErrPkgRead'), 'error');
+          }
+        }
+      }
+      return;
+    }
+
+    if (
+      lowerType.startsWith('audio/') ||
+      /\.(wav|mp3|ogg|m4a|aac|flac|webm)$/i.test(lowerName)
+    ) {
+      await ingestVoiceAudioFile(first);
+      return;
+    }
+
+    if (dropped.length > 1) {
+      await ingestExtraActorFiles(dropped);
+      return;
+    }
+
+    await ingestLeadActorImageFile(first);
+  };
+
+  // 100% $0 Browser Expressive Cartoon Voice Synth (validates & decodes BEFORE IDB persist!)
   const handleSynthesizeVoice = async () => {
     if (synthesizingVoice) return;
     const text = activeShot.dialogue.trim();
@@ -1547,6 +2371,7 @@ export default function FilmDirectorStudio() {
       notify(t('filmTypeLineFirst'), 'info');
       return;
     }
+    const capturedScope = getActiveStorageScope();
     setSynthesizingVoice(true);
     try {
       const voiceLabel = studioVoices.find((v) => v.id === aiVoiceName)?.label ?? 'Ses';
@@ -1560,17 +2385,24 @@ export default function FilmDirectorStudio() {
             activeShot.emotion,
             aiVoiceName
           );
-          const blobKey = await saveBlob(blob);
-          track = await analyzeAudioBlobToLipSyncTrack(
-            blob,
-            blobKey,
-            `${voiceLabel} · ${text.slice(0, 14)}`,
-            'file'
-          );
+          await sniffAndValidateAudioBlob(blob);
+          const decoded = await decodeAudioBlobSafely(blob, { maxDurationSec: 120 });
+          if (isAudioBufferSilent(decoded.pcm)) {
+            throw new Error('Remote voice silent');
+          }
+          if (unmountedRef.current || getActiveStorageScope() !== capturedScope) return;
+          const blobKey = await saveBlobForExactScope(capturedScope, blob);
+          track = analyzePCMToLipSyncTrack(decoded.pcm, decoded.sampleRate, {
+            audioBlobKey: blobKey,
+            label: `${voiceLabel} · ${text.slice(0, 14)}`,
+            source: 'file',
+            fps: 24,
+          });
         } catch {
           // Seamless fallback to $0 Klatt vocal-tract synthesizer with direct phoneme lip-sync
           const local = synthesizeCartoonDialogueWav(text, activeShot.emotion, aiVoiceName);
-          const blobKey = await saveBlob(local.blob);
+          if (unmountedRef.current || getActiveStorageScope() !== capturedScope) return;
+          const blobKey = await saveBlobForExactScope(capturedScope, local.blob);
           track = {
             ...local.lipSyncTrack,
             audioBlobKey: blobKey,
@@ -1579,7 +2411,8 @@ export default function FilmDirectorStudio() {
         }
       } else {
         const local = synthesizeCartoonDialogueWav(text, activeShot.emotion, aiVoiceName);
-        const blobKey = await saveBlob(local.blob);
+        if (unmountedRef.current || getActiveStorageScope() !== capturedScope) return;
+        const blobKey = await saveBlobForExactScope(capturedScope, local.blob);
         track = {
           ...local.lipSyncTrack,
           audioBlobKey: blobKey,
@@ -1587,6 +2420,7 @@ export default function FilmDirectorStudio() {
         };
       }
 
+      if (unmountedRef.current || getActiveStorageScope() !== capturedScope) return;
       patchActiveShot((sh) => ({
         ...sh,
         voiceTrack: track,
@@ -1594,10 +2428,18 @@ export default function FilmDirectorStudio() {
       }));
       soundEngine.clapperSnap();
       notify(tf('filmSynthReadyToast', { sec: track.durationSec }));
-    } catch {
-      notify(t('filmErrSynthVoice'), 'error');
+    } catch (err) {
+      if (!unmountedRef.current) {
+        if (err instanceof StorageQuotaError) {
+          notify(t('storageQuotaExceededDesc'), 'error');
+        } else {
+          notify(t('filmErrSynthVoice'), 'error');
+        }
+      }
     } finally {
-      setSynthesizingVoice(false);
+      if (!unmountedRef.current) {
+        setSynthesizingVoice(false);
+      }
     }
   };
 
@@ -1644,12 +2486,33 @@ export default function FilmDirectorStudio() {
   // =========================================================================
   const handleCancelExport = () => {
     exportAbortRef.current = true;
+    exportAbortCtrlRef.current?.abort();
+  };
+
+  const prewarmCastRigsForExport = async (signal: AbortSignal) => {
+    for (const act of getGraphActors(graphRef.current)) {
+      if (signal.aborted || exportAbortRef.current) {
+        throw new ExportCancelledError();
+      }
+      if (act.masterRig) {
+        const cache = await prewarmMasterRigViewsAsync(
+          act.masterRig,
+          actorMasterCachesRef.current.get(act.id)
+        );
+        if (!unmountedRef.current) {
+          actorMasterCachesRef.current.set(act.id, cache);
+        }
+      }
+    }
   };
 
   const handleExportFilmVideo = async () => {
     if (exportingKind) return;
     setPlaying(false);
     exportAbortRef.current = false;
+    exportAbortCtrlRef.current?.abort();
+    const abortCtrl = new AbortController();
+    exportAbortCtrlRef.current = abortCtrl;
     setExportingKind('video');
     setExportPct(3);
     setExportLabel(t('filmExportPreparing'));
@@ -1657,11 +2520,17 @@ export default function FilmDirectorStudio() {
     let exportFoley: FilmFoleyEngine | null = null;
     let exportVideoStream: MediaStream | null = null;
     let exportAudioStream: MediaStream | null = null;
+    let exportCombinedStream: MediaStream | null = null;
     let exportTracks: MediaStreamTrack[] = [];
     let exportRecorder: MediaRecorder | null = null;
     let exportCanvas: HTMLCanvasElement | null = null;
     try {
       const { drawKagitSealStamp, triggerDownload } = await loadExportEngineModule();
+      await prewarmCastRigsForExport(abortCtrl.signal);
+      if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
+        throw new ExportCancelledError();
+      }
+
       const { width: W, height: H } = targetExportDims;
       const fps = exportFps;
       const wantAudio = exportAudioMix !== 'muted';
@@ -1690,43 +2559,69 @@ export default function FilmDirectorStudio() {
           })
         : null;
 
-      if (typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined') {
+      if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
+        throw new ExportCancelledError();
+      }
+
+      const support = detectVideoExportSupport();
+      if (support.webCodecsMp4) {
         const totalSteps = Math.max(12, Math.round(totalDuration * fps));
-        const mp4Blob = await encodeFramesToMp4WebCodecs({
-          width: W,
-          height: H,
-          fps,
-          totalFrames: totalSteps + 1,
-          audioBuffer: wantAudio ? offlineFilmAudio : null,
-          audioVolume: 1,
-          shouldAbort: () => exportAbortRef.current,
-          onProgress: (done, total) => {
-            setExportPct(Math.min(97, Math.round((done / Math.max(1, total)) * 94) + 3));
-          },
-          drawFrame: (fctx, idx) => {
-            const gSec = Math.min(totalDuration - 0.001, (idx / totalSteps) * totalDuration);
-            const res = render25DFilmFrameAtGlobalTime(fctx, graph, gSec, W, H, {
-              actorSource: actorBitmapRef.current,
-              extraActorSources: extraActorBitmapsRef.current,
-              actorMasterCaches: actorMasterCachesRef.current,
-              decomposedPartBitmaps: decomposedPartsMapRef.current,
-              customBgSource: customBgBitmapRef.current,
-              bgPlaneBitmaps: bgPlanesMapRef.current,
-              showDirectorGizmos: false,
-              showLetterbox: showBars,
-            });
-            if (idx >= totalSteps - Math.round(fps * 0.55)) {
-              const alpha = (idx - (totalSteps - Math.round(fps * 0.55))) / (fps * 0.55);
-              drawKagitSealStamp(fctx, W, H, Math.min(1, alpha));
-            }
-            setExportLabel(
-              `${t('filmShotWord')} ${res.shotIndex + 1}/${graph.shots.length} · ${Math.round((idx / totalSteps) * 100)}%`
-            );
-          },
-        });
-        if (exportAbortRef.current) {
-          notify(t('filmExportCancelled'), 'info');
-          return;
+        let mp4Blob: Blob | null = null;
+        try {
+          mp4Blob = await encodeFramesToMp4WebCodecs({
+            width: W,
+            height: H,
+            fps,
+            totalFrames: totalSteps + 1,
+            audioBuffer: wantAudio ? offlineFilmAudio : null,
+            audioVolume: 1,
+            signal: abortCtrl.signal,
+            shouldAbort: () =>
+              exportAbortRef.current || abortCtrl.signal.aborted || unmountedRef.current,
+            onProgress: (done, total) => {
+              if (!abortCtrl.signal.aborted && !exportAbortRef.current && !unmountedRef.current) {
+                setExportPct(Math.min(97, Math.round((done / Math.max(1, total)) * 94) + 3));
+              }
+            },
+            drawFrame: (fctx, idx) => {
+              if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
+                throw new ExportCancelledError();
+              }
+              const gSec = Math.min(totalDuration - 0.001, (idx / totalSteps) * totalDuration);
+              const res = render25DFilmFrameAtGlobalTime(fctx, graph, gSec, W, H, {
+                actorSource: actorBitmapRef.current,
+                extraActorSources: extraActorBitmapsRef.current,
+                actorMasterCaches: actorMasterCachesRef.current,
+                decomposedPartBitmaps: decomposedPartsMapRef.current,
+                customBgSource: customBgBitmapRef.current,
+                bgPlaneBitmaps: bgPlanesMapRef.current,
+                showDirectorGizmos: false,
+                showLetterbox: showBars,
+              });
+              if (idx >= totalSteps - Math.round(fps * 0.55)) {
+                const alpha = (idx - (totalSteps - Math.round(fps * 0.55))) / (fps * 0.55);
+                drawKagitSealStamp(fctx, W, H, Math.min(1, alpha));
+              }
+              setExportLabel(
+                `${t('filmShotWord')} ${res.shotIndex + 1}/${graph.shots.length} · ${Math.round((idx / totalSteps) * 100)}%`
+              );
+            },
+          });
+        } catch (wcErr) {
+          // VETO-S3-08: NEVER fall back to MediaRecorder when user cancelled / aborted!
+          if (
+            isExportCancelledError(wcErr) ||
+            abortCtrl.signal.aborted ||
+            exportAbortRef.current ||
+            unmountedRef.current
+          ) {
+            throw wcErr;
+          }
+          mp4Blob = null;
+        }
+
+        if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
+          throw new ExportCancelledError();
         }
         if (mp4Blob) {
           triggerDownload(mp4Blob, `${safeName}${aspectSuffix}_film.mp4`);
@@ -1735,6 +2630,10 @@ export default function FilmDirectorStudio() {
           setFilmExportOpen(false);
           return;
         }
+      }
+
+      if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
+        throw new ExportCancelledError();
       }
       if (!chosen || typeof off.captureStream !== 'function') {
         notify(t('exportWebViewFallbackToast'), 'info');
@@ -1746,7 +2645,7 @@ export default function FilmDirectorStudio() {
       exportVideoStream = videoStream;
       const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
 
-      // FIXED: monitorToSpeakers = false so silent export NEVER blasts speakers!
+      // monitorToSpeakers = false so background export NEVER blasts speakers!
       exportFoley = new FilmFoleyEngine({ monitorToSpeakers: false });
       const audioStream = wantAudio ? exportFoley.attachStreamDestination() : null;
       exportAudioStream = audioStream;
@@ -1755,6 +2654,9 @@ export default function FilmDirectorStudio() {
 
       const voiceBlobCache = new Map<string, Blob>();
       for (const sh of graph.shots) {
+        if (abortCtrl.signal.aborted || exportAbortRef.current) {
+          throw new ExportCancelledError();
+        }
         if (sh.voiceTrack?.audioBlobKey) {
           const b = await loadBlob(sh.voiceTrack.audioBlobKey);
           if (b) voiceBlobCache.set(sh.voiceTrack.audioBlobKey, b);
@@ -1762,6 +2664,7 @@ export default function FilmDirectorStudio() {
       }
 
       const combined = new MediaStream(tracks);
+      exportCombinedStream = combined;
       const recorder = new MediaRecorder(combined, {
         mimeType: mime,
         videoBitsPerSecond: 6_500_000,
@@ -1772,81 +2675,123 @@ export default function FilmDirectorStudio() {
         if (ev.data.size > 0) chunks.push(ev.data);
       };
 
-      recorder.start();
-      if (wantAudio) {
-        exportFoley.startAmbience(
-          exportAudioMix === 'full' ? graph.world.weather : 'none',
-          graph.world.weatherIntensity,
-          wantMusic,
-          graph.world.setId
-        );
-      }
-
-      const totalSteps = Math.max(12, Math.round(totalDuration * fps));
-      const stepMs = 1000 / fps;
-      let wasFootContact = false;
-      let lastShot = -1;
-      let thunderShot = -1;
-
-      for (let i = 0; i <= totalSteps; i++) {
-        if (exportAbortRef.current) break;
-        const gSec = Math.min(totalDuration - 0.001, (i / totalSteps) * totalDuration);
-        const res = render25DFilmFrameAtGlobalTime(ctx, graph, gSec, W, H, {
-          actorSource: actorBitmapRef.current,
-          extraActorSources: extraActorBitmapsRef.current,
-          actorMasterCaches: actorMasterCachesRef.current,
-          decomposedPartBitmaps: decomposedPartsMapRef.current,
-          customBgSource: customBgBitmapRef.current,
-          bgPlaneBitmaps: bgPlanesMapRef.current,
-          showDirectorGizmos: false,
-          showLetterbox: showBars,
-        });
-
-        if (res.shotIndex !== lastShot) {
-          if (lastShot >= 0 && wantAudio) exportFoley.triggerWhoosh();
-          lastShot = res.shotIndex;
-          wasFootContact = false;
-          thunderShot = -1;
-          const sh = graph.shots[res.shotIndex];
-          if (wantAudio && sh?.voiceTrack?.audioBlobKey) {
-            const vb = voiceBlobCache.get(sh.voiceTrack.audioBlobKey);
-            if (vb) void exportFoley.playVoiceBlob(sh.voiceTrack.audioBlobKey, vb, 0);
-          } else {
-            exportFoley.stopVoice();
+      const onAbortSignal = () => {
+        exportFoley?.stop();
+        if (recorder.state !== 'inactive') {
+          try {
+            recorder.stop();
+          } catch {
+            // ignore
           }
         }
+      };
+      abortCtrl.signal.addEventListener('abort', onAbortSignal, { once: true });
+
+      try {
+        recorder.start();
         if (wantAudio) {
-          exportFoley.setDialogueDucking(res.speaking);
-          if (res.pose.footContact && !wasFootContact) {
-            exportFoley.triggerFootstep(graph.world.setId, 0.85);
-          }
-          wasFootContact = res.pose.footContact;
-          if (res.lightningFlash > 0.7 && thunderShot !== res.shotIndex) {
-            thunderShot = res.shotIndex;
-            exportFoley.triggerThunder();
-          }
+          exportFoley.startAmbience(
+            exportAudioMix === 'full' ? graph.world.weather : 'none',
+            graph.world.weatherIntensity,
+            wantMusic,
+            graph.world.setId
+          );
         }
 
-        if (i >= totalSteps - Math.round(fps * 0.55)) {
-          const alpha = (i - (totalSteps - Math.round(fps * 0.55))) / (fps * 0.55);
-          drawKagitSealStamp(ctx, W, H, Math.min(1, alpha));
-        }
+        const totalSteps = Math.max(12, Math.round(totalDuration * fps));
+        const stepMs = 1000 / fps;
+        let wasFootContact = false;
+        let lastShot = -1;
+        let thunderShot = -1;
 
-        setExportPct(Math.min(95, Math.round((i / totalSteps) * 92) + 3));
-        setExportLabel(`${t('filmShotWord')} ${res.shotIndex + 1}/${graph.shots.length} · ${Math.round((i / totalSteps) * 100)}%`);
-        await new Promise((r) => setTimeout(r, stepMs));
+        for (let i = 0; i <= totalSteps; i++) {
+          if (exportAbortRef.current || abortCtrl.signal.aborted || unmountedRef.current) {
+            throw new ExportCancelledError();
+          }
+          const gSec = Math.min(totalDuration - 0.001, (i / totalSteps) * totalDuration);
+          const res = render25DFilmFrameAtGlobalTime(ctx, graph, gSec, W, H, {
+            actorSource: actorBitmapRef.current,
+            extraActorSources: extraActorBitmapsRef.current,
+            actorMasterCaches: actorMasterCachesRef.current,
+            decomposedPartBitmaps: decomposedPartsMapRef.current,
+            customBgSource: customBgBitmapRef.current,
+            bgPlaneBitmaps: bgPlanesMapRef.current,
+            showDirectorGizmos: false,
+            showLetterbox: showBars,
+          });
+
+          if (res.shotIndex !== lastShot) {
+            if (lastShot >= 0 && wantAudio) exportFoley.triggerWhoosh();
+            lastShot = res.shotIndex;
+            wasFootContact = false;
+            thunderShot = -1;
+            const sh = graph.shots[res.shotIndex];
+            if (wantAudio && sh?.voiceTrack?.audioBlobKey) {
+              const vb = voiceBlobCache.get(sh.voiceTrack.audioBlobKey);
+              if (vb) void exportFoley.playVoiceBlob(sh.voiceTrack.audioBlobKey, vb, 0);
+            } else {
+              exportFoley.stopVoice();
+            }
+          }
+          if (wantAudio) {
+            exportFoley.setDialogueDucking(res.speaking);
+            if (res.pose.footContact && !wasFootContact) {
+              exportFoley.triggerFootstep(graph.world.setId, 0.85);
+            }
+            wasFootContact = res.pose.footContact;
+            if (res.lightningFlash > 0.7 && thunderShot !== res.shotIndex) {
+              thunderShot = res.shotIndex;
+              exportFoley.triggerThunder();
+            }
+          }
+
+          if (i >= totalSteps - Math.round(fps * 0.55)) {
+            const alpha = (i - (totalSteps - Math.round(fps * 0.55))) / (fps * 0.55);
+            drawKagitSealStamp(ctx, W, H, Math.min(1, alpha));
+          }
+
+          setExportPct(Math.min(95, Math.round((i / totalSteps) * 92) + 3));
+          setExportLabel(`${t('filmShotWord')} ${res.shotIndex + 1}/${graph.shots.length} · ${Math.round((i / totalSteps) * 100)}%`);
+          await new Promise<void>((resolve) => {
+            const timer = window.setTimeout(() => {
+              abortCtrl.signal.removeEventListener('abort', onEarlyWake);
+              resolve();
+            }, stepMs);
+            const onEarlyWake = () => {
+              window.clearTimeout(timer);
+              resolve();
+            };
+            abortCtrl.signal.addEventListener('abort', onEarlyWake, { once: true });
+          });
+        }
+      } finally {
+        abortCtrl.signal.removeEventListener('abort', onAbortSignal);
       }
 
       exportFoley.stop();
-      const stopped = new Promise<void>((res) => {
-        recorder.onstop = () => res();
+      await new Promise<void>((res) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(safetyTimer);
+          res();
+        };
+        const safetyTimer = window.setTimeout(finish, 2500);
+        recorder.onstop = finish;
+        if (recorder.state !== 'inactive') {
+          try {
+            recorder.stop();
+          } catch {
+            finish();
+          }
+        } else {
+          finish();
+        }
       });
-      if (recorder.state !== 'inactive') recorder.stop();
-      await stopped;
 
-      if (exportAbortRef.current) {
-        notify(t('filmExportCancelled'), 'info');
-        return;
+      if (exportAbortRef.current || abortCtrl.signal.aborted || unmountedRef.current) {
+        throw new ExportCancelledError();
       }
 
       const rawBlob = new Blob(chunks, { type: mime });
@@ -1856,13 +2801,22 @@ export default function FilmDirectorStudio() {
         try {
           setExportPct(97);
           const mp4Blob = await transcodeBroadcastMp4Remote(cloudStatus.url, rawBlob, ext);
+          if (exportAbortRef.current || abortCtrl.signal.aborted || unmountedRef.current) {
+            throw new ExportCancelledError();
+          }
           triggerDownload(mp4Blob, `${safeName}_film.mp4`);
           soundEngine.clapperSnap();
           notify(t('filmMp4Downloaded'));
           setFilmExportOpen(false);
           return;
-        } catch {
-          // Fall back cleanly to WebM
+        } catch (remoteErr) {
+          if (
+            isExportCancelledError(remoteErr) ||
+            exportAbortRef.current ||
+            abortCtrl.signal.aborted
+          ) {
+            throw remoteErr;
+          }
         }
       }
 
@@ -1870,15 +2824,35 @@ export default function FilmDirectorStudio() {
       soundEngine.clapperSnap();
       notify(t('filmVideoDownloaded'));
       setFilmExportOpen(false);
-    } catch {
-      notify(t('filmErrVideoExport'), 'error');
-    } finally {
-      try {
-        if (exportRecorder && exportRecorder.state !== 'inactive') {
-          exportRecorder.stop();
+    } catch (err) {
+      if (
+        isExportCancelledError(err) ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        abortCtrl.signal.aborted ||
+        exportAbortRef.current
+      ) {
+        if (!unmountedRef.current) {
+          notify(t('filmExportCancelled'), 'info');
         }
-      } catch {
-        // ignore inactive recorder
+        return;
+      }
+      if (!unmountedRef.current) {
+        notify(t('filmErrVideoExport'), 'error');
+      }
+    } finally {
+      if (exportAbortCtrlRef.current === abortCtrl) {
+        exportAbortCtrlRef.current = null;
+      }
+      if (exportRecorder) {
+        exportRecorder.ondataavailable = null;
+        exportRecorder.onstop = null;
+        if (exportRecorder.state !== 'inactive') {
+          try {
+            exportRecorder.stop();
+          } catch {
+            // ignore inactive recorder
+          }
+        }
       }
       for (const tr of exportTracks) {
         try {
@@ -1887,27 +2861,15 @@ export default function FilmDirectorStudio() {
           // ignore already-stopped track
         }
       }
-      exportVideoStream?.getTracks().forEach((tr) => {
-        try {
-          tr.stop();
-        } catch {
-          // ignore
-        }
-      });
-      exportAudioStream?.getTracks().forEach((tr) => {
-        try {
-          tr.stop();
-        } catch {
-          // ignore
-        }
-      });
+      stopMediaStreamSafely(exportCombinedStream);
+      stopMediaStreamSafely(exportVideoStream);
+      stopMediaStreamSafely(exportAudioStream);
       exportFoley?.dispose();
-      if (exportCanvas) {
-        exportCanvas.width = 0;
-        exportCanvas.height = 0;
+      releaseCanvasMemory(exportCanvas);
+      if (!unmountedRef.current) {
+        setExportingKind(null);
+        setExportPct(0);
       }
-      setExportingKind(null);
-      setExportPct(0);
     }
   };
 
@@ -1915,11 +2877,20 @@ export default function FilmDirectorStudio() {
     if (exportingKind) return;
     setPlaying(false);
     exportAbortRef.current = false;
+    exportAbortCtrlRef.current?.abort();
+    const abortCtrl = new AbortController();
+    exportAbortCtrlRef.current = abortCtrl;
     setExportingKind('gif');
     setExportPct(5);
     setExportLabel(t('filmExportPreparing'));
 
+    let gifCanvas: HTMLCanvasElement | null = null;
     try {
+      await prewarmCastRigsForExport(abortCtrl.signal);
+      if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
+        throw new ExportCancelledError();
+      }
+
       const W = exportAspect === '9:16' ? 360 : exportAspect === '1:1' ? 440 : 560;
       const H = exportAspect === '9:16' ? 640 : exportAspect === '1:1' ? 440 : 315;
       const fps = 10;
@@ -1928,11 +2899,14 @@ export default function FilmDirectorStudio() {
       const off = document.createElement('canvas');
       off.width = W;
       off.height = H;
+      gifCanvas = off;
       const ctx = off.getContext('2d', { willReadFrequently: true })!;
 
       const frames: { rgba: Uint8ClampedArray; hold: number }[] = [];
       for (let i = 0; i < totalFrames; i++) {
-        if (exportAbortRef.current) return;
+        if (exportAbortRef.current || abortCtrl.signal.aborted || unmountedRef.current) {
+          throw new ExportCancelledError();
+        }
         const gSec = Math.min(totalDuration - 0.001, (i / totalFrames) * capDur);
         render25DFilmFrameAtGlobalTime(ctx, graph, gSec, W, H, {
           actorSource: actorBitmapRef.current,
@@ -1950,28 +2924,64 @@ export default function FilmDirectorStudio() {
         await new Promise<void>((r) => setTimeout(r, 0));
       }
 
-      if (exportAbortRef.current) return;
+      if (exportAbortRef.current || abortCtrl.signal.aborted || unmountedRef.current) {
+        throw new ExportCancelledError();
+      }
       setExportPct(78);
       setExportLabel(t('filmPackingGif'));
       const { triggerDownload } = await loadExportEngineModule();
-      const gifBlob = await runGifEncode({
-        width: W,
-        height: H,
-        delayCs: Math.round(100 / fps),
-        frames,
-      });
-      off.width = 0;
-      off.height = 0;
+      const gifBlob = await runGifEncode(
+        {
+          width: W,
+          height: H,
+          delayCs: Math.round(100 / fps),
+          frames,
+        },
+        { signal: abortCtrl.signal }
+      );
+      releaseCanvasMemory(gifCanvas);
+      gifCanvas = null;
+
+      if (exportAbortRef.current || abortCtrl.signal.aborted || unmountedRef.current) {
+        throw new ExportCancelledError();
+      }
+
       const safeName = (project?.name || 'inktrope_film').replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_');
       triggerDownload(gifBlob, `${safeName}_film.gif`);
       soundEngine.clapperSnap();
       notify(t('filmGifDownloaded'));
       setFilmExportOpen(false);
-    } catch {
-      notify(t('filmErrGifExport'), 'error');
+    } catch (err) {
+      if (
+        isExportCancelledError(err) ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        abortCtrl.signal.aborted ||
+        exportAbortRef.current
+      ) {
+        if (!unmountedRef.current) {
+          notify(t('filmExportCancelled'), 'info');
+        }
+        return;
+      }
+      if (!unmountedRef.current) {
+        if (
+          err instanceof Error &&
+          (err.name === 'TimeoutError' || err.message === 'workerErrTimeout')
+        ) {
+          notify(t('workerErrTimeout'), 'error');
+        } else {
+          notify(t('filmErrGifExport'), 'error');
+        }
+      }
     } finally {
-      setExportingKind(null);
-      setExportPct(0);
+      if (exportAbortCtrlRef.current === abortCtrl) {
+        exportAbortCtrlRef.current = null;
+      }
+      releaseCanvasMemory(gifCanvas);
+      if (!unmountedRef.current) {
+        setExportingKind(null);
+        setExportPct(0);
+      }
     }
   };
 
@@ -1979,42 +2989,50 @@ export default function FilmDirectorStudio() {
     const W = filmExportOpen ? targetExportDims.width : 1280;
     const H = filmExportOpen ? targetExportDims.height : 720;
     const c = document.createElement('canvas');
-    c.width = W;
-    c.height = H;
-    const ctx = c.getContext('2d')!;
-    render25DFilmFrameAtGlobalTime(ctx, graph, globalSec, W, H, {
-      actorSource: actorBitmapRef.current,
-      extraActorSources: extraActorBitmapsRef.current,
-      actorMasterCaches: actorMasterCachesRef.current,
-      decomposedPartBitmaps: decomposedPartsMapRef.current,
-      customBgSource: customBgBitmapRef.current,
-      bgPlaneBitmaps: bgPlanesMapRef.current,
-      liveOverride: liveOverrideRef.current,
-      showDirectorGizmos: false,
-      showLetterbox: graph.world.letterbox ?? graph.world.cinemaGrade,
-    });
-    const safeName = (project?.name || 'inktrope_film').replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_');
-    c.toBlob((blob) => {
-      c.width = 0;
-      c.height = 0;
-      if (!blob) return;
-      void loadExportEngineModule().then(({ triggerDownload }) => {
-        triggerDownload(blob, `${safeName}_plan${safeShotIdx + 1}.png`);
-        soundEngine.shutter();
-        notify(t('filmPngDownloaded'));
+    try {
+      c.width = W;
+      c.height = H;
+      const ctx = c.getContext('2d')!;
+      render25DFilmFrameAtGlobalTime(ctx, graph, globalSec, W, H, {
+        actorSource: actorBitmapRef.current,
+        extraActorSources: extraActorBitmapsRef.current,
+        actorMasterCaches: actorMasterCachesRef.current,
+        decomposedPartBitmaps: decomposedPartsMapRef.current,
+        customBgSource: customBgBitmapRef.current,
+        bgPlaneBitmaps: bgPlanesMapRef.current,
+        liveOverride: liveOverrideRef.current,
+        showDirectorGizmos: false,
+        showLetterbox: graph.world.letterbox ?? graph.world.cinemaGrade,
       });
-    }, 'image/png');
+      const safeName = (project?.name || 'inktrope_film').replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_');
+      c.toBlob((blob) => {
+        releaseCanvasMemory(c);
+        if (!blob || unmountedRef.current) return;
+        void loadExportEngineModule().then(({ triggerDownload }) => {
+          triggerDownload(blob, `${safeName}_plan${safeShotIdx + 1}.png`);
+          soundEngine.shutter();
+          notify(t('filmPngDownloaded'));
+        });
+      }, 'image/png');
+    } catch {
+      releaseCanvasMemory(c);
+    }
   };
 
-  // FIXED: Fast, single-canvas, yielded, zero-stall Send to Draw (< 2s instead of 14s+ hang!)
+  // Fast, single-canvas, yielded, AbortSignal-guarded Send to Draw (< 2s instead of 14s+ hang!)
   const handleSendShotToDraw = async () => {
     if (!project || exportingKind) return;
     setPlaying(false);
+    exportAbortRef.current = false;
+    exportAbortCtrlRef.current?.abort();
+    const abortCtrl = new AbortController();
+    exportAbortCtrlRef.current = abortCtrl;
     setExportingKind('draw');
     setExportPct(5);
     const fps = Math.min(12, project.fps);
     const count = Math.max(6, Math.min(20, Math.round(activeShot.durationSec * fps)));
     try {
+      await prewarmCastRigsForExport(abortCtrl.signal);
       const added = await bakeRenderedShotToFrames(
         count,
         (ctx, idx, w, h) => {
@@ -2032,22 +3050,51 @@ export default function FilmDirectorStudio() {
         },
         {
           replace: false,
+          signal: abortCtrl.signal,
           notePrefix: `${t('filmShotWord')} ${safeShotIdx + 1}`,
           layerName: t('filmLayerSceneName'),
           topLayerName: t('filmLayerTopEffects'),
           onProgress: (done, total) => {
-            setExportPct(Math.round((done / total) * 100));
-            setExportLabel(`${t('filmSendingToDraw')}… ${done}/${total}`);
+            if (!unmountedRef.current && !abortCtrl.signal.aborted) {
+              setExportPct(Math.round((done / total) * 100));
+              setExportLabel(`${t('filmSendingToDraw')}… ${done}/${total}`);
+            }
           },
         }
       );
-      soundEngine.clapperSnap();
-      notify(tf('filmFramesSentDraw', { count: added }));
-    } catch {
-      notify(t('filmErrTransferFrames'), 'error');
+      if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
+        if (!unmountedRef.current) {
+          notify(t('filmExportCancelled'), 'info');
+        }
+        return;
+      }
+      if (added > 0) {
+        soundEngine.clapperSnap();
+        notify(tf('filmFramesSentDraw', { count: added }));
+      }
+    } catch (err) {
+      if (
+        isExportCancelledError(err) ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        abortCtrl.signal.aborted ||
+        exportAbortRef.current
+      ) {
+        if (!unmountedRef.current) {
+          notify(t('filmExportCancelled'), 'info');
+        }
+        return;
+      }
+      if (!unmountedRef.current) {
+        notify(t('filmErrTransferFrames'), 'error');
+      }
     } finally {
-      setExportingKind(null);
-      setExportPct(0);
+      if (exportAbortCtrlRef.current === abortCtrl) {
+        exportAbortCtrlRef.current = null;
+      }
+      if (!unmountedRef.current) {
+        setExportingKind(null);
+        setExportPct(0);
+      }
     }
   };
 
@@ -2291,7 +3338,7 @@ export default function FilmDirectorStudio() {
             <input
               ref={extraActorFileRef}
               type="file"
-              accept="image/*"
+              accept="image/png,image/jpeg,image/webp,.kagit25d,.zip,.inktrope.zip,.kagit.zip"
               multiple
               className="hidden"
               onChange={(e) => void handleAddExtraActorFile(e)}
@@ -2493,9 +3540,9 @@ export default function FilmDirectorStudio() {
                   <input
                     ref={actorFileRef}
                     type="file"
-                    accept="image/*"
+                    accept="image/png,image/jpeg,image/webp"
                     className="hidden"
-                    onChange={handleUploadActor}
+                    onChange={(e) => void handleUploadActor(e)}
                   />
 
                   {/* Limb Split / Single Piece */}
@@ -2672,9 +3719,9 @@ export default function FilmDirectorStudio() {
                     <input
                       ref={bgFileRef}
                       type="file"
-                      accept="image/*"
+                      accept="image/png,image/jpeg,image/webp"
                       className="hidden"
-                      onChange={handleUploadCustomBg}
+                      onChange={(e) => void handleUploadCustomBg(e)}
                     />
                   </div>
 
@@ -2963,9 +4010,9 @@ export default function FilmDirectorStudio() {
                     <input
                       ref={pkgImportRef}
                       type="file"
-                      accept=".kagit25d,.zip"
+                      accept=".kagit25d,.zip,.inktrope.zip,.kagit.zip"
                       className="hidden"
-                      onChange={handleImportPackage}
+                      onChange={(e) => void handleImportPackage(e)}
                     />
                   </div>
 
@@ -3020,7 +4067,12 @@ export default function FilmDirectorStudio() {
         </aside>
 
         {/* CENTER STAGE: Live 16:9 Cinema Monitor + Projected Rota & Bakış + Canlı Performans */}
-        <main className="order-1 lg:order-2 shrink-0 min-h-[248px] sm:min-h-[340px] md:min-h-[432px] lg:shrink lg:min-h-0 lg:flex-1 min-w-0 flex flex-col items-center justify-center p-2 sm:p-2.5 lg:p-3 overflow-hidden relative">
+        <main
+          onDragOver={handleStageDragOver}
+          onDragLeave={handleStageDragLeave}
+          onDrop={(e) => void handleStageDrop(e)}
+          className={`order-1 lg:order-2 shrink-0 min-h-[248px] sm:min-h-[340px] md:min-h-[432px] lg:shrink lg:min-h-0 lg:flex-1 min-w-0 flex flex-col items-center justify-center p-2 sm:p-2.5 lg:p-3 overflow-hidden relative ${stageDragOver ? 'ring-2 ring-inset ring-ink-brass/70' : ''}`}
+        >
           {/* Compact Cinema Header Strip */}
           <div className="w-full max-w-[780px] flex flex-wrap items-center justify-between gap-2 mb-2 shrink-0">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -3773,9 +4825,9 @@ export default function FilmDirectorStudio() {
                     <input
                       ref={voiceFileRef}
                       type="file"
-                      accept="audio/*"
+                      accept="audio/wav,audio/mpeg,audio/mp4,audio/ogg,audio/aac,audio/flac,audio/webm,.wav,.mp3,.m4a,.ogg,.aac,.flac,.webm"
                       className="hidden"
-                      onChange={handleUploadVoiceFile}
+                      onChange={(e) => void handleUploadVoiceFile(e)}
                     />
                   </div>
 
@@ -4329,12 +5381,19 @@ export default function FilmDirectorStudio() {
         </div>
       )}
       {masterModalInitialRig && (
-        <CharacterMasterModal
-          open={masterModalOpen}
-          initialRig={masterModalInitialRig}
+        <ModalErrorBoundary
+          moduleKey="CharacterMasterModal"
+          locale={locale}
           onClose={() => setMasterModalOpen(false)}
-          onSave={handleSaveActorMasterRig}
-        />
+          title={t('v4ModalTitle')}
+        >
+          <CharacterMasterModal
+            open={masterModalOpen}
+            initialRig={masterModalInitialRig}
+            onClose={() => setMasterModalOpen(false)}
+            onSave={handleSaveActorMasterRig}
+          />
+        </ModalErrorBoundary>
       )}
     </div>
   );

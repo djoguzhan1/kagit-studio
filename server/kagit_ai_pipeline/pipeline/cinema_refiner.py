@@ -11,13 +11,22 @@ locking the character's pose, silhouette & Style-DNA:
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import io
+import math
 import os
 import time
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, UnidentifiedImageError
+
+MAX_IMAGE_PIXELS = 25_000_000
+MAX_IMAGE_DIMENSION = 8192
+GEMINI_TIMEOUT_SEC = 15.0
+
+# Hard decompression-bomb lock (overrides Pillow default ~89.5 MP ceiling)
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 try:
     import cv2  # type: ignore
@@ -41,6 +50,143 @@ CINEMA_LOOKS = {
     "noir-35mm": "35mm dramatic graphic novel cinema grade with teal-amber split & film grain",
 }
 
+_FORBIDDEN_TEXT_SIGNATURES = (
+    b"<svg",
+    b"<?xml",
+    b"<!doctype",
+    b"<html",
+    b"<script",
+    b"#extm3u",
+    b"ffconcat",
+)
+
+
+def _clamp_finite(val: Any, default: float, lo: float, hi: float) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return default
+    fval = float(val)
+    if not math.isfinite(fval):
+        return default
+    return max(lo, min(hi, fval))
+
+
+def _sanitize_grain_seed(grain_seed: int | float | None) -> int:
+    if grain_seed is None or isinstance(grain_seed, bool):
+        return int(time.time_ns() & 0x7FFFFFFF)
+    try:
+        fseed = float(grain_seed)
+    except (TypeError, ValueError):
+        return int(time.time_ns() & 0x7FFFFFFF)
+    if not math.isfinite(fseed):
+        return int(time.time_ns() & 0x7FFFFFFF)
+    return int(abs(int(fseed)) & 0x7FFFFFFF)
+
+
+def _sanitize_style_dna(style_dna: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(style_dna, dict):
+        return {}
+    safe: dict[str, Any] = {}
+    raw_tag = style_dna.get("styleTag")
+    if isinstance(raw_tag, str):
+        safe["styleTag"] = "".join(ch for ch in raw_tag[:64] if ch.isprintable()).strip() or "ink-watercolor"
+    raw_palette = style_dna.get("palette")
+    if isinstance(raw_palette, list):
+        clean_pal: list[str] = []
+        for item in raw_palette[:8]:
+            if isinstance(item, str) and len(item) <= 16 and item.isprintable():
+                clean_pal.append(item.strip())
+        safe["palette"] = clean_pal
+    for num_key, (dflt, lo, hi) in (
+        ("depth", (0.5, 0.0, 2.0)),
+        ("depthStrength", (0.5, 0.0, 2.0)),
+        ("lightIntensity", (1.0, 0.0, 3.0)),
+        ("bloomStrength", (0.5, 0.0, 2.0)),
+        ("lineWeightPx", (2.5, 0.5, 16.0)),
+    ):
+        if num_key in style_dna:
+            safe[num_key] = _clamp_finite(style_dna.get(num_key), dflt, lo, hi)
+    return safe
+
+
+def _has_valid_raster_magic(raw: bytes) -> bool:
+    if len(raw) < 12:
+        return False
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return True
+    if raw[:3] == b"\xff\xd8\xff":
+        return True
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return True
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return True
+    if raw[:2] == b"BM":
+        return True
+    return False
+
+
+def load_validated_raster_image(raw: bytes) -> Image.Image:
+    """
+    Validates raw image upload bytes against 0-byte, SVG/XML, magic-byte & pixel-bomb attacks.
+    Checks binary raster magic bytes FIRST (VETO-S2-07) so ISO 16684-1 Adobe XMP segments
+    (`http://ns.adobe.com/xap/1.0/` / `<?xpacket` / `<?xml`) inside genuine JPEG/PNG/WebP
+    images are never false-positively rejected.
+    """
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) == 0:
+        raise ValueError("Image payload is empty (0 bytes)")
+
+    if not _has_valid_raster_magic(bytes(raw[:16])):
+        head = bytes(raw[:1024]).lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+        for sig in _FORBIDDEN_TEXT_SIGNATURES:
+            if head.startswith(sig) or sig in head[:256]:
+                raise ValueError("SVG/XML or script payloads are forbidden")
+        raise ValueError("Unsupported or corrupt raster image signature")
+
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    try:
+        probe = Image.open(io.BytesIO(raw))
+        fmt = (probe.format or "").upper()
+        if fmt in ("", "SVG", "XML", "EPS", "PS", "PDF"):
+            raise ValueError("Unsupported image container format")
+        w, h = probe.size
+        if w < 1 or h < 1 or w > MAX_IMAGE_DIMENSION or h > MAX_IMAGE_DIMENSION:
+            raise ValueError(f"Image dimensions ({w}x{h}) exceed {MAX_IMAGE_DIMENSION}px limit")
+        if w * h > MAX_IMAGE_PIXELS:
+            raise ValueError(f"Image pixel count ({w * h}) exceeds {MAX_IMAGE_PIXELS} limit")
+        probe.verify()
+
+        img = Image.open(io.BytesIO(raw))
+        img.load()
+    except ValueError:
+        raise
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, SyntaxError, OverflowError) as exc:
+        raise ValueError("Corrupt or unsafe image stream") from exc
+
+    if img.width < 1 or img.height < 1 or img.width > MAX_IMAGE_DIMENSION or img.height > MAX_IMAGE_DIMENSION:
+        raise ValueError("Decoded image dimensions exceed allowed bounds")
+    if img.width * img.height > MAX_IMAGE_PIXELS:
+        raise ValueError("Decoded image exceeds pixel budget")
+    return img
+
+
+def _validate_image_input(img_or_bytes: Image.Image | bytes | bytearray) -> Image.Image:
+    if isinstance(img_or_bytes, (bytes, bytearray)):
+        return load_validated_raster_image(bytes(img_or_bytes))
+    if not isinstance(img_or_bytes, Image.Image):
+        raise ValueError("Expected a valid PIL Image or raster bytes")
+    fmt = (getattr(img_or_bytes, "format", None) or "").upper()
+    if fmt in ("SVG", "XML", "EPS", "PS", "PDF"):
+        raise ValueError("Vector or document image formats are forbidden")
+    w, h = img_or_bytes.size
+    if w < 1 or h < 1 or w > MAX_IMAGE_DIMENSION or h > MAX_IMAGE_DIMENSION:
+        raise ValueError(f"Image dimensions ({w}x{h}) exceed {MAX_IMAGE_DIMENSION}px limit")
+    if w * h > MAX_IMAGE_PIXELS:
+        raise ValueError(f"Image pixel count ({w * h}) exceeds {MAX_IMAGE_PIXELS} limit")
+    try:
+        img_or_bytes.load()
+    except (Image.DecompressionBombError, OSError, SyntaxError, ValueError) as exc:
+        raise ValueError("Corrupt PIL image buffer") from exc
+    return img_or_bytes
+
 
 def _img_to_b64_png(img: Image.Image) -> str:
     buf = io.BytesIO()
@@ -55,6 +201,10 @@ def _refine_with_gpu_opencv(
     style_dna: dict[str, Any] | None = None,
     grain_seed: int | None = None,
 ) -> tuple[Image.Image, str]:
+    safe_angle = _clamp_finite(light_angle_deg, 22.0, -360.0, 360.0)
+    safe_dna = _sanitize_style_dna(style_dna)
+    bloom_gain = _clamp_finite(safe_dna.get("bloomStrength", 1.0), 1.0, 0.2, 1.5)
+
     rgb = img.convert("RGB")
     arr = np.asarray(rgb, dtype=np.uint8)
     h, w, _ = arr.shape
@@ -83,16 +233,20 @@ def _refine_with_gpu_opencv(
         bright = np.clip((lum - 0.62) / 0.38, 0.0, 1.0)[:, :, None] * base_rgb
         bloom_s = cv2.GaussianBlur(bright, (0, 0), sigmaX=14, sigmaY=14)
         bloom_l = cv2.GaussianBlur(bright, (0, 0), sigmaX=34, sigmaY=34)
-        bloom = bloom_s * 0.65 + bloom_l * 0.55
+        bloom = (bloom_s * 0.65 + bloom_l * 0.55) * bloom_gain
     else:
         base_rgb = np.asarray(rgb.filter(ImageFilter.SMOOTH_MORE), dtype=np.float32) / 255.0
         edge_mask = np.zeros((h, w, 1), dtype=np.float32)
-        bloom = np.asarray(rgb.filter(ImageFilter.GaussianBlur(10)), dtype=np.float32) / 255.0 * 0.18
+        bloom = np.asarray(rgb.filter(ImageFilter.GaussianBlur(10)), dtype=np.float32) / 255.0 * (0.18 * bloom_gain)
+
+    np.nan_to_num(base_rgb, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
+    np.nan_to_num(bloom, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
 
     # 2. GPU CUDA Tensor Finishing (Directional Klaus Wash + Split Toning + Organic 35mm Grain!)
     engine_tag = "opencv-cpu-refiner"
-    rad = np.deg2rad(light_angle_deg)
-    lx, ly = float(np.cos(rad)), float(np.sin(rad))
+    rad = math.radians(safe_angle)
+    lx, ly = float(math.cos(rad)), float(math.sin(rad))
+    active_seed = _sanitize_grain_seed(grain_seed)
 
     if HAS_CUDA:
         import torch  # type: ignore
@@ -127,7 +281,7 @@ def _refine_with_gpu_opencv(
             grain_amt = 0.010
         else:  # noir-35mm
             out = torch.pow(torch.clamp(t_img, 0.0, 1.0), 1.12)
-            lum_t = (0.299 * out[:, :, 0:1] + 0.587 * out[:, :, 1:2] + 0.114 * out[:, :, 2:3])
+            lum_t = 0.299 * out[:, :, 0:1] + 0.587 * out[:, :, 1:2] + 0.114 * out[:, :, 2:3]
             split = (1.0 - lum_t) * torch.tensor([0.82, 0.94, 1.06], device=dev) + lum_t * torch.tensor([1.12, 1.02, 0.90], device=dev)
             out = out * split + t_bloom * torch.tensor([0.62, 0.44, 0.30], device=dev)
             ink_strength = 0.30
@@ -137,11 +291,11 @@ def _refine_with_gpu_opencv(
         out = out * (1.0 - t_edge * ink_strength) * vignette
 
         # Dynamic per-frame organic 35mm/paper grain on GPU (avoids static "dirty lens" look!)
-        active_seed = int(grain_seed) if grain_seed is not None else int(time.time_ns() & 0x7FFFFFFF)
         gen = torch.Generator(device=dev)
         gen.manual_seed(active_seed)
         grain = (torch.rand((h, w, 1), generator=gen, device=dev) - 0.5) * grain_amt
-        out = torch.clamp(out + grain, 0.0, 1.0)
+        out = torch.nan_to_num(out + grain, nan=0.0, posinf=1.0, neginf=0.0)
+        out = torch.clamp(out, 0.0, 1.0)
         final_u8 = (out * 255.0).to(torch.uint8).cpu().numpy()
         engine_tag = f"studio-fast-refiner ({look})"
     else:
@@ -151,10 +305,10 @@ def _refine_with_gpu_opencv(
         vignette = np.clip(1.0 - (xx * xx + yy * yy) * 0.22, 0.62, 1.0)
         out = base_rgb * (0.94 + 0.12 * dir_grad) + bloom * 0.52
         out = out * (1.0 - edge_mask * 0.25) * vignette
-        active_seed = int(grain_seed) if grain_seed is not None else int(time.time_ns() & 0x7FFFFFFF)
         rng = np.random.default_rng(active_seed)
         grain = (rng.random((h, w, 1), dtype=np.float32) - 0.5) * 0.018
-        out = np.clip(out + grain, 0.0, 1.0)
+        out = np.nan_to_num(out + grain, nan=0.0, posinf=1.0, neginf=0.0)
+        out = np.clip(out, 0.0, 1.0)
         final_u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
 
     return Image.fromarray(final_u8, mode="RGB"), engine_tag
@@ -165,17 +319,17 @@ def _refine_with_gemini_neural(
     look: str,
     style_dna: dict[str, Any] | None = None,
 ) -> tuple[Image.Image | None, str | None]:
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None, None
     try:
         from google import genai  # type: ignore
         from google.genai import types  # type: ignore
 
-        client = genai.Client(api_key=api_key)
+        safe_dna = _sanitize_style_dna(style_dna)
         look_desc = CINEMA_LOOKS.get(look, CINEMA_LOOKS["ghibli-watercolor"])
-        style_tag = (style_dna or {}).get("styleTag", "ink-watercolor")
-        palette = ", ".join((style_dna or {}).get("palette", [])[:4])
+        style_tag = safe_dna.get("styleTag", "ink-watercolor")
+        palette = ", ".join(safe_dna.get("palette", [])[:4])
         prompt = (
             f"Refine this 2.5D animated film frame into breathtaking theatrical feature-film quality "
             f"in the style of: {look_desc}. "
@@ -186,27 +340,36 @@ def _refine_with_gemini_neural(
             f"and soft cinema depth-of-field. Do NOT add text, watermarks, or change the character design."
         )
 
-        # Downscale slightly to 1024x576 for fast neural round-trip, then restore crisp target size
         orig_size = img.size
         work = img.convert("RGB")
         if work.width > 1024:
-            work = work.resize((1024, int(round(1024 * work.height / work.width))), Image.Resampling.LANCZOS)
+            target_h = max(1, int(round(1024 * work.height / work.width)))
+            work = work.resize((1024, target_h), Image.Resampling.LANCZOS)
 
         buf = io.BytesIO()
         work.save(buf, format="PNG")
         img_part = types.Part.from_bytes(data=buf.getvalue(), mime_type="image/png")
 
-        resp = client.models.generate_content(
-            model="gemini-3.1-flash-lite-image",
-            contents=[prompt, img_part],
-            config=types.GenerateContentConfig(
-                response_modalities=["IMAGE"],
-                image_config=types.ImageConfig(aspect_ratio="16:9"),
-            ),
-        )
+        def _call_gemini() -> Any:
+            try:
+                client = genai.Client(api_key=api_key, http_options={"timeout": int(GEMINI_TIMEOUT_SEC * 1000)})
+            except TypeError:
+                client = genai.Client(api_key=api_key)
+            return client.models.generate_content(
+                model="gemini-3.1-flash-lite-image",
+                contents=[prompt, img_part],
+                config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE"],
+                    image_config=types.ImageConfig(aspect_ratio="16:9"),
+                ),
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            resp = pool.submit(_call_gemini).result(timeout=GEMINI_TIMEOUT_SEC)
+
         for part in resp.parts or []:
             if part.inline_data and part.inline_data.data:
-                out_img = Image.open(io.BytesIO(part.inline_data.data)).convert("RGB")
+                out_img = load_validated_raster_image(bytes(part.inline_data.data)).convert("RGB")
                 if out_img.size != orig_size:
                     out_img = out_img.resize(orig_size, Image.Resampling.LANCZOS)
                 return out_img, f"gemini-3.1-flash-lite-image ({look})"
@@ -216,7 +379,7 @@ def _refine_with_gemini_neural(
 
 
 def refine_cinema_frame(
-    img: Image.Image,
+    img: Image.Image | bytes | bytearray,
     look: str = "ghibli-watercolor",
     engine: str = "gpu-opencv",
     light_angle_deg: float = 22.0,
@@ -225,10 +388,13 @@ def refine_cinema_frame(
 ) -> dict[str, Any]:
     """Refines one 2.5D cinema frame via fast local or deep painterly studio refiner."""
     t0 = time.perf_counter()
+    valid_img = _validate_image_input(img)
+    safe_angle = _clamp_finite(light_angle_deg, 22.0, -360.0, 360.0)
+    safe_dna = _sanitize_style_dna(style_dna)
     chosen_look = look if look in CINEMA_LOOKS else "ghibli-watercolor"
 
     if engine == "gemini-neural":
-        neural_img, neural_tag = _refine_with_gemini_neural(img, chosen_look, style_dna)
+        neural_img, neural_tag = _refine_with_gemini_neural(valid_img, chosen_look, safe_dna)
         if neural_img is not None and neural_tag is not None:
             elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
             return {
@@ -241,7 +407,7 @@ def refine_cinema_frame(
             }
 
     out_img, tag = _refine_with_gpu_opencv(
-        img, chosen_look, light_angle_deg, style_dna, grain_seed=grain_seed
+        valid_img, chosen_look, safe_angle, safe_dna, grain_seed=grain_seed
     )
     elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
     return {

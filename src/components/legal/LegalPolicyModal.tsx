@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
+  ExternalLink,
   FileText,
   HardDrive,
   ShieldCheck,
@@ -40,23 +41,34 @@ export default function LegalPolicyModal() {
   }>({ usedMb: 0, quotaMb: null, persisted: false });
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
+
+  const handleSafeClose = useCallback(() => {
+    if (clearing) return;
+    closeLegal();
+  }, [clearing, closeLegal]);
+
   const dialogRef = useModalA11y<HTMLDivElement>({
     open: legalOpen,
-    onClose: closeLegal,
+    onClose: handleSafeClose,
     closeDisabled: clearing,
     modal: true,
   });
 
   useEffect(() => {
-    if (!legalOpen) return;
+    if (!legalOpen) return undefined;
+    let active = true;
     setConfirmClear(false);
-    void getStorageUsageEstimate().then(setStorage);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeLegal();
+    void getStorageUsageEstimate()
+      .then((est) => {
+        if (active) setStorage(est);
+      })
+      .catch(() => {
+        // Ignore restricted StorageManager errors
+      });
+    return () => {
+      active = false;
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [legalOpen, closeLegal]);
+  }, [legalOpen]);
 
   if (!legalOpen) return null;
 
@@ -74,14 +86,14 @@ export default function LegalPolicyModal() {
     try {
       await clearAllLocalStudioData();
       window.location.reload();
-    } finally {
+    } catch {
       setClearing(false);
     }
   };
 
   return (
     <div
-      onClick={closeLegal}
+      onClick={handleSafeClose}
       className="fixed inset-0 z-[80] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 select-none"
     >
       <div
@@ -95,7 +107,10 @@ export default function LegalPolicyModal() {
         {/* Header */}
         <div className="px-5 py-4 border-b border-desk-border flex items-center justify-between gap-2 shrink-0">
           <div className="min-w-0">
-            <h2 id="legal-modal-title" className="text-base font-extrabold text-desk-text flex items-center gap-2">
+            <h2
+              id="legal-modal-title"
+              className="text-base font-extrabold text-desk-text flex items-center gap-2"
+            >
               <ShieldCheck className="w-4 h-4 text-ink-emerald shrink-0" />
               <span className="truncate">{t('legalModalTitle')}</span>
             </h2>
@@ -105,8 +120,9 @@ export default function LegalPolicyModal() {
           </div>
           <button
             type="button"
-            onClick={closeLegal}
-            className="min-w-[44px] min-h-[44px] p-2 rounded-xl inline-flex items-center justify-center console-well border border-desk-border text-desk-muted hover:text-desk-text"
+            disabled={clearing}
+            onClick={handleSafeClose}
+            className="min-w-[44px] min-h-[44px] p-2 rounded-xl inline-flex items-center justify-center console-well border border-desk-border text-desk-muted hover:text-desk-text disabled:opacity-50"
             aria-label={t('exportCloseAria')}
           >
             <X className="w-4 h-4" />
@@ -128,11 +144,12 @@ export default function LegalPolicyModal() {
               <button
                 key={id}
                 type="button"
+                disabled={clearing}
                 onClick={() => {
                   soundEngine.click(1.04);
                   openLegal(id);
                 }}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 border whitespace-nowrap transition-colors ${
+                className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 border whitespace-nowrap transition-colors ${
                   active
                     ? 'bg-desk-panel border-ink-brass text-desk-text shadow-sm'
                     : 'console-well border-desk-border text-desk-muted hover:text-desk-text'
@@ -146,7 +163,7 @@ export default function LegalPolicyModal() {
         </div>
 
         {/* Scrollable Body */}
-        <div className="p-5 overflow-y-auto space-y-3.5 text-xs text-desk-muted leading-relaxed select-text">
+        <div className="flex-1 min-h-0 p-5 overflow-y-auto space-y-3.5 text-xs text-desk-muted leading-relaxed select-text">
           {legalTab === 'privacy' && (
             <>
               <p className="text-desk-text font-medium">{t('legalPrivacyIntro')}</p>
@@ -215,8 +232,9 @@ export default function LegalPolicyModal() {
                 {!confirmClear ? (
                   <button
                     type="button"
+                    disabled={clearing}
                     onClick={() => setConfirmClear(true)}
-                    className="px-3.5 py-2 rounded-xl bg-desk-surface border border-ink-vermilion/60 text-ink-vermilion hover:bg-ink-vermilion hover:text-white text-xs font-bold transition-colors"
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-desk-surface border border-ink-vermilion/60 text-ink-vermilion hover:bg-ink-vermilion hover:text-white text-xs font-bold transition-colors"
                   >
                     {t('legalClearAllBtn')}
                   </button>
@@ -226,14 +244,15 @@ export default function LegalPolicyModal() {
                       type="button"
                       disabled={clearing}
                       onClick={() => void handleClearAllData()}
-                      className="px-3.5 py-2 rounded-xl bg-ink-vermilion text-white text-xs font-extrabold hover:brightness-110 disabled:opacity-50"
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-ink-vermilion text-white text-xs font-extrabold hover:brightness-110 disabled:opacity-50"
                     >
                       {t('legalClearAllConfirm')}
                     </button>
                     <button
                       type="button"
+                      disabled={clearing}
                       onClick={() => setConfirmClear(false)}
-                      className="px-3 py-2 rounded-xl console-well border border-desk-border text-xs font-bold text-desk-text"
+                      className="min-h-[40px] px-3 py-2 rounded-xl console-well border border-desk-border text-xs font-bold text-desk-text disabled:opacity-50"
                     >
                       {t('legalClearAllCancel')}
                     </button>
@@ -294,6 +313,37 @@ export default function LegalPolicyModal() {
               </div>
             </>
           )}
+        </div>
+
+        {/* Safe Static Standalone Document Links (`noopener noreferrer` — never unmounts studio canvas) */}
+        <div className="px-5 py-2.5 border-t border-desk-border flex flex-wrap items-center justify-end gap-3 text-[11px] font-semibold text-desk-muted shrink-0">
+          <a
+            href="/privacy/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 hover:text-desk-text transition-colors"
+          >
+            <span>{t('legalTabPrivacy')}</span>
+            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+          </a>
+          <a
+            href="/terms/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 hover:text-desk-text transition-colors"
+          >
+            <span>{t('legalTabTerms')}</span>
+            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+          </a>
+          <a
+            href="/guide/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 hover:text-desk-text transition-colors"
+          >
+            <span>{t('guideBtnLabel')}</span>
+            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+          </a>
         </div>
       </div>
     </div>

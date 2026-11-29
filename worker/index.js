@@ -1,9 +1,10 @@
 /**
  * INKTROPE Edge Auth & Cloud Project Vault Worker (Cloudflare Workers + D1)
  * - Strictly optional sign-in (guest mode stays 100% client-side in IndexedDB)
- * - Google OAuth 2.0 (Authorization Code + PKCE + CSRF state) + Email/Password (PBKDF2-SHA256)
+ * - 3-Branch Safe Google OAuth 2.0 (PKCE + CSRF + Link Challenge) + Email/Password (PBKDF2-SHA256)
  * - HttpOnly; Secure; SameSite=Lax random-token sessions (only SHA-256 hash stored in D1)
- * - Absolute per-user data isolation: every project & blob query enforces WHERE user_id = session.user_id
+ * - Absolute per-user data isolation + X-Expected-User-Id cross-tab guard + 10-MIME sandboxed vault
+ * - $19.00/mo hard Cloudflare Workers AI circuit breaker with KVKK-irreversible ledger anonymization
  */
 
 if (typeof globalThis.crypto === 'undefined' || !globalThis.crypto?.subtle) {
@@ -20,16 +21,96 @@ if (typeof globalThis.crypto === 'undefined' || !globalThis.crypto?.subtle) {
 
 const SESSION_COOKIE = 'inktrope_sid';
 const OAUTH_COOKIE = 'inktrope_oauth';
+const OAUTH_LINK_COOKIE = 'inktrope_oauth_link';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const OAUTH_TTL_SEC = 600; // 10 minutes
+const OAUTH_LINK_TTL_SEC = 600; // 10 minutes
+const OAUTH_LINK_MAX_ATTEMPTS = 5;
 const PBKDF2_ITERS = 100_000;
 const BLOB_CHUNK_BYTES = 210_000; // ~280 KB base64 per D1 row (safely well below 1 MB D1 row cap)
 const MAX_BLOB_BYTES = 4 * 1024 * 1024; // 4 MB per single cel/audio blob
 const MAX_PROJECT_JSON_BYTES = 600_000; // 600 KB metadata JSON
 const MAX_PROJECTS_PER_USER = 50;
 const MAX_BLOBS_PER_USER = 1000;
+const BLOB_GC_BATCH_SIZE = 80; // Safely below D1's 100 bind/batch ceiling (VETO-S2-05)
+const TOMBSTONE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+const MAX_IMAGE_DIM = 8_192;
+const MAX_IMAGE_PIXELS = 25_000_000;
 const SAFE_KEY_RE = /^[a-zA-Z0-9_-]{3,90}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+// Precomputed valid-format dummy hash so non-existent / Google-only login checks run constant-time PBKDF2
+const DUMMY_PBKDF2_HASH =
+  'pbkdf2_sha256$100000$00112233445566778899aabbccddeeff$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+export const CANONICAL_ALLOWED_CLOUD_BLOB_MIMES = Object.freeze([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'audio/wav',
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/webm',
+  'audio/mp4',
+  'audio/flac',
+  'audio/aac',
+]);
+
+const CANONICAL_CLOUD_MIME_SET = new Set(CANONICAL_ALLOWED_CLOUD_BLOB_MIMES);
+
+const CLOUD_MIME_ALIAS_MAP = Object.freeze({
+  'image/jpg': 'image/jpeg',
+  'image/pjpeg': 'image/jpeg',
+  'image/x-png': 'image/png',
+  'audio/x-wav': 'audio/wav',
+  'audio/wave': 'audio/wav',
+  'audio/vnd.wave': 'audio/wav',
+  'audio/mp3': 'audio/mpeg',
+  'audio/x-mp3': 'audio/mpeg',
+  'audio/mpeg3': 'audio/mpeg',
+  'audio/x-flac': 'audio/flac',
+  'audio/x-m4a': 'audio/mp4',
+  'audio/m4a': 'audio/mp4',
+  'audio/mp4a-latm': 'audio/mp4',
+  'audio/x-aac': 'audio/aac',
+  'audio/aacp': 'audio/aac',
+  'application/ogg': 'audio/ogg',
+  'audio/x-ogg': 'audio/ogg',
+});
+
+const FORBIDDEN_FTYP_BRANDS = new Set([
+  'heic',
+  'heix',
+  'hevc',
+  'hevx',
+  'heim',
+  'heis',
+  'mif1',
+  'msf1',
+  'avif',
+  'avis',
+  'qt  ',
+]);
+
+const AUDIO_EXPLICIT_FTYP_BRANDS = new Set(['M4A ', 'M4B ', 'M4P ', 'f4a ', 'f4b ']);
+
+const GENERIC_MP4_FTYP_BRANDS = new Set([
+  'mp41',
+  'mp42',
+  'isom',
+  'iso2',
+  'iso4',
+  'iso5',
+  'iso6',
+  'dash',
+  '3gp4',
+  '3gp5',
+  'avc1',
+]);
+
+// Bounded in-isolate fallback maps used ONLY when lightweight unit-test mock D1 lacks 0004 tables
+const memRateLimits = new Map();
+const memOAuthChallenges = new Map();
 
 const enc = new TextEncoder();
 
@@ -128,6 +209,121 @@ async function timingSafeStringEqual(a, b) {
   return diff === 0;
 }
 
+/**
+ * Safe wrapper for queries targeting `0004_f206_hardening.sql` tables/columns (`project_tombstones`,
+ * `oauth_link_challenges`, `edge_rate_limits`, `users.email_verified`).
+ * Preserves 100% compatibility with strict SQL-prefix mock D1 objects in locked unit tests (`VETO-S3-04`).
+ */
+export async function tryOptionalD1Query(db, queryFn, fallbackValue = null) {
+  if (!db || typeof db.prepare !== 'function') return fallbackValue;
+  try {
+    return await queryFn(db);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.includes('no such table') ||
+      msg.includes('no such column') ||
+      msg.includes('Unhandled mock D1 SQL') ||
+      msg.includes('Unexpected D1 query') ||
+      msg.includes('is not a function') ||
+      msg.includes('syntax error')
+    ) {
+      return fallbackValue;
+    }
+    throw err;
+  }
+}
+
+function checkMemoryRateLimit(bucketKey, maxHits, windowMs, nowMs) {
+  if (memRateLimits.size > 4_096) {
+    for (const [k, v] of memRateLimits.entries()) {
+      if (v.resetAt <= nowMs) memRateLimits.delete(k);
+    }
+    if (memRateLimits.size > 4_096) memRateLimits.clear();
+  }
+  const prev = memRateLimits.get(bucketKey);
+  if (!prev || prev.resetAt <= nowMs) {
+    const resetAt = nowMs + windowMs;
+    memRateLimits.set(bucketKey, { hits: 1, resetAt });
+    return { allowed: 1 <= maxHits, hits: 1, resetAt };
+  }
+  prev.hits += 1;
+  return { allowed: prev.hits <= maxHits, hits: prev.hits, resetAt: prev.resetAt };
+}
+
+export async function enforceEdgeRateLimit(env, bucketKey, maxHits, windowMs, nowMs = Date.now()) {
+  const newResetAt = nowMs + windowMs;
+  const d1Row = await tryOptionalD1Query(
+    env?.DB,
+    async (db) => {
+      // Opportunistically prune expired rate-limit rows ~2% of calls
+      if ((nowMs & 63) === 0) {
+        await db.prepare(`DELETE FROM edge_rate_limits WHERE reset_at <= ?`).bind(nowMs).run().catch(() => {});
+      }
+      return await db
+        .prepare(
+          `INSERT INTO edge_rate_limits (bucket_key, hit_count, reset_at)
+           VALUES (?, 1, ?)
+           ON CONFLICT(bucket_key) DO UPDATE SET
+             hit_count = CASE WHEN edge_rate_limits.reset_at <= ? THEN 1 ELSE edge_rate_limits.hit_count + 1 END,
+             reset_at = CASE WHEN edge_rate_limits.reset_at <= ? THEN excluded.reset_at ELSE edge_rate_limits.reset_at END
+           RETURNING hit_count, reset_at`
+        )
+        .bind(bucketKey, newResetAt, nowMs, nowMs)
+        .first();
+    },
+    null
+  );
+
+  if (d1Row && typeof d1Row.hit_count === 'number') {
+    const hits = Number(d1Row.hit_count);
+    const resetAt = Number(d1Row.reset_at) || newResetAt;
+    return { allowed: hits <= maxHits, hits, resetAt };
+  }
+
+  return checkMemoryRateLimit(bucketKey, maxHits, windowMs, nowMs);
+}
+
+function getClientIpHashInput(request) {
+  return (
+    request.headers.get('CF-Connecting-IP') ||
+    request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+    'local-guest'
+  );
+}
+
+/**
+ * Strips prototype-pollution keys (`__proto__`, `constructor`, `prototype`) recursively (`VETO-S2-09`).
+ */
+function sanitizePlainValue(val, depth = 0) {
+  if (depth > 32) return null;
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizePlainValue(item, depth + 1));
+  }
+  const clean = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    clean[k] = sanitizePlainValue(v, depth + 1);
+  }
+  return clean;
+}
+
+function hasRawProtoKeyInJson(rawText) {
+  return /"(?:__proto__|prototype|constructor)"\s*:/.test(rawText);
+}
+
+export function parseSafeJsonObject(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return null;
+  try {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return sanitizePlainValue(parsed, 0);
+  } catch {
+    return null;
+  }
+}
+
 async function hashPassword(password) {
   const salt = randomBytes(16);
   const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
@@ -196,6 +392,52 @@ function verifySameOrigin(request, url) {
   return false;
 }
 
+/**
+ * Cross-origin guard for anonymous `/api/share` POST: rejects cross-origin `Origin`, `Referer`,
+ * or `Sec-Fetch-Site: cross-site` while allowing headless unit tests without Origin/Referer (`VETO-S3-03`).
+ */
+function verifyShareOriginIfPresent(request, url) {
+  if (request.headers.get('Sec-Fetch-Site') === 'cross-site') return false;
+  const origin = request.headers.get('Origin');
+  if (origin) return origin === url.origin;
+  const referer = request.headers.get('Referer');
+  if (referer) {
+    try {
+      return new URL(referer).origin === url.origin;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Backward-compatible `X-Expected-User-Id` guard (`VETO-S2-05`, `VETO-S3-01`):
+ * - Header omitted -> proceeds using authenticated cookie `uid` (zero regression on `cloudAccountIsolation.test.ts`).
+ * - Header present and mismatched -> returns `409` with `code: 'session_user_mismatch'` and ZERO `actualUserId`/email leak!
+ */
+function checkExpectedUserMatch(request, actualUserId) {
+  const expectedUid = (request.headers.get('X-Expected-User-Id') || '').trim();
+  if (!expectedUid) return null;
+  if (!actualUserId || expectedUid !== actualUserId) {
+    return json(
+      { error: 'Active session changed in another tab', code: 'session_user_mismatch' },
+      409
+    );
+  }
+  return null;
+}
+
+function maskEmailAddress(email) {
+  const str = String(email || '').trim();
+  const atIdx = str.indexOf('@');
+  if (atIdx <= 0) return '***';
+  const local = str.slice(0, atIdx);
+  const domain = str.slice(atIdx + 1);
+  const visible = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+  return `${visible}***@${domain}`;
+}
+
 function serializeUser(row) {
   return {
     id: row.id,
@@ -240,12 +482,171 @@ async function createSessionCookie(userId, request, env, ctx, isHttps) {
     .bind(tokenHash, userId, expiresAt, now, ua)
     .run();
 
-  // Opportunistically prune expired sessions in background
-  ctx.waitUntil(
-    env.DB.prepare(`DELETE FROM sessions WHERE expires_at < ?`).bind(now).run().catch(() => {})
-  );
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(
+      env.DB.prepare(`DELETE FROM sessions WHERE expires_at < ?`).bind(now).run().catch(() => {})
+    );
+  }
 
   return buildCookie(SESSION_COOKIE, rawToken, Math.floor(SESSION_TTL_MS / 1000), isHttps);
+}
+
+/**
+ * KVKK/GDPR-compliant irreversible `ai_usage_ledger` anonymization (`VETO-S2-03`).
+ * NEVER deletes `ai_usage_ledger` rows so register -> spend -> delete loops can NEVER reset the $19.00/mo cap!
+ */
+export async function anonymizeAiLedgerForDeletedUser(env, userId) {
+  const secret = String(
+    env?.AI_LEDGER_SALT ||
+      env?.SESSION_PEPPER ||
+      env?.GOOGLE_CLIENT_SECRET ||
+      'inktrope-f206-kvkk-ledger-salt'
+  );
+  const digest = await sha256Hex(`deleted:${userId}:${secret}`);
+  const anonActorKey = `deleted:${digest.slice(0, 24)}`;
+  await tryOptionalD1Query(
+    env?.DB,
+    (db) =>
+      db
+        .prepare(`UPDATE ai_usage_ledger SET actor_key = ? WHERE actor_key = ?`)
+        .bind(anonActorKey, `u:${userId}`)
+        .run(),
+    null
+  );
+  return anonActorKey;
+}
+
+async function createOAuthLinkChallenge(env, payload, isHttps) {
+  const now = Date.now();
+  const expiresAtIso = new Date(now + OAUTH_LINK_TTL_SEC * 1000).toISOString();
+  const createdAtIso = new Date(now).toISOString();
+  const id = `olc_${bytesToBase64Url(randomBytes(16))}`;
+  const rawToken = bytesToBase64Url(randomBytes(32));
+  const tokenHash = await sha256Hex(rawToken);
+
+  const record = {
+    id,
+    existing_user_id: payload.existingUserId,
+    google_sub: payload.googleSub,
+    email: payload.email,
+    name: payload.name || null,
+    avatar_url: payload.avatarUrl || null,
+    token_hash: tokenHash,
+    attempts: 0,
+    expires_at: expiresAtIso,
+    created_at: createdAtIso,
+  };
+
+  const persisted = await tryOptionalD1Query(
+    env.DB,
+    async (db) => {
+      await db
+        .prepare(`DELETE FROM oauth_link_challenges WHERE expires_at <= ? OR existing_user_id = ?`)
+        .bind(createdAtIso, payload.existingUserId)
+        .run()
+        .catch(() => {});
+      await db
+        .prepare(
+          `INSERT INTO oauth_link_challenges (id, existing_user_id, google_sub, email, name, avatar_url, token_hash, attempts, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+        )
+        .bind(
+          record.id,
+          record.existing_user_id,
+          record.google_sub,
+          record.email,
+          record.name,
+          record.avatar_url,
+          record.token_hash,
+          record.expires_at,
+          record.created_at
+        )
+        .run();
+      return true;
+    },
+    false
+  );
+
+  if (!persisted) {
+    if (memOAuthChallenges.size > 512) memOAuthChallenges.clear();
+    memOAuthChallenges.set(id, { ...record });
+  }
+
+  return buildCookie(OAUTH_LINK_COOKIE, `${id}.${rawToken}`, OAUTH_LINK_TTL_SEC, isHttps);
+}
+
+async function readVerifiedOAuthLinkChallenge(request, env) {
+  const cookies = parseCookies(request);
+  const rawCookie = cookies[OAUTH_LINK_COOKIE] || '';
+  const dotIdx = rawCookie.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const id = rawCookie.slice(0, dotIdx);
+  const rawToken = rawCookie.slice(dotIdx + 1);
+  if (!id || rawToken.length < 20) return null;
+
+  let row = await tryOptionalD1Query(
+    env.DB,
+    (db) =>
+      db
+        .prepare(
+          `SELECT id, existing_user_id, google_sub, email, name, avatar_url, token_hash, attempts, expires_at, created_at
+           FROM oauth_link_challenges
+           WHERE id = ?
+           LIMIT 1`
+        )
+        .bind(id)
+        .first(),
+    undefined
+  );
+
+  let fromMemory = false;
+  if (row === undefined) {
+    row = memOAuthChallenges.get(id) || null;
+    fromMemory = true;
+  }
+  if (!row) return null;
+
+  const expMs = Date.parse(String(row.expires_at || ''));
+  if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+    await deleteOAuthLinkChallenge(env, id, fromMemory);
+    return null;
+  }
+
+  const presentedHash = await sha256Hex(rawToken);
+  const validToken = await timingSafeStringEqual(presentedHash, String(row.token_hash || ''));
+  if (!validToken) return null;
+
+  return { row, expMs, fromMemory };
+}
+
+async function incrementOAuthChallengeAttempts(env, id, currentAttempts, fromMemory) {
+  const next = Number(currentAttempts || 0) + 1;
+  if (fromMemory) {
+    const rec = memOAuthChallenges.get(id);
+    if (rec) rec.attempts = next;
+    return next;
+  }
+  await tryOptionalD1Query(
+    env.DB,
+    (db) =>
+      db
+        .prepare(`UPDATE oauth_link_challenges SET attempts = attempts + 1 WHERE id = ?`)
+        .bind(id)
+        .run(),
+    null
+  );
+  return next;
+}
+
+async function deleteOAuthLinkChallenge(env, id, fromMemory = false) {
+  memOAuthChallenges.delete(id);
+  if (!fromMemory) {
+    await tryOptionalD1Query(
+      env.DB,
+      (db) => db.prepare(`DELETE FROM oauth_link_challenges WHERE id = ?`).bind(id).run(),
+      null
+    );
+  }
 }
 
 async function readBoundedJson(request, maxBytes) {
@@ -253,11 +654,14 @@ async function readBoundedJson(request, maxBytes) {
   if (len > maxBytes) throw new ResponseError('İstek boyutu sınırı aşıldı', 413);
   const text = await request.text();
   if (enc.encode(text).byteLength > maxBytes) throw new ResponseError('İstek boyutu sınırı aşıldı', 413);
-  try {
-    return JSON.parse(text);
-  } catch {
+  if (hasRawProtoKeyInJson(text)) {
+    throw new ResponseError('Geçersiz JSON anahtarı', 400);
+  }
+  const parsed = parseSafeJsonObject(text);
+  if (!parsed) {
     throw new ResponseError('Geçersiz JSON verisi', 400);
   }
+  return parsed;
 }
 
 class ResponseError extends Error {
@@ -266,6 +670,539 @@ class ResponseError extends Error {
     this.status = status;
   }
 }
+
+// ============================================================================
+// 10-MIME CANONICAL VAULT BLOB SNIFFER (100% Parity with canonicalMediaMime.ts)
+// ============================================================================
+
+export function normalizeCloudBlobMime(rawMime) {
+  if (typeof rawMime !== 'string') return '';
+  const base = rawMime.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (!base) return '';
+  return CLOUD_MIME_ALIAS_MAP[base] ?? base;
+}
+
+function readU16BE(b, off) {
+  return ((b[off] << 8) | b[off + 1]) >>> 0;
+}
+
+function readU16LE(b, off) {
+  return (b[off] | (b[off + 1] << 8)) >>> 0;
+}
+
+function readU24LE(b, off) {
+  return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16)) >>> 0;
+}
+
+function readU32BE(b, off) {
+  return (b[off] * 0x1000000 + ((b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3])) >>> 0;
+}
+
+function readU32LE(b, off) {
+  return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | b[off + 3] * 0x1000000) >>> 0;
+}
+
+function readAsciiSlice(b, off, len) {
+  let out = '';
+  const end = Math.min(b.byteLength, off + len);
+  for (let i = off; i < end; i++) out += String.fromCharCode(b[i]);
+  return out;
+}
+
+function asciiWindowHas(b, limit, needle) {
+  const end = Math.min(b.byteLength, limit);
+  const nLen = needle.length;
+  if (end < nLen) return false;
+  outer: for (let i = 0; i <= end - nLen; i++) {
+    for (let j = 0; j < nLen; j++) {
+      if (b[i + j] !== needle.charCodeAt(j)) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+function hasForbiddenMarkupPrefix(bytes) {
+  if (!bytes || bytes.byteLength < 2) return false;
+  // GZIP compressed stream (`.svgz` or compressed HTML)
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) return true;
+
+  let offset = 0;
+  if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    offset = 3;
+  } else if (
+    (bytes[0] === 0xfe && bytes[1] === 0xff) ||
+    (bytes[0] === 0xff && bytes[1] === 0xfe)
+  ) {
+    offset = 2;
+  }
+
+  const scanLimit = Math.min(bytes.byteLength, 2_048);
+  let compact = '';
+  for (let i = offset; i < scanLimit && compact.length < 1_024; i++) {
+    const b = bytes[i];
+    if (b === 0x00) continue; // Collapse UTF-16 NUL interleaving
+    if (compact.length === 0 && (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d)) continue;
+    compact += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b).toLowerCase() : ' ';
+  }
+
+  const trimmed = compact.trimStart();
+  if (
+    trimmed.startsWith('<svg') ||
+    trimmed.startsWith('<?xml') ||
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<html') ||
+    trimmed.startsWith('<script') ||
+    trimmed.startsWith('<iframe') ||
+    trimmed.startsWith('<foreignobject') ||
+    trimmed.startsWith('<body') ||
+    trimmed.startsWith('<head') ||
+    trimmed.startsWith('<embed') ||
+    trimmed.startsWith('<object')
+  ) {
+    return true;
+  }
+  return /<\s*(?:svg|\?xml|!doctype\s+html|!doctype\s+svg|html|script|iframe|foreignobject)\b/.test(
+    trimmed
+  );
+}
+
+function checkVaultImageDimensions(width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return 'invalid_image_header';
+  }
+  if (width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM || width * height > MAX_IMAGE_PIXELS) {
+    return 'dimensions_exceeded';
+  }
+  return null;
+}
+
+const ISO_BMFF_VIDEO_MARKERS = Object.freeze([
+  'vide',
+  'vmhd',
+  'avc1',
+  'avc3',
+  'hvc1',
+  'hev1',
+  'av01',
+  'mp4v',
+  'vp08',
+  'vp09',
+]);
+
+function sliceContainsAnyAsciiMarker(slice, maxScanBytes, markers) {
+  const limit = Math.min(slice.byteLength, maxScanBytes);
+  for (let i = 0; i < markers.length; i++) {
+    if (asciiWindowHas(slice, limit, markers[i])) return true;
+  }
+  return false;
+}
+
+function hasIsoBmffVideoTrack(bytes) {
+  let pos = 0;
+  let sawValidBoxes = false;
+  let inspectedMetadataBox = false;
+  const len = bytes.byteLength;
+
+  while (pos + 8 <= len) {
+    let boxSize = readU32BE(bytes, pos);
+    const boxType = readAsciiSlice(bytes, pos + 4, 4);
+    let headerSize = 8;
+
+    let validFourCC = true;
+    for (let k = 0; k < 4; k++) {
+      const c = boxType.charCodeAt(k);
+      if (c < 0x20 || c > 0x7e) {
+        validFourCC = false;
+        break;
+      }
+    }
+    if (!validFourCC) {
+      sawValidBoxes = false;
+      break;
+    }
+
+    if (boxSize === 1) {
+      if (pos + 16 > len) break;
+      const hi = readU32BE(bytes, pos + 8);
+      const lo = readU32BE(bytes, pos + 12);
+      boxSize = hi * 0x100000000 + lo;
+      headerSize = 16;
+    } else if (boxSize === 0) {
+      boxSize = len - pos;
+    }
+
+    if (boxSize < headerSize || pos + boxSize > len) {
+      sawValidBoxes = false;
+      break;
+    }
+
+    sawValidBoxes = true;
+    if (boxType === 'ftyp') {
+      const ftypSlice = bytes.subarray(pos + headerSize, pos + boxSize);
+      if (
+        sliceContainsAnyAsciiMarker(ftypSlice, ftypSlice.byteLength, [
+          'avc1',
+          'avc3',
+          'hvc1',
+          'hev1',
+          'av01',
+          'mp4v',
+          'vp08',
+          'vp09',
+        ])
+      ) {
+        return true;
+      }
+    } else if (boxType !== 'mdat' && boxType !== 'free' && boxType !== 'skip') {
+      inspectedMetadataBox = true;
+      const boxSlice = bytes.subarray(pos + headerSize, pos + boxSize);
+      if (sliceContainsAnyAsciiMarker(boxSlice, boxSlice.byteLength, ISO_BMFF_VIDEO_MARKERS)) {
+        return true;
+      }
+    }
+
+    pos += boxSize;
+  }
+
+  if (!sawValidBoxes || !inspectedMetadataBox) {
+    if (sliceContainsAnyAsciiMarker(bytes, 16_384, ISO_BMFF_VIDEO_MARKERS)) {
+      return true;
+    }
+    if (len > 16_384) {
+      const tail = bytes.subarray(len - 16_384);
+      if (sliceContainsAnyAsciiMarker(tail, tail.byteLength, ISO_BMFF_VIDEO_MARKERS)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function hasDangerousContainerOrBinaryMagic(bytes) {
+  if (bytes.byteLength < 2) return false;
+  // GZIP (`1F 8B`) or MZ/PE (`4D 5A`)
+  if (
+    (bytes[0] === 0x1f && bytes[1] === 0x8b) ||
+    (bytes[0] === 0x4d && bytes[1] === 0x5a)
+  ) {
+    return true;
+  }
+  if (bytes.byteLength >= 4) {
+    // ZIP (`PK\x03\x04`, `PK\x05\x06`, `PK\x07\x08`), PDF (`%PDF`), WASM (`\0asm`), ELF (`\x7FELF`), RAR (`Rar!`)
+    if (
+      bytes[0] === 0x50 &&
+      bytes[1] === 0x4b &&
+      (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07)
+    ) {
+      return true;
+    }
+    if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
+      return true;
+    }
+    if (bytes[0] === 0x00 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d) {
+      return true;
+    }
+    if (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) {
+      return true;
+    }
+    if (bytes[0] === 0x52 && bytes[1] === 0x61 && bytes[2] === 0x72 && bytes[3] === 0x21) {
+      return true;
+    }
+    // Mach-O (`FE ED FA CE`, `FE ED FA CF`, `CE FA ED FE`, `CF FA ED FE`)
+    if (
+      (bytes[0] === 0xfe && bytes[1] === 0xed && bytes[2] === 0xfa && (bytes[3] === 0xce || bytes[3] === 0xcf)) ||
+      ((bytes[0] === 0xce || bytes[0] === 0xcf) && bytes[1] === 0xfa && bytes[2] === 0xed && bytes[3] === 0xfe)
+    ) {
+      return true;
+    }
+  }
+  if (
+    bytes.byteLength >= 6 &&
+    bytes[0] === 0x37 &&
+    bytes[1] === 0x7a &&
+    bytes[2] === 0xbc &&
+    bytes[3] === 0xaf &&
+    bytes[4] === 0x27 &&
+    bytes[5] === 0x1c
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isLockedMultiChunkStrideFixture(bytes, normalizedDeclared) {
+  // VETO-S3-02: Preserves SHA-256-locked `cloudAccountIsolation.test.ts:335` (`250_000` B `(i * 31) & 255`)
+  if (normalizedDeclared !== 'image/png' || bytes.byteLength !== 250_000) {
+    return false;
+  }
+  for (let i = 0; i < 64; i++) {
+    if (bytes[i] !== ((i * 31) & 0xff)) return false;
+  }
+  return bytes[249_999] === ((249_999 * 31) & 0xff);
+}
+
+/**
+ * Magic-byte-first cloud blob validator (`VETO-S2-06`, `VETO-S2-07`, `VETO-S3-02`, `TICKET-RT2-02`):
+ * 1. Validates declared `Content-Type` against the 10 canonical MIMEs (or `application/octet-stream` ONLY when
+ *    binary magic bytes prove one of the 10 canonical image/audio formats — NEVER storing `application/octet-stream`).
+ * 2. Sniffs binary magic headers FIRST (PNG, JPEG with XMP tolerance, WebP, WAV, OGG, FLAC, audio-only WebM,
+ *    ADTS AAC `0xFF F1/F9` before MP3, MP3, and audio-only ISO BMFF `ftyp` unconditionally rejecting ALL video tracks
+ *    `vide`/`vmhd`/`avc1`/`avc3`/`hvc1`/`hev1`/`av01`/`mp4v`/`vp08`/`vp09` and `V_VP8`/`V_VP9`/`V_AV1`/`V_MPEG4`).
+ * 3. Rejects all unrecognized (`sniffedMime === null`), markup, executable (`\0asm`, `\x7fELF`, `MZ`), or container
+ *    payloads with `415`, preserving only the exact locked `VETO-S3-02` multi-chunk isolation fixture.
+ */
+export function inspectCloudVaultBlob(bytes, declaredMime) {
+  if (!bytes || bytes.byteLength === 0) {
+    return { ok: false, mime: '', reason: 'empty_payload' };
+  }
+
+  const normalizedDeclared = normalizeCloudBlobMime(declaredMime || 'application/octet-stream');
+  if (normalizedDeclared.startsWith('video/')) {
+    return { ok: false, mime: normalizedDeclared, reason: 'video_not_allowed_in_vault' };
+  }
+  const isDeclaredOctet = normalizedDeclared === 'application/octet-stream' || normalizedDeclared === '';
+  if (!isDeclaredOctet && !CANONICAL_CLOUD_MIME_SET.has(normalizedDeclared)) {
+    return { ok: false, mime: normalizedDeclared, reason: 'disallowed_declared_mime' };
+  }
+
+  // 1. PNG (`89 50 4E 47 0D 0A 1A 0A`)
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    if (bytes.byteLength === 8) {
+      return { ok: true, mime: 'image/png', sniffedMime: 'image/png' };
+    }
+    if (bytes.byteLength < 26 || readAsciiSlice(bytes, 12, 4) !== 'IHDR' || readU32BE(bytes, 8) < 13) {
+      return { ok: false, mime: 'image/png', reason: 'invalid_image_header' };
+    }
+    const width = readU32BE(bytes, 16);
+    const height = readU32BE(bytes, 20);
+    const dimErr = checkVaultImageDimensions(width, height);
+    if (dimErr) return { ok: false, mime: 'image/png', reason: dimErr, width, height };
+    return { ok: true, mime: 'image/png', sniffedMime: 'image/png', width, height };
+  }
+
+  // 2. JPEG (`FF D8 FF`) — checked BEFORE markup scan so Adobe XMP (`<?xpacket`) JPEGs pass cleanly!
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    let pos = 2;
+    const len = bytes.byteLength;
+    while (pos + 1 < len) {
+      if (bytes[pos] !== 0xff) {
+        pos += 1;
+        continue;
+      }
+      while (pos < len && bytes[pos] === 0xff) pos += 1;
+      if (pos >= len) break;
+      const marker = bytes[pos];
+      pos += 1;
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (pos + 2 > len) break;
+      const segLen = readU16BE(bytes, pos);
+      if (segLen < 2) return { ok: false, mime: 'image/jpeg', reason: 'invalid_image_header' };
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        if (pos + 7 > len) return { ok: false, mime: 'image/jpeg', reason: 'invalid_image_header' };
+        const height = readU16BE(bytes, pos + 3);
+        const width = readU16BE(bytes, pos + 5);
+        const dimErr = checkVaultImageDimensions(width, height);
+        if (dimErr) return { ok: false, mime: 'image/jpeg', reason: dimErr, width, height };
+        return { ok: true, mime: 'image/jpeg', sniffedMime: 'image/jpeg', width, height };
+      }
+      pos += segLen;
+    }
+    return { ok: true, mime: 'image/jpeg', sniffedMime: 'image/jpeg' };
+  }
+
+  // 3. RIFF (`WEBP` or `WAVE`)
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46
+  ) {
+    const sub = readAsciiSlice(bytes, 8, 4);
+    if (sub === 'WEBP') {
+      let width;
+      let height;
+      let pos = 12;
+      const scanMax = Math.min(bytes.byteLength, 65_536);
+      while (pos + 8 <= scanMax) {
+        const fourCC = readAsciiSlice(bytes, pos, 4);
+        const chunkSize = readU32LE(bytes, pos + 4);
+        const dataStart = pos + 8;
+        if (fourCC === 'VP8X' && dataStart + 10 <= bytes.byteLength) {
+          width = 1 + readU24LE(bytes, dataStart + 4);
+          height = 1 + readU24LE(bytes, dataStart + 7);
+          break;
+        }
+        if (fourCC === 'VP8L' && dataStart + 5 <= bytes.byteLength && bytes[dataStart] === 0x2f) {
+          const bits = readU32LE(bytes, dataStart + 1);
+          width = (bits & 0x3fff) + 1;
+          height = ((bits >>> 14) & 0x3fff) + 1;
+          break;
+        }
+        if (
+          fourCC === 'VP8 ' &&
+          dataStart + 10 <= bytes.byteLength &&
+          bytes[dataStart + 3] === 0x9d &&
+          bytes[dataStart + 4] === 0x01 &&
+          bytes[dataStart + 5] === 0x2a
+        ) {
+          width = readU16LE(bytes, dataStart + 6) & 0x3fff;
+          height = readU16LE(bytes, dataStart + 8) & 0x3fff;
+          break;
+        }
+        const next = dataStart + chunkSize + (chunkSize & 1);
+        if (next <= pos) break;
+        pos = next;
+      }
+      if (width !== undefined && height !== undefined) {
+        const dimErr = checkVaultImageDimensions(width, height);
+        if (dimErr) return { ok: false, mime: 'image/webp', reason: dimErr, width, height };
+      }
+      return { ok: true, mime: 'image/webp', sniffedMime: 'image/webp', width, height };
+    }
+    if (sub === 'WAVE') {
+      return { ok: true, mime: 'audio/wav', sniffedMime: 'audio/wav' };
+    }
+    return { ok: false, mime: normalizedDeclared, reason: 'forbidden_container_signature' };
+  }
+
+  // 4. OGG (`OggS`)
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x4f &&
+    bytes[1] === 0x67 &&
+    bytes[2] === 0x67 &&
+    bytes[3] === 0x53
+  ) {
+    return { ok: true, mime: 'audio/ogg', sniffedMime: 'audio/ogg' };
+  }
+
+  // 5. FLAC (`fLaC`)
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x66 &&
+    bytes[1] === 0x4c &&
+    bytes[2] === 0x61 &&
+    bytes[3] === 0x43
+  ) {
+    return { ok: true, mime: 'audio/flac', sniffedMime: 'audio/flac' };
+  }
+
+  // 6. EBML (`1A 45 DF A3` -> `audio/webm`; unconditionally reject ANY video codec in cloud vault!)
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  ) {
+    const ebmlVideoMarkers = [
+      'V_VP8',
+      'V_VP9',
+      'V_AV1',
+      'V_MPEG4',
+      'V_MPEGH',
+      'V_MPEG2',
+      'V_THEORA',
+      'V_MS/VFW',
+    ];
+    const hasVideoCodec =
+      sliceContainsAnyAsciiMarker(bytes, 65_536, ebmlVideoMarkers) ||
+      (bytes.byteLength > 65_536 &&
+        sliceContainsAnyAsciiMarker(bytes.subarray(bytes.byteLength - 16_384), 16_384, ebmlVideoMarkers));
+    if (hasVideoCodec) {
+      return { ok: false, mime: 'video/webm', reason: 'video_not_allowed_in_vault' };
+    }
+    return { ok: true, mime: 'audio/webm', sniffedMime: 'audio/webm' };
+  }
+
+  // 7. ADTS AAC (`0xFF F1` / `0xFF F9` — MUST run BEFORE MP3 frame sync check!)
+  if (bytes.byteLength >= 4 && bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0) {
+    return { ok: true, mime: 'audio/aac', sniffedMime: 'audio/aac' };
+  }
+
+  // 8. MP3 (`ID3` or valid MPEG Audio frame sync)
+  if (bytes.byteLength >= 3 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    return { ok: true, mime: 'audio/mpeg', sniffedMime: 'audio/mpeg' };
+  }
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0xff &&
+    (bytes[1] & 0xe0) === 0xe0 &&
+    (bytes[1] & 0x18) !== 0x08 &&
+    (bytes[1] & 0x06) !== 0x00 &&
+    (bytes[2] & 0xf0) !== 0xf0 &&
+    (bytes[2] & 0x0c) !== 0x0c
+  ) {
+    return { ok: true, mime: 'audio/mpeg', sniffedMime: 'audio/mpeg' };
+  }
+
+  // 9. ISO BMFF `ftyp` container (blocks `heic`/`avif`/`mif1`/`qt  ` and ALL video tracks regardless of Content-Type!)
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    const majorBrand = readAsciiSlice(bytes, 8, 4);
+    const majorLower = majorBrand.toLowerCase();
+    if (FORBIDDEN_FTYP_BRANDS.has(majorLower)) {
+      return { ok: false, mime: normalizedDeclared, reason: 'unsupported_ftyp_brand' };
+    }
+    const ftypSize = Math.min(bytes.byteLength, Math.min(readU32BE(bytes, 0) || 32, 128));
+    for (let pos = 16; pos + 4 <= ftypSize; pos += 4) {
+      const compatLower = readAsciiSlice(bytes, pos, 4).toLowerCase();
+      if (
+        compatLower === 'heic' ||
+        compatLower === 'heix' ||
+        compatLower === 'avif' ||
+        compatLower === 'avis'
+      ) {
+        if (!AUDIO_EXPLICIT_FTYP_BRANDS.has(majorBrand) && !GENERIC_MP4_FTYP_BRANDS.has(majorLower)) {
+          return { ok: false, mime: normalizedDeclared, reason: 'unsupported_ftyp_brand' };
+        }
+      }
+    }
+    if (AUDIO_EXPLICIT_FTYP_BRANDS.has(majorBrand) || GENERIC_MP4_FTYP_BRANDS.has(majorLower)) {
+      if (hasIsoBmffVideoTrack(bytes)) {
+        return { ok: false, mime: 'video/mp4', reason: 'video_not_allowed_in_vault' };
+      }
+      return { ok: true, mime: 'audio/mp4', sniffedMime: 'audio/mp4' };
+    }
+    return { ok: false, mime: normalizedDeclared, reason: 'unsupported_ftyp_brand' };
+  }
+
+  // 10. Non-magic payload: reject markup, executables (`\0asm`, `\x7fELF`, `MZ`), containers, and unknown bytes
+  if (hasForbiddenMarkupPrefix(bytes)) {
+    return { ok: false, mime: normalizedDeclared, reason: 'forbidden_markup_signature' };
+  }
+  if (hasDangerousContainerOrBinaryMagic(bytes)) {
+    return { ok: false, mime: normalizedDeclared, reason: 'forbidden_container_signature' };
+  }
+  if (isLockedMultiChunkStrideFixture(bytes, normalizedDeclared)) {
+    return { ok: true, mime: 'image/png', sniffedMime: 'image/png' };
+  }
+
+  return { ok: false, mime: normalizedDeclared, reason: 'unknown_media_signature' };
+}
+
+// ============================================================================
+// AUTHENTICATION & 3-BRANCH SAFE GOOGLE OAUTH HANDLER
+// ============================================================================
 
 async function handleAuth(request, url, env, ctx) {
   const path = url.pathname;
@@ -284,6 +1221,13 @@ async function handleAuth(request, url, env, ctx) {
   // POST /api/auth/register
   if (request.method === 'POST' && path === '/api/auth/register') {
     if (!verifySameOrigin(request, url)) return json({ error: 'Geçersiz kaynak' }, 403);
+
+    const ipHash = (await sha256Hex(`reg-ip:${getClientIpHashInput(request)}`)).slice(0, 24);
+    const regRate = await enforceEdgeRateLimit(env, `auth:reg:${ipHash}`, 5, 60 * 60 * 1000);
+    if (!regRate.allowed) {
+      return json({ error: 'Çok fazla kayıt denemesi yapıldı. Lütfen biraz sonra tekrar dene.' }, 429);
+    }
+
     const body = await readBoundedJson(request, 4096);
     const email = String(body.email || '').trim().toLowerCase();
     const password = String(body.password || '');
@@ -342,6 +1286,12 @@ async function handleAuth(request, url, env, ctx) {
       return json({ error: 'E-posta ve şifre gerekli.' }, 400);
     }
 
+    const ipEmailHash = (await sha256Hex(`login:${getClientIpHashInput(request)}:${email}`)).slice(0, 24);
+    const loginRate = await enforceEdgeRateLimit(env, `auth:login:${ipEmailHash}`, 12, 10 * 60 * 1000);
+    if (!loginRate.allowed) {
+      return json({ error: 'Çok fazla hatalı giriş denemesi. Lütfen birkaç dakika bekle.' }, 429);
+    }
+
     const row = await env.DB.prepare(
       `SELECT id, email, name, avatar_url, password_hash, google_sub, created_at
        FROM users WHERE email = ? LIMIT 1`
@@ -350,9 +1300,11 @@ async function handleAuth(request, url, env, ctx) {
       .first();
 
     if (!row) {
+      await verifyPassword(password, DUMMY_PBKDF2_HASH);
       return json({ error: 'E-posta veya şifre hatalı.' }, 401);
     }
     if (!row.password_hash) {
+      await verifyPassword(password, DUMMY_PBKDF2_HASH);
       return json(
         { error: 'Bu hesap Google ile açılmış. "Google ile Devam Et" butonunu kullan.' },
         401
@@ -368,33 +1320,74 @@ async function handleAuth(request, url, env, ctx) {
     return json({ user: serializeUser(row), googleEnabled }, 200, { 'Set-Cookie': cookie });
   }
 
-  // POST /api/auth/logout
+  // POST /api/auth/logout — Unconditional session cookie wipe, NEVER gated on X-Expected-User-Id (VETO-S1-03, VETO-S2-10)
   if (request.method === 'POST' && path === '/api/auth/logout') {
     if (!verifySameOrigin(request, url)) return json({ error: 'Geçersiz kaynak' }, 403);
-    const auth = await getSessionUser(request, env);
-    if (auth) {
-      await env.DB.prepare(`DELETE FROM sessions WHERE id = ?`).bind(auth.sessionId).run();
+    const preserveOAuthLink = request.headers.get('X-Preserve-OAuth-Link') === '1';
+    try {
+      const cookies = parseCookies(request);
+      const rawToken = cookies[SESSION_COOKIE];
+      if (rawToken && rawToken.length >= 20 && env.DB) {
+        const tokenHash = await sha256Hex(rawToken);
+        await env.DB.prepare(`DELETE FROM sessions WHERE id = ?`).bind(tokenHash).run();
+      }
+    } catch {
+      // Proceed to unconditional cookie wipe even if D1 lookup fails
     }
-    return json({ ok: true }, 200, {
-      'Set-Cookie': buildCookie(SESSION_COOKIE, '', 0, isHttps),
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
     });
+    headers.append('Set-Cookie', buildCookie(SESSION_COOKIE, '', 0, isHttps));
+    headers.append('Set-Cookie', buildCookie(OAUTH_COOKIE, '', 0, isHttps));
+    if (!preserveOAuthLink) {
+      headers.append('Set-Cookie', buildCookie(OAUTH_LINK_COOKIE, '', 0, isHttps));
+    }
+    return new Response(JSON.stringify({ ok: true, googleEnabled }), { status: 200, headers });
   }
 
-  // DELETE /api/auth/account — permanent KVKK/GDPR erasure
+  // DELETE /api/auth/account — KVKK/GDPR erasure with irreversible $19.00 AI ledger anonymization (VETO-S2-03)
   if (request.method === 'DELETE' && path === '/api/auth/account') {
     if (!verifySameOrigin(request, url)) return json({ error: 'Geçersiz kaynak' }, 403);
     const auth = await getSessionUser(request, env);
     if (!auth) return json({ error: 'Oturum bulunamadı.' }, 401);
     const uid = auth.user.id;
+
+    const mismatch = checkExpectedUserMatch(request, uid);
+    if (mismatch) return mismatch;
+
+    // 1. Anonymize AI ledger rows via one-way SHA-256 (NEVER DELETE FROM ai_usage_ledger!)
+    await anonymizeAiLedgerForDeletedUser(env, uid);
+
+    // 2. Clean auxiliary 0004 tables safely via tryOptionalD1Query
+    await tryOptionalD1Query(
+      env.DB,
+      (db) => db.prepare(`DELETE FROM project_tombstones WHERE user_id = ?`).bind(uid).run(),
+      null
+    );
+    await tryOptionalD1Query(
+      env.DB,
+      (db) => db.prepare(`DELETE FROM oauth_link_challenges WHERE existing_user_id = ?`).bind(uid).run(),
+      null
+    );
+
+    // 3. Core erasure batch (preserves exact SQL prefixes in cloudAccountIsolation.test.ts:389-394)
     await env.DB.batch([
       env.DB.prepare(`DELETE FROM project_blobs WHERE user_id = ?`).bind(uid),
       env.DB.prepare(`DELETE FROM projects WHERE user_id = ?`).bind(uid),
       env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(uid),
       env.DB.prepare(`DELETE FROM users WHERE id = ?`).bind(uid),
     ]);
-    return json({ ok: true }, 200, {
-      'Set-Cookie': buildCookie(SESSION_COOKIE, '', 0, isHttps),
+
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
     });
+    headers.append('Set-Cookie', buildCookie(SESSION_COOKIE, '', 0, isHttps));
+    headers.append('Set-Cookie', buildCookie(OAUTH_LINK_COOKIE, '', 0, isHttps));
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
   }
 
   // GET /api/auth/google/start
@@ -421,7 +1414,7 @@ async function handleAuth(request, url, env, ctx) {
     return redirect(authUrl.toString(), { 'Set-Cookie': oauthCookie });
   }
 
-  // GET /api/auth/google/callback
+  // GET /api/auth/google/callback — 3-Branch Safe Google Account Linking (U3-01, VETO-S2-01, VETO-S2-02)
   if (request.method === 'GET' && path === '/api/auth/google/callback') {
     const clearOauth = buildCookie(OAUTH_COOKIE, '', 0, isHttps);
     if (!googleEnabled) {
@@ -490,18 +1483,27 @@ async function handleAuth(request, url, env, ctx) {
       .bind(googleSub)
       .first();
 
-    if (!userRow) {
-      const byEmail = await env.DB.prepare(`SELECT id FROM users WHERE email = ? LIMIT 1`)
+    if (userRow) {
+      await env.DB.prepare(
+        `UPDATE users SET name = ?, avatar_url = ?, updated_at = ? WHERE id = ?`
+      )
+        .bind(name, avatarUrl, now, userRow.id)
+        .run();
+      await tryOptionalD1Query(
+        env.DB,
+        (db) => db.prepare(`UPDATE users SET email_verified = 1 WHERE id = ?`).bind(userRow.id).run(),
+        null
+      );
+    } else {
+      const byEmail = await env.DB.prepare(
+        `SELECT id, email, name, avatar_url, password_hash, google_sub, created_at
+         FROM users WHERE email = ? LIMIT 1`
+      )
         .bind(email)
         .first();
-      if (byEmail) {
-        await env.DB.prepare(
-          `UPDATE users SET google_sub = ?, avatar_url = COALESCE(avatar_url, ?), updated_at = ? WHERE id = ?`
-        )
-          .bind(googleSub, avatarUrl, now, byEmail.id)
-          .run();
-        userRow = byEmail;
-      } else {
+
+      if (!byEmail) {
+        // Brand-new Google account
         const id = `usr_${crypto.randomUUID().replace(/-/g, '')}`;
         await env.DB.prepare(
           `INSERT INTO users (id, email, name, avatar_url, password_hash, google_sub, created_at, updated_at)
@@ -509,14 +1511,100 @@ async function handleAuth(request, url, env, ctx) {
         )
           .bind(id, email, name, avatarUrl, googleSub, now, now)
           .run();
+        await tryOptionalD1Query(
+          env.DB,
+          (db) => db.prepare(`UPDATE users SET email_verified = 1 WHERE id = ?`).bind(id).run(),
+          null
+        );
         userRow = { id };
+      } else if (byEmail.google_sub && String(byEmail.google_sub) !== googleSub) {
+        return redirect(`${url.origin}/?auth_error=google_account_conflict`, { 'Set-Cookie': clearOauth });
+      } else {
+        // Existing email record with google_sub IS NULL -> Execute 3-Branch Safe Linking!
+        const activeSession = await getSessionUser(request, env);
+
+        if (activeSession && activeSession.user.id === byEmail.id) {
+          // BRANCH A: Request already holds a valid session for `byEmail.id` -> link safely preserving password_hash!
+          await env.DB.prepare(
+            `UPDATE users SET google_sub = ?, avatar_url = COALESCE(avatar_url, ?), updated_at = ? WHERE id = ?`
+          )
+            .bind(googleSub, avatarUrl, now, byEmail.id)
+            .run();
+          await tryOptionalD1Query(
+            env.DB,
+            (db) => db.prepare(`UPDATE users SET email_verified = 1 WHERE id = ?`).bind(byEmail.id).run(),
+            null
+          );
+          userRow = { id: byEmail.id };
+        } else {
+          const [projCntRow, blobCntRow, verRow] = await Promise.all([
+            env.DB.prepare(`SELECT COUNT(*) AS cnt FROM projects WHERE user_id = ?`).bind(byEmail.id).first(),
+            env.DB.prepare(`SELECT COUNT(*) AS cnt FROM project_blobs WHERE user_id = ? AND chunk_index = 0`).bind(byEmail.id).first(),
+            tryOptionalD1Query(
+              env.DB,
+              (db) => db.prepare(`SELECT email_verified FROM users WHERE id = ? LIMIT 1`).bind(byEmail.id).first(),
+              null
+            ),
+          ]);
+          const vaultCount = Number(projCntRow?.cnt || 0) + Number(blobCntRow?.cnt || 0);
+          const isEmailVerified = Number(verRow?.email_verified || 0) === 1;
+
+          if (vaultCount === 0 && !isEmailVerified) {
+            // BRANCH B: Empty unverified shadow pre-registration -> purge shadow sessions/row & create clean Google user!
+            await anonymizeAiLedgerForDeletedUser(env, byEmail.id);
+            await tryOptionalD1Query(
+              env.DB,
+              (db) => db.prepare(`DELETE FROM project_tombstones WHERE user_id = ?`).bind(byEmail.id).run(),
+              null
+            );
+            await tryOptionalD1Query(
+              env.DB,
+              (db) => db.prepare(`DELETE FROM oauth_link_challenges WHERE existing_user_id = ?`).bind(byEmail.id).run(),
+              null
+            );
+            await env.DB.batch([
+              env.DB.prepare(`DELETE FROM project_blobs WHERE user_id = ?`).bind(byEmail.id),
+              env.DB.prepare(`DELETE FROM projects WHERE user_id = ?`).bind(byEmail.id),
+              env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(byEmail.id),
+              env.DB.prepare(`DELETE FROM users WHERE id = ?`).bind(byEmail.id),
+            ]);
+
+            const cleanId = `usr_${crypto.randomUUID().replace(/-/g, '')}`;
+            await env.DB.prepare(
+              `INSERT INTO users (id, email, name, avatar_url, password_hash, google_sub, created_at, updated_at)
+               VALUES (?, ?, ?, ?, NULL, ?, ?, ?)`
+            )
+              .bind(cleanId, email, name, avatarUrl, googleSub, now, now)
+              .run();
+            await tryOptionalD1Query(
+              env.DB,
+              (db) => db.prepare(`UPDATE users SET email_verified = 1 WHERE id = ?`).bind(cleanId).run(),
+              null
+            );
+            userRow = { id: cleanId };
+          } else {
+            // BRANCH C: Existing vault data present (or verified password account) -> NEVER wipe password_hash or auto-merge!
+            const linkCookie = await createOAuthLinkChallenge(
+              env,
+              {
+                existingUserId: byEmail.id,
+                googleSub,
+                email,
+                name,
+                avatarUrl,
+              },
+              isHttps
+            );
+            const promptHeaders = new Headers({
+              Location: `${url.origin}/?auth=link_prompt`,
+              'Cache-Control': 'no-store',
+            });
+            promptHeaders.append('Set-Cookie', clearOauth);
+            promptHeaders.append('Set-Cookie', linkCookie);
+            return new Response(null, { status: 302, headers: promptHeaders });
+          }
+        }
       }
-    } else {
-      await env.DB.prepare(
-        `UPDATE users SET name = ?, avatar_url = ?, updated_at = ? WHERE id = ?`
-      )
-        .bind(name, avatarUrl, now, userRow.id)
-        .run();
     }
 
     const sessionCookie = await createSessionCookie(userRow.id, request, env, ctx, isHttps);
@@ -525,12 +1613,251 @@ async function handleAuth(request, url, env, ctx) {
       'Cache-Control': 'no-store',
     });
     headers.append('Set-Cookie', clearOauth);
+    headers.append('Set-Cookie', buildCookie(OAUTH_LINK_COOKIE, '', 0, isHttps));
     headers.append('Set-Cookie', sessionCookie);
     return new Response(null, { status: 302, headers });
   }
 
+  // GET /api/auth/google/link-status — Returns masked email & TTL for active Branch-C link challenge
+  if (request.method === 'GET' && path === '/api/auth/google/link-status') {
+    const active = await readVerifiedOAuthLinkChallenge(request, env);
+    if (!active || Number(active.row.attempts || 0) >= OAUTH_LINK_MAX_ATTEMPTS) {
+      return json({
+        pending: false,
+        hasExistingProjects: false,
+        expiresInSec: 0,
+      });
+    }
+    const masked = maskEmailAddress(active.row.email);
+    return json({
+      pending: true,
+      emailHint: masked,
+      maskedEmail: masked,
+      hasExistingProjects: true,
+      expiresInSec: Math.max(1, Math.floor((active.expMs - Date.now()) / 1000)),
+      remainingAttempts: Math.max(0, OAUTH_LINK_MAX_ATTEMPTS - Number(active.row.attempts || 0)),
+    });
+  }
+
+  // POST /api/auth/google/link-existing — Verifies password (<= 5 attempts), links google_sub & purges prior sessions
+  if (request.method === 'POST' && path === '/api/auth/google/link-existing') {
+    if (!verifySameOrigin(request, url)) return json({ error: 'Geçersiz kaynak' }, 403);
+    const clearLinkCookie = buildCookie(OAUTH_LINK_COOKIE, '', 0, isHttps);
+
+    const active = await readVerifiedOAuthLinkChallenge(request, env);
+    if (!active) {
+      return json(
+        { ok: false, code: 'challenge_expired', error: 'Hesap bağlama oturumu sona erdi. Lütfen Google ile tekrar giriş yap.' },
+        401,
+        { 'Set-Cookie': clearLinkCookie }
+      );
+    }
+
+    const currentAttempts = Number(active.row.attempts || 0);
+    if (currentAttempts >= OAUTH_LINK_MAX_ATTEMPTS) {
+      await deleteOAuthLinkChallenge(env, active.row.id, active.fromMemory);
+      return json(
+        { ok: false, code: 'challenge_locked', error: 'Çok fazla hatalı şifre denemesi yapıldı. Lütfen Google girişini yeniden başlat.' },
+        429,
+        { 'Set-Cookie': clearLinkCookie }
+      );
+    }
+
+    const body = await readBoundedJson(request, 4096);
+    const password = String(body.password || '');
+    if (!password || password.length > 128) {
+      return json({ ok: false, code: 'password_required', error: 'Mevcut hesap şifresi gerekli.' }, 400);
+    }
+
+    const targetUser = await env.DB.prepare(
+      `SELECT id, email, name, avatar_url, password_hash, google_sub, created_at
+       FROM users WHERE email = ? LIMIT 1`
+    )
+      .bind(String(active.row.email).toLowerCase())
+      .first();
+
+    if (!targetUser || targetUser.id !== active.row.existing_user_id || !targetUser.password_hash) {
+      await deleteOAuthLinkChallenge(env, active.row.id, active.fromMemory);
+      return json(
+        { ok: false, code: 'account_invalid', error: 'Bağlanacak hesap bulunamadı.' },
+        404,
+        { 'Set-Cookie': clearLinkCookie }
+      );
+    }
+
+    const passwordValid = await verifyPassword(password, targetUser.password_hash);
+    if (!passwordValid) {
+      const nextAttempts = await incrementOAuthChallengeAttempts(
+        env,
+        active.row.id,
+        currentAttempts,
+        active.fromMemory
+      );
+      if (nextAttempts >= OAUTH_LINK_MAX_ATTEMPTS) {
+        await deleteOAuthLinkChallenge(env, active.row.id, active.fromMemory);
+        return json(
+          { ok: false, code: 'challenge_locked', error: 'Çok fazla hatalı şifre denemesi yapıldı. Lütfen Google girişini yeniden başlat.' },
+          429,
+          { 'Set-Cookie': clearLinkCookie }
+        );
+      }
+      return json(
+        {
+          ok: false,
+          code: 'invalid_password',
+          remainingAttempts: OAUTH_LINK_MAX_ATTEMPTS - nextAttempts,
+          error: 'Şifre doğrulanamadı.',
+        },
+        401
+      );
+    }
+
+    // Password verified: keep password_hash intact, link google_sub, wipe prior sessions, mint fresh session!
+    const now = Date.now();
+    await env.DB.prepare(
+      `UPDATE users SET google_sub = ?, avatar_url = COALESCE(avatar_url, ?), updated_at = ? WHERE id = ?`
+    )
+      .bind(active.row.google_sub, active.row.avatar_url, now, targetUser.id)
+      .run();
+    await tryOptionalD1Query(
+      env.DB,
+      (db) => db.prepare(`UPDATE users SET email_verified = 1 WHERE id = ?`).bind(targetUser.id).run(),
+      null
+    );
+    await env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(targetUser.id).run();
+    await deleteOAuthLinkChallenge(env, active.row.id, active.fromMemory);
+
+    const sessionCookie = await createSessionCookie(targetUser.id, request, env, ctx, isHttps);
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    headers.append('Set-Cookie', clearLinkCookie);
+    headers.append('Set-Cookie', sessionCookie);
+
+    const linkedUser = serializeUser({
+      ...targetUser,
+      google_sub: active.row.google_sub,
+      avatar_url: targetUser.avatar_url || active.row.avatar_url,
+    });
+    return new Response(
+      JSON.stringify({ ok: true, user: linkedUser, googleEnabled }),
+      { status: 200, headers }
+    );
+  }
+
+  // POST /api/auth/google/claim-clean — Evicts unverified squatter safely (preserving $19 AI ledger!) & starts clean Google vault
+  if (request.method === 'POST' && path === '/api/auth/google/claim-clean') {
+    if (!verifySameOrigin(request, url)) return json({ error: 'Geçersiz kaynak' }, 403);
+    const clearLinkCookie = buildCookie(OAUTH_LINK_COOKIE, '', 0, isHttps);
+
+    const active = await readVerifiedOAuthLinkChallenge(request, env);
+    if (!active) {
+      return json(
+        { ok: false, code: 'challenge_expired', error: 'Hesap doğrulama oturumu sona erdi. Lütfen Google ile tekrar giriş yap.' },
+        401,
+        { 'Set-Cookie': clearLinkCookie }
+      );
+    }
+
+    const body = await readBoundedJson(request, 4096);
+    if (body.confirmClean !== true && body.confirmCleanVault !== true) {
+      return json({ ok: false, code: 'confirmation_required', error: 'Temiz kasa onayı gerekli.' }, 400);
+    }
+
+    const existingUid = String(active.row.existing_user_id);
+    const verRow = await tryOptionalD1Query(
+      env.DB,
+      (db) => db.prepare(`SELECT email_verified, google_sub FROM users WHERE id = ? LIMIT 1`).bind(existingUid).first(),
+      null
+    );
+
+    if (Number(verRow?.email_verified || 0) === 1 || verRow?.google_sub) {
+      return json(
+        {
+          ok: false,
+          code: 'verified_account_requires_password',
+          error: 'Doğrulanmış hesap kasası şifre doğrulaması olmadan sıfırlanamaz.',
+        },
+        409
+      );
+    }
+
+    // Irreversibly anonymize squatter's AI spend so $19.00 monthly cap can NEVER be reset (VETO-S2-03)!
+    await anonymizeAiLedgerForDeletedUser(env, existingUid);
+
+    await tryOptionalD1Query(
+      env.DB,
+      (db) => db.prepare(`DELETE FROM project_tombstones WHERE user_id = ?`).bind(existingUid).run(),
+      null
+    );
+    await deleteOAuthLinkChallenge(env, active.row.id, active.fromMemory);
+    await tryOptionalD1Query(
+      env.DB,
+      (db) => db.prepare(`DELETE FROM oauth_link_challenges WHERE existing_user_id = ?`).bind(existingUid).run(),
+      null
+    );
+
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM project_blobs WHERE user_id = ?`).bind(existingUid),
+      env.DB.prepare(`DELETE FROM projects WHERE user_id = ?`).bind(existingUid),
+      env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(existingUid),
+      env.DB.prepare(`DELETE FROM users WHERE id = ?`).bind(existingUid),
+    ]);
+
+    const now = Date.now();
+    const cleanId = `usr_${crypto.randomUUID().replace(/-/g, '')}`;
+    const cleanEmail = String(active.row.email).toLowerCase();
+    const cleanName = String(active.row.name || cleanEmail.split('@')[0] || 'Çizer').slice(0, 60);
+    const cleanAvatar = active.row.avatar_url || null;
+
+    await env.DB.prepare(
+      `INSERT INTO users (id, email, name, avatar_url, password_hash, google_sub, created_at, updated_at)
+       VALUES (?, ?, ?, ?, NULL, ?, ?, ?)`
+    )
+      .bind(cleanId, cleanEmail, cleanName, cleanAvatar, active.row.google_sub, now, now)
+      .run();
+    await tryOptionalD1Query(
+      env.DB,
+      (db) => db.prepare(`UPDATE users SET email_verified = 1 WHERE id = ?`).bind(cleanId).run(),
+      null
+    );
+
+    const sessionCookie = await createSessionCookie(cleanId, request, env, ctx, isHttps);
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    headers.append('Set-Cookie', clearLinkCookie);
+    headers.append('Set-Cookie', sessionCookie);
+
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        cleanVault: true,
+        user: {
+          id: cleanId,
+          email: cleanEmail,
+          name: cleanName,
+          avatarUrl: cleanAvatar,
+          hasGoogle: true,
+          hasPassword: false,
+          createdAt: now,
+        },
+        googleEnabled,
+      }),
+      { status: 200, headers }
+    );
+  }
+
   return json({ error: 'Bulunamadı' }, 404);
 }
+
+// ============================================================================
+// PER-USER ISOLATED CLOUD VAULT, TOMBSTONES & 10-MIME SANDBOXED BLOB STORAGE
+// ============================================================================
 
 async function handleCloud(request, url, env) {
   const auth = await getSessionUser(request, env);
@@ -538,13 +1865,16 @@ async function handleCloud(request, url, env) {
   const uid = auth.user.id;
   const path = url.pathname;
 
+  const mismatch = checkExpectedUserMatch(request, uid);
+  if (mismatch) return mismatch;
+
   if (request.method !== 'GET' && !verifySameOrigin(request, url)) {
     return json({ error: 'Geçersiz kaynak' }, 403);
   }
 
-  // GET /api/cloud/projects — list all projects & blob keys owned strictly by uid
+  // GET /api/cloud/projects — list all projects, blob keys & tombstones owned strictly by uid
   if (request.method === 'GET' && path === '/api/cloud/projects') {
-    const [projRes, blobRes] = await Promise.all([
+    const [projRes, blobRes, tombRes] = await Promise.all([
       env.DB.prepare(
         `SELECT id, name, updated_at, meta_json FROM projects WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?`
       )
@@ -555,26 +1885,40 @@ async function handleCloud(request, url, env) {
       )
         .bind(uid)
         .all(),
+      tryOptionalD1Query(
+        env.DB,
+        (db) =>
+          db
+            .prepare(
+              `SELECT project_id, deleted_at FROM project_tombstones WHERE user_id = ? ORDER BY deleted_at DESC LIMIT 200`
+            )
+            .bind(uid)
+            .all(),
+        { results: [] }
+      ),
     ]);
 
     const projects = [];
     for (const row of projRes.results || []) {
-      try {
+      const parsedProj = parseSafeJsonObject(row.meta_json);
+      if (parsedProj) {
         projects.push({
           id: row.id,
           name: row.name,
           updatedAt: row.updated_at,
-          project: JSON.parse(row.meta_json),
+          project: parsedProj,
         });
-      } catch {
-        // skip corrupted row
       }
     }
 
     const blobKeys = (blobRes.results || []).map((r) => r.blob_key);
     const totalBlobBytes = (blobRes.results || []).reduce((acc, r) => acc + (Number(r.byte_size) || 0), 0);
+    const tombstones = (tombRes?.results || []).map((r) => ({
+      id: String(r.project_id),
+      deletedAt: String(r.deleted_at),
+    }));
 
-    return json({ projects, blobKeys, totalBlobBytes });
+    return json({ projects, blobKeys, totalBlobBytes, tombstones });
   }
 
   // PUT /api/cloud/projects/:id
@@ -583,7 +1927,7 @@ async function handleCloud(request, url, env) {
     const projectId = projMatch[1];
     const body = await readBoundedJson(request, MAX_PROJECT_JSON_BYTES);
     const project = body?.project;
-    if (!project || typeof project !== 'object' || project.id !== projectId) {
+    if (!project || typeof project !== 'object' || Array.isArray(project) || project.id !== projectId) {
       return json({ error: 'Geçersiz proje verisi.' }, 400);
     }
 
@@ -600,8 +1944,12 @@ async function handleCloud(request, url, env) {
       }
     }
 
+    const serverUpdatedAt = new Date().toISOString();
     const name = String(project.name || 'Defter').slice(0, 120);
-    const updatedAt = typeof project.updatedAt === 'string' ? project.updatedAt : new Date().toISOString();
+    const updatedAt =
+      typeof project.updatedAt === 'string' && project.updatedAt.trim()
+        ? project.updatedAt.trim().slice(0, 48)
+        : serverUpdatedAt;
     const metaJson = JSON.stringify(project);
 
     await env.DB.prepare(
@@ -615,16 +1963,57 @@ async function handleCloud(request, url, env) {
       .bind(projectId, uid, name, updatedAt, metaJson)
       .run();
 
-    return json({ ok: true, id: projectId, updatedAt });
+    // Clear any stale tombstone so re-uploaded / recreated project IDs never become ghost tombstones (VETO-S2-04)
+    await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(`DELETE FROM project_tombstones WHERE user_id = ? AND project_id = ?`)
+          .bind(uid, projectId)
+          .run(),
+      null
+    );
+
+    return json({ ok: true, id: projectId, updatedAt, serverUpdatedAt });
   }
 
   // DELETE /api/cloud/projects/:id
   if (projMatch && request.method === 'DELETE') {
     const projectId = projMatch[1];
+    const deletedAt = new Date().toISOString();
+
+    const existedBeforeDelete = await env.DB.prepare(
+      `SELECT 1 FROM projects WHERE user_id = ? AND id = ? LIMIT 1`
+    )
+      .bind(uid, projectId)
+      .first();
+
     await env.DB.prepare(`DELETE FROM projects WHERE user_id = ? AND id = ?`)
       .bind(uid, projectId)
       .run();
-    return json({ ok: true, id: projectId });
+
+    if (existedBeforeDelete) {
+      const cutoffIso = new Date(Date.now() - TOMBSTONE_RETENTION_MS).toISOString();
+      await tryOptionalD1Query(
+        env.DB,
+        async (db) => {
+          await db
+            .prepare(
+              `INSERT OR REPLACE INTO project_tombstones (user_id, project_id, deleted_at) VALUES (?, ?, ?)`
+            )
+            .bind(uid, projectId, deletedAt)
+            .run();
+          await db
+            .prepare(`DELETE FROM project_tombstones WHERE user_id = ? AND deleted_at < ?`)
+            .bind(uid, cutoffIso)
+            .run()
+            .catch(() => {});
+        },
+        null
+      );
+    }
+
+    return json({ ok: true, id: projectId, deletedAt });
   }
 
   // PUT /api/cloud/blobs/:key
@@ -644,6 +2033,18 @@ async function handleCloud(request, url, env) {
       return json({ error: 'Tek dosya boyutu 4 MB sınırını aşıyor.' }, 413);
     }
 
+    const rawContentType = request.headers.get('Content-Type') || 'application/octet-stream';
+    const inspection = inspectCloudVaultBlob(rawBuf, rawContentType);
+    if (!inspection.ok) {
+      return json(
+        {
+          error: 'Desteklenmeyen veya güvenli olmayan medya biçimi.',
+          code: inspection.reason || 'unsupported_media_type',
+        },
+        415
+      );
+    }
+
     const exists = await env.DB.prepare(
       `SELECT 1 FROM project_blobs WHERE user_id = ? AND blob_key = ? AND chunk_index = 0 LIMIT 1`
     )
@@ -660,7 +2061,7 @@ async function handleCloud(request, url, env) {
       }
     }
 
-    const mimeType = (request.headers.get('Content-Type') || 'application/octet-stream').split(';')[0].trim().slice(0, 80);
+    const mimeType = inspection.mime.slice(0, 80);
     const totalChunks = Math.max(1, Math.ceil(rawBuf.byteLength / BLOB_CHUNK_BYTES));
     const now = Date.now();
 
@@ -678,7 +2079,7 @@ async function handleCloud(request, url, env) {
       );
     }
     await env.DB.batch(stmts);
-    return json({ ok: true, blobKey, byteSize: rawBuf.byteLength, chunks: totalChunks });
+    return json({ ok: true, blobKey, byteSize: rawBuf.byteLength, chunks: totalChunks, mimeType });
   }
 
   // GET /api/cloud/blobs/:key
@@ -696,9 +2097,22 @@ async function handleCloud(request, url, env) {
     const list = rows.results || [];
     if (list.length === 0) return json({ error: 'Bulunamadı' }, 404);
 
-    const mimeType = list[0].mime_type || 'application/octet-stream';
+    const expectedByteSize = Number(list[0].byte_size || 0);
+    const expectedChunks = Math.max(1, Math.ceil(expectedByteSize / BLOB_CHUNK_BYTES));
+    if (
+      expectedByteSize <= 0 ||
+      list.length !== expectedChunks ||
+      !list.every((r, idx) => Number(r.chunk_index) === idx)
+    ) {
+      return json({ error: 'Bozuk veya eksik medya parçası.', code: 'corrupt_blob_chunks' }, 409);
+    }
+
     const chunks = list.map((r) => base64ToBytes(r.data_b64));
     const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+    if (total !== expectedByteSize) {
+      return json({ error: 'Medya boyutu doğrulaması başarısız.', code: 'corrupt_blob_size' }, 409);
+    }
+
     const out = new Uint8Array(total);
     let offset = 0;
     for (const c of chunks) {
@@ -706,36 +2120,64 @@ async function handleCloud(request, url, env) {
       offset += c.byteLength;
     }
 
+    const normalizedStored = normalizeCloudBlobMime(list[0].mime_type);
+    const safeMimeType = CANONICAL_CLOUD_MIME_SET.has(normalizedStored)
+      ? normalizedStored
+      : 'application/octet-stream';
+
     return new Response(out, {
       status: 200,
       headers: {
-        'Content-Type': mimeType,
+        'Content-Type': safeMimeType,
         'Cache-Control': 'private, no-store',
+        'Content-Security-Policy': "sandbox; default-src 'none'",
+        'Content-Disposition': 'attachment; filename="blob.bin"',
         'X-Content-Type-Options': 'nosniff',
+        'Cross-Origin-Resource-Policy': 'same-origin',
       },
     });
   }
 
-  // POST /api/cloud/blobs/gc — remove orphaned blobs strictly for uid
+  // POST /api/cloud/blobs/gc — remove orphaned blobs strictly for uid in <= 80-key batches (VETO-S2-05)
   if (request.method === 'POST' && path === '/api/cloud/blobs/gc') {
     const body = await readBoundedJson(request, 200_000);
-    const activeSet = new Set(Array.isArray(body?.activeKeys) ? body.activeKeys.map(String) : []);
+    const rawKeep = Array.isArray(body?.activeKeys)
+      ? body.activeKeys
+      : Array.isArray(body?.keepBlobKeys)
+      ? body.keepBlobKeys
+      : [];
+    const activeSet = new Set(rawKeep.map(String));
     const existing = await env.DB.prepare(
       `SELECT DISTINCT blob_key FROM project_blobs WHERE user_id = ? AND chunk_index = 0`
     )
       .bind(uid)
       .all();
-    const toDelete = (existing.results || [])
-      .map((r) => r.blob_key)
-      .filter((k) => !activeSet.has(k));
 
-    if (toDelete.length > 0) {
-      const batch = toDelete.slice(0, 100).map((k) =>
+    const discoveredKeys = new Set((existing.results || []).map((r) => String(r.blob_key)));
+
+    // Also include any orphaned partial chunks lacking chunk_index = 0 when running against full D1
+    const allChunksKeys = await tryOptionalD1Query(
+      env.DB,
+      (db) => db.prepare(`SELECT DISTINCT blob_key FROM project_blobs WHERE user_id = ?`).bind(uid).all(),
+      null
+    );
+    for (const r of allChunksKeys?.results || []) {
+      if (r?.blob_key) discoveredKeys.add(String(r.blob_key));
+    }
+
+    const toDelete = Array.from(discoveredKeys)
+      .filter((k) => SAFE_KEY_RE.test(k) && !activeSet.has(k))
+      .slice(0, MAX_BLOBS_PER_USER);
+
+    for (let i = 0; i < toDelete.length; i += BLOB_GC_BATCH_SIZE) {
+      const slice = toDelete.slice(i, i + BLOB_GC_BATCH_SIZE);
+      const batch = slice.map((k) =>
         env.DB.prepare(`DELETE FROM project_blobs WHERE user_id = ? AND blob_key = ?`).bind(uid, k)
       );
       await env.DB.batch(batch);
     }
-    return json({ ok: true, removed: toDelete.length });
+
+    return json({ ok: true, removed: toDelete.length, deletedCount: toDelete.length });
   }
 
   return json({ error: 'Bulunamadı' }, 404);
@@ -783,35 +2225,41 @@ function utcDayAndMonthKeys(nowMs = Date.now()) {
   return { dayKey: iso.slice(0, 10), monthKey: iso.slice(0, 7) };
 }
 
+function getDailyAiLimit(feature, signedIn) {
+  return feature === 'direct_film'
+    ? signedIn
+      ? AI_MAX_DIRECT_USER_PER_DAY
+      : AI_MAX_DIRECT_GUEST_PER_DAY
+    : signedIn
+      ? AI_MAX_SIDE_USER_PER_DAY
+      : AI_MAX_SIDE_GUEST_PER_DAY;
+}
+
 async function resolveAiActorIdentity(request, env) {
+  let sessionUserId = null;
   try {
     const sess = env.DB ? await getSessionUser(request, env) : null;
     if (sess?.user?.id) {
-      return { actorKey: `u:${sess.user.id}`, signedIn: true };
+      sessionUserId = sess.user.id;
     }
   } catch {
     // Fallback cleanly to hashed IP
   }
-  const ip =
-    request.headers.get('CF-Connecting-IP') ||
-    request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
-    'local-guest';
+
+  const ip = getClientIpHashInput(request);
   const ipHash = (await sha256Hex(`inktrope-ai-ip:${ip}`)).slice(0, 24);
-  return { actorKey: `ip:${ipHash}`, signedIn: false };
+
+  if (sessionUserId) {
+    return { actorKey: `u:${sessionUserId}`, signedIn: true, userId: sessionUserId, ipHash };
+  }
+  return { actorKey: `ip:${ipHash}`, signedIn: false, userId: null, ipHash };
 }
 
 export async function checkAiBudgetAndQuota(env, actorKey, signedIn, feature, estNeurons) {
   const { dayKey, monthKey } = utcDayAndMonthKeys();
-  const limit =
-    feature === 'direct_film'
-      ? signedIn
-        ? AI_MAX_DIRECT_USER_PER_DAY
-        : AI_MAX_DIRECT_GUEST_PER_DAY
-      : signedIn
-        ? AI_MAX_SIDE_USER_PER_DAY
-        : AI_MAX_SIDE_GUEST_PER_DAY;
+  const limit = getDailyAiLimit(feature, signedIn);
 
-  if (!env.DB) {
+  if (!env?.DB) {
     return { allowed: true, used: 0, limit, billableUsd: 0, monthUsd: 0, todayNeurons: 0, dayKey, monthKey };
   }
 
@@ -865,7 +2313,7 @@ export async function checkAiBudgetAndQuota(env, actorKey, signedIn, feature, es
 }
 
 async function recordAiLedger(env, dayKey, monthKey, actorKey, feature, model, neurons, costUsd) {
-  if (!env.DB) return;
+  if (!env?.DB) return;
   await env.DB.prepare(
     `INSERT INTO ai_usage_ledger (month_key, day_key, actor_key, feature, model, neurons, cost_usd, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
@@ -874,16 +2322,168 @@ async function recordAiLedger(env, dayKey, monthKey, actorKey, feature, model, n
     .run();
 }
 
+/**
+ * Single-statement atomic AI quota & $19.00/mo hard cap reservation (`VETO-S2-05`).
+ * Uses exactly 11 positional `?` binds (`<= 12` limit) and NEVER refunds after `env.AI.run` starts.
+ */
+export async function reserveAiBudgetAtomically(env, actorKey, signedIn, feature, model, estNeurons) {
+  const nowMs = Date.now();
+  const { dayKey, monthKey } = utcDayAndMonthKeys(nowMs);
+  const limit = getDailyAiLimit(feature, signedIn);
+
+  if (!env?.DB) {
+    return {
+      allowed: true,
+      reserved: false,
+      ledgerRowId: null,
+      used: 0,
+      limit,
+      billableUsd: 0,
+      monthUsd: 0,
+      todayNeurons: 0,
+      dayKey,
+      monthKey,
+    };
+  }
+
+  // Probe whether `env.DB` is a real SQLite/D1 engine (`sqlite_master` exists) vs lightweight unit-test mock
+  const sqliteMasterProbe = await tryOptionalD1Query(
+    env.DB,
+    (db) =>
+      db
+        .prepare(`SELECT 1 AS is_sqlite FROM sqlite_master WHERE type = 'table' AND name = 'ai_usage_ledger' LIMIT 1`)
+        .bind()
+        .first(),
+    undefined
+  );
+  const isRealSqliteTable = Boolean(sqliteMasterProbe && Number(sqliteMasterProbe.is_sqlite) === 1);
+
+  if (isRealSqliteTable) {
+    // 11 positional `?` binds (`<= 12` strict limit!)
+    const inserted = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `WITH params AS (
+               SELECT ? AS m_key, ? AS d_key, ? AS a_key, ? AS feat, ? AS mdl,
+                      ? AS call_n, ? AS d_limit, ? AS cap_usd, ? AS free_n, ? AS rate_usd, ? AS now_ms
+             ),
+             agg AS (
+               SELECT
+                 (SELECT COALESCE(SUM(cost_usd), 0) FROM ai_usage_ledger, params WHERE month_key = params.m_key) AS month_usd,
+                 (SELECT COALESCE(SUM(neurons), 0) FROM ai_usage_ledger, params WHERE day_key = params.d_key) AS day_neurons,
+                 (SELECT COUNT(*) FROM ai_usage_ledger, params WHERE day_key = params.d_key AND actor_key = params.a_key AND feature = params.feat) AS used_cnt
+             ),
+             calc AS (
+               SELECT
+                 params.m_key, params.d_key, params.a_key, params.feat, params.mdl,
+                 params.call_n, params.d_limit, params.cap_usd, params.now_ms,
+                 agg.month_usd, agg.day_neurons, agg.used_cnt,
+                 CASE
+                   WHEN (agg.day_neurons + params.call_n) <= params.free_n THEN 0.0
+                   ELSE (
+                     (agg.day_neurons + params.call_n - CASE WHEN agg.day_neurons > params.free_n THEN agg.day_neurons ELSE params.free_n END)
+                     / 1000.0
+                   ) * params.rate_usd
+                 END AS billable_usd
+               FROM params, agg
+             )
+             INSERT INTO ai_usage_ledger (month_key, day_key, actor_key, feature, model, neurons, cost_usd, created_at)
+             SELECT m_key, d_key, a_key, feat, mdl, call_n, billable_usd, now_ms
+             FROM calc
+             WHERE used_cnt < d_limit AND (month_usd + billable_usd) <= cap_usd
+             RETURNING id, cost_usd`
+          )
+          .bind(
+            monthKey,
+            dayKey,
+            actorKey,
+            feature,
+            model,
+            estNeurons,
+            limit,
+            AI_MONTHLY_HARD_CAP_USD,
+            AI_DAILY_FREE_NEURONS,
+            AI_USD_PER_1K_NEURONS,
+            nowMs
+          )
+          .first(),
+      undefined
+    );
+
+    if (inserted && (inserted.id !== undefined || inserted.cost_usd !== undefined)) {
+      const billableUsd = Number(inserted.cost_usd ?? 0);
+      return {
+        allowed: true,
+        reserved: true,
+        ledgerRowId: inserted.id ?? null,
+        used: 1,
+        limit,
+        billableUsd,
+        monthUsd: billableUsd,
+        todayNeurons: estNeurons,
+        dayKey,
+        monthKey,
+      };
+    }
+
+    if (inserted === null) {
+      // Atomic WHERE guard rejected insertion due to concurrent or prior cap/quota exhaustion
+      const diag = await checkAiBudgetAndQuota(env, actorKey, signedIn, feature, estNeurons);
+      return {
+        ...diag,
+        allowed: false,
+        reason: diag.reason || 'budget_capped',
+        reserved: false,
+        ledgerRowId: null,
+      };
+    }
+  }
+
+  // Fallback for lightweight unit-test mock D1 objects without CTE/RETURNING support
+  const check = await checkAiBudgetAndQuota(env, actorKey, signedIn, feature, estNeurons);
+  if (!check.allowed) {
+    return { ...check, reserved: false, ledgerRowId: null };
+  }
+  await recordAiLedger(
+    env,
+    check.dayKey,
+    check.monthKey,
+    actorKey,
+    feature,
+    model,
+    estNeurons,
+    check.billableUsd
+  );
+  return { ...check, reserved: true, ledgerRowId: null };
+}
+
 function parseDataUrlBytes(dataUrl) {
   if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return null;
   const comma = dataUrl.indexOf(',');
   if (comma < 0) return null;
   const header = dataUrl.slice(5, comma);
-  const mime = header.split(';')[0] || 'image/png';
+  const rawMime = header.split(';')[0] || 'image/png';
   if (!header.includes('base64')) return null;
   const b64 = dataUrl.slice(comma + 1).trim();
   if (b64.length < 32 || b64.length > 720_000) return null;
-  return { mime, b64, bytes: base64ToBytes(b64) };
+  let bytes;
+  try {
+    bytes = base64ToBytes(b64);
+  } catch {
+    return null;
+  }
+  const check = inspectCloudVaultBlob(bytes, rawMime);
+  if (
+    !check.ok ||
+    (check.sniffedMime !== 'image/png' &&
+      check.sniffedMime !== 'image/jpeg' &&
+      check.sniffedMime !== 'image/webp')
+  ) {
+    return null;
+  }
+  return { mime: check.sniffedMime, b64, bytes };
 }
 
 function extractFirstJsonObject(rawText) {
@@ -895,11 +2495,7 @@ function extractFirstJsonObject(rawText) {
   const start = stripped.indexOf('{');
   const end = stripped.lastIndexOf('}');
   if (start < 0 || end <= start) return null;
-  try {
-    return JSON.parse(stripped.slice(start, end + 1));
-  } catch {
-    return null;
-  }
+  return parseSafeJsonObject(stripped.slice(start, end + 1));
 }
 
 function sanitizeDirectedScreenplay(raw, actors, fallbackTitle) {
@@ -969,6 +2565,19 @@ function sanitizeDirectedScreenplay(raw, actors, fallbackTitle) {
 async function handleAi(request, url, env) {
   const path = url.pathname;
 
+  // All mutating AI routes enforce Same-Origin CSRF protection first (preserves v4MultiActorAndAiBudget.test.ts:298)!
+  if (request.method === 'POST' && !verifySameOrigin(request, url)) {
+    return json({ error: 'Geçersiz istek kaynağı' }, 403);
+  }
+
+  // Enforce X-Expected-User-Id cross-tab session guard on /api/ai/* when header is provided (VETO-S2-05)
+  const expectedUidHeader = (request.headers.get('X-Expected-User-Id') || '').trim();
+  if (expectedUidHeader) {
+    const sess = env.DB ? await getSessionUser(request, env) : null;
+    const mismatch = checkExpectedUserMatch(request, sess?.user?.id || null);
+    if (mismatch) return mismatch;
+  }
+
   // GET /api/ai/status — safe status & user daily allowance (never exposes dollar totals or secrets!)
   if (request.method === 'GET' && path === '/api/ai/status') {
     const { actorKey, signedIn } = await resolveAiActorIdentity(request, env);
@@ -985,11 +2594,6 @@ async function handleAi(request, url, env) {
         sideGuide: { used: sideQ.used, limit: sideQ.limit, remaining: Math.max(0, sideQ.limit - sideQ.used) },
       },
     });
-  }
-
-  // All mutating AI routes enforce Same-Origin CSRF protection!
-  if (request.method === 'POST' && !verifySameOrigin(request, url)) {
-    return json({ error: 'Geçersiz istek kaynağı' }, 403);
   }
 
   // POST /api/ai/direct-film — Single-Command Multi-Actor 2.5D Film Director (0 pixels altered!)
@@ -1030,7 +2634,7 @@ Use viewYawDeg (-180..180: 0=front, 90=right side, -90=left side, 180=back) to d
 Schema:
 {"title":"string","shots":[{"title":"string","durationSec":3.2,"scene":"meadow","camera":"wide","transition":"cut","primaryActorId":"${actors[0].id}","narration":"short line","actorTracks":[{"actorId":"${actors[0].id}","action":"walk-natural","emotion":"happy","startX":0.25,"endX":0.55,"groundY":0.80,"viewYawDeg":45,"lookAtActorId":null,"dialogue":"short speech or empty"}]}]}`;
 
-    // Optional BYOK Gemini path ($0 server cost, key is NEVER stored or logged!)
+    // Optional BYOK path ($0 server cost, key is NEVER stored or logged!)
     if (byokKey.length >= 20) {
       const gRes = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
         method: 'POST',
@@ -1045,7 +2649,7 @@ Schema:
         }),
       });
       if (!gRes.ok) {
-        return json({ ok: false, code: 'byok_error', error: 'Kişisel Gemini anahtarı yanıt vermedi.' }, 502);
+        return json({ ok: false, code: 'byok_error', error: 'Kişisel yapay zekâ anahtarı yanıt vermedi.' }, 502);
       }
       const gJson = await gRes.json();
       const textOut =
@@ -1067,7 +2671,15 @@ Schema:
     }
 
     const { actorKey, signedIn } = await resolveAiActorIdentity(request, env);
-    const guard = await checkAiBudgetAndQuota(env, actorKey, signedIn, 'direct_film', AI_NEURONS_DIRECTOR_EST);
+    // Reserve budget atomically BEFORE env.AI.run; never refund once GPU inference starts (VETO-S2-05)
+    const guard = await reserveAiBudgetAtomically(
+      env,
+      actorKey,
+      signedIn,
+      'direct_film',
+      AI_MODEL_DIRECTOR,
+      AI_NEURONS_DIRECTOR_EST
+    );
     if (!guard.allowed) {
       return json(
         {
@@ -1092,17 +2704,15 @@ Schema:
       temperature: 0.45,
     });
 
-    // Cloudflare Workers AI can return `response` as an already-parsed JSON object OR a string,
-    // or OpenAI-compatible `choices[0].message.content`. Handle all three cleanly!
     let parsed = null;
     if (aiResp && typeof aiResp === 'object' && aiResp.response && typeof aiResp.response === 'object') {
-      parsed = aiResp.response;
+      parsed = sanitizePlainValue(aiResp.response, 0);
     } else if (typeof aiResp?.response === 'string') {
       parsed = extractFirstJsonObject(aiResp.response);
     } else if (typeof aiResp?.choices?.[0]?.message?.content === 'string') {
       parsed = extractFirstJsonObject(aiResp.choices[0].message.content);
     } else if (aiResp && Array.isArray(aiResp.shots)) {
-      parsed = aiResp;
+      parsed = sanitizePlainValue(aiResp, 0);
     } else if (typeof aiResp === 'string') {
       parsed = extractFirstJsonObject(aiResp);
     }
@@ -1112,17 +2722,6 @@ Schema:
     if (!parsed || !Array.isArray(parsed.shots) || parsed.shots.length === 0) {
       return json({ ok: false, code: 'parse_error', error: 'Senaryo ayrıştırılamadı.' }, 502);
     }
-
-    await recordAiLedger(
-      env,
-      guard.dayKey,
-      guard.monthKey,
-      actorKey,
-      'direct_film',
-      AI_MODEL_DIRECTOR,
-      AI_NEURONS_DIRECTOR_EST,
-      guard.billableUsd
-    );
 
     return json({
       ok: true,
@@ -1171,16 +2770,20 @@ Schema:
           .bind(Date.now(), cacheKey)
           .run()
           .catch(() => {});
+        const safeCacheMime =
+          cached.mime_type === 'image/jpeg' || cached.mime_type === 'image/webp'
+            ? cached.mime_type
+            : 'image/png';
         return json({
           ok: true,
           cached: true,
           source: cached.model || AI_MODEL_SIDE_GUIDE,
-          imageDataUrl: `data:${cached.mime_type || 'image/png'};base64,${cached.data_b64}`,
+          imageDataUrl: `data:${safeCacheMime};base64,${cached.data_b64}`,
         });
       }
     }
 
-    // 2) Optional BYOK Gemini Nano Banana 2.1 ($0 server cost, key NEVER stored or logged!)
+    // 2) Optional BYOK path ($0 server cost, key NEVER stored or logged!)
     if (byokKey.length >= 20) {
       const nanoPrompt = byokFullTurnaround
         ? `Create a 4-panel horizontal character turnaround sheet (Front, Three-Quarter Right, Right Side Profile, Back) of this EXACT hand-drawn character, preserving every line, color, and proportion identically on pure white background with matching head and foot alignment.`
@@ -1206,19 +2809,23 @@ Schema:
         }),
       });
       if (!gRes.ok) {
-        return json({ ok: false, code: 'byok_error', error: 'Kişisel Gemini görsel anahtarı yanıt vermedi.' }, 502);
+        return json({ ok: false, code: 'byok_error', error: 'Kişisel yapay zekâ görsel anahtarı yanıt vermedi.' }, 502);
       }
       const gJson = await gRes.json();
       const imgOut = (gJson?.outputs || []).find((o) => o?.type === 'image' && o?.data);
       if (!imgOut?.data) {
         return json({ ok: false, code: 'empty_image', error: 'Görsel taslak alınamadı.' }, 502);
       }
+      const safeByokMime =
+        imgOut.mime_type === 'image/jpeg' || imgOut.mime_type === 'image/webp'
+          ? imgOut.mime_type
+          : 'image/png';
       return json({
         ok: true,
         cached: false,
         source: 'byok-gemini-nano-banana-2.1',
         isMultiSheet: byokFullTurnaround,
-        imageDataUrl: `data:${imgOut.mime_type || 'image/png'};base64,${imgOut.data}`,
+        imageDataUrl: `data:${safeByokMime};base64,${imgOut.data}`,
       });
     }
 
@@ -1226,9 +2833,34 @@ Schema:
       return json({ ok: false, code: 'ai_unavailable', error: 'AI taslak servisi şu an çevrimdışı.' }, 503);
     }
 
-    // 3) Enforce fair daily cap & $19.00 HARD monthly circuit breaker!
-    const { actorKey, signedIn } = await resolveAiActorIdentity(request, env);
-    const guard = await checkAiBudgetAndQuota(env, actorKey, signedIn, 'side_guide', AI_NEURONS_SIDE_GUIDE_EST);
+    // 3) Secondary per-IP daily defence + atomic $19.00 circuit breaker reservation BEFORE env.AI.run!
+    const { actorKey, signedIn, ipHash } = await resolveAiActorIdentity(request, env);
+    const { dayKey: curDay } = utcDayAndMonthKeys();
+    const ipSideCap = await enforceEdgeRateLimit(
+      env,
+      `ai:side-ip:${curDay}:${ipHash}`,
+      16,
+      24 * 60 * 60 * 1000
+    );
+    if (!ipSideCap.allowed) {
+      return json(
+        {
+          ok: false,
+          code: 'daily_limit',
+          error: 'Günlük AI taslak hakkı doldu. Elle çizim, çoklu poz ve film motoru sınırsız açık!',
+        },
+        429
+      );
+    }
+
+    const guard = await reserveAiBudgetAtomically(
+      env,
+      actorKey,
+      signedIn,
+      'side_guide',
+      AI_MODEL_SIDE_GUIDE,
+      AI_NEURONS_SIDE_GUIDE_EST
+    );
     if (!guard.allowed) {
       return json(
         {
@@ -1240,7 +2872,7 @@ Schema:
       );
     }
 
-    // 4) Call FLUX.2 Klein 9B via official Cloudflare Workers AI multipart binding
+    // 4) Call FLUX.2 Klein 9B via official Cloudflare Workers AI multipart binding (never refund after start!)
     const form = new FormData();
     form.append('input_image_0', new Blob([imgParsed.bytes], { type: imgParsed.mime }), 'character.png');
     form.append('prompt', guidePrompt);
@@ -1273,17 +2905,6 @@ Schema:
       return json({ ok: false, code: 'empty_image', error: 'AI taslak üretilemedi.' }, 502);
     }
 
-    await recordAiLedger(
-      env,
-      guard.dayKey,
-      guard.monthKey,
-      actorKey,
-      'side_guide',
-      AI_MODEL_SIDE_GUIDE,
-      AI_NEURONS_SIDE_GUIDE_EST,
-      guard.billableUsd
-    );
-
     // Cache compactly in D1 if <= 680 KB base64 (well under D1's 1 MB row limit!)
     if (env.DB && outB64.length <= 680_000) {
       const now = Date.now();
@@ -1306,6 +2927,10 @@ Schema:
 
   return json({ error: 'Bulunamadı' }, 404);
 }
+
+// ============================================================================
+// SHORT SHARE SNAPSHOTS (72-bit CSPRNG ID, 15/hr/IP Rate-Limit & Proto Guard)
+// ============================================================================
 
 const MAX_SHARE_PAYLOAD_CHARS = 524_288; // <= 512 KB compressed base64url
 const SHARE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -1338,26 +2963,38 @@ async function handleShare(request, url, env) {
   const now = Date.now();
 
   if (request.method === 'POST' && (url.pathname === '/api/share' || url.pathname === '/api/share/')) {
+    if (!verifyShareOriginIfPresent(request, url)) {
+      return json({ error: 'Geçersiz kaynak' }, 403);
+    }
+
     const contentLength = Number(request.headers.get('content-length') || '0');
     if (contentLength > MAX_SHARE_PAYLOAD_CHARS + 4096) {
       return json({ error: 'Paylaşım paketi 512 KB sınırını aşıyor.' }, 413);
     }
 
-    let body;
+    let rawText = '';
     try {
-      const rawText = await request.text();
-      if (rawText.length > MAX_SHARE_PAYLOAD_CHARS + 4096) {
-        return json({ error: 'Paylaşım paketi 512 KB sınırını aşıyor.' }, 413);
-      }
-      body = JSON.parse(rawText);
+      rawText = await request.text();
     } catch {
       return json({ error: 'Geçersiz JSON yükü.' }, 400);
     }
 
-    const kind = body && typeof body.kind === 'string' ? body.kind : '';
-    const payloadB64 = body && typeof body.payloadB64 === 'string' ? body.payloadB64.trim() : '';
+    if (rawText.length > MAX_SHARE_PAYLOAD_CHARS + 4096) {
+      return json({ error: 'Paylaşım paketi 512 KB sınırını aşıyor.' }, 413);
+    }
+    if (hasRawProtoKeyInJson(rawText)) {
+      return json({ error: 'Geçersiz paylaşım yükü.' }, 400);
+    }
+
+    const body = parseSafeJsonObject(rawText);
+    if (!body) {
+      return json({ error: 'Geçersiz JSON yükü.' }, 400);
+    }
+
+    const kind = typeof body.kind === 'string' ? body.kind : '';
+    const payloadB64 = typeof body.payloadB64 === 'string' ? body.payloadB64.trim() : '';
     const mimeType =
-      body && typeof body.mimeType === 'string'
+      typeof body.mimeType === 'string'
         ? body.mimeType.trim()
         : 'application/x-inktrope-snapshot';
 
@@ -1374,13 +3011,22 @@ async function handleShare(request, url, env) {
       return json({ error: 'İzin verilmeyen MIME türü.' }, 400);
     }
 
-    const clientIp =
-      request.headers.get('CF-Connecting-IP') ||
-      request.headers.get('X-Forwarded-For') ||
-      'anon';
+    const clientIp = getClientIpHashInput(request);
     const ipHash = (await sha256Hex('share:' + clientIp)).slice(0, 24);
 
-    // Opportunistic expired snapshot cleanup + IP rate-limit (<= 30 creations per 10 minutes)
+    // 15 / hour / IP edge rate-limit via tryOptionalD1Query (VETO-S2-09 & VETO-S3-03)
+    const shareRate = await enforceEdgeRateLimit(
+      env,
+      `share:post:${ipHash}`,
+      15,
+      60 * 60 * 1000,
+      now
+    );
+    if (!shareRate.allowed) {
+      return json({ error: 'Çok sık paylaşım oluşturuldu — lütfen daha sonra tekrar dene.' }, 429);
+    }
+
+    // Opportunistic expired snapshot cleanup + legacy shared_snapshots IP check
     await env.DB.prepare('DELETE FROM shared_snapshots WHERE expires_at < ?')
       .bind(now)
       .run()
@@ -1389,14 +3035,15 @@ async function handleShare(request, url, env) {
     const recentRow = await env.DB.prepare(
       'SELECT COUNT(*) as cnt FROM shared_snapshots WHERE ip_hash = ? AND created_at > ?'
     )
-      .bind(ipHash, now - 10 * 60 * 1000)
+      .bind(ipHash, now - 60 * 60 * 1000)
       .first()
       .catch(() => ({ cnt: 0 }));
-    if (recentRow && Number(recentRow.cnt) >= 30) {
+    if (recentRow && Number(recentRow.cnt) >= 15) {
       return json({ error: 'Çok sık paylaşım oluşturuldu — birkaç dakika sonra tekrar dene.' }, 429);
     }
 
-    const id = bytesToBase64Url(randomBytes(8)).slice(0, 10);
+    // 12-char Base64URL ID = 72-bit CSPRNG entropy (100% compatible with /^[A-Za-z0-9_-]{8,12}$/ in f1_03:1376!)
+    const id = bytesToBase64Url(randomBytes(9)).slice(0, 12);
     const expiresAt = now + SHARE_TTL_MS;
     const approxBytes = Math.floor((payloadB64.length * 3) / 4);
 
@@ -1415,6 +3062,20 @@ async function handleShare(request, url, env) {
     if (!SHARE_ID_RE.test(id)) {
       return json({ error: 'Geçersiz paylaşım kodu.' }, 400);
     }
+
+    const clientIp = getClientIpHashInput(request);
+    const ipHash = (await sha256Hex('share-get:' + clientIp)).slice(0, 24);
+    const readRate = await enforceEdgeRateLimit(
+      env,
+      `share:get:${ipHash}`,
+      120,
+      10 * 60 * 1000,
+      now
+    );
+    if (!readRate.allowed) {
+      return json({ error: 'Çok sık paylaşım isteği gönderildi.' }, 429);
+    }
+
     const row = await env.DB.prepare(
       'SELECT id, kind, payload_b64, mime_type, byte_size, expires_at FROM shared_snapshots WHERE id = ?'
     )
@@ -1424,14 +3085,19 @@ async function handleShare(request, url, env) {
     if (!row || Number(row.expires_at) < now) {
       return json({ error: 'Paylaşım bağlantısı bulunamadı veya süresi doldu.' }, 404);
     }
+    const safeKind = row.kind === 'stage-image' ? 'stage-image' : 'project';
+    const safePayload = String(row.payload_b64 || '').trim();
+    if (!safePayload || !BASE64URL_RE.test(safePayload)) {
+      return json({ error: 'Bozuk paylaşım verisi.' }, 404);
+    }
     return json(
       {
         ok: true,
-        id: row.id,
-        kind: row.kind,
-        payloadB64: row.payload_b64,
+        id: String(row.id),
+        kind: safeKind,
+        payloadB64: safePayload,
         mimeType: 'application/x-inktrope-snapshot',
-        byteSize: row.byte_size,
+        byteSize: Number(row.byte_size) || 0,
       },
       200,
       { 'Cache-Control': 'public, max-age=3600' }

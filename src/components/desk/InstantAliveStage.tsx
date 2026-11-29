@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CircleDot,
@@ -33,13 +33,18 @@ import {
 } from 'lucide-react';
 import type { MeshFrameOffsets, MeshPin, StudioTheme } from '../../types/studio';
 import { KeycapButton } from '../ui/KeycapButton';
+import { ModalErrorBoundary } from '../ui/ModalErrorBoundary';
 import { SketchNibIcon, SparkBoltIcon } from '../ui/AnimatedStudioIcons';
 import type { UniverseHoverTarget } from './AnimatedUniverseCanvas';
 import { soundEngine } from '../../engine/soundEngine';
 import { solveGeodesicArapMesh } from '../../engine/arapSolver';
 import { prepareCharacterCanvas } from '../../engine/characterIntakeEngine';
 import { renderConformingMeshAuto } from '../../engine/webglSkinnedRenderer';
-import { encodeFramesToMp4WebCodecs } from '../../engine/videoExportEngine';
+import {
+  ExportCancelledError,
+  encodeFramesToMp4WebCodecs,
+  isExportCancelledError,
+} from '../../engine/videoExportEngine';
 import { runGifEncode } from '../../engine/paperWorkerClient';
 import { evaluateDeterministicVerletRibbon } from '../../engine/verletPhysics';
 import {
@@ -97,7 +102,108 @@ import {
   extractViewAnchorsFromCanvas,
 } from '../../engine/turnaroundSlicer';
 import { MasterRigRuntimeCache, renderMasterRigCharacter } from '../../engine/viewRigBlender';
-const CharacterMasterModal = lazy(() => import('../rig/CharacterMasterModal'));
+import {
+  DEFAULT_MAX_INTAKE_IMAGE_BYTES,
+  DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+  DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+  MediaIntakeError,
+  decodeValidatedImageToCanvas,
+  isMediaIntakeAbortError,
+  mediaErrorToTranslationKey,
+  releaseCanvasMemory,
+  resetFileInput,
+  sniffAndValidateImageHeader,
+} from '../../engine/mediaIntakeGate';
+import {
+  acquireManagedUserMedia,
+  classifyMediaCaptureError,
+  mediaFailureToTranslationKey,
+  pickSupportedMediaRecorderMime,
+  stopMediaStreamSafely,
+  type ManagedMediaLease,
+} from '../../engine/mediaCaptureGuard';
+import { lazyWithRetry } from '../../engine/lazyWithRetry';
+
+const CHARACTER_MASTER_MODAL_KEY = 'desk-character-master-modal';
+const CharacterMasterModal = lazyWithRetry(
+  CHARACTER_MASTER_MODAL_KEY,
+  () => import('../rig/CharacterMasterModal')
+);
+
+function resolveDeskImageErrorKey(err: unknown): TranslationKey {
+  if (
+    err instanceof MediaIntakeError ||
+    (err !== null &&
+      typeof err === 'object' &&
+      ('translationKey' in err || 'code' in err || 'reason' in err))
+  ) {
+    return mediaErrorToTranslationKey(err);
+  }
+  return 'aliveErrReadImage';
+}
+
+async function validateAndNormalizeImageFile(
+  file: File | Blob,
+  opts?: { maxDimension?: number; signal?: AbortSignal }
+) {
+  await sniffAndValidateImageHeader(file, {
+    maxBytes: DEFAULT_MAX_INTAKE_IMAGE_BYTES,
+    maxDimension: DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+    maxPixels: DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+    signal: opts?.signal,
+  });
+  return decodeValidatedImageToCanvas(file, {
+    maxDimension: opts?.maxDimension ?? 768,
+    preserveAlpha: true,
+    signal: opts?.signal,
+  });
+}
+
+function safeDataUrlToBlob(dataUrl: string): Blob | null {
+  if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return null;
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return null;
+  const meta = dataUrl.slice(5, commaIdx);
+  const body = dataUrl.slice(commaIdx + 1);
+  if (!/;base64/i.test(meta) || typeof atob !== 'function') return null;
+  const mime = (meta.split(';')[0] || 'image/png').trim().toLowerCase();
+  try {
+    const bin = atob(body);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+function classifySharePublishErrorKey(err: unknown): TranslationKey {
+  const status =
+    err && typeof err === 'object' && typeof (err as { status?: unknown }).status === 'number'
+      ? ((err as { status: number }).status | 0)
+      : 0;
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : '';
+  if (status === 429 || /429|rate[_\s-]*limit|too many/i.test(msg)) {
+    return 'shareErrRateLimited';
+  }
+  if (status === 413 || /413|payload too large|too large|maxBytes/i.test(msg)) {
+    return 'intakeErrFileTooLarge';
+  }
+  if (
+    (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+    /failed to fetch|networkerror|load failed|offline/i.test(msg)
+  ) {
+    return 'cloudErrNetworkOffline';
+  }
+  return 'shareErrInvalidLink';
+}
 
 export type AliveToyMode = 'dance' | 'talk' | 'film' | 'pull';
 
@@ -1598,6 +1704,13 @@ export function InstantAliveStage({
   const aliveStartPerfRef = useRef(0);
 
   const micStreamRef = useRef<MediaStream | null>(null);
+  const micLeaseRef = useRef<ManagedMediaLease | null>(null);
+  const micAbortRef = useRef<AbortController | null>(null);
+  const voiceEchoAbortRef = useRef<AbortController | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const pendingDownloadUrlsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const micDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
@@ -1660,9 +1773,13 @@ export function InstantAliveStage({
       const rawHash = window.location.hash;
       if (!rawHash.startsWith('#inktrope=') && !rawHash.startsWith('#kagit=')) return;
       if (hydratedHashRef.current === rawHash) return;
-      const decoded = decodeSharedStage(rawHash);
-      if (!decoded) return;
       hydratedHashRef.current = rawHash;
+      const decoded = decodeSharedStage(rawHash);
+      if (!decoded) {
+        const curLocale = useStudioStore.getState().locale;
+        useStudioStore.getState().notify(translate(curLocale, 'shareErrInvalidLink'), 'error');
+        return;
+      }
       heroStrokesRef.current = decoded.strokes;
       const pack = buildPackFromStrokes(decoded.strokes);
       if (!pack) return;
@@ -1696,44 +1813,82 @@ export function InstantAliveStage({
     hydrateFromHash();
 
     // Also hydrate shared raster character snapshots (?s=<id> or #inktrope-snap=...) when kind === 'stage-image'
-    if (
+    const snapCtrl = new AbortController();
+    const hasSnapQuery =
       typeof window !== 'undefined' &&
-      (window.location.search.includes('s=') || window.location.hash.startsWith('#inktrope-snap='))
-    ) {
-      void import('../../engine/exportEngine').then(({ resolveSharedSnapshotFromLocation }) => resolveSharedSnapshotFromLocation()).then(async (shared) => {
-        if (!shared || shared.kind !== 'stage-image') return;
-        const img = new Image();
-        await new Promise<void>((resolve, reject) => {
-          img.onload = () => resolve();
-          img.onerror = () => reject(new Error('load failed'));
-          img.src = shared.dataUrl;
-        }).catch(() => {});
-        if (!img.naturalWidth || !img.naturalHeight) return;
-        const c = document.createElement('canvas');
-        c.width = img.naturalWidth;
-        c.height = img.naturalHeight;
-        c.getContext('2d')!.drawImage(img, 0, 0);
-        const anatomy = analyzeCanvasAnatomy(c);
-        const pack = await buildRiggedCharacterPackAsync(c, anatomy);
-        heroStrokesRef.current = [];
-        heroUnderlayRef.current = c;
-        rigPackRef.current = pack;
-        pinsRef.current = createAnatomyPins(pack.anatomy);
-        setStrokeCount(1);
-        setGhostDismissed(true);
-        setToy(shared.snapshot.mode);
-        setMood(shared.snapshot.mood);
-        setWorld(shared.snapshot.world);
-        if (shared.snapshot.prop) setProp(shared.snapshot.prop);
-        setPhase('alive');
-        repositionHeroForLane(false);
-        const curLocale = useStudioStore.getState().locale;
-        useStudioStore.getState().notify(translate(curLocale, 'shareProjectLoadedToast'));
-      });
+      (new URLSearchParams(window.location.search).has('s') ||
+        window.location.hash.startsWith('#inktrope-snap='));
+
+    if (hasSnapQuery) {
+      void import('../../engine/portableVaultArchive')
+        .then(({ getBootSharedSnapshotOnce }) => getBootSharedSnapshotOnce())
+        .then(async (shared) => {
+          if (snapCtrl.signal.aborted) return;
+          if (!shared) {
+            const curLocale = useStudioStore.getState().locale;
+            useStudioStore.getState().notify(translate(curLocale, 'shareErrInvalidLink'), 'error');
+            return;
+          }
+          if (shared.kind !== 'stage-image') return;
+          const rasterBlob = safeDataUrlToBlob(shared.dataUrl);
+          if (!rasterBlob) {
+            const curLocale = useStudioStore.getState().locale;
+            useStudioStore.getState().notify(translate(curLocale, 'shareErrInvalidLink'), 'error');
+            return;
+          }
+          let decodedCanvas: HTMLCanvasElement | null = null;
+          try {
+            const decoded = await validateAndNormalizeImageFile(rasterBlob, {
+              maxDimension: 1024,
+              signal: snapCtrl.signal,
+            });
+            decodedCanvas = decoded.canvas;
+            if (snapCtrl.signal.aborted) {
+              releaseCanvasMemory(decodedCanvas);
+              return;
+            }
+            const anatomy = analyzeCanvasAnatomy(decodedCanvas);
+            const pack = await buildRiggedCharacterPackAsync(decodedCanvas, anatomy);
+            if (snapCtrl.signal.aborted) {
+              releaseCanvasMemory(decodedCanvas);
+              return;
+            }
+            heroStrokesRef.current = [];
+            heroUnderlayRef.current = decodedCanvas;
+            decodedCanvas = null;
+            rigPackRef.current = pack;
+            pinsRef.current = createAnatomyPins(pack.anatomy);
+            setStrokeCount(1);
+            setGhostDismissed(true);
+            setToy(shared.snapshot.mode);
+            setMood(shared.snapshot.mood);
+            setWorld(shared.snapshot.world);
+            if (shared.snapshot.prop) setProp(shared.snapshot.prop);
+            setPhase('alive');
+            repositionHeroForLane(false);
+            const curLocale = useStudioStore.getState().locale;
+            useStudioStore.getState().notify(translate(curLocale, 'shareProjectLoadedToast'));
+          } catch (err) {
+            releaseCanvasMemory(decodedCanvas);
+            if (isMediaIntakeAbortError(err) || snapCtrl.signal.aborted) return;
+            const curLocale = useStudioStore.getState().locale;
+            useStudioStore
+              .getState()
+              .notify(translate(curLocale, mediaErrorToTranslationKey(err)), 'error');
+          }
+        })
+        .catch(() => {
+          if (snapCtrl.signal.aborted) return;
+          const curLocale = useStudioStore.getState().locale;
+          useStudioStore.getState().notify(translate(curLocale, 'shareErrInvalidLink'), 'error');
+        });
     }
 
     window.addEventListener('hashchange', hydrateFromHash);
-    return () => window.removeEventListener('hashchange', hydrateFromHash);
+    return () => {
+      snapCtrl.abort();
+      window.removeEventListener('hashchange', hydrateFromHash);
+    };
   }, [repositionHeroForLane]);
 
   useEffect(() => {
@@ -1929,8 +2084,20 @@ export function InstantAliveStage({
   }, [activePrompt, phase, drawTarget, strokeCount, ghostDismissed, hoveredDoor, paused, t]);
 
   const stopMic = useCallback(() => {
+    if (micAbortRef.current) {
+      micAbortRef.current.abort();
+      micAbortRef.current = null;
+    }
+    if (voiceEchoAbortRef.current) {
+      voiceEchoAbortRef.current.abort();
+      voiceEchoAbortRef.current = null;
+    }
+    if (micLeaseRef.current) {
+      micLeaseRef.current.release();
+      micLeaseRef.current = null;
+    }
     if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      stopMediaStreamSafely(micStreamRef.current);
       micStreamRef.current = null;
     }
     if (micCtxRef.current) {
@@ -1940,51 +2107,125 @@ export function InstantAliveStage({
     micAnalyserRef.current = null;
     micDataRef.current = null;
     micHeardSoundRef.current = false;
+    echoVoiceLevelRef.current = 0;
     setMicActive(false);
   }, []);
 
   useEffect(() => {
-    if (phase !== 'alive' || toy !== 'talk') {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+      voiceEchoAbortRef.current?.abort();
+      voiceEchoAbortRef.current = null;
       stopMic();
-      setMicFallback(false);
+      for (const pendingUrl of pendingDownloadUrlsRef.current) {
+        try {
+          URL.revokeObjectURL(pendingUrl);
+        } catch {
+          // ignore
+        }
+      }
+      pendingDownloadUrlsRef.current.clear();
+    };
+  }, [stopMic]);
+
+  useEffect(() => {
+    if (phase !== 'alive' || toy !== 'talk' || paused) {
+      stopMic();
+      if (phase !== 'alive' || toy !== 'talk') {
+        setMicFallback(false);
+      }
       return;
     }
-    let cancelled = false;
+
+    const ctrl = new AbortController();
+    micAbortRef.current = ctrl;
+    // Probe cross-browser audio MediaRecorder MIME upfront via mediaCaptureGuard
+    void pickSupportedMediaRecorderMime('audio');
+
     (async () => {
+      let acquiredLease: ManagedMediaLease | null = null;
       try {
-        if (!navigator.mediaDevices?.getUserMedia) throw new Error('no-mic');
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        if (cancelled) {
-          stream.getTracks().forEach((tr) => tr.stop());
+        acquiredLease = await acquireManagedUserMedia(
+          { audio: true },
+          {
+            signal: ctrl.signal,
+            bindNavEpoch: true,
+            onHardwareTrackEnded: () => {
+              if (!mountedRef.current) return;
+              stopMic();
+              setMicFallback(true);
+              const curLoc = useStudioStore.getState().locale;
+              useStudioStore
+                .getState()
+                .notify(
+                  translate(curLoc, mediaFailureToTranslationKey('disconnected', 'mic')),
+                  'info'
+                );
+            },
+          }
+        );
+
+        if (ctrl.signal.aborted || !mountedRef.current) {
+          acquiredLease.release();
           return;
         }
+
         const AC =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (!AC) throw new Error('no-ac');
+        if (!AC) {
+          acquiredLease.release();
+          setMicActive(false);
+          setMicFallback(true);
+          return;
+        }
+
         const ctx = new AC();
-        const source = ctx.createMediaStreamSource(stream);
+        if (ctrl.signal.aborted || !mountedRef.current) {
+          void ctx.close().catch(() => {});
+          acquiredLease.release();
+          return;
+        }
+
+        const source = ctx.createMediaStreamSource(acquiredLease.stream);
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
         source.connect(analyser);
-        micStreamRef.current = stream;
+
+        micLeaseRef.current = acquiredLease;
+        micStreamRef.current = acquiredLease.stream;
         micCtxRef.current = ctx;
         micAnalyserRef.current = analyser;
         micDataRef.current = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
         setMicActive(true);
         setMicFallback(false);
-      } catch {
-        if (!cancelled) {
-          setMicActive(false);
-          setMicFallback(true);
-        }
+      } catch (err) {
+        acquiredLease?.release();
+        if (ctrl.signal.aborted || !mountedRef.current) return;
+        const failureKind = classifyMediaCaptureError(err);
+        if (failureKind === 'aborted') return;
+        setMicActive(false);
+        setMicFallback(true);
+        const curLoc = useStudioStore.getState().locale;
+        useStudioStore
+          .getState()
+          .notify(
+            translate(curLoc, mediaFailureToTranslationKey(failureKind, 'mic')),
+            failureKind === 'permission-denied' ? 'error' : 'info'
+          );
       }
     })();
+
     return () => {
-      cancelled = true;
+      ctrl.abort();
       stopMic();
     };
-  }, [phase, toy, stopMic]);
+  }, [phase, toy, paused, stopMic]);
 
   // Refresh pins cleanly when switching Pull target between Hero & Buddy
   useEffect(() => {
@@ -2387,21 +2628,31 @@ export function InstantAliveStage({
   // --- Direct Homepage Photo / Drawing Upload (1 Photo OR 2–4 Multi-Angle Photos!) + Drag-and-Drop + Ctrl+V Paste! ---
   const handleUploadImageFiles = useCallback(
     async (rawFiles: File[]) => {
-      const files = rawFiles.filter((f) => f.type.startsWith('image/')).slice(0, 4);
+      const files = rawFiles.slice(0, 4);
       if (files.length === 0) return;
 
+      uploadAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      uploadAbortRef.current = ctrl;
+      const transientCanvases: HTMLCanvasElement[] = [];
+
       const decodePreparedFile = async (file: File) => {
-        const url = URL.createObjectURL(file);
+        const validated = await validateAndNormalizeImageFile(file, {
+          maxDimension: 768,
+          signal: ctrl.signal,
+        });
         try {
-          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-            const el = new Image();
-            el.onload = () => resolve(el);
-            el.onerror = reject;
-            el.src = url;
+          const prepared = prepareCharacterCanvas(validated.canvas, {
+            maxDim: 768,
+            stripPaper: true,
           });
-          return prepareCharacterCanvas(img, { maxDim: 768, stripPaper: true });
-        } finally {
-          URL.revokeObjectURL(url);
+          if (prepared.canvas !== validated.canvas) {
+            releaseCanvasMemory(validated.canvas);
+          }
+          return prepared;
+        } catch (err) {
+          releaseCanvasMemory(validated.canvas);
+          throw err;
         }
       };
 
@@ -2412,7 +2663,16 @@ export function InstantAliveStage({
           const decoded: Array<{ angle: CharacterViewAngle; canvas: HTMLCanvasElement; anatomy: DrawingAnatomy }> = [];
           for (const entry of mapped) {
             const prep = await decodePreparedFile(entry.item);
-            if (!prep.empty) decoded.push({ angle: entry.angle, canvas: prep.canvas, anatomy: prep.anatomy });
+            if (ctrl.signal.aborted) {
+              releaseCanvasMemory(prep.canvas);
+              return;
+            }
+            if (!prep.empty) {
+              transientCanvases.push(prep.canvas);
+              decoded.push({ angle: entry.angle, canvas: prep.canvas, anatomy: prep.anatomy });
+            } else {
+              releaseCanvasMemory(prep.canvas);
+            }
           }
           if (decoded.length === 0) {
             notify(t('aliveErrNoDrawingsBatch'), 'error');
@@ -2444,6 +2704,13 @@ export function InstantAliveStage({
             );
           }
           const fullRig: CharacterMasterRig = { ...baseRig, views, updatedAt: Date.now() };
+
+          for (const d of decoded) {
+            if (d !== frontEntry) {
+              releaseCanvasMemory(d.canvas);
+            }
+          }
+          transientCanvases.length = 0;
 
           heroStrokesRef.current = [];
           heroUnderlayRef.current = frontEntry.canvas;
@@ -2477,12 +2744,23 @@ export function InstantAliveStage({
 
         // Single-photo instant animate path
         const prepared = await decodePreparedFile(files[0]);
+        if (ctrl.signal.aborted) {
+          releaseCanvasMemory(prepared.canvas);
+          return;
+        }
         if (prepared.empty) {
+          releaseCanvasMemory(prepared.canvas);
           notify(t('aliveErrNoCharacterPhoto'), 'error');
           return;
         }
+        transientCanvases.push(prepared.canvas);
         const anatomy = prepared.anatomy;
         const pack = await buildRiggedCharacterPackAsync(prepared.canvas, anatomy);
+        if (ctrl.signal.aborted) {
+          releaseCanvasMemory(prepared.canvas);
+          return;
+        }
+        transientCanvases.length = 0;
 
         if (drawTarget === 'buddy') {
           buddyPackRef.current = pack;
@@ -2515,13 +2793,22 @@ export function InstantAliveStage({
         setToy('dance');
         setPhase('alive');
         notify(t('aliveCharExtractedToast'));
-      } catch {
-        notify(t('aliveErrReadImage'), 'error');
+      } catch (err) {
+        for (const c of transientCanvases) {
+          releaseCanvasMemory(c);
+        }
+        if (isMediaIntakeAbortError(err) || ctrl.signal.aborted || !mountedRef.current) {
+          return;
+        }
+        notify(t(resolveDeskImageErrorKey(err)), 'error');
       } finally {
-        if (uploadInputRef.current) uploadInputRef.current.value = '';
+        resetFileInput(uploadInputRef.current);
+        if (uploadAbortRef.current === ctrl) {
+          uploadAbortRef.current = null;
+        }
       }
     },
-    [drawTarget, locale, notify, repositionHeroForLane]
+    [drawTarget, locale, notify, repositionHeroForLane, t, tf]
   );
 
   // Support instant Ctrl+V clipboard image paste right onto the homepage lightbox!
@@ -2529,14 +2816,18 @@ export function InstantAliveStage({
     const onPaste = (e: ClipboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      const items = e.clipboardData?.items;
-      if (!items) return;
       const pasted: File[] = [];
-      for (let i = 0; i < items.length; i++) {
-        if (items[i].type.startsWith('image/')) {
-          const f = items[i].getAsFile();
-          if (f) pasted.push(f);
+      const items = e.clipboardData?.items;
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].kind === 'file') {
+            const f = items[i].getAsFile();
+            if (f) pasted.push(f);
+          }
         }
+      }
+      if (pasted.length === 0 && e.clipboardData?.files?.length) {
+        pasted.push(...Array.from(e.clipboardData.files));
       }
       if (pasted.length > 0) {
         e.preventDefault();
@@ -2608,28 +2899,38 @@ export function InstantAliveStage({
     }
 
     const frontUrl = saved.views.front?.dataUrl;
-    if (frontUrl) {
-      const img = new Image();
-      img.onload = async () => {
-        const c = document.createElement('canvas');
-        c.width = img.naturalWidth || 512;
-        c.height = img.naturalHeight || 512;
-        const ctx = c.getContext('2d');
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0);
-        const anatomy = analyzeCanvasAnatomy(c);
-        const rebuilt = await buildRiggedCharacterPackAsync(c, anatomy, {
-          creatureClass: saved.creatureClass,
-          meshOptions: {
-            customSlitLines: saved.customSlitLines,
-            jointOverrides: saved.jointOverrides,
-          },
-        });
-        rigPackRef.current = rebuilt;
-        pinsRef.current = createAnatomyPins(rebuilt.anatomy);
-        masterRigCacheRef.current?.prewarmAngle('front', rebuilt, frontUrl);
-      };
-      img.src = frontUrl;
+    const frontBlob = frontUrl ? safeDataUrlToBlob(frontUrl) : null;
+    if (frontBlob && frontUrl) {
+      void (async () => {
+        let decodedCanvas: HTMLCanvasElement | null = null;
+        try {
+          const decoded = await validateAndNormalizeImageFile(frontBlob, { maxDimension: 1024 });
+          decodedCanvas = decoded.canvas;
+          if (!mountedRef.current) {
+            releaseCanvasMemory(decodedCanvas);
+            return;
+          }
+          const anatomy = analyzeCanvasAnatomy(decodedCanvas);
+          const rebuilt = await buildRiggedCharacterPackAsync(decodedCanvas, anatomy, {
+            creatureClass: saved.creatureClass,
+            meshOptions: {
+              customSlitLines: saved.customSlitLines,
+              jointOverrides: saved.jointOverrides,
+            },
+          });
+          if (!mountedRef.current) {
+            releaseCanvasMemory(decodedCanvas);
+            return;
+          }
+          rigPackRef.current = rebuilt;
+          pinsRef.current = createAnatomyPins(rebuilt.anatomy);
+          masterRigCacheRef.current?.prewarmAngle('front', rebuilt, frontUrl);
+        } catch (err) {
+          releaseCanvasMemory(decodedCanvas);
+          if (!mountedRef.current || isMediaIntakeAbortError(err)) return;
+          notify(t(resolveDeskImageErrorKey(err)), 'error');
+        }
+      })();
     }
 
     const vc = countRigViews(saved);
@@ -2640,18 +2941,43 @@ export function InstantAliveStage({
 
   // --- Talking-Tom 3s Live Voice Echo ---
   const handleVoiceEcho = async () => {
-    if (echoPhase !== 'idle') return;
+    if (echoPhase !== 'idle') {
+      voiceEchoAbortRef.current?.abort();
+      voiceEchoAbortRef.current = null;
+      echoVoiceLevelRef.current = 0;
+      setEchoPhase('idle');
+      return;
+    }
     soundEngine.click(1.18);
-    const { recordAndEchoVoiceFx } = await import('../../engine/liveAudioStudio');
-    await recordAndEchoVoiceFx({
-      micStream: micStreamRef.current,
-      effect: voiceFx,
-      recordMs: 2600,
-      onPhaseChange: setEchoPhase,
-      onPlaybackLevel: (amp) => {
-        echoVoiceLevelRef.current = amp;
-      },
-    });
+    void pickSupportedMediaRecorderMime('audio');
+    const echoCtrl = new AbortController();
+    voiceEchoAbortRef.current = echoCtrl;
+    try {
+      const { recordAndEchoVoiceFx } = await import('../../engine/liveAudioStudio');
+      if (echoCtrl.signal.aborted || !mountedRef.current) return;
+      await recordAndEchoVoiceFx({
+        micStream: micStreamRef.current,
+        effect: voiceFx,
+        recordMs: 2600,
+        signal: echoCtrl.signal,
+        acquireIfMissing: false,
+        onPhaseChange: (nextPhase) => {
+          if (mountedRef.current) setEchoPhase(nextPhase);
+        },
+        onPlaybackLevel: (amp) => {
+          echoVoiceLevelRef.current = amp;
+        },
+      });
+    } catch {
+      if (mountedRef.current) {
+        echoVoiceLevelRef.current = 0;
+        setEchoPhase('idle');
+      }
+    } finally {
+      if (voiceEchoAbortRef.current === echoCtrl) {
+        voiceEchoAbortRef.current = null;
+      }
+    }
   };
 
   // --- Alive Canvas Interactions ---
@@ -2826,24 +3152,69 @@ export function InstantAliveStage({
     }
   };
 
+  const triggerManagedBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    pendingDownloadUrlsRef.current.add(url);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      window.setTimeout(() => {
+        pendingDownloadUrlsRef.current.delete(url);
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }, 1500);
+    }
+  };
+
+  const handleCancelActiveExport = useCallback(() => {
+    if (!exportAbortRef.current) return;
+    soundEngine.click(0.95);
+    exportAbortRef.current.abort();
+    exportAbortRef.current = null;
+  }, []);
+
   // --- 1-Click Shareable GIF Download ---
   const handleDownloadLiveGif = async () => {
     const pack = rigPackRef.current;
-    if (!pack || gifExporting) return;
+    if (!pack || gifExporting || videoExporting) return;
+    exportAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    exportAbortRef.current = ctrl;
     setGifExporting(true);
     soundEngine.shutter();
+
+    let off: HTMLCanvasElement | null = null;
     try {
       const gw = 480;
       const gh = 270;
-      const off = document.createElement('canvas');
+      off = document.createElement('canvas');
       off.width = gw;
       off.height = gh;
-      const octx = off.getContext('2d', { willReadFrequently: true })!;
+      const octx = off.getContext('2d', { willReadFrequently: true });
+      if (!octx) {
+        throw new Error('2d_unavailable');
+      }
       const total = 24;
       const loopDur = toy === 'dance' ? 3.2 : 2.0;
       const frames: { rgba: Uint8ClampedArray; hold: number }[] = [];
       for (let i = 0; i < total; i++) {
-        if (i > 0 && i % 4 === 0) await new Promise((r) => setTimeout(r, 0));
+        if (ctrl.signal.aborted) {
+          throw new ExportCancelledError();
+        }
+        if (i > 0 && i % 4 === 0) {
+          await new Promise((r) => setTimeout(r, 0));
+          if (ctrl.signal.aborted) {
+            throw new ExportCancelledError();
+          }
+        }
         const tSec = (i / total) * loopDur;
         const phrase = (tSec % 2.0) / 2.0;
         const fakeVoice =
@@ -2874,21 +3245,47 @@ export function InstantAliveStage({
         });
         frames.push({ rgba: octx.getImageData(0, 0, gw, gh).data, hold: 1 });
       }
+      releaseCanvasMemory(off);
+      off = null;
+
       const delayCs = Math.max(6, Math.round((loopDur / total) * 100));
-      const gifBlob = await runGifEncode({ width: gw, height: gh, delayCs, frames });
-      const url = URL.createObjectURL(gifBlob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `inktrope-canli-${toy}-${world}-${mood}.gif`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
-      notify(t('magicGifDone'));
-    } catch {
-      notify(t('aliveErrGif'), 'error');
+      const gifBlob = await runGifEncode(
+        { width: gw, height: gh, delayCs, frames },
+        { signal: ctrl.signal }
+      );
+      if (ctrl.signal.aborted) {
+        throw new ExportCancelledError();
+      }
+      if (!gifBlob || gifBlob.size < 64) {
+        if (mountedRef.current) notify(t('exportErrOutputTooSmall'), 'error');
+        return;
+      }
+      triggerManagedBlobDownload(gifBlob, `inktrope-canli-${toy}-${world}-${mood}.gif`);
+      if (mountedRef.current) notify(t('magicGifDone'));
+    } catch (err) {
+      if (
+        isExportCancelledError(err) ||
+        isMediaIntakeAbortError(err) ||
+        ctrl.signal.aborted
+      ) {
+        if (mountedRef.current) notify(t('exportCancelledToast'), 'info');
+        return;
+      }
+      if (!mountedRef.current) return;
+      const errMsg = err instanceof Error ? err.message : '';
+      if (/timeout|zaman aşımı/i.test(errMsg)) {
+        notify(t('workerErrTimeout'), 'error');
+      } else {
+        notify(t('aliveErrGif'), 'error');
+      }
     } finally {
-      setGifExporting(false);
+      releaseCanvasMemory(off);
+      if (exportAbortRef.current === ctrl) {
+        exportAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setGifExporting(false);
+      }
     }
   };
 
@@ -2896,9 +3293,13 @@ export function InstantAliveStage({
   const handleDownloadLiveVideo = async () => {
     const c = aliveCanvasRef.current;
     const pack = rigPackRef.current;
-    if (!c || !pack || videoExporting) return;
+    if (!c || !pack || videoExporting || gifExporting) return;
+    exportAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    exportAbortRef.current = ctrl;
     setVideoExporting(true);
     soundEngine.clapperSnap();
+
     try {
       const useLiveMicRecorder = Boolean(toy === 'talk' && micStreamRef.current);
       // Primary Universal MP4 Path: WebCodecs H.264 + fastStart mp4-muxer + Offline 48kHz Soundtrack!
@@ -2908,18 +3309,26 @@ export function InstantAliveStage({
         const vFps = 24;
         const totalF = 72;
         const { renderProceduralSoundtrackOffline } = await import('../../engine/liveAudioStudio');
+        if (ctrl.signal.aborted) {
+          throw new ExportCancelledError();
+        }
         const offlineAudio = await renderProceduralSoundtrackOffline(
           totalF / vFps,
           toy,
           world,
           voiceFx
         );
+        if (ctrl.signal.aborted) {
+          throw new ExportCancelledError();
+        }
         const mp4Blob = await encodeFramesToMp4WebCodecs({
           width: vw,
           height: vh,
           fps: vFps,
           totalFrames: totalF,
           audioBuffer: offlineAudio,
+          signal: ctrl.signal,
+          shouldAbort: () => ctrl.signal.aborted,
           drawFrame: (octx, i) => {
             const tSec = i / vFps;
             const defaultHeroX = buddyPackRef.current ? vw * 0.33 : vw * 0.5;
@@ -2947,89 +3356,131 @@ export function InstantAliveStage({
             });
           },
         });
+        if (ctrl.signal.aborted) {
+          throw new ExportCancelledError();
+        }
         if (mp4Blob) {
-          const url = URL.createObjectURL(mp4Blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `inktrope-film-${toy}-${world}-${mood}.mp4`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 1500);
-          notify(t('magicVideoDone'));
+          if (mp4Blob.size < 256) {
+            if (mountedRef.current) notify(t('exportErrOutputTooSmall'), 'error');
+            return;
+          }
+          triggerManagedBlobDownload(mp4Blob, `inktrope-film-${toy}-${world}-${mood}.mp4`);
+          if (mountedRef.current) notify(t('magicVideoDone'));
           return;
         }
       }
 
-      if (typeof MediaRecorder === 'undefined') {
-        notify(t('exportWebViewFallbackToast'), 'info');
+      if (ctrl.signal.aborted) {
+        throw new ExportCancelledError();
+      }
+
+      if (typeof MediaRecorder === 'undefined' || !pickSupportedMediaRecorderMime('video')) {
+        if (mountedRef.current) notify(t('exportWebViewFallbackToast'), 'info');
         return;
       }
       const { recordSoundtrackVideo } = await import('../../engine/liveAudioStudio');
+      if (ctrl.signal.aborted) {
+        throw new ExportCancelledError();
+      }
       const { blob, ext } = await recordSoundtrackVideo(c, {
         durationMs: 3000,
         mode: toy,
         world,
         micStream: toy === 'talk' ? micStreamRef.current : null,
         voiceFx,
+        signal: ctrl.signal,
       });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `inktrope-film-${toy}-${world}-${mood}.${ext}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
-      notify(t('magicVideoDone'));
-    } catch {
-      notify(t('aliveErrVideo'), 'error');
+      if (ctrl.signal.aborted) {
+        throw new ExportCancelledError();
+      }
+      if (!blob || blob.size < 256) {
+        if (mountedRef.current) notify(t('exportErrOutputTooSmall'), 'error');
+        return;
+      }
+      triggerManagedBlobDownload(blob, `inktrope-film-${toy}-${world}-${mood}.${ext}`);
+      if (mountedRef.current) notify(t('magicVideoDone'));
+    } catch (err) {
+      // VETO-S3-08: Never show an error toast or fall back to MediaRecorder when export was cancelled!
+      if (
+        isExportCancelledError(err) ||
+        isMediaIntakeAbortError(err) ||
+        ctrl.signal.aborted
+      ) {
+        if (mountedRef.current) notify(t('exportCancelledToast'), 'info');
+        return;
+      }
+      if (!mountedRef.current) return;
+      const errMsg = err instanceof Error ? err.message : '';
+      if (/timeout|zaman aşımı/i.test(errMsg)) {
+        notify(t('workerErrTimeout'), 'error');
+      } else {
+        notify(t('aliveErrVideo'), 'error');
+      }
     } finally {
-      setVideoExporting(false);
+      if (exportAbortRef.current === ctrl) {
+        exportAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setVideoExporting(false);
+      }
     }
   };
 
-  // --- 1-Click Share Link (Supports both Vector Strokes & Uploaded PNG/Paper Characters + Honest Clipboard Fallback!) ---
+  // --- 1-Click Share Link (Canonical Root `/` + Localized 413/429/Offline Handling + Honest Clipboard Fallback!) ---
   const handleShareRemixLink = async () => {
     soundEngine.click(1.22);
     let shareUrl = '';
 
-    if (heroStrokesRef.current.length > 0) {
-      const dropped =
-        Math.max(0, heroStrokesRef.current.length - 256) +
-        Math.max(0, (hasBuddy ? buddyStrokesRef.current.length : 0) - 128);
-      const token = encodeSharedStage({
-        strokes: heroStrokesRef.current,
-        buddyStrokes:
-          hasBuddy && buddyStrokesRef.current.length > 0 ? buddyStrokesRef.current : undefined,
-        toy,
-        world,
-        mood,
-        prop,
-        voiceFx,
-      });
-      const hashStr = `#inktrope=${token}`;
-      hydratedHashRef.current = hashStr;
-      shareUrl = `${window.location.origin}${window.location.pathname}${hashStr}`;
-      try {
-        window.history.replaceState(null, '', hashStr);
-      } catch {
-        // ignore history error
+    try {
+      if (heroStrokesRef.current.length > 0) {
+        const dropped =
+          Math.max(0, heroStrokesRef.current.length - 256) +
+          Math.max(0, (hasBuddy ? buddyStrokesRef.current.length : 0) - 128);
+        const token = encodeSharedStage({
+          strokes: heroStrokesRef.current,
+          buddyStrokes:
+            hasBuddy && buddyStrokesRef.current.length > 0 ? buddyStrokesRef.current : undefined,
+          toy,
+          world,
+          mood,
+          prop,
+          voiceFx,
+        });
+        const hashStr = `#inktrope=${token}`;
+        hydratedHashRef.current = hashStr;
+        const rootUrl = new URL('/', window.location.origin);
+        rootUrl.hash = hashStr;
+        shareUrl = rootUrl.toString();
+        try {
+          window.history.replaceState(null, '', `/${hashStr}`);
+        } catch {
+          // ignore history error
+        }
+        if (dropped > 0) {
+          notify(tf('shareStrokesClippedToast', { dropped }), 'info');
+        }
+      } else if (rigPackRef.current?.sourceCanvas) {
+        const { createStageImageShareLink } = await import('../../engine/portableVaultArchive');
+        shareUrl = await createStageImageShareLink({
+          canvas: rigPackRef.current.sourceCanvas,
+          mode: toy,
+          mood,
+          world,
+          prop,
+        });
+      } else {
+        notify(t('shareEmptyStageToast'), 'info');
+        return;
       }
-      if (dropped > 0) {
-        notify(tf('shareStrokesClippedToast', { dropped }), 'info');
-      }
-    } else if (rigPackRef.current?.sourceCanvas) {
-      const { createStageImageShareLink } = await import('../../engine/exportEngine');
-      shareUrl = await createStageImageShareLink({
-        canvas: rigPackRef.current.sourceCanvas,
-        mode: toy,
-        mood,
-        world,
-        prop,
-      });
-    } else {
-      notify(t('shareEmptyStageToast'), 'info');
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const errKey = classifySharePublishErrorKey(err);
+      notify(t(errKey), errKey === 'cloudErrNetworkOffline' ? 'info' : 'error');
+      return;
+    }
+
+    if (!shareUrl) {
+      notify(t('shareErrInvalidLink'), 'error');
       return;
     }
 
@@ -3136,7 +3587,7 @@ export function InstantAliveStage({
           onDrop={(e) => {
             e.preventDefault();
             setDragOverUpload(false);
-            const files = Array.from(e.dataTransfer.files ?? []).filter((f) => f.type.startsWith('image/'));
+            const files = Array.from(e.dataTransfer.files ?? []);
             if (files.length > 0) void handleUploadImageFiles(files);
           }}
           className={`relative aspect-[16/9] w-full rounded-2xl overflow-hidden border transition-all duration-300 ${
@@ -3838,9 +4289,22 @@ export function InstantAliveStage({
 
               {openAliveMenu === 'export' && (
                 <div className="toast-pop-in absolute right-0 bottom-[calc(100%+8px)] w-56 rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-2 space-y-1 z-40">
+                  {(gifExporting || videoExporting) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenAliveMenu(null);
+                        handleCancelActiveExport();
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-xl text-xs font-bold text-ink-vermilion hover:bg-desk-surface flex items-center gap-2 border-b border-desk-border pb-2"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      {t('exportCancelBtn')}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={gifExporting}
+                    disabled={gifExporting || videoExporting}
                     onClick={() => {
                       setOpenAliveMenu(null);
                       void handleDownloadLiveGif();
@@ -3853,7 +4317,7 @@ export function InstantAliveStage({
 
                   <button
                     type="button"
-                    disabled={videoExporting}
+                    disabled={videoExporting || gifExporting}
                     onClick={() => {
                       setOpenAliveMenu(null);
                       void handleDownloadLiveVideo();
@@ -3933,14 +4397,20 @@ export function InstantAliveStage({
       )}
 
       {heroMasterRig && masterModalOpen && (
-        <Suspense fallback={null}>
-          <CharacterMasterModal
-            open={masterModalOpen}
-            initialRig={heroMasterRig}
-            onClose={() => setMasterModalOpen(false)}
-            onSave={(saved) => void handleSaveMasterRig(saved)}
-          />
-        </Suspense>
+        <ModalErrorBoundary
+          moduleKey={CHARACTER_MASTER_MODAL_KEY}
+          locale={locale}
+          onClose={() => setMasterModalOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <CharacterMasterModal
+              open={masterModalOpen}
+              initialRig={heroMasterRig}
+              onClose={() => setMasterModalOpen(false)}
+              onSave={(saved) => void handleSaveMasterRig(saved)}
+            />
+          </Suspense>
+        </ModalErrorBoundary>
       )}
     </div>
   );

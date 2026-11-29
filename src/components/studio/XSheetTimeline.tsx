@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -21,9 +21,26 @@ import {
 import { useStudioStore } from '../../store/useStudioStore';
 import { BlobImage, KeycapButton } from '../ui/KeycapButton';
 import { FlipPageIcon, MotionPlayIcon, OnionLayersIcon } from '../ui/AnimatedStudioIcons';
-import { analyzeAndStoreAudio, MicVoiceRecorder } from '../../engine/audioEngine';
+import { analyzeAndStoreAudio } from '../../engine/audioEngine';
+import { isStalePersistAbortError } from '../../engine/canvasEngine';
+import { StorageQuotaError, deleteBlob } from '../../engine/db';
+import {
+  MediaAudioVideoError,
+  audioVideoErrorToTranslationKey,
+  isMediaAudioVideoAbortError,
+  sniffAndValidateAudioBlob,
+} from '../../engine/mediaAudioVideoGate';
+import {
+  acquireManagedUserMedia,
+  classifyMediaCaptureError,
+  mediaFailureToTranslationKey,
+  pickSupportedMediaRecorderMime,
+  type ManagedMediaLease,
+} from '../../engine/mediaCaptureGuard';
+import { resetFileInput } from '../../engine/mediaIntakeGate';
+import { scopeEpochGuard, type ScopeEpochTicket } from '../../engine/scopeEpochGuard';
 import { soundEngine } from '../../engine/soundEngine';
-import { localizeSceneOrNote, useT } from '../../i18n/translations';
+import { localizeSceneOrNote, useT, type TranslationKey } from '../../i18n/translations';
 
 export default function XSheetTimeline() {
   const {
@@ -60,8 +77,24 @@ export default function XSheetTimeline() {
   const t = useT();
 
   const project = projects.find((p) => p.id === activeProjectId);
+  const activeSceneId = project?.activeSceneId;
   const audioInputRef = useRef<HTMLInputElement>(null);
-  const recorderRef = useRef<MicVoiceRecorder | null>(null);
+  const audioOpAbortRef = useRef<AbortController | null>(null);
+  const startingMicRef = useRef(false);
+  const micSessionRef = useRef<{
+    lease: ManagedMediaLease | null;
+    recorder: MediaRecorder | null;
+    meterCtx: AudioContext | null;
+    abortCtrl: AbortController;
+    onScopeAbort: () => void;
+    chunks: Blob[];
+    mimeType: string;
+    ticket: ScopeEpochTicket;
+    projectId: string;
+    sceneId?: string;
+    fps: number;
+    stopping: boolean;
+  } | null>(null);
   const [recording, setRecording] = useState(false);
   const [renamingSceneId, setRenamingSceneId] = useState<string | null>(null);
   const [sceneNameDraft, setSceneNameDraft] = useState('');
@@ -69,6 +102,53 @@ export default function XSheetTimeline() {
 
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+
+  const cleanupMicSession = useCallback(() => {
+    const sess = micSessionRef.current;
+    micSessionRef.current = null;
+    startingMicRef.current = false;
+    setRecording(false);
+    if (!sess) return;
+    sess.stopping = true;
+    sess.ticket.signal.removeEventListener('abort', sess.onScopeAbort);
+    sess.abortCtrl.abort();
+    if (sess.recorder) {
+      const rec = sess.recorder;
+      sess.recorder = null;
+      rec.ondataavailable = null;
+      rec.onerror = null;
+      rec.onstop = null;
+      if (rec.state !== 'inactive') {
+        try {
+          rec.stop();
+        } catch {
+          // ignore stop error on torn-down stream
+        }
+      }
+    }
+    if (sess.meterCtx) {
+      const ctx = sess.meterCtx;
+      sess.meterCtx = null;
+      if (ctx.state !== 'closed') {
+        void ctx.close().catch(() => undefined);
+      }
+    }
+    if (sess.lease) {
+      const lease = sess.lease;
+      sess.lease = null;
+      lease.release();
+    }
+    sess.chunks = [];
+  }, []);
+
+  // Deterministically release mic tracks, MediaRecorder, AudioContext & pending decodes on unmount or project/scene switch!
+  useEffect(() => {
+    return () => {
+      audioOpAbortRef.current?.abort();
+      audioOpAbortRef.current = null;
+      cleanupMicSession();
+    };
+  }, [activeProjectId, activeSceneId, cleanupMicSession]);
 
   useEffect(() => {
     if (!mobileMoreOpen) return;
@@ -96,40 +176,277 @@ export default function XSheetTimeline() {
   const handleAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const ticket = scopeEpochGuard.captureTicket('scope');
+    const targetProjId = project.id;
+    const targetSceneId = project.activeSceneId;
+    const targetFps = project.fps;
+    audioOpAbortRef.current?.abort();
+    const opCtrl = new AbortController();
+    audioOpAbortRef.current = opCtrl;
+    const onScopeAbort = () => opCtrl.abort();
+    ticket.signal.addEventListener('abort', onScopeAbort, { once: true });
+
     try {
-      const track = await analyzeAndStoreAudio(file, file.name, project.fps);
+      // Pre-validate magic bytes BEFORE decoding or persisting ('0' orphan IDB blobs, '0' false success toasts!)
+      await sniffAndValidateAudioBlob(file, { signal: opCtrl.signal });
+      if (
+        opCtrl.signal.aborted ||
+        !ticket.isCurrentScope() ||
+        useStudioStore.getState().activeProjectId !== targetProjId
+      ) {
+        return;
+      }
+      const track = await analyzeAndStoreAudio(file, file.name, targetFps, {
+        signal: opCtrl.signal,
+      });
+      const latestProj = useStudioStore
+        .getState()
+        .projects.find((p) => p.id === targetProjId);
+      if (
+        opCtrl.signal.aborted ||
+        !ticket.isCurrentScope() ||
+        !latestProj ||
+        useStudioStore.getState().activeProjectId !== targetProjId ||
+        latestProj.activeSceneId !== targetSceneId
+      ) {
+        void deleteBlob(track.blobKey);
+        return;
+      }
       setAudioTrack(track);
       notify(`${t('xsheetAudioAdded')} (${track.durationSec.toFixed(1)}s)`);
-    } catch {
-      notify(t('xsheetAudioError'), 'error');
+    } catch (err) {
+      if (isMediaAudioVideoAbortError(err) || isStalePersistAbortError(err)) return;
+      const errKey: TranslationKey =
+        err instanceof MediaAudioVideoError
+          ? audioVideoErrorToTranslationKey(err)
+          : err instanceof StorageQuotaError
+            ? 'storageQuotaExceededTitle'
+            : 'xsheetAudioError';
+      notify(t(errKey), 'error');
     } finally {
-      if (audioInputRef.current) audioInputRef.current.value = '';
+      ticket.signal.removeEventListener('abort', onScopeAbort);
+      if (audioOpAbortRef.current === opCtrl) {
+        audioOpAbortRef.current = null;
+      }
+      resetFileInput(audioInputRef.current);
     }
   };
 
   const toggleMicRecord = async () => {
-    if (recording && recorderRef.current) {
+    if (recording && micSessionRef.current) {
+      const sess = micSessionRef.current;
+      micSessionRef.current = null;
+      sess.stopping = true;
+      sess.ticket.signal.removeEventListener('abort', sess.onScopeAbort);
+      setRecording(false);
+
+      const finalizeRecorder = (): Promise<Blob> =>
+        new Promise((resolve, reject) => {
+          const rec = sess.recorder;
+          sess.recorder = null;
+          const finishChunks = () => {
+            const out = new Blob(sess.chunks, { type: sess.mimeType || 'audio/webm' });
+            sess.chunks = [];
+            resolve(out);
+          };
+          if (!rec || rec.state === 'inactive') {
+            finishChunks();
+            return;
+          }
+          rec.onstop = () => {
+            rec.ondataavailable = null;
+            rec.onerror = null;
+            rec.onstop = null;
+            finishChunks();
+          };
+          rec.onerror = () => {
+            rec.ondataavailable = null;
+            rec.onerror = null;
+            rec.onstop = null;
+            reject(new Error('MediaRecorder stop error'));
+          };
+          try {
+            rec.stop();
+          } catch (stopErr) {
+            reject(stopErr instanceof Error ? stopErr : new Error(String(stopErr)));
+          }
+        });
+
+      const opCtrl = new AbortController();
+      audioOpAbortRef.current?.abort();
+      audioOpAbortRef.current = opCtrl;
+      const onPostStopAbort = () => opCtrl.abort();
+      sess.ticket.signal.addEventListener('abort', onPostStopAbort, { once: true });
+
       try {
-        const blob = await recorderRef.current.stop();
-        setRecording(false);
-        const track = await analyzeAndStoreAudio(blob, t('xsheetRecAudio'), project.fps);
+        const blob = await finalizeRecorder();
+        // Release hardware mic tracks & AudioContext IMMEDIATELY once chunks flush!
+        if (sess.meterCtx) {
+          const ctx = sess.meterCtx;
+          sess.meterCtx = null;
+          if (ctx.state !== 'closed') void ctx.close().catch(() => undefined);
+        }
+        if (sess.lease) {
+          sess.lease.release();
+          sess.lease = null;
+        }
+        if (
+          opCtrl.signal.aborted ||
+          !sess.ticket.isCurrentScope() ||
+          useStudioStore.getState().activeProjectId !== sess.projectId
+        ) {
+          return;
+        }
+        await sniffAndValidateAudioBlob(blob, { signal: opCtrl.signal });
+        const track = await analyzeAndStoreAudio(blob, t('xsheetRecAudio'), sess.fps, {
+          signal: opCtrl.signal,
+        });
+        const latestProj = useStudioStore
+          .getState()
+          .projects.find((p) => p.id === sess.projectId);
+        if (
+          opCtrl.signal.aborted ||
+          !sess.ticket.isCurrentScope() ||
+          !latestProj ||
+          useStudioStore.getState().activeProjectId !== sess.projectId ||
+          latestProj.activeSceneId !== sess.sceneId
+        ) {
+          void deleteBlob(track.blobKey);
+          return;
+        }
         setAudioTrack(track);
         notify(`${t('xsheetVoiceSaved')} (${track.durationSec.toFixed(1)}s)`);
-      } catch {
-        setRecording(false);
-        notify(t('xsheetVoiceError'), 'error');
+      } catch (err) {
+        if (sess.meterCtx) {
+          const ctx = sess.meterCtx;
+          sess.meterCtx = null;
+          if (ctx.state !== 'closed') void ctx.close().catch(() => undefined);
+        }
+        if (sess.lease) {
+          sess.lease.release();
+          sess.lease = null;
+        }
+        if (isMediaAudioVideoAbortError(err) || isStalePersistAbortError(err)) return;
+        const errKey: TranslationKey =
+          err instanceof MediaAudioVideoError
+            ? audioVideoErrorToTranslationKey(err)
+            : err instanceof StorageQuotaError
+              ? 'storageQuotaExceededTitle'
+              : 'xsheetVoiceError';
+        notify(t(errKey), 'error');
+      } finally {
+        sess.ticket.signal.removeEventListener('abort', onPostStopAbort);
+        sess.abortCtrl.abort();
+        if (audioOpAbortRef.current === opCtrl) {
+          audioOpAbortRef.current = null;
+        }
       }
       return;
     }
 
+    if (startingMicRef.current) return;
+    startingMicRef.current = true;
+    const ticket = scopeEpochGuard.captureTicket('nav');
+    const targetProjId = project.id;
+    const targetSceneId = project.activeSceneId;
+    const targetFps = project.fps;
+    const abortCtrl = new AbortController();
+    const onScopeAbort = () => abortCtrl.abort();
+    ticket.signal.addEventListener('abort', onScopeAbort, { once: true });
+
+    let acquiredLease: ManagedMediaLease | null = null;
     try {
-      const rec = new MicVoiceRecorder();
-      await rec.start();
-      recorderRef.current = rec;
+      if (typeof MediaRecorder === 'undefined') {
+        notify(t(mediaFailureToTranslationKey('unsupported', 'mic')), 'error');
+        return;
+      }
+      const lease = await acquireManagedUserMedia(
+        { audio: true },
+        {
+          signal: abortCtrl.signal,
+          bindNavEpoch: true,
+          onHardwareTrackEnded: () => {
+            if (micSessionRef.current?.lease === lease && !micSessionRef.current.stopping) {
+              cleanupMicSession();
+              notify(t('micErrBusy'), 'error');
+            }
+          },
+        }
+      );
+      acquiredLease = lease;
+
+      if (
+        abortCtrl.signal.aborted ||
+        !ticket.isCurrentNav() ||
+        lease.isReleased ||
+        useStudioStore.getState().activeProjectId !== targetProjId
+      ) {
+        lease.release();
+        return;
+      }
+
+      const preferredMime = pickSupportedMediaRecorderMime('audio');
+      let recorder: MediaRecorder;
+      if (preferredMime) {
+        try {
+          recorder = new MediaRecorder(lease.stream, { mimeType: preferredMime });
+        } catch {
+          recorder = new MediaRecorder(lease.stream);
+        }
+      } else {
+        recorder = new MediaRecorder(lease.stream);
+      }
+
+      const resolvedMime = recorder.mimeType || preferredMime || 'audio/webm';
+      const chunks: Blob[] = [];
+      const session = {
+        lease,
+        recorder,
+        meterCtx: null as AudioContext | null,
+        abortCtrl,
+        onScopeAbort,
+        chunks,
+        mimeType: resolvedMime,
+        ticket,
+        projectId: targetProjId,
+        sceneId: targetSceneId,
+        fps: targetFps,
+        stopping: false,
+      };
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          session.chunks.push(ev.data);
+        }
+      };
+      recorder.onerror = () => {
+        if (!session.stopping && micSessionRef.current === session) {
+          cleanupMicSession();
+          notify(t('xsheetVoiceError'), 'error');
+        }
+      };
+
+      recorder.start(120);
+      micSessionRef.current = session;
+      acquiredLease = null;
       setRecording(true);
       notify(t('xsheetMicStarted'), 'info');
-    } catch {
-      notify(t('xsheetMicDenied'), 'error');
+    } catch (err) {
+      if (acquiredLease) {
+        acquiredLease.release();
+      }
+      ticket.signal.removeEventListener('abort', onScopeAbort);
+      abortCtrl.abort();
+      if (isMediaAudioVideoAbortError(err) || isStalePersistAbortError(err)) return;
+      const failureKind = classifyMediaCaptureError(err);
+      if (failureKind === 'aborted') return;
+      const errKey: TranslationKey =
+        failureKind === 'unknown'
+          ? 'xsheetMicDenied'
+          : mediaFailureToTranslationKey(failureKind, 'mic');
+      notify(t(errKey), 'error');
+    } finally {
+      startingMicRef.current = false;
     }
   };
 

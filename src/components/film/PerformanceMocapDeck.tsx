@@ -25,7 +25,6 @@ import {
   analyzePCMToLipSyncTrack,
   calibratePoseBaseline,
   classifyLiveAnalyserViseme,
-  decodeAudioBlobToMonoPCM,
   evaluateLivePuppetPadSample,
   extractMocapFromVideoFile,
   extractPoseSampleFromFrameRGBA,
@@ -34,7 +33,30 @@ import {
   VISEME_LABELS,
   type PoseCalibrationBaseline,
 } from '../../engine/filmMocapLipSync';
-import { saveBlob } from '../../engine/db';
+import {
+  StorageQuotaError,
+  getActiveStorageScope,
+  saveBlobForExactScope,
+} from '../../engine/db';
+import type { VaultScope } from '../../engine/scopeEpochGuard';
+import { resetFileInput, withObjectUrl } from '../../engine/mediaIntakeGate';
+import {
+  acquireManagedUserMedia,
+  classifyMediaCaptureError,
+  mediaFailureToTranslationKey,
+  pickSupportedMediaRecorderMime,
+  stopMediaStreamSafely,
+  type ManagedMediaLease,
+} from '../../engine/mediaCaptureGuard';
+import {
+  MediaAudioVideoError,
+  audioVideoErrorToTranslationKey,
+  decodeAudioBlobSafely,
+  isMediaAudioVideoAbortError,
+  seekVideoFrameSafely,
+  sniffAndValidateLocalVideoBlob,
+  waitForVideoMetadataSafely,
+} from '../../engine/mediaAudioVideoGate';
 import { soundEngine } from '../../engine/soundEngine';
 import { useT, useTFmt } from '../../i18n/translations';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
@@ -45,41 +67,6 @@ type CameraStatus = 'idle' | 'requesting' | 'active' | 'error';
 function compactVisemeLabel(v: VisemeId, quietLabel: string): string {
   if (v === 'closed') return quietLabel;
   return VISEME_LABELS[v].split('/')[0]?.trim() || v;
-}
-
-/** Wraps getUserMedia with a strict 6,000 ms timeout and cleans up late streams */
-function requestUserMediaWithTimeout(
-  constraints: MediaStreamConstraints,
-  timeoutMs = 6000
-): Promise<MediaStream> {
-  return new Promise<MediaStream>((resolve, reject) => {
-    let settled = false;
-    const timer = window.setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      const err = new Error('Camera request timed out');
-      err.name = 'TimeoutError';
-      reject(err);
-    }, timeoutMs);
-
-    navigator.mediaDevices
-      .getUserMedia(constraints)
-      .then((stream) => {
-        window.clearTimeout(timer);
-        if (settled) {
-          stream.getTracks().forEach((tr) => tr.stop());
-          return;
-        }
-        settled = true;
-        resolve(stream);
-      })
-      .catch((err) => {
-        window.clearTimeout(timer);
-        if (settled) return;
-        settled = true;
-        reject(err);
-      });
-  });
 }
 
 /** Computes normalized luminance variance (0..1) to detect black/virtual/covered camera feeds */
@@ -169,16 +156,22 @@ export default function PerformanceMocapDeck({
   const videoRef = useRef<HTMLVideoElement>(null);
   const videoFileRef = useRef<HTMLInputElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const mediaLeaseRef = useRef<ManagedMediaLease | null>(null);
+  const camAbortRef = useRef<AbortController | null>(null);
+  const videoImportAbortRef = useRef<AbortController | null>(null);
   const emptyCheckTimerRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaRecRef = useRef<MediaRecorder | null>(null);
   const micChunksRef = useRef<Blob[]>([]);
+  const recScopeRef = useRef<VaultScope>(getActiveStorageScope());
   const unmountedRef = useRef(false);
   const camReqSeqRef = useRef(0);
   const tabRef = useRef<DeckTab>(tab);
   tabRef.current = tab;
+  const camStatusRef = useRef<CameraStatus>(camStatus);
+  camStatusRef.current = camStatus;
 
   const baselineRef = useRef<PoseCalibrationBaseline | null>(null);
   const smoothRef = useRef<MotionCaptureSample | null>(null);
@@ -188,6 +181,10 @@ export default function PerformanceMocapDeck({
 
   const stopCameraResources = useCallback(() => {
     camReqSeqRef.current += 1;
+    if (camAbortRef.current) {
+      camAbortRef.current.abort();
+      camAbortRef.current = null;
+    }
     recordingRef.current = false;
     if (!unmountedRef.current) {
       setRecording(false);
@@ -196,14 +193,19 @@ export default function PerformanceMocapDeck({
       window.clearTimeout(emptyCheckTimerRef.current);
       emptyCheckTimerRef.current = null;
     }
-    if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') {
-      try {
-        mediaRecRef.current.stop();
-      } catch {
-        // ignore
+    if (mediaRecRef.current) {
+      const mr = mediaRecRef.current;
+      mediaRecRef.current = null;
+      mr.ondataavailable = null;
+      mr.onstop = null;
+      if (mr.state !== 'inactive') {
+        try {
+          mr.stop();
+        } catch {
+          // ignore inactive recorder
+        }
       }
     }
-    mediaRecRef.current = null;
     micChunksRef.current = [];
     if (micSourceRef.current) {
       try {
@@ -221,15 +223,27 @@ export default function PerformanceMocapDeck({
       }
       analyserRef.current = null;
     }
+    if (mediaLeaseRef.current) {
+      mediaLeaseRef.current.release();
+      mediaLeaseRef.current = null;
+    }
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach((tr) => tr.stop());
+      stopMediaStreamSafely(streamRef.current);
       streamRef.current = null;
     }
     if (audioCtxRef.current) {
-      void audioCtxRef.current.close().catch(() => {});
+      const ctx = audioCtxRef.current;
       audioCtxRef.current = null;
+      if (ctx.state !== 'closed') {
+        void ctx.close().catch(() => {});
+      }
     }
     if (videoRef.current) {
+      try {
+        videoRef.current.pause();
+      } catch {
+        // ignore
+      }
       videoRef.current.srcObject = null;
     }
     baselineRef.current = null;
@@ -240,17 +254,51 @@ export default function PerformanceMocapDeck({
     }
   }, []);
 
-  // Clean up on unmount
+  // Clean up camera, mic, and any in-flight video mocap decode on unmount
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      if (videoImportAbortRef.current) {
+        videoImportAbortRef.current.abort();
+        videoImportAbortRef.current = null;
+      }
       stopCameraResources();
       onLivePoseChange(null);
     };
   }, [stopCameraResources, onLivePoseChange]);
 
-  // Stop webcam cleanly when switching away from webcam tab
+  // Immediately extinguish camera/mic permission race or active green LED on tab hide / pagehide
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === 'hidden' &&
+        (camStatusRef.current === 'requesting' || camStatusRef.current === 'active')
+      ) {
+        stopCameraResources();
+        if (!unmountedRef.current) {
+          setCamStatus('idle');
+        }
+        onLivePoseChange(null);
+      }
+    };
+    const onPageHide = () => {
+      if (videoImportAbortRef.current) {
+        videoImportAbortRef.current.abort();
+        videoImportAbortRef.current = null;
+      }
+      stopCameraResources();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [stopCameraResources, onLivePoseChange]);
+
+  // Stop webcam cleanly when switching away from webcam tab, and cancel video import if leaving video tab
   useEffect(() => {
     if (tab !== 'webcam') {
       if (camStatus === 'active' || camStatus === 'requesting') {
@@ -258,6 +306,10 @@ export default function PerformanceMocapDeck({
         setCamStatus('idle');
       }
       if (tab === 'video') onLivePoseChange(null);
+    }
+    if (tab !== 'video' && videoImportAbortRef.current) {
+      videoImportAbortRef.current.abort();
+      videoImportAbortRef.current = null;
     }
   }, [tab, camStatus, stopCameraResources, onLivePoseChange]);
 
@@ -270,13 +322,13 @@ export default function PerformanceMocapDeck({
     soundEngine.click(1.06);
   };
 
-  // Start live webcam + optional microphone analyser with 6s timeout & auto audio-less fallback!
+  // Start live webcam + optional microphone analyser via ManagedMediaLease (zero zombie green LED!)
   const handleStartCamera = async () => {
     if (camStatus === 'requesting') return;
     setCamError(null);
     setCamEmptyStream(false);
 
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       const msg = t('capErrNoCam');
       setCamError(msg);
       setCamStatus('error');
@@ -284,82 +336,169 @@ export default function PerformanceMocapDeck({
       return;
     }
 
+    stopCameraResources();
     const reqId = ++camReqSeqRef.current;
+    const abortCtrl = new AbortController();
+    camAbortRef.current = abortCtrl;
     setCamStatus('requesting');
+
     const videoConstraints: MediaTrackConstraints = {
       width: { ideal: 320 },
       height: { ideal: 240 },
       facingMode: 'user',
     };
 
-    let stream: MediaStream | null = null;
+    const handleHardwareDisconnect = (endedTrack: MediaStreamTrack) => {
+      if (unmountedRef.current || reqId !== camReqSeqRef.current) return;
+      if (endedTrack.kind === 'video') {
+        stopCameraResources();
+        const msg = t(mediaFailureToTranslationKey('disconnected', 'camera'));
+        setCamError(msg);
+        setCamStatus('error');
+        onLivePoseChange(null);
+        notify(msg, 'error');
+      } else if (endedTrack.kind === 'audio') {
+        if (mediaRecRef.current) {
+          const mr = mediaRecRef.current;
+          mediaRecRef.current = null;
+          mr.ondataavailable = null;
+          mr.onstop = null;
+          if (mr.state !== 'inactive') {
+            try {
+              mr.stop();
+            } catch {
+              // ignore
+            }
+          }
+        }
+        micChunksRef.current = [];
+        setWithMic(false);
+        notify(t(mediaFailureToTranslationKey('disconnected', 'mic')), 'info');
+      }
+    };
+
+    const resolveCamErrorKey = (err: unknown) => {
+      const kind = classifyMediaCaptureError(err);
+      if (kind === 'unsupported') return 'capErrNoCam' as const;
+      if (
+        kind === 'permission-denied' ||
+        kind === 'device-not-found' ||
+        kind === 'device-busy' ||
+        kind === 'disconnected'
+      ) {
+        return mediaFailureToTranslationKey(kind, 'camera');
+      }
+      return 'capErrCamDenied' as const;
+    };
+
+    let lease: ManagedMediaLease | null = null;
     let fellBackNoMic = false;
 
     try {
-      stream = await requestUserMediaWithTimeout(
-        { video: videoConstraints, audio: withMic },
-        6000
+      lease = await acquireManagedUserMedia(
+        {
+          video: videoConstraints,
+          audio: withMic ? { echoCancellation: true, noiseSuppression: true } : false,
+        },
+        {
+          signal: abortCtrl.signal,
+          timeoutMs: 12_000,
+          bindNavEpoch: true,
+          onHardwareTrackEnded: handleHardwareDisconnect,
+        }
       );
     } catch (firstErr) {
-      const errName = firstErr instanceof Error ? firstErr.name : '';
-      // If mic caused failure, automatically retry camera-only!
-      if (withMic && errName !== 'TimeoutError') {
+      if (
+        classifyMediaCaptureError(firstErr) === 'aborted' ||
+        abortCtrl.signal.aborted ||
+        unmountedRef.current ||
+        reqId !== camReqSeqRef.current
+      ) {
+        if (!unmountedRef.current && reqId === camReqSeqRef.current) {
+          setCamStatus('idle');
+        }
+        return;
+      }
+
+      const firstKind = classifyMediaCaptureError(firstErr);
+      if (withMic && firstKind !== 'timeout') {
         try {
-          stream = await requestUserMediaWithTimeout(
+          lease = await acquireManagedUserMedia(
             { video: videoConstraints, audio: false },
-            6000
+            {
+              signal: abortCtrl.signal,
+              timeoutMs: 10_000,
+              bindNavEpoch: true,
+              onHardwareTrackEnded: handleHardwareDisconnect,
+            }
           );
           fellBackNoMic = true;
           setWithMic(false);
         } catch (retryErr) {
-          const finalName = retryErr instanceof Error ? retryErr.name : errName;
-          const msg =
-            finalName === 'NotFoundError' ||
-            finalName === 'DevicesNotFoundError' ||
-            finalName === 'OverconstrainedError'
-              ? t('capErrNoCam')
-              : t('capErrCamDenied');
+          if (
+            classifyMediaCaptureError(retryErr) === 'aborted' ||
+            abortCtrl.signal.aborted ||
+            unmountedRef.current ||
+            reqId !== camReqSeqRef.current
+          ) {
+            if (!unmountedRef.current && reqId === camReqSeqRef.current) {
+              setCamStatus('idle');
+            }
+            return;
+          }
+          const msg = t(resolveCamErrorKey(retryErr));
           setCamError(msg);
           setCamStatus('error');
-          notify(msg, 'info');
+          notify(msg, 'error');
           return;
         }
       } else {
-        const msg =
-          errName === 'NotFoundError' ||
-          errName === 'DevicesNotFoundError' ||
-          errName === 'OverconstrainedError'
-            ? t('capErrNoCam')
-            : t('capErrCamDenied');
+        const msg = t(resolveCamErrorKey(firstErr));
         setCamError(msg);
         setCamStatus('error');
-        notify(msg, 'info');
+        notify(msg, 'error');
         return;
       }
     }
 
-    if (!stream) {
-      if (!unmountedRef.current) {
+    if (!lease) {
+      if (!unmountedRef.current && reqId === camReqSeqRef.current) {
         setCamError(t('capErrCamDenied'));
         setCamStatus('error');
       }
       return;
     }
 
-    // Abort & release hardware tracks immediately if unmounted or switched away mid-await!
-    if (unmountedRef.current || tabRef.current !== 'webcam' || reqId !== camReqSeqRef.current) {
-      stream.getTracks().forEach((tr) => tr.stop());
+    // Abort & release hardware tracks immediately if unmounted, hidden, or switched away mid-await!
+    if (
+      unmountedRef.current ||
+      abortCtrl.signal.aborted ||
+      tabRef.current !== 'webcam' ||
+      reqId !== camReqSeqRef.current ||
+      (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+    ) {
+      lease.release();
       return;
     }
 
+    mediaLeaseRef.current = lease;
+    const stream = lease.stream;
     streamRef.current = stream;
+
     if (videoRef.current) {
       videoRef.current.srcObject = stream;
       await videoRef.current.play().catch(() => {});
     }
 
-    if (unmountedRef.current || tabRef.current !== 'webcam' || reqId !== camReqSeqRef.current) {
-      stream.getTracks().forEach((tr) => tr.stop());
+    if (
+      unmountedRef.current ||
+      abortCtrl.signal.aborted ||
+      tabRef.current !== 'webcam' ||
+      reqId !== camReqSeqRef.current ||
+      (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+    ) {
+      lease.release();
+      if (mediaLeaseRef.current === lease) mediaLeaseRef.current = null;
       if (streamRef.current === stream) streamRef.current = null;
       if (videoRef.current) videoRef.current.srcObject = null;
       return;
@@ -367,18 +506,27 @@ export default function PerformanceMocapDeck({
 
     if (!fellBackNoMic && withMic && stream.getAudioTracks().length > 0) {
       const AC =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        typeof window !== 'undefined'
+          ? window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+          : undefined;
       if (AC) {
-        const ctx = new AC();
-        const src = ctx.createMediaStreamSource(stream);
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 512;
-        analyser.smoothingTimeConstant = 0.55;
-        src.connect(analyser);
-        audioCtxRef.current = ctx;
-        micSourceRef.current = src;
-        analyserRef.current = analyser;
+        let createdCtx: AudioContext | null = null;
+        try {
+          createdCtx = new AC();
+          const src = createdCtx.createMediaStreamSource(stream);
+          const analyser = createdCtx.createAnalyser();
+          analyser.fftSize = 512;
+          analyser.smoothingTimeConstant = 0.55;
+          src.connect(analyser);
+          audioCtxRef.current = createdCtx;
+          micSourceRef.current = src;
+          analyserRef.current = analyser;
+        } catch {
+          if (createdCtx && createdCtx.state !== 'closed') {
+            void createdCtx.close().catch(() => {});
+          }
+        }
       }
     }
 
@@ -394,7 +542,7 @@ export default function PerformanceMocapDeck({
     }
     emptyCheckTimerRef.current = window.setTimeout(() => {
       const vid = videoRef.current;
-      if (!vid || !streamRef.current) return;
+      if (!vid || !streamRef.current || unmountedRef.current) return;
       if (vid.videoWidth === 0 || vid.videoHeight === 0) {
         setCamEmptyStream(true);
         notify(t('mocapCamEmptyStream'), 'info');
@@ -428,6 +576,118 @@ export default function PerformanceMocapDeck({
     soundEngine.click(1.18);
     notify(t('capCalibratedToast'));
   };
+
+  const finishRecording = useCallback(
+    async (source: 'webcam' | 'live-pad') => {
+      if (!recordingRef.current) return;
+      recordingRef.current = false;
+      setRecording(false);
+      setRecElapsed(0);
+      const capturedScope = recScopeRef.current;
+      const samples = [...recSamplesRef.current];
+      recSamplesRef.current = [];
+      const dur = Math.max(1.2, samples.length > 0 ? samples[samples.length - 1].t : 1.5);
+
+      let voiceTrack: VoiceLipSyncTrack | null = null;
+      let micWasSilent = false;
+
+      if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') {
+        const mr = mediaRecRef.current;
+        mediaRecRef.current = null;
+        const resolvedMime = mr.mimeType || pickSupportedMediaRecorderMime('audio') || 'audio/webm';
+        await new Promise<void>((res) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(safetyTimer);
+            res();
+          };
+          const safetyTimer = window.setTimeout(finish, 2500);
+          mr.onstop = finish;
+          try {
+            mr.stop();
+          } catch {
+            finish();
+          }
+        });
+
+        const chunks = micChunksRef.current;
+        micChunksRef.current = [];
+        if (
+          chunks.length > 0 &&
+          !unmountedRef.current &&
+          getActiveStorageScope() === capturedScope
+        ) {
+          try {
+            const audioBlob = new Blob(chunks, { type: resolvedMime });
+            if (audioBlob.size > 200) {
+              const decoded = await decodeAudioBlobSafely(audioBlob);
+              if (isAudioBufferSilent(decoded.pcm)) {
+                // Silent mic guard: NEVER overwrite existing voiceTrack or persist silent orphan blob!
+                micWasSilent = true;
+                voiceTrack = null;
+              } else if (
+                !unmountedRef.current &&
+                getActiveStorageScope() === capturedScope &&
+                samples.length >= 3
+              ) {
+                const blobKey = await saveBlobForExactScope(capturedScope, audioBlob);
+                voiceTrack = analyzePCMToLipSyncTrack(decoded.pcm, decoded.sampleRate, {
+                  audioBlobKey: blobKey,
+                  label: `${t('filmShotWord')} #${shotIndex + 1}`,
+                  source: 'mic',
+                  fps: 24,
+                });
+              }
+            }
+          } catch (err) {
+            if (err instanceof StorageQuotaError && !unmountedRef.current) {
+              notify(t('storageQuotaExceededDesc'), 'error');
+            }
+            voiceTrack = null;
+          }
+        }
+      } else {
+        mediaRecRef.current = null;
+        micChunksRef.current = [];
+      }
+
+      if (unmountedRef.current) return;
+
+      if (samples.length < 3) {
+        notify(t('capRecTooShort'), 'info');
+        return;
+      }
+
+      const track: MotionCaptureTrack = {
+        source,
+        durationSec: Number(Math.min(15.0, dur).toFixed(2)),
+        fps: 24,
+        samples,
+        createdAt: new Date().toISOString(),
+        label: source === 'webcam' ? t('capLabelWebcam') : t('capLabelPad'),
+      };
+
+      onLivePoseChange(null);
+      onCommitMocap(track, voiceTrack);
+      soundEngine.clapperSnap();
+      if (micWasSilent) {
+        notify(t('micSilentWarning'), 'info');
+      } else {
+        notify(
+          voiceTrack
+            ? tf('capSavedWebcamToast', { frames: samples.length, shot: shotIndex + 1 })
+            : tf('capSavedPadToast', {
+                frames: samples.length,
+                sec: track.durationSec,
+                shot: shotIndex + 1,
+              })
+        );
+      }
+    },
+    [notify, onCommitMocap, onLivePoseChange, shotIndex, t, tf]
+  );
 
   // Webcam real-time 160x120 Adaptive LAB + Pyramidal KLT tracking loop
   useEffect(() => {
@@ -522,7 +782,7 @@ export default function PerformanceMocapDeck({
       scratch.width = 0;
       scratch.height = 0;
     };
-  }, [tab, camActive, onLivePoseChange]);
+  }, [tab, camActive, finishRecording, onLivePoseChange]);
 
   // Live Puppet Pad 30 FPS performance loop (Zero-camera 2.5D puppetry + live recording!)
   useEffect(() => {
@@ -572,21 +832,30 @@ export default function PerformanceMocapDeck({
 
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [tab, onLivePoseChange]);
+  }, [tab, finishRecording, onLivePoseChange]);
 
   const startRecording = () => {
     if (tab === 'webcam' && !camActive) {
       notify(t('capOpenCamFirst'), 'info');
       return;
     }
+    recScopeRef.current = getActiveStorageScope();
     recSamplesRef.current = [];
     recStartWallRef.current = performance.now();
     setRecElapsed(0);
 
-    if (tab === 'webcam' && withMic && streamRef.current && streamRef.current.getAudioTracks().length > 0) {
+    const liveAudioTracks =
+      tab === 'webcam' && withMic && streamRef.current
+        ? streamRef.current.getAudioTracks().filter((tr) => tr.readyState === 'live')
+        : [];
+
+    if (liveAudioTracks.length > 0 && typeof MediaRecorder !== 'undefined') {
       try {
-        const audioOnly = new MediaStream(streamRef.current.getAudioTracks());
-        const mr = new MediaRecorder(audioOnly);
+        const audioOnly = new MediaStream(liveAudioTracks);
+        const preferredMime = pickSupportedMediaRecorderMime('audio');
+        const mr = preferredMime
+          ? new MediaRecorder(audioOnly, { mimeType: preferredMime })
+          : new MediaRecorder(audioOnly);
         micChunksRef.current = [];
         mr.ondataavailable = (ev) => {
           if (ev.data.size > 0) micChunksRef.current.push(ev.data);
@@ -604,94 +873,82 @@ export default function PerformanceMocapDeck({
     notify(t('capRecStartedToast'));
   };
 
-  const finishRecording = async (source: 'webcam' | 'live-pad') => {
-    if (!recordingRef.current) return;
-    recordingRef.current = false;
-    setRecording(false);
-    setRecElapsed(0);
-    const samples = [...recSamplesRef.current];
-    recSamplesRef.current = [];
-    const dur = Math.max(1.2, samples.length > 0 ? samples[samples.length - 1].t : 1.5);
-
-    let voiceTrack: VoiceLipSyncTrack | null = null;
-    let micWasSilent = false;
-
-    if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') {
-      const mr = mediaRecRef.current;
-      const stopped = new Promise<void>((res) => {
-        mr.onstop = () => res();
-      });
-      mr.stop();
-      await stopped;
-      mediaRecRef.current = null;
-      if (micChunksRef.current.length > 0) {
-        try {
-          const audioBlob = new Blob(micChunksRef.current, { type: mr.mimeType || 'audio/webm' });
-          const decoded = await decodeAudioBlobToMonoPCM(audioBlob);
-          if (isAudioBufferSilent(decoded.pcm)) {
-            // Silent mic guard: NEVER overwrite existing voiceTrack!
-            micWasSilent = true;
-            voiceTrack = null;
-          } else {
-            const blobKey = await saveBlob(audioBlob);
-            voiceTrack = analyzePCMToLipSyncTrack(decoded.pcm, decoded.sampleRate, {
-              audioBlobKey: blobKey,
-              label: `${t('filmShotWord')} #${shotIndex + 1}`,
-              source: 'mic',
-              fps: 24,
-            });
-          }
-        } catch {
-          voiceTrack = null;
-        }
-      }
-    }
-
-    if (samples.length < 3) {
-      notify(t('capRecTooShort'), 'info');
-      return;
-    }
-
-    const track: MotionCaptureTrack = {
-      source,
-      durationSec: Number(Math.min(15.0, dur).toFixed(2)),
-      fps: 24,
-      samples,
-      createdAt: new Date().toISOString(),
-      label: source === 'webcam' ? t('capLabelWebcam') : t('capLabelPad'),
-    };
-
-    onLivePoseChange(null);
-    onCommitMocap(track, voiceTrack);
-    soundEngine.clapperSnap();
-    if (micWasSilent) {
-      notify(t('micSilentWarning'), 'info');
-    } else {
-      notify(
-        voiceTrack
-          ? tf('capSavedWebcamToast', { frames: samples.length, shot: shotIndex + 1 })
-          : tf('capSavedPadToast', { frames: samples.length, sec: track.durationSec, shot: shotIndex + 1 })
-      );
-    }
-  };
-
-  // Reference Video Pose + Voice Transfer Upload (Up to 15s @ 24 FPS!)
+  // Reference Video Pose + Voice Transfer Upload (Protected by 10-MIME Magic-Byte, Frame-0 Seek & AbortController!)
   const handleUploadVideo = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+
+    if (videoImportAbortRef.current) {
+      videoImportAbortRef.current.abort();
+    }
+    const abortCtrl = new AbortController();
+    videoImportAbortRef.current = abortCtrl;
+    const capturedScope = getActiveStorageScope();
     setVideoProgress(5);
+
     try {
-      const { track, extractedVoice } = await extractMocapFromVideoFile(file, (pct) =>
-        setVideoProgress(pct)
+      // 1. Strict magic-byte & size preflight (`0B`, `.svg` XSS, `HEIC`/`AVIF`, audio-only containers rejected!)
+      await sniffAndValidateLocalVideoBlob(file, { signal: abortCtrl.signal });
+
+      // 2. Bounded metadata + Frame-0 picture-track seek preflight with deterministic ObjectURL revocation
+      await withObjectUrl(file, async (probeUrl) => {
+        const probeVideo = document.createElement('video');
+        probeVideo.muted = true;
+        probeVideo.playsInline = true;
+        probeVideo.preload = 'auto';
+        probeVideo.src = probeUrl;
+        try {
+          await waitForVideoMetadataSafely(probeVideo, { signal: abortCtrl.signal });
+          await seekVideoFrameSafely(probeVideo, 0, { signal: abortCtrl.signal });
+        } finally {
+          probeVideo.onloadedmetadata = null;
+          probeVideo.onerror = null;
+          try {
+            probeVideo.pause();
+            probeVideo.removeAttribute('src');
+            probeVideo.load();
+          } catch {
+            probeVideo.src = '';
+          }
+        }
+      });
+
+      // 3. Extract 24 FPS KLT pose track + optional decoded speech lip-sync offline
+      const { track, extractedVoice } = await extractMocapFromVideoFile(
+        file,
+        (pct) => {
+          if (!abortCtrl.signal.aborted && !unmountedRef.current) {
+            setVideoProgress(pct);
+          }
+        },
+        { signal: abortCtrl.signal }
       );
+
+      if (
+        abortCtrl.signal.aborted ||
+        unmountedRef.current ||
+        getActiveStorageScope() !== capturedScope
+      ) {
+        return;
+      }
+
       let syncedVoiceTrack: VoiceLipSyncTrack | null = null;
       if (extractedVoice) {
-        const blobKey = await saveBlob(extractedVoice.wavBlob);
+        const blobKey = await saveBlobForExactScope(capturedScope, extractedVoice.wavBlob);
         syncedVoiceTrack = {
           ...extractedVoice.lipSyncTrack,
           audioBlobKey: blobKey,
         };
       }
+
+      if (
+        abortCtrl.signal.aborted ||
+        unmountedRef.current ||
+        getActiveStorageScope() !== capturedScope
+      ) {
+        return;
+      }
+
       onCommitMocap(track, syncedVoiceTrack);
       soundEngine.clapperSnap();
       notify(
@@ -702,10 +959,28 @@ export default function PerformanceMocapDeck({
         })
       );
     } catch (err) {
-      notify(err instanceof Error ? err.message : t('capErrRefVideo'), 'error');
+      if (
+        isMediaAudioVideoAbortError(err) ||
+        abortCtrl.signal.aborted ||
+        unmountedRef.current
+      ) {
+        return;
+      }
+      if (err instanceof StorageQuotaError) {
+        notify(t('storageQuotaExceededDesc'), 'error');
+      } else if (err instanceof MediaAudioVideoError) {
+        notify(t(audioVideoErrorToTranslationKey(err)), 'error');
+      } else {
+        notify(t('capErrRefVideo'), 'error');
+      }
     } finally {
-      setVideoProgress(null);
-      if (videoFileRef.current) videoFileRef.current.value = '';
+      if (videoImportAbortRef.current === abortCtrl) {
+        videoImportAbortRef.current = null;
+      }
+      if (!unmountedRef.current) {
+        setVideoProgress(null);
+      }
+      resetFileInput(videoFileRef.current);
     }
   };
 
@@ -785,6 +1060,10 @@ export default function PerformanceMocapDeck({
           <button
             type="button"
             onClick={() => {
+              if (videoImportAbortRef.current) {
+                videoImportAbortRef.current.abort();
+                videoImportAbortRef.current = null;
+              }
               stopCameraResources();
               setCamStatus('idle');
               onLivePoseChange(null);
@@ -1094,7 +1373,7 @@ export default function PerformanceMocapDeck({
         </div>
       )}
 
-      {/* TAB 3: REFERENCE VIDEO POSE + VOICE TRANSFER (.MP4 / .WEBM / .MOV, UP TO 15s @ 24 FPS) */}
+      {/* TAB 3: REFERENCE VIDEO POSE + VOICE TRANSFER (.MP4 / .WEBM, UP TO 15s @ 24 FPS) */}
       {tab === 'video' && (
         <div className="flex flex-wrap items-center justify-between gap-3 py-1">
           <div className="space-y-1 flex-1 min-w-[240px]">
@@ -1121,6 +1400,18 @@ export default function PerformanceMocapDeck({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {videoProgress !== null && (
+              <button
+                type="button"
+                onClick={() => {
+                  videoImportAbortRef.current?.abort();
+                  videoImportAbortRef.current = null;
+                }}
+                className="py-2 px-2.5 rounded-xl bg-desk-surface border border-desk-border hover:border-ink-vermilion font-mono text-[11px] font-bold text-ink-vermilion"
+              >
+                {t('filmExportCancel')}
+              </button>
+            )}
             <button
               type="button"
               disabled={videoProgress !== null}
@@ -1133,9 +1424,9 @@ export default function PerformanceMocapDeck({
             <input
               ref={videoFileRef}
               type="file"
-              accept="video/*"
+              accept="video/mp4,video/webm,.mp4,.webm"
               className="hidden"
-              onChange={handleUploadVideo}
+              onChange={(e) => void handleUploadVideo(e)}
             />
           </div>
         </div>

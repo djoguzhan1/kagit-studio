@@ -1,65 +1,95 @@
 import type {
-  AspectPreset,
   CelFrame,
-  PaperStyleId,
   StudioLocale,
   StudioProject,
   StudioScene,
 } from '../types/studio';
-import type { FilmActor } from '../types/film';
 import {
   canvasToPngBlob,
-  canvasToWebpOrJpegBlob,
-  collectAllReferencedBlobKeys,
   getBlobBitmap,
   loadBlob,
-  makeId,
-  saveBlob,
 } from './db';
 import {
   buildZipBlob,
-  deflateRawSync,
-  inflateRawSync,
-  parseZipBytes,
   type ZipEntryInput,
 } from './zipBuilder';
 import { runGifEncode } from './paperWorkerClient';
 import { renderFrameComposite } from './frameComposite';
 import {
+  ExportCancelledError,
   detectVideoExportSupport,
   encodeFramesToMp4WebCodecs,
+  isExportCancelledError,
   pickBestMediaRecorderFormat,
   resolveExportDimensions,
   type ExportAspectPreset,
 } from './videoExportEngine';
 import { renderAudioTrackOffline } from './audioEngine';
-import { translate } from '../i18n/translations';
+import { translate, type TranslationKey } from '../i18n/translations';
 import { useStudioStore } from '../store/useStudioStore';
-import type { StagePropId } from './shareCodec';
+import {
+  SAFE_IMPORT_MIMES,
+  createProjectShareLink,
+  createStageImageShareLink,
+  exportEmergencyStudioBackupZip,
+  exportPortableBackupZip as canonicalExportPortableBackupZip,
+  getBootSharedSnapshotOnce,
+  importPortableBackupZip,
+  importPortableVaultProjectsZip,
+  publishSharePayload,
+  remapMasterRigBlobs,
+  resetBootSharedSnapshotForTests,
+  resolveSharedSnapshotFromLocation,
+  sanitizeImportMime,
+  triggerArchiveDownload,
+  type EmergencyBackupOptions,
+  type EmergencyBackupResult,
+  type ProgressCallback,
+  type ResolvedSharedSnapshot,
+  type SerializedProjectSnapshot,
+  type SerializedStageImageSnapshot,
+} from './portableVaultArchive';
 
-export { renderFrameComposite };
+export {
+  ExportCancelledError,
+  SAFE_IMPORT_MIMES,
+  createProjectShareLink,
+  createStageImageShareLink,
+  exportEmergencyStudioBackupZip,
+  getBootSharedSnapshotOnce,
+  importPortableBackupZip,
+  importPortableVaultProjectsZip,
+  isExportCancelledError,
+  publishSharePayload,
+  remapMasterRigBlobs,
+  renderFrameComposite,
+  resetBootSharedSnapshotForTests,
+  resolveSharedSnapshotFromLocation,
+  sanitizeImportMime,
+  triggerArchiveDownload,
+  type EmergencyBackupOptions,
+  type EmergencyBackupResult,
+  type ProgressCallback,
+  type ResolvedSharedSnapshot,
+  type SerializedProjectSnapshot,
+  type SerializedStageImageSnapshot,
+};
 
-export type ProgressCallback = (label: string, percent: number) => void;
+/** Canonical alias for single-click project share URL generation (`portableVaultArchive`) */
+export const createShareUrlForProject = createProjectShareLink;
 
-/** Strict allowlist of safe media MIME types accepted during archive imports (prevents Stored XSS via SVG/HTML blobs) */
-export const SAFE_IMPORT_MIMES = new Set<string>([
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'audio/webm',
-  'audio/wav',
-  'audio/mpeg',
-  'audio/mp4',
-  'audio/ogg',
-]);
+/** Legacy archive error translation key registry preserved for backward compatibility */
+export const LEGACY_BACKUP_ERROR_KEYS: Readonly<Record<string, TranslationKey>> = Object.freeze({
+  INVALID_FORMAT: 'backupInvalidErr',
+  ARCHIVE_TOO_LARGE: 'backupTooLargeErr',
+  CORRUPT_DATA: 'backupCorruptDataErr',
+});
 
-export function sanitizeImportMime(
-  rawMime: string | undefined,
-  fallback: 'image/png' | 'audio/webm' = 'image/png'
-): string {
-  if (!rawMime) return fallback;
-  const base = rawMime.split(';')[0].trim().toLowerCase();
-  return SAFE_IMPORT_MIMES.has(base) ? base : fallback;
+const MIN_VALID_EXPORT_BYTES = 256;
+
+export interface ExportCancellationOptions {
+  signal?: AbortSignal;
+  shouldAbort?: () => boolean;
 }
 
 function getActiveLocale(explicit?: StudioLocale): StudioLocale {
@@ -69,6 +99,127 @@ function getActiveLocale(explicit?: StudioLocale): StudioLocale {
   } catch {
     return 'tr';
   }
+}
+
+function isAbortRequested(signal?: AbortSignal, shouldAbort?: () => boolean): boolean {
+  return Boolean(signal?.aborted || shouldAbort?.());
+}
+
+function throwIfExportAborted(
+  signal?: AbortSignal,
+  shouldAbort?: () => boolean,
+  locale?: StudioLocale
+): void {
+  if (isAbortRequested(signal, shouldAbort)) {
+    throw new ExportCancelledError(translate(getActiveLocale(locale), 'exportCancelledToast'));
+  }
+}
+
+function assertNonEmptyExportBlob(
+  blob: Blob | null | undefined,
+  locale?: StudioLocale,
+  minBytes = MIN_VALID_EXPORT_BYTES
+): Blob {
+  if (!blob || !(blob instanceof Blob) || blob.size < minBytes) {
+    throw new Error(translate(getActiveLocale(locale), 'exportErrOutputTooSmall'));
+  }
+  return blob;
+}
+
+function zeroCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  try {
+    canvas.width = 0;
+    canvas.height = 0;
+  } catch {
+    // ignore non-DOM test mocks
+  }
+}
+
+function sleepAbortable(
+  ms: number,
+  signal?: AbortSignal,
+  shouldAbort?: () => boolean,
+  locale?: StudioLocale
+): Promise<void> {
+  throwIfExportAborted(signal, shouldAbort, locale);
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new ExportCancelledError(translate(getActiveLocale(locale), 'exportCancelledToast')));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (isAbortRequested(signal, shouldAbort)) {
+        reject(new ExportCancelledError(translate(getActiveLocale(locale), 'exportCancelledToast')));
+      } else {
+        resolve();
+      }
+    }, Math.max(0, ms));
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  if (isExportCancelledError(err)) return true;
+  if (err && typeof err === 'object' && 'name' in err) {
+    return (err as { name?: unknown }).name === 'AbortError';
+  }
+  return false;
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  shouldAbort?: () => boolean,
+  locale?: StudioLocale
+): Promise<T> {
+  const makeCancelErr = () =>
+    new ExportCancelledError(translate(getActiveLocale(locale), 'exportCancelledToast'));
+  if (isAbortRequested(signal, shouldAbort)) {
+    promise.catch(() => undefined);
+    return Promise.reject(makeCancelErr());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(makeCancelErr());
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (isAbortRequested(signal, shouldAbort)) {
+          reject(makeCancelErr());
+        } else {
+          resolve(val);
+        }
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (isAbortLikeError(err) || isAbortRequested(signal, shouldAbort)) {
+          reject(isExportCancelledError(err) ? err : makeCancelErr());
+        } else {
+          reject(err);
+        }
+      }
+    );
+  });
 }
 
 /**
@@ -129,14 +280,39 @@ function sanitizeName(name: string): string {
 }
 
 export function triggerDownload(blob: Blob, filename: string): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return;
+  }
   const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    if (document.body && typeof document.body.appendChild === 'function') {
+      document.body.appendChild(a);
+    }
+    if (typeof a.click === 'function') {
+      a.click();
+    }
+    if (document.body && typeof document.body.removeChild === 'function') {
+      try {
+        document.body.removeChild(a);
+      } catch {
+        // ignore detached mock node
+      }
+    }
+  } finally {
+    const timer = setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }, 1500);
+    if (typeof (timer as unknown as { unref?: () => void })?.unref === 'function') {
+      (timer as unknown as { unref: () => void }).unref();
+    }
+  }
 }
 
 /** Collects flattened (scene, frame, frameIdxInScene) pairs for single-scene or full-movie export */
@@ -162,6 +338,7 @@ function collectRenderItems(
   const items: { scene: StudioScene; frame: CelFrame; indexInScene: number }[] = [];
   for (let s = 0; s < scenes.length; s++) {
     const scene = scenes[s];
+    if (!Array.isArray(scene.frames)) continue;
     for (let i = 0; i < scene.frames.length; i++) {
       items.push({ scene, frame: scene.frames[i], indexInScene: i });
     }
@@ -170,10 +347,11 @@ function collectRenderItems(
 }
 
 /**
- * 1. Real Video Export (WebCodecs H.264 fastStart MP4 primary path, MediaRecorder fallback)
+ * 1. Real Video Export (WebCodecs H.264 fastStart MP4 primary path, MediaRecorder fallback ONLY when WebCodecs unavailable)
  * - O(1) Streaming Frame Composition (< 35 MB RAM even on 200+ frame HD movies!)
  * - OfflineAudioContext sample-accurate `volume` + `voiceEffect` (`chipmunk`/`giant`/`robot`)
  * - Optional 1-click 9:16 Reels (`1080x1920`) & 1:1 Square (`1080x1080`) framing
+ * - Enforces `VETO-S3-08` (never falls back to `MediaRecorder` on `ExportCancelledError`) & `VETO-S3-10` (`>= 256 B` lock)
  */
 export async function exportVideoWithAudio(
   project: StudioProject,
@@ -183,9 +361,15 @@ export async function exportVideoWithAudio(
     aspectPreset?: ExportAspectPreset;
     allScenes?: boolean;
     includeSeal?: boolean;
+    locale?: StudioLocale;
+    signal?: AbortSignal;
+    shouldAbort?: () => boolean;
     onProgress?: ProgressCallback;
   }
 ): Promise<{ filename: string; mimeType: string; blob: Blob }> {
+  const loc = getActiveLocale(options.locale);
+  throwIfExportAborted(options.signal, options.shouldAbort, loc);
+
   const aspectPreset = options.aspectPreset ?? 'native';
   const { width: w, height: h } = resolveExportDimensions(
     project.width,
@@ -202,8 +386,8 @@ export async function exportVideoWithAudio(
       exposureToItemIdx.push(i);
     }
   }
-  if (exposureToItemIdx.length === 0) {
-    throw new Error('Dışa aktarılacak kare yok');
+  if (items.length === 0 || exposureToItemIdx.length === 0) {
+    throw new Error(translate(loc, 'exportErrEmptyFrames'));
   }
 
   const totalExposures = exposureToItemIdx.length;
@@ -214,32 +398,40 @@ export async function exportVideoWithAudio(
     : 0;
   const sealStartIdx = Math.max(0, effectiveEncodedFrames - sealFrames);
 
-  // O(1) single-item LRU canvas cache so `hold > 1` reuses the composite with zero re-rendering
-  // and 200-frame projects stay under 35 MB instead of allocating 737 MB of canvases!
   let cachedItemIdx = -1;
   let cachedItemCanvas: HTMLCanvasElement | null = null;
   const getCompositeForExposure = async (exposureIdx: number): Promise<HTMLCanvasElement> => {
+    throwIfExportAborted(options.signal, options.shouldAbort, loc);
     const clampedIdx = Math.max(0, Math.min(exposureToItemIdx.length - 1, exposureIdx));
     const itemIdx = exposureToItemIdx[clampedIdx];
     if (itemIdx === cachedItemIdx && cachedItemCanvas) {
       return cachedItemCanvas;
     }
+    if (cachedItemCanvas) {
+      zeroCanvas(cachedItemCanvas);
+      cachedItemCanvas = null;
+    }
     const it = items[itemIdx];
-    cachedItemCanvas = await renderFrameComposite(project, it.frame, {
+    const rendered = await renderFrameComposite(project, it.frame, {
       width: w,
       height: h,
       hideRoughBlue: options.hideRoughBlue,
       scene: it.scene,
       frameIndexInScene: it.indexInScene,
     });
+    if (isAbortRequested(options.signal, options.shouldAbort)) {
+      zeroCanvas(rendered);
+      throw new ExportCancelledError(translate(loc, 'exportCancelledToast'));
+    }
+    cachedItemCanvas = rendered;
     cachedItemIdx = itemIdx;
     return cachedItemCanvas;
   };
 
-  options.onProgress?.('Ses ve kareler hazırlanıyor…', 10);
+  options.onProgress?.(translate(loc, 'exportPreparing'), 10);
 
-  // Decode & pre-render project audio with exact `volume` and `voiceEffect` via OfflineAudioContext!
   let audioCtx: AudioContext | null = null;
+  let audioDestStream: MediaStream | null = null;
   let processedAudio: AudioBuffer | null = null;
   let canvas: HTMLCanvasElement | null = null;
   let videoStream: MediaStream | null = null;
@@ -250,6 +442,7 @@ export async function exportVideoWithAudio(
   try {
     if (project.audio && !project.audio.muted && project.audio.volume > 0.001) {
       const audioBlob = await loadBlob(project.audio.blobKey);
+      throwIfExportAborted(options.signal, options.shouldAbort, loc);
       if (audioBlob) {
         const AC =
           typeof window !== 'undefined'
@@ -261,6 +454,7 @@ export async function exportVideoWithAudio(
           const rawDecoded = await audioCtx
             .decodeAudioData((await audioBlob.arrayBuffer()).slice(0))
             .catch(() => null);
+          throwIfExportAborted(options.signal, options.shouldAbort, loc);
           if (rawDecoded) {
             const clipDurationSec = effectiveEncodedFrames / project.fps;
             processedAudio = await renderAudioTrackOffline({
@@ -270,6 +464,7 @@ export async function exportVideoWithAudio(
               voiceEffect: project.audio.voiceEffect ?? 'natural',
               loop: false,
             }).catch(() => rawDecoded);
+            throwIfExportAborted(options.signal, options.shouldAbort, loc);
           }
         }
       }
@@ -282,38 +477,57 @@ export async function exportVideoWithAudio(
 
     // PATH 1 (PRIMARY UNIVERSAL REAL MP4): Always prefer offline WebCodecs H.264 + mp4-muxer (`fastStart`, `moof = false`)!
     if (support.webCodecsMp4) {
-      const mp4Blob = await encodeFramesToMp4WebCodecs({
-        width: w,
-        height: h,
-        fps: project.fps,
-        totalFrames: totalExposures,
-        audioBuffer: processedAudio,
-        audioVolume: 1,
-        drawFrame: async (fctx, i, fw, fh) => {
-          const frameCanvas = await getCompositeForExposure(i);
-          fctx.drawImage(frameCanvas, 0, 0, fw, fh);
-          if (options.includeSeal && i >= sealStartIdx) {
-            const progress = (i - sealStartIdx + 1) / Math.max(1, sealFrames);
-            drawKagitSealStamp(fctx, fw, fh, Math.min(0.92, progress * 1.4));
-          }
-        },
-        onProgress: (done, total) => {
-          options.onProgress?.(
-            `MP4 hazırlanıyor (${done}/${total})`,
-            16 + Math.round((done / Math.max(1, total)) * 80)
-          );
-        },
-      });
+      let mp4Blob: Blob | null = null;
+      try {
+        mp4Blob = await encodeFramesToMp4WebCodecs({
+          width: w,
+          height: h,
+          fps: project.fps,
+          totalFrames: totalExposures,
+          audioBuffer: processedAudio,
+          audioVolume: 1,
+          signal: options.signal,
+          shouldAbort: options.shouldAbort,
+          drawFrame: async (fctx, i, fw, fh) => {
+            throwIfExportAborted(options.signal, options.shouldAbort, loc);
+            const frameCanvas = await getCompositeForExposure(i);
+            fctx.drawImage(frameCanvas, 0, 0, fw, fh);
+            if (options.includeSeal && i >= sealStartIdx) {
+              const progress = (i - sealStartIdx + 1) / Math.max(1, sealFrames);
+              drawKagitSealStamp(fctx, fw, fh, Math.min(0.92, progress * 1.4));
+            }
+          },
+          onProgress: (done, total) => {
+            throwIfExportAborted(options.signal, options.shouldAbort, loc);
+            options.onProgress?.(
+              `MP4 (${done}/${total})`,
+              16 + Math.round((done / Math.max(1, total)) * 80)
+            );
+          },
+        });
+      } catch (err) {
+        // VETO-S3-08: NEVER fall back to MediaRecorder when user cancelled or encoder threw!
+        if (isAbortLikeError(err) || isAbortRequested(options.signal, options.shouldAbort)) {
+          throw isExportCancelledError(err)
+            ? err
+            : new ExportCancelledError(translate(loc, 'exportCancelledToast'));
+        }
+        throw err;
+      }
 
-      if (mp4Blob && mp4Blob.size >= 512) {
+      if (mp4Blob !== null) {
+        throwIfExportAborted(options.signal, options.shouldAbort, loc);
+        const validMp4 = assertNonEmptyExportBlob(mp4Blob, loc, MIN_VALID_EXPORT_BYTES);
         const filename = `${sanitizeName(project.name)}_${suffix}.mp4`;
-        triggerDownload(mp4Blob, filename);
-        options.onProgress?.('MP4 Video hazır!', 100);
-        return { filename, mimeType: 'video/mp4', blob: mp4Blob };
+        triggerDownload(validMp4, filename);
+        options.onProgress?.('MP4!', 100);
+        return { filename, mimeType: 'video/mp4', blob: validMp4 };
       }
     }
 
-    // PATH 2: Hardened Audio-Aware MediaRecorder Fallback
+    // PATH 2: Hardened Audio-Aware MediaRecorder Fallback (ONLY when WebCodecs returned `null` because unsupported)
+    throwIfExportAborted(options.signal, options.shouldAbort, loc);
+
     const hasAudio = Boolean(processedAudio && project.audio && !project.audio.muted);
     canvas = document.createElement('canvas');
     canvas.width = w;
@@ -322,9 +536,7 @@ export async function exportVideoWithAudio(
 
     const chosen = pickBestMediaRecorderFormat(hasAudio);
     if (!chosen || typeof canvas.captureStream !== 'function') {
-      throw new Error(
-        'Bu uygulama içi tarayıcı video kaydını desteklemiyor — Paylaşımlık GIF indirebilir veya Chrome/Safari ile açabilirsin.'
-      );
+      throw new Error(translate(loc, 'exportWebViewFallbackToast'));
     }
 
     videoStream = canvas.captureStream(project.fps);
@@ -332,6 +544,7 @@ export async function exportVideoWithAudio(
 
     if (audioCtx && processedAudio && hasAudio) {
       const dest = audioCtx.createMediaStreamDestination();
+      audioDestStream = dest.stream;
       audioSource = audioCtx.createBufferSource();
       audioSource.buffer = processedAudio;
       audioSource.connect(dest);
@@ -348,7 +561,7 @@ export async function exportVideoWithAudio(
     };
     const stopped = new Promise<void>((resolve, reject) => {
       recorder!.onstop = () => resolve();
-      recorder!.onerror = () => reject(new Error('Video kaydı sırasında hata oluştu.'));
+      recorder!.onerror = () => reject(new Error(translate(loc, 'exportFailed')));
     });
 
     recorder.start();
@@ -358,6 +571,7 @@ export async function exportVideoWithAudio(
     const startMs = performance.now();
 
     for (let i = 0; i < effectiveEncodedFrames; i++) {
+      throwIfExportAborted(options.signal, options.shouldAbort, loc);
       const frameCanvas = await getCompositeForExposure(i);
       ctx.drawImage(frameCanvas, 0, 0, w, h);
       if (options.includeSeal && i >= sealStartIdx) {
@@ -365,26 +579,28 @@ export async function exportVideoWithAudio(
         drawKagitSealStamp(ctx, w, h, Math.min(0.92, progress * 1.4));
       }
       options.onProgress?.(
-        `Video kaydediliyor (${i + 1}/${effectiveEncodedFrames})`,
+        `(${i + 1}/${effectiveEncodedFrames})`,
         16 + Math.round(((i + 1) / effectiveEncodedFrames) * 80)
       );
       const targetTime = startMs + (i + 1) * frameDurationMs;
       const wait = Math.max(0, targetTime - performance.now());
-      await new Promise((r) => setTimeout(r, wait));
+      await sleepAbortable(wait, options.signal, options.shouldAbort, loc);
     }
 
     if (recorder.state !== 'inactive') {
       recorder.stop();
     }
     await stopped;
+    throwIfExportAborted(options.signal, options.shouldAbort, loc);
 
-    const blob = new Blob(chunks, { type: chosen.mime });
-    if (blob.size < 256) {
-      throw new Error('Video kaydı boş veri üretti — lütfen GIF veya farklı tarayıcı deneyin.');
-    }
+    const blob = assertNonEmptyExportBlob(
+      new Blob(chunks, { type: chosen.mime }),
+      loc,
+      MIN_VALID_EXPORT_BYTES
+    );
     const filename = `${sanitizeName(project.name)}_${suffix}.${chosen.ext}`;
     triggerDownload(blob, filename);
-    options.onProgress?.('Video hazır!', 100);
+    options.onProgress?.('100%', 100);
     return { filename, mimeType: chosen.mime, blob };
   } finally {
     if (recorder && recorder.state !== 'inactive') {
@@ -406,6 +622,9 @@ export async function exportVideoWithAudio(
         // ignore
       }
     }
+    if (audioDestStream) {
+      audioDestStream.getTracks().forEach((t) => t.stop());
+    }
     if (combinedStream) {
       combinedStream.getTracks().forEach((t) => t.stop());
     }
@@ -415,38 +634,40 @@ export async function exportVideoWithAudio(
     if (audioCtx) {
       await audioCtx.close().catch(() => {});
     }
-    if (canvas) {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-    if (cachedItemCanvas) {
-      (cachedItemCanvas as HTMLCanvasElement).width = 0;
-      (cachedItemCanvas as HTMLCanvasElement).height = 0;
-      cachedItemCanvas = null;
-    }
+    zeroCanvas(canvas);
+    zeroCanvas(cachedItemCanvas);
+    cachedItemCanvas = null;
   }
 }
 
 /**
  * 1B. Shareable "Before / After" Reels Clip (Paper Photo OR Blue Rough -> Final Colored Cel Wipe!)
- * Respects `frame.hold` timing and uses WebCodecs H.264 MP4 primary path!
+ * Respects `frame.hold` timing, enforces `AbortSignal` / `ExportCancelledError` (`VETO-S3-08`), and `< 256 B` output guard!
  */
 export async function exportBeforeAfterReel(
   project: StudioProject,
   onProgress?: ProgressCallback,
   includeSeal = true,
-  aspectPreset: ExportAspectPreset = 'native'
+  aspectPreset: ExportAspectPreset = 'native',
+  cancelOpts?: ExportCancellationOptions & { locale?: StudioLocale }
 ): Promise<{ filename: string; blob: Blob; mimeType: string }> {
+  const loc = getActiveLocale(cancelOpts?.locale);
+  const signal = cancelOpts?.signal;
+  const shouldAbort = cancelOpts?.shouldAbort;
+  throwIfExportAborted(signal, shouldAbort, loc);
+
+  const frames = project.frames;
+  if (!Array.isArray(frames) || frames.length === 0) {
+    throw new Error(translate(loc, 'exportErrEmptyFrames'));
+  }
+
   const baseScale: 1 | 0.75 | 0.5 = project.width > 1280 ? 0.75 : 1;
   const { width: w, height: h } = resolveExportDimensions(
     Math.min(960, project.width),
-    Math.round((project.height / project.width) * Math.min(960, project.width)),
+    Math.round((project.height / Math.max(1, project.width)) * Math.min(960, project.width)),
     baseScale,
     aspectPreset
   );
-
-  const frames = project.frames;
-  if (frames.length === 0) throw new Error('Kare yok');
 
   const pairs: { before: HTMLCanvasElement; after: HTMLCanvasElement; hold: number }[] = [];
   let canvas: HTMLCanvasElement | null = null;
@@ -454,154 +675,188 @@ export async function exportBeforeAfterReel(
   let recorder: MediaRecorder | null = null;
 
   try {
-  for (let i = 0; i < frames.length; i++) {
-    const f = frames[i];
-    const before = document.createElement('canvas');
-    before.width = w;
-    before.height = h;
-    const bctx = before.getContext('2d')!;
-    bctx.fillStyle = '#EAE0CC';
-    bctx.fillRect(0, 0, w, h);
-    if (f.paperOriginalBlobKey) {
-      const origBmp = await getBlobBitmap(f.paperOriginalBlobKey);
-      if (origBmp) {
-        const s = Math.min(w / Math.max(1, origBmp.width), h / Math.max(1, origBmp.height));
-        const dw = Math.round(origBmp.width * s);
-        const dh = Math.round(origBmp.height * s);
-        bctx.drawImage(origBmp, Math.round((w - dw) / 2), Math.round((h - dh) / 2), dw, dh);
+    for (let i = 0; i < frames.length; i++) {
+      throwIfExportAborted(signal, shouldAbort, loc);
+      const f = frames[i];
+      const before = document.createElement('canvas');
+      before.width = w;
+      before.height = h;
+      const bctx = before.getContext('2d')!;
+      bctx.fillStyle = '#EAE0CC';
+      bctx.fillRect(0, 0, w, h);
+
+      if (f.paperOriginalBlobKey) {
+        const origBmp = await getBlobBitmap(f.paperOriginalBlobKey);
+        if (origBmp) {
+          const s = Math.min(w / Math.max(1, origBmp.width), h / Math.max(1, origBmp.height));
+          const dw = Math.round(origBmp.width * s);
+          const dh = Math.round(origBmp.height * s);
+          bctx.drawImage(origBmp, Math.round((w - dw) / 2), Math.round((h - dh) / 2), dw, dh);
+        }
+      } else {
+        const roughOnlyProject: StudioProject = {
+          ...project,
+          backgroundBlobKey: null,
+        };
+        const roughFrame: CelFrame = {
+          ...f,
+          layers: f.layers.filter((l) => l.role !== 'color'),
+        };
+        const rc = await renderFrameComposite(roughOnlyProject, roughFrame, {
+          width: w,
+          height: h,
+          hideRoughBlue: false,
+          frameIndexInScene: i,
+        });
+        try {
+          bctx.drawImage(rc, 0, 0, w, h);
+        } finally {
+          zeroCanvas(rc);
+        }
       }
-    } else {
-      const roughOnlyProject: StudioProject = {
-        ...project,
-        backgroundBlobKey: null,
-      };
-      const roughFrame: CelFrame = {
-        ...f,
-        layers: f.layers.filter((l) => l.role !== 'color'),
-      };
-      const rc = await renderFrameComposite(roughOnlyProject, roughFrame, {
+
+      throwIfExportAborted(signal, shouldAbort, loc);
+      const after = await renderFrameComposite(project, f, {
         width: w,
         height: h,
-        hideRoughBlue: false,
+        hideRoughBlue: true,
         frameIndexInScene: i,
       });
-      bctx.drawImage(rc, 0, 0, w, h);
+      pairs.push({ before, after, hold: Math.max(1, f.hold) });
+      onProgress?.(
+        `(${i + 1}/${frames.length})`,
+        Math.round(((i + 1) / frames.length) * 38)
+      );
     }
 
-    const after = await renderFrameComposite(project, f, {
-      width: w,
-      height: h,
-      hideRoughBlue: true,
-      frameIndexInScene: i,
+    const singlePassIndices: number[] = [];
+    for (let i = 0; i < pairs.length; i++) {
+      for (let k = 0; k < pairs[i].hold; k++) singlePassIndices.push(i);
+    }
+    if (singlePassIndices.length === 0) {
+      throw new Error(translate(loc, 'exportErrEmptyFrames'));
+    }
+
+    const totalSteps = Math.max(24, singlePassIndices.length * 2);
+    const sealSteps = Math.max(4, Math.round(project.fps * 0.45));
+
+    const renderWipeStep = (ctx: CanvasRenderingContext2D, s: number, cw: number, ch: number) => {
+      const pairIdx = singlePassIndices[s % singlePassIndices.length];
+      const pair = pairs[pairIdx];
+      const t = s / Math.max(1, totalSteps - 1);
+      const splitX = Math.round(t * cw);
+
+      ctx.drawImage(pair.after, 0, 0, cw, ch);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(splitX, 0, cw - splitX, ch);
+      ctx.clip();
+      ctx.drawImage(pair.before, 0, 0, cw, ch);
+      ctx.restore();
+
+      ctx.strokeStyle = '#E54D2E';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(splitX, 0);
+      ctx.lineTo(splitX, ch);
+      ctx.stroke();
+
+      if (includeSeal && s >= totalSteps - sealSteps) {
+        const p = (s - (totalSteps - sealSteps) + 1) / sealSteps;
+        drawKagitSealStamp(ctx, cw, ch, Math.min(0.92, p * 1.4));
+      }
+    };
+
+    const support = detectVideoExportSupport();
+    if (support.webCodecsMp4) {
+      let mp4Blob: Blob | null = null;
+      try {
+        mp4Blob = await encodeFramesToMp4WebCodecs({
+          width: w,
+          height: h,
+          fps: project.fps,
+          totalFrames: totalSteps,
+          signal,
+          shouldAbort,
+          drawFrame: (fctx, s, fw, fh) => {
+            throwIfExportAborted(signal, shouldAbort, loc);
+            renderWipeStep(fctx, Math.min(s, totalSteps - 1), fw, fh);
+          },
+          onProgress: (done, total) => {
+            throwIfExportAborted(signal, shouldAbort, loc);
+            onProgress?.(
+              `MP4 (${done}/${total})`,
+              40 + Math.round((done / Math.max(1, total)) * 56)
+            );
+          },
+        });
+      } catch (err) {
+        // VETO-S3-08: Never fall back to MediaRecorder when user cancelled!
+        if (isAbortLikeError(err) || isAbortRequested(signal, shouldAbort)) {
+          throw isExportCancelledError(err)
+            ? err
+            : new ExportCancelledError(translate(loc, 'exportCancelledToast'));
+        }
+        throw err;
+      }
+
+      if (mp4Blob !== null) {
+        throwIfExportAborted(signal, shouldAbort, loc);
+        const validMp4 = assertNonEmptyExportBlob(mp4Blob, loc, MIN_VALID_EXPORT_BYTES);
+        const filename = `${sanitizeName(project.name)}_donusum_klip.mp4`;
+        triggerDownload(validMp4, filename);
+        onProgress?.('100%', 100);
+        return { filename, blob: validMp4, mimeType: 'video/mp4' };
+      }
+    }
+
+    throwIfExportAborted(signal, shouldAbort, loc);
+
+    canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { alpha: false })!;
+
+    const chosen = pickBestMediaRecorderFormat(false);
+    if (!chosen || typeof canvas.captureStream !== 'function') {
+      throw new Error(translate(loc, 'exportWebViewFallbackToast'));
+    }
+    const mime = chosen.mime;
+    stream = canvas.captureStream(project.fps);
+    recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4_500_000 });
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = (e) => {
+      if (e.data.size > 0) chunks.push(e.data);
+    };
+    const done = new Promise<Blob>((resolve, reject) => {
+      recorder!.onstop = () => resolve(new Blob(chunks, { type: mime }));
+      recorder!.onerror = () => reject(new Error(translate(loc, 'exportFailed')));
     });
-    pairs.push({ before, after, hold: Math.max(1, f.hold) });
-    onProgress?.(
-      `Karşılaştırma hazırlanıyor (${i + 1}/${frames.length})`,
-      Math.round(((i + 1) / frames.length) * 38)
-    );
-  }
 
-  // Expand according to `frame.hold` exposures and loop at least 2x / >= 24 frames so wipe plays smoothly
-  const singlePassIndices: number[] = [];
-  for (let i = 0; i < pairs.length; i++) {
-    for (let k = 0; k < pairs[i].hold; k++) singlePassIndices.push(i);
-  }
-  const totalSteps = Math.max(24, singlePassIndices.length * 2);
-  const sealSteps = Math.max(4, Math.round(project.fps * 0.45));
+    recorder.start(100);
+    const frameMs = Math.max(40, Math.round(1000 / project.fps));
 
-  const renderWipeStep = (ctx: CanvasRenderingContext2D, s: number, cw: number, ch: number) => {
-    const pairIdx = singlePassIndices[s % singlePassIndices.length];
-    const pair = pairs[pairIdx];
-    const t = s / Math.max(1, totalSteps - 1);
-    const splitX = Math.round(t * cw);
-
-    ctx.drawImage(pair.after, 0, 0, cw, ch);
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(splitX, 0, cw - splitX, ch);
-    ctx.clip();
-    ctx.drawImage(pair.before, 0, 0, cw, ch);
-    ctx.restore();
-
-    ctx.strokeStyle = '#E54D2E';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(splitX, 0);
-    ctx.lineTo(splitX, ch);
-    ctx.stroke();
-
-    if (includeSeal && s >= totalSteps - sealSteps) {
-      const p = (s - (totalSteps - sealSteps) + 1) / sealSteps;
-      drawKagitSealStamp(ctx, cw, ch, Math.min(0.92, p * 1.4));
+    for (let s = 0; s < totalSteps; s++) {
+      throwIfExportAborted(signal, shouldAbort, loc);
+      renderWipeStep(ctx, s, w, h);
+      onProgress?.(
+        `(${s + 1}/${totalSteps})`,
+        42 + Math.round(((s + 1) / totalSteps) * 54)
+      );
+      await sleepAbortable(frameMs, signal, shouldAbort, loc);
     }
-  };
 
-  const support = detectVideoExportSupport();
-  if (support.webCodecsMp4) {
-    const mp4Blob = await encodeFramesToMp4WebCodecs({
-      width: w,
-      height: h,
-      fps: project.fps,
-      totalFrames: totalSteps,
-      drawFrame: (fctx, s, fw, fh) => {
-        renderWipeStep(fctx, Math.min(s, totalSteps - 1), fw, fh);
-      },
-      onProgress: (done, total) => {
-        onProgress?.(
-          `Dönüşüm klibi işleniyor (${done}/${total})`,
-          40 + Math.round((done / Math.max(1, total)) * 56)
-        );
-      },
-    });
-    if (mp4Blob && mp4Blob.size >= 512) {
-      const filename = `${sanitizeName(project.name)}_donusum_klip.mp4`;
-      triggerDownload(mp4Blob, filename);
-      onProgress?.('Dönüşüm klibi indirildi!', 100);
-      return { filename, blob: mp4Blob, mimeType: 'video/mp4' };
+    if (recorder.state !== 'inactive') {
+      recorder.stop();
     }
-  }
+    const rawOut = await done;
+    throwIfExportAborted(signal, shouldAbort, loc);
+    const outBlob = assertNonEmptyExportBlob(rawOut, loc, MIN_VALID_EXPORT_BYTES);
 
-  canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { alpha: false })!;
-
-  const chosen = pickBestMediaRecorderFormat(false);
-  if (!chosen || typeof canvas.captureStream !== 'function') {
-    throw new Error('Bu tarayıcı video klibi kaydını desteklemiyor — GIF indirilebilir.');
-  }
-  const mime = chosen.mime;
-  stream = canvas.captureStream(project.fps);
-  recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4_500_000 });
-  const chunks: Blob[] = [];
-  recorder.ondataavailable = (e) => {
-    if (e.data.size > 0) chunks.push(e.data);
-  };
-  const done = new Promise<Blob>((resolve, reject) => {
-    recorder!.onstop = () => resolve(new Blob(chunks, { type: mime }));
-    recorder!.onerror = () => reject(new Error('Dönüşüm klibi kaydı başarısız oldu.'));
-  });
-
-  recorder.start(100);
-  const frameMs = Math.max(40, Math.round(1000 / project.fps));
-
-  for (let s = 0; s < totalSteps; s++) {
-    renderWipeStep(ctx, s, w, h);
-    onProgress?.(
-      `Dönüşüm klibi işleniyor (${s + 1}/${totalSteps})`,
-      42 + Math.round(((s + 1) / totalSteps) * 54)
-    );
-    await new Promise((r) => setTimeout(r, frameMs));
-  }
-
-  if (recorder.state !== 'inactive') {
-    recorder.stop();
-  }
-  const outBlob = await done;
-  const filename = `${sanitizeName(project.name)}_donusum_klip.${chosen.ext}`;
-  triggerDownload(outBlob, filename);
-  onProgress?.('Dönüşüm klibi indirildi!', 100);
-  return { filename, blob: outBlob, mimeType: mime };
+    const filename = `${sanitizeName(project.name)}_donusum_klip.${chosen.ext}`;
+    triggerDownload(outBlob, filename);
+    onProgress?.('100%', 100);
+    return { filename, blob: outBlob, mimeType: mime };
   } finally {
     if (recorder && recorder.state !== 'inactive') {
       try {
@@ -613,21 +868,16 @@ export async function exportBeforeAfterReel(
     if (stream) {
       stream.getTracks().forEach((t) => t.stop());
     }
-    if (canvas) {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
+    zeroCanvas(canvas);
     for (const p of pairs) {
-      p.before.width = 0;
-      p.before.height = 0;
-      p.after.width = 0;
-      p.after.height = 0;
+      zeroCanvas(p.before);
+      zeroCanvas(p.after);
     }
   }
 }
 
 /**
- * 2. Real Adaptive Median-Cut 256-Color Animated GIF via Web Worker
+ * 2. Real Adaptive Median-Cut 256-Color Animated GIF via Web Worker (`AbortSignal` & `< 256 B` hardened)
  */
 export async function exportAnimatedGif(
   project: StudioProject,
@@ -636,9 +886,20 @@ export async function exportAnimatedGif(
     maxWidth?: number;
     aspectPreset?: ExportAspectPreset;
     allScenes?: boolean;
+    locale?: StudioLocale;
+    signal?: AbortSignal;
+    shouldAbort?: () => boolean;
     onProgress?: ProgressCallback;
   }
 ): Promise<{ filename: string; blob: Blob; mimeType: string }> {
+  const loc = getActiveLocale(options.locale);
+  throwIfExportAborted(options.signal, options.shouldAbort, loc);
+
+  const items = collectRenderItems(project, options.allScenes ?? false);
+  if (items.length === 0) {
+    throw new Error(translate(loc, 'exportErrEmptyFrames'));
+  }
+
   const maxW = options.maxWidth ?? 640;
   const rawTarget = resolveExportDimensions(
     project.width,
@@ -649,10 +910,10 @@ export async function exportAnimatedGif(
   const scale = Math.min(1, maxW / Math.max(rawTarget.width, rawTarget.height * 0.6));
   const w = Math.max(64, Math.round(rawTarget.width * scale));
   const h = Math.max(64, Math.round(rawTarget.height * scale));
-  const items = collectRenderItems(project, options.allScenes ?? false);
 
   const gifFrames: { rgba: Uint8ClampedArray; hold: number }[] = [];
   for (let i = 0; i < items.length; i++) {
+    throwIfExportAborted(options.signal, options.shouldAbort, loc);
     const it = items[i];
     const c = await renderFrameComposite(project, it.frame, {
       width: w,
@@ -661,25 +922,41 @@ export async function exportAnimatedGif(
       scene: it.scene,
       frameIndexInScene: it.indexInScene,
     });
-    const rgba = c.getContext('2d')!.getImageData(0, 0, w, h).data;
-    gifFrames.push({ rgba, hold: Math.max(1, it.frame.hold) });
+    try {
+      const rgba = c.getContext('2d')!.getImageData(0, 0, w, h).data;
+      gifFrames.push({ rgba, hold: Math.max(1, it.frame.hold) });
+    } finally {
+      zeroCanvas(c);
+    }
     options.onProgress?.(
-      `GIF kareleri okunuyor (${i + 1}/${items.length})`,
+      `GIF (${i + 1}/${items.length})`,
       Math.round(((i + 1) / items.length) * 55)
     );
   }
 
-  options.onProgress?.('Paylaşımlık GIF hazırlanıyor…', 70);
+  throwIfExportAborted(options.signal, options.shouldAbort, loc);
+  options.onProgress?.('GIF…', 70);
   const delayCs = Math.max(2, Math.round(100 / project.fps));
-  const gifBlob = await runGifEncode({ width: w, height: h, delayCs, frames: gifFrames });
+  const rawGif = await raceWithAbort(
+    runGifEncode(
+      { width: w, height: h, delayCs, frames: gifFrames },
+      { signal: options.signal }
+    ),
+    options.signal,
+    options.shouldAbort,
+    loc
+  );
+  throwIfExportAborted(options.signal, options.shouldAbort, loc);
+
+  const gifBlob = assertNonEmptyExportBlob(rawGif, loc, MIN_VALID_EXPORT_BYTES);
   const filename = `${sanitizeName(project.name)}.gif`;
   triggerDownload(gifBlob, filename);
-  options.onProgress?.('GIF indirildi!', 100);
+  options.onProgress?.('100%', 100);
   return { filename, blob: gifBlob, mimeType: 'image/gif' };
 }
 
 /**
- * 3. Single-File ZIP PNG Sequence
+ * 3. Single-File ZIP PNG Sequence (`AbortSignal`, `0`-frame & `< 256 B` hardened)
  */
 export async function exportPngSequenceZip(
   project: StudioProject,
@@ -687,14 +964,25 @@ export async function exportPngSequenceZip(
     hideRoughBlue: boolean;
     transparentBg: boolean;
     allScenes?: boolean;
+    locale?: StudioLocale;
+    signal?: AbortSignal;
+    shouldAbort?: () => boolean;
     onProgress?: ProgressCallback;
   }
 ): Promise<{ filename: string; blob: Blob; mimeType: string }> {
+  const loc = getActiveLocale(options.locale);
+  throwIfExportAborted(options.signal, options.shouldAbort, loc);
+
+  const items = collectRenderItems(project, options.allScenes ?? false);
+  if (items.length === 0) {
+    throw new Error(translate(loc, 'exportErrEmptyFrames'));
+  }
+
   const entries: ZipEntryInput[] = [];
   const base = sanitizeName(project.name);
-  const items = collectRenderItems(project, options.allScenes ?? false);
 
   for (let i = 0; i < items.length; i++) {
+    throwIfExportAborted(options.signal, options.shouldAbort, loc);
     const it = items[i];
     const c = await renderFrameComposite(project, it.frame, {
       hideRoughBlue: options.hideRoughBlue,
@@ -702,21 +990,28 @@ export async function exportPngSequenceZip(
       scene: it.scene,
       frameIndexInScene: it.indexInScene,
     });
-    const png = await canvasToPngBlob(c);
+    let pngBytes: Uint8Array;
+    try {
+      const png = await canvasToPngBlob(c);
+      pngBytes = new Uint8Array(await png.arrayBuffer());
+    } finally {
+      zeroCanvas(c);
+    }
     entries.push({
       name: `${base}_${String(i + 1).padStart(4, '0')}.png`,
-      data: new Uint8Array(await png.arrayBuffer()),
+      data: pngBytes,
     });
     options.onProgress?.(
-      `PNG paketleniyor (${i + 1}/${items.length})`,
+      `PNG (${i + 1}/${items.length})`,
       Math.round(((i + 1) / items.length) * 90)
     );
   }
 
-  const zipBlob = buildZipBlob(entries);
+  throwIfExportAborted(options.signal, options.shouldAbort, loc);
+  const zipBlob = assertNonEmptyExportBlob(buildZipBlob(entries), loc, MIN_VALID_EXPORT_BYTES);
   const filename = `${base}_png_dizisi.zip`;
   triggerDownload(zipBlob, filename);
-  options.onProgress?.('ZIP indirildi!', 100);
+  options.onProgress?.('100%', 100);
   return { filename, blob: zipBlob, mimeType: 'application/zip' };
 }
 
@@ -730,15 +1025,23 @@ export async function exportSpriteSheetZip(
     transparentBg: boolean;
     cellWidth?: number;
     allScenes?: boolean;
+    locale?: StudioLocale;
+    signal?: AbortSignal;
+    shouldAbort?: () => boolean;
     onProgress?: ProgressCallback;
   }
 ): Promise<{ filename: string; blob: Blob; mimeType: string }> {
+  const loc = getActiveLocale(options.locale);
+  throwIfExportAborted(options.signal, options.shouldAbort, loc);
+
   const items = collectRenderItems(project, options.allScenes ?? false);
   const count = items.length;
-  if (count === 0) throw new Error('Kare bulunamadı');
+  if (count === 0) {
+    throw new Error(translate(loc, 'exportErrEmptyFrames'));
+  }
 
   const cellW = options.cellWidth ?? Math.min(512, project.width);
-  const cellH = Math.round((project.height / project.width) * cellW);
+  const cellH = Math.max(16, Math.round((project.height / Math.max(1, project.width)) * cellW));
   const cols = Math.ceil(Math.sqrt(count));
   const rows = Math.ceil(count / cols);
 
@@ -749,63 +1052,79 @@ export async function exportSpriteSheetZip(
 
   const metaFrames: { frame: number; x: number; y: number; w: number; h: number; hold: number }[] = [];
 
-  for (let i = 0; i < count; i++) {
-    const it = items[i];
-    const c = await renderFrameComposite(project, it.frame, {
-      width: cellW,
-      height: cellH,
-      hideRoughBlue: options.hideRoughBlue,
-      transparentBg: options.transparentBg,
-      scene: it.scene,
-      frameIndexInScene: it.indexInScene,
-    });
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    sctx.drawImage(c, col * cellW, row * cellH);
-    metaFrames.push({
-      frame: i,
-      x: col * cellW,
-      y: row * cellH,
-      w: cellW,
-      h: cellH,
-      hold: it.frame.hold,
-    });
-    options.onProgress?.(
-      `Sprite işleniyor (${i + 1}/${count})`,
-      Math.round(((i + 1) / count) * 85)
+  try {
+    for (let i = 0; i < count; i++) {
+      throwIfExportAborted(options.signal, options.shouldAbort, loc);
+      const it = items[i];
+      const c = await renderFrameComposite(project, it.frame, {
+        width: cellW,
+        height: cellH,
+        hideRoughBlue: options.hideRoughBlue,
+        transparentBg: options.transparentBg,
+        scene: it.scene,
+        frameIndexInScene: it.indexInScene,
+      });
+      try {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        sctx.drawImage(c, col * cellW, row * cellH);
+        metaFrames.push({
+          frame: i,
+          x: col * cellW,
+          y: row * cellH,
+          w: cellW,
+          h: cellH,
+          hold: it.frame.hold,
+        });
+      } finally {
+        zeroCanvas(c);
+      }
+      options.onProgress?.(
+        `Sprite (${i + 1}/${count})`,
+        Math.round(((i + 1) / count) * 85)
+      );
+    }
+
+    throwIfExportAborted(options.signal, options.shouldAbort, loc);
+    const pngBlob = await canvasToPngBlob(sheet);
+    throwIfExportAborted(options.signal, options.shouldAbort, loc);
+
+    const base = sanitizeName(project.name);
+    const metaJson = JSON.stringify(
+      {
+        studio: 'INKTROPE Animation Studio',
+        name: project.name,
+        fps: project.fps,
+        columns: cols,
+        rows,
+        cellSize: { width: cellW, height: cellH },
+        sheetSize: { width: sheet.width, height: sheet.height },
+        frames: metaFrames,
+      },
+      null,
+      2
     );
+
+    const zipBlob = assertNonEmptyExportBlob(
+      buildZipBlob([
+        { name: `${base}_spritesheet.png`, data: new Uint8Array(await pngBlob.arrayBuffer()) },
+        { name: `${base}_spritesheet.json`, data: new TextEncoder().encode(metaJson) },
+      ]),
+      loc,
+      MIN_VALID_EXPORT_BYTES
+    );
+
+    const filename = `${base}_spritesheet.zip`;
+    triggerDownload(zipBlob, filename);
+    options.onProgress?.('100%', 100);
+    return { filename, blob: zipBlob, mimeType: 'application/zip' };
+  } finally {
+    zeroCanvas(sheet);
   }
-
-  const pngBlob = await canvasToPngBlob(sheet);
-  const base = sanitizeName(project.name);
-  const metaJson = JSON.stringify(
-    {
-      studio: 'INKTROPE Animation Studio',
-      name: project.name,
-      fps: project.fps,
-      columns: cols,
-      rows,
-      cellSize: { width: cellW, height: cellH },
-      sheetSize: { width: sheet.width, height: sheet.height },
-      frames: metaFrames,
-    },
-    null,
-    2
-  );
-
-  const zipBlob = buildZipBlob([
-    { name: `${base}_spritesheet.png`, data: new Uint8Array(await pngBlob.arrayBuffer()) },
-    { name: `${base}_spritesheet.json`, data: new TextEncoder().encode(metaJson) },
-  ]);
-
-  const filename = `${base}_spritesheet.zip`;
-  triggerDownload(zipBlob, filename);
-  options.onProgress?.('Sprite Sheet hazır!', 100);
-  return { filename, blob: zipBlob, mimeType: 'application/zip' };
 }
 
 /**
- * 5. Printable A4 Pocket Flipbook PDF (with Turkish glyphs, `frame.hold` fidelity & flush right thumb-edge!)
+ * 5. Printable A4 Pocket Flipbook PDF (with Turkish glyphs, `frame.hold` fidelity, `AbortSignal` & `0x0` canvas cleanup)
  */
 export async function exportPrintableFlipbookPdf(
   project: StudioProject,
@@ -813,632 +1132,86 @@ export async function exportPrintableFlipbookPdf(
     hideRoughBlue: boolean;
     allScenes?: boolean;
     locale?: StudioLocale;
+    signal?: AbortSignal;
+    shouldAbort?: () => boolean;
     onProgress?: ProgressCallback;
   }
 ): Promise<{ filename: string; blob: Blob; mimeType: string }> {
+  const loc = getActiveLocale(options.locale);
+  throwIfExportAborted(options.signal, options.shouldAbort, loc);
+
   const items = collectRenderItems(project, options.allScenes ?? false);
+  if (items.length === 0) {
+    throw new Error(translate(loc, 'exportErrEmptyFrames'));
+  }
+
   const canvases: HTMLCanvasElement[] = [];
   const holds: number[] = [];
 
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    const targetW = Math.min(800, project.width);
-    const targetH = Math.round((project.height / project.width) * targetW);
-    const c = await renderFrameComposite(project, it.frame, {
-      width: targetW,
-      height: targetH,
-      hideRoughBlue: options.hideRoughBlue,
-      scene: it.scene,
-      frameIndexInScene: it.indexInScene,
-    });
-    canvases.push(c);
-    holds.push(Math.max(1, it.frame.hold));
-    options.onProgress?.(
-      `Flipbook sayfaları hazırlanıyor (${i + 1}/${items.length})`,
-      Math.round(((i + 1) / items.length) * 75)
-    );
-  }
+  try {
+    for (let i = 0; i < items.length; i++) {
+      throwIfExportAborted(options.signal, options.shouldAbort, loc);
+      const it = items[i];
+      const targetW = Math.min(800, project.width);
+      const targetH = Math.max(16, Math.round((project.height / Math.max(1, project.width)) * targetW));
+      const c = await renderFrameComposite(project, it.frame, {
+        width: targetW,
+        height: targetH,
+        hideRoughBlue: options.hideRoughBlue,
+        scene: it.scene,
+        frameIndexInScene: it.indexInScene,
+      });
+      canvases.push(c);
+      holds.push(Math.max(1, it.frame.hold));
+      options.onProgress?.(
+        `PDF (${i + 1}/${items.length})`,
+        Math.round(((i + 1) / items.length) * 75)
+      );
+    }
 
-  options.onProgress?.('A4 PDF oluşturuluyor…', 88);
-  const { generateFlipbookPdfBlob } = await import('./flipbookPdf');
-  const pdfBlob = await generateFlipbookPdfBlob(canvases, project.name, project.fps, {
-    holds,
-    locale: getActiveLocale(options.locale),
-  });
-  const filename = `${sanitizeName(project.name)}_A4_flipbook.pdf`;
-  triggerDownload(pdfBlob, filename);
-  options.onProgress?.('Yazdırılabilir Flipbook PDF hazır!', 100);
-  return { filename, blob: pdfBlob, mimeType: 'application/pdf' };
+    throwIfExportAborted(options.signal, options.shouldAbort, loc);
+    options.onProgress?.('PDF…', 88);
+    const { generateFlipbookPdfBlob } = await import('./flipbookPdf');
+    const rawPdf = await generateFlipbookPdfBlob(canvases, project.name, project.fps, {
+      holds,
+      locale: loc,
+      signal: options.signal,
+      shouldAbort: options.shouldAbort,
+    });
+    throwIfExportAborted(options.signal, options.shouldAbort, loc);
+
+    const pdfBlob = assertNonEmptyExportBlob(rawPdf, loc, MIN_VALID_EXPORT_BYTES);
+    const filename = `${sanitizeName(project.name)}_A4_flipbook.pdf`;
+    triggerDownload(pdfBlob, filename);
+    options.onProgress?.('100%', 100);
+    return { filename, blob: pdfBlob, mimeType: 'application/pdf' };
+  } finally {
+    for (const c of canvases) {
+      zeroCanvas(c);
+    }
+  }
 }
 
 /**
- * 6. Portable Single-File Binary Project Backup (.inktrope.zip / .kagit.zip)
- * Exhaustively packages multi-scene frames, backgrounds, mesh rigs, FK rigs, 1..6 multi-actor Film casts, audio & references!
+ * 6. Canonical Portable Single-File Project Backup (`.inktrope.zip`)
+ * Delegates 100% to `portableVaultArchive.exportPortableBackupZip` (including `MasterRig` packaging)
+ * while adding optional `AbortSignal` / `shouldAbort` cancellation and `< 256 B` output verification.
  */
 export async function exportPortableBackupZip(
   project: StudioProject,
-  onProgress?: ProgressCallback
+  onProgress?: ProgressCallback,
+  cancelOpts?: ExportCancellationOptions & { locale?: StudioLocale }
 ): Promise<{ filename: string; blob: Blob; mimeType: string }> {
-  const blobKeys = collectAllReferencedBlobKeys([project]);
+  const loc = getActiveLocale(cancelOpts?.locale);
+  throwIfExportAborted(cancelOpts?.signal, cancelOpts?.shouldAbort, loc);
 
-  const entries: ZipEntryInput[] = [];
-  const mimeMap: Record<string, string> = {};
-  const keysArr = [...blobKeys];
-
-  for (let i = 0; i < keysArr.length; i++) {
-    const key = keysArr[i];
-    const blob = await loadBlob(key);
-    if (!blob) continue;
-    mimeMap[key] = sanitizeImportMime(blob.type || 'image/png', 'image/png');
-    entries.push({
-      name: `blobs/${key}`,
-      data: new Uint8Array(await blob.arrayBuffer()),
-    });
-    onProgress?.(
-      `Medya yedekleniyor (${i + 1}/${keysArr.length})`,
-      Math.round(((i + 1) / Math.max(1, keysArr.length)) * 85)
-    );
-  }
-
-  const manifest = JSON.stringify({ format: 'kagit-backup-v2', project, mimeMap }, null, 2);
-  entries.unshift({ name: 'manifest.json', data: new TextEncoder().encode(manifest) });
-
-  const zipBlob = buildZipBlob(entries);
-  const filename = `${sanitizeName(project.name)}.inktrope.zip`;
-  triggerDownload(zipBlob, filename);
-  onProgress?.('Yedek indirildi!', 100);
-  return { filename, blob: zipBlob, mimeType: 'application/zip' };
-}
-
-export async function importPortableBackupZip(
-  file: File,
-  locale?: StudioLocale
-): Promise<StudioProject> {
-  const loc = getActiveLocale(locale);
-  if (file.size > 150 * 1024 * 1024) {
-    throw new Error(translate(loc, 'backupTooLargeErr'));
-  }
-
-  let map: Map<string, Uint8Array>;
-  try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    map = parseZipBytes(bytes);
-  } catch {
-    throw new Error(translate(loc, 'backupCorruptDataErr'));
-  }
-
-  const manifestBytes = map.get('manifest.json');
-  if (!manifestBytes) {
-    throw new Error(translate(loc, 'backupInvalidErr'));
-  }
-
-  let parsed: {
-    project?: StudioProject;
-    mimeMap?: Record<string, string>;
-  };
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(manifestBytes));
-  } catch {
-    throw new Error(translate(loc, 'backupCorruptDataErr'));
-  }
-
-  if (!parsed.project || !Array.isArray(parsed.project.frames)) {
-    throw new Error(translate(loc, 'backupCorruptDataErr'));
-  }
-
-  const keyMap = new Map<string, string>();
-  const remap = async (
-    oldKey: string | null | undefined,
-    kind: 'image' | 'audio' = 'image'
-  ): Promise<string | null> => {
-    if (!oldKey) return null;
-    if (keyMap.has(oldKey)) return keyMap.get(oldKey)!;
-    const raw = map.get(`blobs/${oldKey}`);
-    if (!raw) return null;
-    const safeMime = sanitizeImportMime(
-      parsed.mimeMap?.[oldKey],
-      kind === 'audio' ? 'audio/webm' : 'image/png'
-    );
-    const copy = new Uint8Array(raw.byteLength);
-    copy.set(raw);
-    const newKey = await saveBlob(new Blob([copy], { type: safeMime }));
-    keyMap.set(oldKey, newKey);
-    return newKey;
+  const guardedProgress: ProgressCallback = (label, pct) => {
+    throwIfExportAborted(cancelOpts?.signal, cancelOpts?.shouldAbort, loc);
+    onProgress?.(label, pct);
   };
 
-  const remapFrames = async (frames: CelFrame[]): Promise<CelFrame[]> =>
-    Promise.all(
-      frames.map(async (f) => ({
-        ...f,
-        id: makeId('frm'),
-        thumbKey: await remap(f.thumbKey, 'image'),
-        paperOriginalBlobKey: await remap(f.paperOriginalBlobKey, 'image'),
-        layers: await Promise.all(
-          f.layers.map(async (l) => ({
-            ...l,
-            id: makeId('lyr'),
-            blobKey: await remap(l.blobKey, 'image'),
-          }))
-        ),
-      }))
-    );
-
-  const remapFilmActor = async (actor: FilmActor): Promise<FilmActor> => ({
-    ...actor,
-    sourceBlobKey: await remap(actor.sourceBlobKey, 'image'),
-    decomposed: actor.decomposed
-      ? {
-          ...actor.decomposed,
-          depthBlobKey: await remap(actor.decomposed.depthBlobKey, 'image'),
-          normalBlobKey: await remap(actor.decomposed.normalBlobKey, 'image'),
-          parts: await Promise.all(
-            actor.decomposed.parts.map(async (pt) => ({
-              ...pt,
-              blobKey: (await remap(pt.blobKey, 'image')) ?? '',
-            }))
-          ),
-        }
-      : actor.decomposed ?? null,
-  });
-
-  const proj = parsed.project;
-  const newScenes = proj.scenes
-    ? await Promise.all(
-        proj.scenes.map(async (sc) => ({
-          ...sc,
-          id: makeId('scn'),
-          backgroundBlobKey: await remap(sc.backgroundBlobKey, 'image'),
-          frames: await remapFrames(sc.frames),
-        }))
-      )
-    : undefined;
-
-  const newFrames = newScenes?.[0]?.frames ?? (await remapFrames(proj.frames));
-
-  const newRigs = await Promise.all(
-    (proj.rigs ?? []).map(async (r) => ({
-      ...r,
-      id: makeId('rig'),
-      sourceBlobKey: (await remap(r.sourceBlobKey, 'image')) ?? '',
-      parts: await Promise.all(
-        r.parts.map(async (p) => ({
-          ...p,
-          blobKey: (await remap(p.blobKey, 'image')) ?? '',
-        }))
-      ),
-    }))
-  );
-
-  const newMeshRigs = await Promise.all(
-    (proj.meshRigs ?? []).map(async (mr) => ({
-      ...mr,
-      id: makeId('mrg'),
-      sourceBlobKey: (await remap(mr.sourceBlobKey, 'image')) ?? '',
-    }))
-  );
-
-  const newAudio = proj.audio
-    ? {
-        ...proj.audio,
-        id: makeId('aud'),
-        blobKey: (await remap(proj.audio.blobKey, 'audio')) ?? '',
-      }
-    : null;
-
-  const newRefs = await Promise.all(
-    (proj.references ?? []).map(async (ref) => ({
-      ...ref,
-      id: makeId('ref'),
-      blobKey: (await remap(ref.blobKey, 'image')) ?? '',
-    }))
-  );
-
-  let newFilmGraph = proj.filmGraph;
-  if (proj.filmGraph) {
-    const remappedPrimary = await remapFilmActor(proj.filmGraph.actor);
-    let remappedActors: FilmActor[] | undefined;
-    if (proj.filmGraph.actors && proj.filmGraph.actors.length > 0) {
-      remappedActors = await Promise.all(
-        proj.filmGraph.actors.map(async (a, idx) =>
-          idx === 0 && a.id === proj.filmGraph!.actor.id ? remappedPrimary : remapFilmActor(a)
-        )
-      );
-    }
-    newFilmGraph = {
-      ...proj.filmGraph,
-      actor: remappedPrimary,
-      ...(remappedActors ? { actors: remappedActors } : {}),
-      world: {
-        ...proj.filmGraph.world,
-        customBgBlobKey: await remap(proj.filmGraph.world.customBgBlobKey, 'image'),
-        decomposedBg: proj.filmGraph.world.decomposedBg
-          ? {
-              ...proj.filmGraph.world.decomposedBg,
-              depthBlobKey: await remap(proj.filmGraph.world.decomposedBg.depthBlobKey, 'image'),
-              planes: await Promise.all(
-                proj.filmGraph.world.decomposedBg.planes.map(async (pl) => ({
-                  ...pl,
-                  blobKey: (await remap(pl.blobKey, 'image')) ?? '',
-                }))
-              ),
-            }
-          : proj.filmGraph.world.decomposedBg ?? null,
-      },
-      shots: await Promise.all(
-        proj.filmGraph.shots.map(async (sh) => ({
-          ...sh,
-          id: makeId('sht'),
-          voiceTrack: sh.voiceTrack
-            ? {
-                ...sh.voiceTrack,
-                audioBlobKey: (await remap(sh.voiceTrack.audioBlobKey, 'audio')) ?? '',
-              }
-            : sh.voiceTrack ?? null,
-        }))
-      ),
-    };
-  }
-
-  const now = new Date().toISOString();
-  return {
-    ...proj,
-    id: makeId('prj'),
-    name: `${proj.name}`,
-    frames: newFrames,
-    scenes: newScenes,
-    activeSceneId: newScenes?.[0]?.id,
-    backgroundBlobKey:
-      newScenes?.[0]?.backgroundBlobKey ?? (await remap(proj.backgroundBlobKey, 'image')),
-    rigs: newRigs,
-    meshRigs: newMeshRigs,
-    audio: newAudio,
-    references: newRefs,
-    filmGraph: newFilmGraph,
-    updatedAt: now,
-  };
-}
-
-// ============================================================================
-// 7. SHORT PROJECT & RASTER CHARACTER SHARE SNAPSHOTS (`/api/share` + Offline `#inktrope-snap=`)
-// ============================================================================
-
-function bytesToBase64Url(bytes: Uint8Array): string {
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-function base64UrlToBytes(b64u: string): Uint8Array {
-  const padded =
-    b64u.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64u.length + 3) % 4);
-  const bin = atob(padded);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-async function blobToBase64Url(blob: Blob): Promise<string> {
-  return bytesToBase64Url(new Uint8Array(await blob.arrayBuffer()));
-}
-
-interface SerializedProjectSnapshot {
-  v: 1;
-  kind: 'project';
-  name: string;
-  aspect: AspectPreset;
-  width: number;
-  height: number;
-  fps: 8 | 12 | 15 | 24;
-  paperColor: string;
-  paperStyle?: PaperStyleId;
-  frames: {
-    hold: number;
-    note?: string;
-    mime: string;
-    dataB64u: string;
-  }[];
-}
-
-export interface SerializedStageImageSnapshot {
-  v: 1;
-  kind: 'stage-image';
-  mime: string;
-  dataB64u: string;
-  mode: 'dance' | 'talk' | 'film' | 'pull';
-  mood: 'natural' | 'joy' | 'cool' | 'sneak' | 'sprint';
-  world: 'rainy' | 'meadow' | 'space' | 'concert' | 'escape';
-  prop?: StagePropId;
-  voiceLine?: string;
-}
-
-type SerializedShareSnapshot = SerializedProjectSnapshot | SerializedStageImageSnapshot;
-
-async function publishSharePayload(
-  kind: 'project' | 'stage-image',
-  payloadB64u: string
-): Promise<string> {
-  const origin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://inktrope.com';
-  const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
-
-  if (typeof fetch === 'function' && payloadB64u.length <= 490_000) {
-    try {
-      const res = await fetch('/api/share', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          kind,
-          payloadB64: payloadB64u,
-          mimeType: 'application/x-inktrope-snapshot',
-        }),
-      });
-      if (res.ok) {
-        const json = (await res.json()) as { id?: string };
-        if (json.id && /^[A-Za-z0-9_-]{6,32}$/.test(json.id)) {
-          return `${origin}${pathname}?s=${encodeURIComponent(json.id)}`;
-        }
-      }
-    } catch {
-      // Offline / static server fallback below
-    }
-  }
-  return `${origin}${pathname}#inktrope-snap=${payloadB64u}`;
-}
-
-/** Creates a 1-click shareable URL for any multi-frame `StudioProject` */
-export async function createProjectShareLink(project: StudioProject): Promise<string> {
-  const maxFrames = Math.min(24, project.frames.length);
-  const maxDim = maxFrames > 12 ? 320 : maxFrames > 6 ? 400 : 520;
-  const webpQ = maxFrames > 10 ? 0.68 : 0.78;
-  const scale = Math.min(1, maxDim / Math.max(project.width, project.height));
-  const cw = Math.max(64, Math.round(project.width * scale));
-  const ch = Math.max(64, Math.round(project.height * scale));
-
-  const framesOut: SerializedProjectSnapshot['frames'] = [];
-  for (let i = 0; i < maxFrames; i++) {
-    const f = project.frames[i];
-    const c = await renderFrameComposite(project, f, {
-      width: cw,
-      height: ch,
-      hideRoughBlue: false,
-      transparentBg: true,
-      frameIndexInScene: i,
-    });
-    const blob = await canvasToWebpOrJpegBlob(c, webpQ).catch(() => canvasToPngBlob(c));
-    framesOut.push({
-      hold: Math.max(1, f.hold),
-      note: f.note,
-      mime: sanitizeImportMime(blob.type || 'image/webp', 'image/png'),
-      dataB64u: await blobToBase64Url(blob),
-    });
-  }
-
-  const snap: SerializedProjectSnapshot = {
-    v: 1,
-    kind: 'project',
-    name: project.name,
-    aspect: project.aspect,
-    width: project.width,
-    height: project.height,
-    fps: project.fps,
-    paperColor: project.paperColor,
-    paperStyle: project.paperStyle,
-    frames: framesOut,
-  };
-
-  const rawJson = new TextEncoder().encode(JSON.stringify(snap));
-  const compressed = deflateRawSync(rawJson);
-  const payloadB64u = bytesToBase64Url(compressed);
-  return publishSharePayload('project', payloadB64u);
-}
-
-/** Creates a 1-click shareable URL for an uploaded PNG/paper character on `InstantAliveStage` */
-export async function createStageImageShareLink(opts: {
-  canvas: HTMLCanvasElement;
-  mode: SerializedStageImageSnapshot['mode'];
-  mood: SerializedStageImageSnapshot['mood'];
-  world: SerializedStageImageSnapshot['world'];
-  prop?: StagePropId;
-  voiceLine?: string;
-}): Promise<string> {
-  const maxDim = 480;
-  const scale = Math.min(1, maxDim / Math.max(1, opts.canvas.width, opts.canvas.height));
-  const w = Math.max(32, Math.round(opts.canvas.width * scale));
-  const h = Math.max(32, Math.round(opts.canvas.height * scale));
-  const tmp = document.createElement('canvas');
-  tmp.width = w;
-  tmp.height = h;
-  tmp.getContext('2d')!.drawImage(opts.canvas, 0, 0, w, h);
-
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    tmp.toBlob(
-      (b) => {
-        if (b) return resolve(b);
-        tmp.toBlob(
-          (png) => (png ? resolve(png) : reject(new Error('PNG failed'))),
-          'image/png'
-        );
-      },
-      'image/webp',
-      0.84
-    );
-  });
-
-  const snap: SerializedStageImageSnapshot = {
-    v: 1,
-    kind: 'stage-image',
-    mime: sanitizeImportMime(blob.type || 'image/png', 'image/png'),
-    dataB64u: await blobToBase64Url(blob),
-    mode: opts.mode,
-    mood: opts.mood,
-    world: opts.world,
-    prop: opts.prop,
-    voiceLine: opts.voiceLine?.slice(0, 120),
-  };
-
-  const rawJson = new TextEncoder().encode(JSON.stringify(snap));
-  const compressed = deflateRawSync(rawJson);
-  const payloadB64u = bytesToBase64Url(compressed);
-  return publishSharePayload('stage-image', payloadB64u);
-}
-
-export type ResolvedSharedSnapshot =
-  | { kind: 'project'; project: StudioProject }
-  | {
-      kind: 'stage-image';
-      dataUrl: string;
-      snapshot: SerializedStageImageSnapshot;
-    };
-
-/** Decodes either `?s=<shortId>` (via `/api/share/:id`) or `#inktrope-snap=<b64u>` on app boot */
-export async function resolveSharedSnapshotFromLocation(
-  href?: string
-): Promise<ResolvedSharedSnapshot | null> {
-  try {
-    const urlStr = href ?? (typeof window !== 'undefined' ? window.location.href : '');
-    if (!urlStr) return null;
-    const u = new URL(urlStr, 'https://inktrope.com');
-    const shortId = u.searchParams.get('s');
-    let payloadB64u: string | null = null;
-
-    if (shortId && /^[A-Za-z0-9_-]{6,32}$/.test(shortId) && typeof fetch === 'function') {
-      const res = await fetch(`/api/share/${encodeURIComponent(shortId)}`);
-      if (res.ok) {
-        const json = (await res.json()) as { payloadB64?: string };
-        if (typeof json.payloadB64 === 'string') {
-          payloadB64u = json.payloadB64;
-        }
-      }
-    } else if (u.hash.startsWith('#inktrope-snap=')) {
-      payloadB64u = u.hash.slice('#inktrope-snap='.length).trim();
-    }
-
-    if (!payloadB64u) return null;
-    const inflated = inflateRawSync(base64UrlToBytes(payloadB64u), 8 * 1024 * 1024);
-    const parsed = JSON.parse(new TextDecoder().decode(inflated)) as SerializedShareSnapshot;
-    if (!parsed || parsed.v !== 1) return null;
-
-    if (parsed.kind === 'stage-image') {
-      const safeMime = sanitizeImportMime(parsed.mime, 'image/png');
-      const rawBytes = base64UrlToBytes(parsed.dataB64u);
-      let bin = '';
-      for (let i = 0; i < rawBytes.length; i++) bin += String.fromCharCode(rawBytes[i]);
-      const dataUrl = `data:${safeMime};base64,${btoa(bin)}`;
-      return { kind: 'stage-image', dataUrl, snapshot: parsed };
-    }
-
-    if (parsed.kind === 'project' && Array.isArray(parsed.frames) && parsed.frames.length > 0) {
-      const width = Math.max(128, Math.min(2560, Math.round(parsed.width || 1280)));
-      const height = Math.max(128, Math.min(2560, Math.round(parsed.height || 720)));
-      const paperColor = /^#[0-9A-Fa-f]{6}$/.test(parsed.paperColor)
-        ? parsed.paperColor
-        : '#FAF6EE';
-      const frames: CelFrame[] = [];
-
-      for (const sf of parsed.frames.slice(0, 48)) {
-        const raw = base64UrlToBytes(sf.dataB64u);
-        const copy = new Uint8Array(raw.byteLength);
-        copy.set(raw);
-        const safeMime = sanitizeImportMime(sf.mime, 'image/png');
-        const layerBlob = new Blob([copy], { type: safeMime });
-        const layerKey = await saveBlob(layerBlob);
-
-        let thumbKey: string | null = layerKey;
-        const bmp = await getBlobBitmap(layerKey);
-        if (bmp && typeof document !== 'undefined') {
-          const tc = document.createElement('canvas');
-          tc.width = 512;
-          tc.height = Math.max(180, Math.round((height / width) * 512));
-          const tctx = tc.getContext('2d')!;
-          tctx.fillStyle = paperColor;
-          tctx.fillRect(0, 0, tc.width, tc.height);
-          tctx.drawImage(bmp, 0, 0, tc.width, tc.height);
-          const tb = await canvasToWebpOrJpegBlob(tc, 0.85).catch(() => null);
-          if (tb) thumbKey = await saveBlob(tb);
-        }
-
-        frames.push({
-          id: makeId('frm'),
-          hold: Math.max(1, Math.min(24, Math.round(sf.hold || 1))),
-          note: typeof sf.note === 'string' ? sf.note.slice(0, 80) : undefined,
-          thumbKey,
-          layers: [
-            {
-              id: makeId('lyr'),
-              name: 'Boya',
-              role: 'color',
-              visible: true,
-              locked: false,
-              opacity: 1,
-              blendMode: 'source-over',
-              blobKey: null,
-            },
-            {
-              id: makeId('lyr'),
-              name: 'Mürekkep',
-              role: 'ink',
-              visible: true,
-              locked: false,
-              opacity: 1,
-              blendMode: 'source-over',
-              blobKey: layerKey,
-            },
-          ],
-        });
-      }
-
-      const sceneId = makeId('scn');
-      const now = new Date().toISOString();
-      const fps: 8 | 12 | 15 | 24 =
-        parsed.fps === 8 || parsed.fps === 12 || parsed.fps === 15 || parsed.fps === 24
-          ? parsed.fps
-          : 12;
-      const aspect: AspectPreset =
-        parsed.aspect === '16:9' ||
-        parsed.aspect === '9:16' ||
-        parsed.aspect === '1:1' ||
-        parsed.aspect === '4:3'
-          ? parsed.aspect
-          : '16:9';
-
-      const project: StudioProject = {
-        id: makeId('prj'),
-        name: String(parsed.name || 'Paylaşılan Çizgi Film').slice(0, 80),
-        aspect,
-        width,
-        height,
-        fps,
-        paperColor,
-        paperStyle: parsed.paperStyle ?? 'bristol',
-        paperGrain: 0.25,
-        frames,
-        scenes: [
-          {
-            id: sceneId,
-            name: 'Sahne 1',
-            frames,
-            backgroundBlobKey: null,
-            backgroundParallax: 0.35,
-            cameraKeyframes: [],
-            atmosphere: 'none',
-          },
-        ],
-        activeSceneId: sceneId,
-        rigs: [],
-        meshRigs: [],
-        audio: null,
-        references: [],
-        palette: ['#1C1917', '#E54D2E', '#2563EB', '#D99B26', '#16A34A', '#FAF6EE'],
-        createdAt: now,
-        updatedAt: now,
-      };
-      return { kind: 'project', project };
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  const res = await canonicalExportPortableBackupZip(project, guardedProgress);
+  throwIfExportAborted(cancelOpts?.signal, cancelOpts?.shouldAbort, loc);
+  assertNonEmptyExportBlob(res.blob, loc, MIN_VALID_EXPORT_BYTES);
+  return res;
 }

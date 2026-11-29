@@ -1,7 +1,8 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Clapperboard, Eraser, MoveHorizontal, Sparkles, SunDim } from 'lucide-react';
 import type { MeshFrameOffsets, MeshPin, StudioProject, StudioTheme } from '../../types/studio';
 import { BlobImage, KeycapButton } from '../ui/KeycapButton';
+import { ModalErrorBoundary } from '../ui/ModalErrorBoundary';
 import { BrassRotaryDial } from '../ui/Studio3DControls';
 import { MotionPlayIcon, SketchNibIcon } from '../ui/AnimatedStudioIcons';
 import { soundEngine } from '../../engine/soundEngine';
@@ -10,6 +11,18 @@ import {
   getCachedSampleHeroCanvas,
   preloadSampleHeroCanvas,
 } from '../../engine/sampleHeroAsset';
+import {
+  DEFAULT_MAX_INTAKE_IMAGE_BYTES,
+  DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+  DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+  decodeValidatedImageToCanvas,
+  isMediaIntakeAbortError,
+  mediaErrorToTranslationKey,
+  releaseCanvasMemory,
+  resetFileInput,
+  sniffAndValidateImageHeader,
+} from '../../engine/mediaIntakeGate';
+import { lazyWithRetry } from '../../engine/lazyWithRetry';
 import { localizePinOrPartLabel, localizeProjectName, localizeSceneOrNote, useT } from '../../i18n/translations';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
 import type { UniverseHoverTarget } from './AnimatedUniverseCanvas';
@@ -17,9 +30,28 @@ import { useStudioStore } from '../../store/useStudioStore';
 import { useManagedRafLoop } from '../../hooks/useManagedRafLoop';
 
 import { InstantAliveStage } from './InstantAliveStage';
-const PocketFlipbook3DPreview = lazy(() =>
+
+const POCKET_FLIPBOOK_MODULE_KEY = 'desk-pocket-flipbook-3d';
+const PocketFlipbook3DPreview = lazyWithRetry(POCKET_FLIPBOOK_MODULE_KEY, () =>
   import('../ui/PocketFlipbook3DPreview').then((m) => ({ default: m.PocketFlipbook3DPreview }))
 );
+
+async function validateAndNormalizeImageFile(
+  file: File | Blob,
+  opts?: { maxDimension?: number; signal?: AbortSignal }
+) {
+  await sniffAndValidateImageHeader(file, {
+    maxBytes: DEFAULT_MAX_INTAKE_IMAGE_BYTES,
+    maxDimension: DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+    maxPixels: DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+    signal: opts?.signal,
+  });
+  return decodeValidatedImageToCanvas(file, {
+    maxDimension: opts?.maxDimension ?? 1280,
+    preserveAlpha: true,
+    signal: opts?.signal,
+  });
+}
 
 type ShowcaseRigDeps = {
   createAnatomyMeshPins: typeof import('../../engine/meshWarpEngine').createAnatomyMeshPins;
@@ -38,15 +70,20 @@ function ensureShowcaseRigDeps(): Promise<ShowcaseRigDeps> {
       import('../../engine/meshWarpEngine'),
       import('../../engine/cartoonMotionEngine'),
       import('../../engine/characterIntakeEngine'),
-    ]).then(([mw, cm, ci]) => {
-      showcaseRigDepsCache = {
-        createAnatomyMeshPins: mw.createAnatomyMeshPins,
-        evaluateCartoonRainWalkPose: cm.evaluateCartoonRainWalkPose,
-        renderMultiLayerRiggedCharacter: cm.renderMultiLayerRiggedCharacter,
-        getOrBuildCachedRigPack: ci.getOrBuildCachedRigPack,
-      };
-      return showcaseRigDepsCache;
-    });
+    ])
+      .then(([mw, cm, ci]) => {
+        showcaseRigDepsCache = {
+          createAnatomyMeshPins: mw.createAnatomyMeshPins,
+          evaluateCartoonRainWalkPose: cm.evaluateCartoonRainWalkPose,
+          renderMultiLayerRiggedCharacter: cm.renderMultiLayerRiggedCharacter,
+          getOrBuildCachedRigPack: ci.getOrBuildCachedRigPack,
+        };
+        return showcaseRigDepsCache;
+      })
+      .catch((err) => {
+        showcaseRigDepsPromise = null;
+        throw err;
+      });
   }
   return showcaseRigDepsPromise;
 }
@@ -383,6 +420,7 @@ export function InteractiveLightboxStage({
 }: InteractiveLightboxStageProps) {
   const t = useT();
   const locale = useStudioStore((s) => s.locale);
+  const notify = useStudioStore((s) => s.notify);
   const [stageView, setStageView] = useState<'live' | 'showcase'>('live');
   const activeTourMode = useStudioStore((st) => st.activeTourMode);
   useEffect(() => {
@@ -391,6 +429,9 @@ export function InteractiveLightboxStage({
     }
   }, [activeTourMode, stageView]);
   const [show3DFlip, setShow3DFlip] = useState(false);
+  const [showcaseDragOver, setShowcaseDragOver] = useState(false);
+  const showcaseFileInputRef = useRef<HTMLInputElement | null>(null);
+  const showcaseIntakeAbortRef = useRef<AbortController | null>(null);
 
   // ---- MODE 4: Live Interactive 6-Layer 2.5D Parallax Mini-Cinema ----
   const filmCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -506,6 +547,97 @@ export function InteractiveLightboxStage({
     }
   };
 
+  const handleShowcaseImageIntake = useCallback(
+    async (rawFiles: File[]) => {
+      if (rawFiles.length === 0) return;
+      showcaseIntakeAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      showcaseIntakeAbortRef.current = ctrl;
+      let decodedCanvas: HTMLCanvasElement | null = null;
+      try {
+        const decoded = await validateAndNormalizeImageFile(rawFiles[0], {
+          maxDimension: 1280,
+          signal: ctrl.signal,
+        });
+        decodedCanvas = decoded.canvas;
+        if (ctrl.signal.aborted) return;
+
+        if (previewMode === 'draw' && sketchCanvasRef.current) {
+          const target = sketchCanvasRef.current;
+          const ctx = target.getContext('2d');
+          if (ctx) {
+            setShowcasePlaying(false);
+            ctx.clearRect(0, 0, target.width, target.height);
+            const scale = Math.min(
+              (target.width * 0.88) / Math.max(1, decoded.width),
+              (target.height * 0.88) / Math.max(1, decoded.height)
+            );
+            const dw = Math.round(decoded.width * scale);
+            const dh = Math.round(decoded.height * scale);
+            const dx = Math.round((target.width - dw) / 2);
+            const dy = Math.round((target.height - dh) / 2);
+            ctx.drawImage(decoded.canvas, dx, dy, dw, dh);
+            setStrokeCount((s) => Math.max(1, s + 1));
+            soundEngine.shutter();
+          }
+        } else {
+          const dest: 'draw' | 'puppet' | 'film' =
+            previewMode === 'film' ? 'film' : previewMode === 'puppet' ? 'puppet' : 'draw';
+          await onSendSketchToStudio(decoded.canvas, dest);
+        }
+      } catch (err) {
+        if (isMediaIntakeAbortError(err) || ctrl.signal.aborted) return;
+        notify(t(mediaErrorToTranslationKey(err)), 'error');
+      } finally {
+        releaseCanvasMemory(decodedCanvas);
+        resetFileInput(showcaseFileInputRef.current);
+        if (showcaseIntakeAbortRef.current === ctrl) {
+          showcaseIntakeAbortRef.current = null;
+        }
+      }
+    },
+    [notify, onSendSketchToStudio, previewMode, t]
+  );
+
+  useEffect(() => {
+    if (stageView !== 'showcase' || show3DFlip) return;
+    const onShowcasePaste = (e: ClipboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const pasted: File[] = [];
+      const items = e.clipboardData?.items;
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].kind === 'file') {
+            const f = items[i].getAsFile();
+            if (f) pasted.push(f);
+          }
+        }
+      }
+      if (pasted.length === 0 && e.clipboardData?.files?.length) {
+        pasted.push(...Array.from(e.clipboardData.files));
+      }
+      if (pasted.length > 0) {
+        e.preventDefault();
+        void handleShowcaseImageIntake(pasted);
+      }
+    };
+    window.addEventListener('paste', onShowcasePaste);
+    return () => window.removeEventListener('paste', onShowcasePaste);
+  }, [stageView, show3DFlip, handleShowcaseImageIntake]);
+
+  useEffect(() => {
+    return () => {
+      showcaseIntakeAbortRef.current?.abort();
+      showcaseIntakeAbortRef.current = null;
+      if (paperPairRef.current) {
+        releaseCanvasMemory(paperPairRef.current.before);
+        releaseCanvasMemory(paperPairRef.current.after);
+        paperPairRef.current = null;
+      }
+    };
+  }, []);
+
   // ---- MODE 2: Interactive A4 Before/After Split Wipe Curtain ----
   const [curtainPct, setCurtainPct] = useState(52);
   const paperCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -567,9 +699,13 @@ export function InteractiveLightboxStage({
       return;
     }
     let active = true;
-    void ensureShowcaseRigDeps().then(() => {
-      if (active) setShowcaseRigReady(true);
-    });
+    void ensureShowcaseRigDeps()
+      .then(() => {
+        if (active) setShowcaseRigReady(true);
+      })
+      .catch(() => {
+        if (active) setShowcaseRigReady(false);
+      });
     return () => {
       active = false;
     };
@@ -1120,18 +1256,35 @@ export function InteractiveLightboxStage({
         />
       ) : show3DFlip && project ? (
         <div className="space-y-3">
-          <Suspense fallback={null}>
-            <PocketFlipbook3DPreview
-              frames={project.frames}
-              fps={project.fps}
-              paperColor={project.paperColor}
-              projectName={localizeProjectName(project.name, locale)}
-              onClose={() => setShow3DFlip(false)}
-            />
-          </Suspense>
+          <ModalErrorBoundary
+            moduleKey={POCKET_FLIPBOOK_MODULE_KEY}
+            locale={locale}
+            onClose={() => setShow3DFlip(false)}
+            title={t('flip3dTitle')}
+          >
+            <Suspense fallback={null}>
+              <PocketFlipbook3DPreview
+                frames={project.frames}
+                fps={project.fps}
+                paperColor={project.paperColor}
+                projectName={localizeProjectName(project.name, locale)}
+                onClose={() => setShow3DFlip(false)}
+              />
+            </Suspense>
+          </ModalErrorBoundary>
         </div>
       ) : (
         <>
+          <input
+            ref={showcaseFileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            className="hidden"
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? []);
+              if (files.length > 0) void handleShowcaseImageIntake(files);
+            }}
+          />
           {/* Identical Full-Width Aspect-16/9 Sheet + Shared ACME Pegbar (0.0px tab jump!) */}
           <div className="relative pt-3">
             <div
@@ -1150,7 +1303,20 @@ export function InteractiveLightboxStage({
             </div>
 
         <div
-          className="relative aspect-[16/9] w-full rounded-2xl overflow-hidden border transition-all duration-300"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setShowcaseDragOver(true);
+          }}
+          onDragLeave={() => setShowcaseDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setShowcaseDragOver(false);
+            const files = Array.from(e.dataTransfer.files ?? []);
+            if (files.length > 0) void handleShowcaseImageIntake(files);
+          }}
+          className={`relative aspect-[16/9] w-full rounded-2xl overflow-hidden border transition-all duration-300 ${
+            showcaseDragOver ? 'ring-2 ring-ink-vermilion' : ''
+          }`}
           style={{
             backgroundColor: project?.paperColor || '#F7F3E9',
             borderColor: 'rgba(217,155,38,0.45)',

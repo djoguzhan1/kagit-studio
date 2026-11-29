@@ -32,6 +32,7 @@ export default function StudioGuideOverlay() {
   }));
 
   const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const holeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cardRef = useModalA11y<HTMLDivElement>({
     open: Boolean(activeTourMode),
     onClose: stopTour,
@@ -39,6 +40,17 @@ export default function StudioGuideOverlay() {
   });
   const scrolledStepRef = useRef<string | null>(null);
   const holePointerDownRef = useRef(false);
+
+  const clearPendingStepTimers = useCallback(() => {
+    if (holeTimerRef.current !== null) {
+      clearTimeout(holeTimerRef.current);
+      holeTimerRef.current = null;
+    }
+    if (advanceTimerRef.current !== null) {
+      clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
+  }, []);
 
   const steps = useMemo(
     () => (activeTourMode ? TOUR_STEPS_BY_MODE[activeTourMode] : []),
@@ -50,22 +62,20 @@ export default function StudioGuideOverlay() {
     setStepIdx(0);
     setCelebrating(false);
     holePointerDownRef.current = false;
-    if (advanceTimerRef.current) {
-      clearTimeout(advanceTimerRef.current);
-      advanceTimerRef.current = null;
-    }
-  }, [activeTourMode]);
+    clearPendingStepTimers();
+  }, [activeTourMode, clearPendingStepTimers]);
 
   useEffect(() => {
     if (activeTourMode && activeTourMode !== mode) {
+      clearPendingStepTimers();
       stopTour();
     }
-  }, [activeTourMode, mode, stopTour]);
+  }, [activeTourMode, clearPendingStepTimers, mode, stopTour]);
 
   // Measure real rendered card height via ResizeObserver (eliminates hardcoded CARD_H = 196 overlap!)
   useLayoutEffect(() => {
     const el = cardRef.current;
-    if (!el || !activeTourMode) return;
+    if (!el || !activeTourMode) return undefined;
     const updateH = () => {
       const h = Math.ceil(el.getBoundingClientRect().height);
       if (h > 40) setMeasuredCardH((prev) => (Math.abs(prev - h) > 1 ? h : prev));
@@ -83,8 +93,11 @@ export default function StudioGuideOverlay() {
   useEffect(() => {
     if (!activeTourMode || !currentStep) {
       setRawTargetRect(null);
-      return;
+      return undefined;
     }
+
+    let observedTargetEl: HTMLElement | null = null;
+    let targetResizeObserver: ResizeObserver | null = null;
 
     const measure = () => {
       const vwNow = window.innerWidth;
@@ -103,6 +116,19 @@ export default function StudioGuideOverlay() {
         (currentStep.fallbackSelector
           ? (document.querySelector(currentStep.fallbackSelector) as HTMLElement | null)
           : null);
+
+      if (el !== observedTargetEl) {
+        if (targetResizeObserver && observedTargetEl) {
+          targetResizeObserver.unobserve(observedTargetEl);
+        }
+        observedTargetEl = el;
+        if (el && typeof ResizeObserver !== 'undefined') {
+          if (!targetResizeObserver) {
+            targetResizeObserver = new ResizeObserver(() => measure());
+          }
+          targetResizeObserver.observe(el);
+        }
+      }
 
       if (!el) {
         setRawTargetRect(null);
@@ -149,6 +175,11 @@ export default function StudioGuideOverlay() {
     return () => {
       clearInterval(pollId);
       observer.disconnect();
+      if (targetResizeObserver) {
+        targetResizeObserver.disconnect();
+        targetResizeObserver = null;
+      }
+      observedTargetEl = null;
       window.removeEventListener('resize', measure);
       window.removeEventListener('scroll', measure, true);
     };
@@ -156,12 +187,13 @@ export default function StudioGuideOverlay() {
 
   const finishOrAdvance = useCallback(() => {
     if (!activeTourMode) return;
-    if (advanceTimerRef.current) clearTimeout(advanceTimerRef.current);
+    clearPendingStepTimers();
 
     if (stepIdx + 1 < steps.length) {
       setCelebrating(true);
       soundEngine.click(1.22);
       advanceTimerRef.current = setTimeout(() => {
+        advanceTimerRef.current = null;
         setCelebrating(false);
         setStepIdx((s) => s + 1);
       }, 420);
@@ -169,12 +201,26 @@ export default function StudioGuideOverlay() {
       setCelebrating(true);
       soundEngine.clapperSnap();
       advanceTimerRef.current = setTimeout(() => {
+        advanceTimerRef.current = null;
         setCelebrating(false);
         completeTour(activeTourMode);
         notify(t('guideCelebration'));
       }, 560);
     }
-  }, [activeTourMode, completeTour, notify, stepIdx, steps.length, t]);
+  }, [activeTourMode, clearPendingStepTimers, completeTour, notify, stepIdx, steps.length, t]);
+
+  const handleStepBack = useCallback(() => {
+    clearPendingStepTimers();
+    setCelebrating(false);
+    holePointerDownRef.current = false;
+    setStepIdx((s) => Math.max(0, s - 1));
+  }, [clearPendingStepTimers]);
+
+  const handleStopTour = useCallback(() => {
+    clearPendingStepTimers();
+    holePointerDownRef.current = false;
+    stopTour();
+  }, [clearPendingStepTimers, stopTour]);
 
   // Compute strictly non-overlapping card & spotlight coordinates across ALL 5 viewports!
   const vw = viewport.w;
@@ -250,7 +296,7 @@ export default function StudioGuideOverlay() {
 
   // "Learn by Doing" — advance ONLY on pointerup (after stroke/click completes, never cutting off a drawing mid-stroke!)
   useEffect(() => {
-    if (!activeTourMode || !targetRect || celebrating) return;
+    if (!activeTourMode || !targetRect || celebrating) return undefined;
     const rectSnapshot = targetRect;
 
     const onCaptureDown = (e: PointerEvent) => {
@@ -269,7 +315,11 @@ export default function StudioGuideOverlay() {
       if (!holePointerDownRef.current) return;
       holePointerDownRef.current = false;
       if (cardRef.current && cardRef.current.contains(e.target as Node)) return;
-      setTimeout(() => {
+      if (holeTimerRef.current !== null) {
+        clearTimeout(holeTimerRef.current);
+      }
+      holeTimerRef.current = setTimeout(() => {
+        holeTimerRef.current = null;
         finishOrAdvance();
       }, 220);
     };
@@ -277,14 +327,19 @@ export default function StudioGuideOverlay() {
     window.addEventListener('pointerdown', onCaptureDown, true);
     window.addEventListener('pointerup', onCaptureUp, true);
     return () => {
+      holePointerDownRef.current = false;
+      if (holeTimerRef.current !== null) {
+        clearTimeout(holeTimerRef.current);
+        holeTimerRef.current = null;
+      }
       window.removeEventListener('pointerdown', onCaptureDown, true);
       window.removeEventListener('pointerup', onCaptureUp, true);
     };
-  }, [activeTourMode, targetRect, celebrating, finishOrAdvance, cardRef]);
+  }, [activeTourMode, stepIdx, targetRect, celebrating, finishOrAdvance, cardRef]);
 
   // Capture-phase ArrowLeft / ArrowRight isolation so background DrawingStage / PuppetStudio never flip frames!
   useEffect(() => {
-    if (!activeTourMode) return;
+    if (!activeTourMode) return undefined;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'ArrowRight') {
         e.preventDefault();
@@ -295,18 +350,18 @@ export default function StudioGuideOverlay() {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        if (stepIdx > 0) setStepIdx((s) => Math.max(0, s - 1));
+        if (stepIdx > 0) handleStepBack();
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [activeTourMode, finishOrAdvance, stepIdx]);
+  }, [activeTourMode, finishOrAdvance, handleStepBack, stepIdx]);
 
   useEffect(() => {
     return () => {
-      if (advanceTimerRef.current) clearTimeout(advanceTimerRef.current);
+      clearPendingStepTimers();
     };
-  }, []);
+  }, [clearPendingStepTimers]);
 
   if (!activeTourMode || !currentStep) return null;
 
@@ -377,12 +432,12 @@ export default function StudioGuideOverlay() {
           <div
             className="fixed left-0 top-0 right-0 bg-black/55 backdrop-blur-[1px] pointer-events-auto transition-all duration-200"
             style={{ height: Math.max(0, targetRect.y) }}
-            onClick={stopTour}
+            onClick={handleStopTour}
           />
           <div
             className="fixed left-0 right-0 bottom-0 bg-black/55 backdrop-blur-[1px] pointer-events-auto transition-all duration-200"
             style={{ top: Math.min(vh, targetRect.y + targetRect.h) }}
-            onClick={stopTour}
+            onClick={handleStopTour}
           />
           <div
             className="fixed left-0 bg-black/55 backdrop-blur-[1px] pointer-events-auto transition-all duration-200"
@@ -391,7 +446,7 @@ export default function StudioGuideOverlay() {
               height: targetRect.h,
               width: Math.max(0, targetRect.x),
             }}
-            onClick={stopTour}
+            onClick={handleStopTour}
           />
           <div
             className="fixed right-0 bg-black/55 backdrop-blur-[1px] pointer-events-auto transition-all duration-200"
@@ -400,13 +455,13 @@ export default function StudioGuideOverlay() {
               height: targetRect.h,
               left: Math.min(vw, targetRect.x + targetRect.w),
             }}
-            onClick={stopTour}
+            onClick={handleStopTour}
           />
         </>
       ) : (
         <div
           className="fixed inset-0 bg-black/55 backdrop-blur-[1px] pointer-events-auto"
-          onClick={stopTour}
+          onClick={handleStopTour}
         />
       )}
 
@@ -481,7 +536,7 @@ export default function StudioGuideOverlay() {
               </span>
               <button
                 type="button"
-                onClick={stopTour}
+                onClick={handleStopTour}
                 className="min-w-[36px] min-h-[36px] -my-1 -mr-1 p-1.5 rounded-xl text-desk-muted hover:text-desk-text hover:bg-desk-panel inline-flex items-center justify-center"
                 title={t('guideSkip')}
                 aria-label={t('guideSkip')}
@@ -522,7 +577,7 @@ export default function StudioGuideOverlay() {
                 type="button"
                 onClick={() => {
                   soundEngine.click(0.95);
-                  setStepIdx((s) => Math.max(0, s - 1));
+                  handleStepBack();
                 }}
                 className="min-h-[38px] px-3 py-1.5 rounded-xl console-well border border-desk-border text-[11px] font-bold text-desk-muted hover:text-desk-text inline-flex items-center gap-1"
               >

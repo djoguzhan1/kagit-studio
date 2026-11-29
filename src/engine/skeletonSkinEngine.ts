@@ -1215,10 +1215,10 @@ function downsampleRgbaToGrid(
 
 function rgbaToHtmlCanvas(rgba: Uint8ClampedArray, w: number, h: number): HTMLCanvasElement {
   const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  if (rgba.length === w * h * 4) {
-    const ctx = c.getContext('2d');
+  c.width = Math.max(1, w);
+  c.height = Math.max(1, h);
+  if (w > 0 && h > 0 && rgba.length === w * h * 4) {
+    const ctx = c.getContext('2d', { willReadFrequently: true });
     if (ctx) {
       const img = ctx.createImageData(w, h);
       img.data.set(rgba);
@@ -1238,10 +1238,10 @@ function croppedPatchToFullCanvas(
   sh: number
 ): HTMLCanvasElement {
   const c = document.createElement('canvas');
-  c.width = sw;
-  c.height = sh;
-  if (cropW > 0 && cropH > 0 && patchRgba.length === cropW * cropH * 4) {
-    const ctx = c.getContext('2d');
+  c.width = Math.max(1, sw);
+  c.height = Math.max(1, sh);
+  if (sw > 0 && sh > 0 && cropW > 0 && cropH > 0 && patchRgba.length === cropW * cropH * 4) {
+    const ctx = c.getContext('2d', { willReadFrequently: true });
     if (ctx) {
       const img = ctx.createImageData(cropW, cropH);
       img.data.set(patchRgba);
@@ -1249,6 +1249,43 @@ function croppedPatchToFullCanvas(
     }
   }
   return c;
+}
+
+/**
+ * Reads RGBA pixels from `sourceCanvas` via a temporary `{ willReadFrequently: true }` analysis
+ * canvas (released immediately via `.width = 0; .height = 0`) whenever `sourceCanvas` is a real
+ * DOM canvas whose primary context may have been created without `willReadFrequently: true`.
+ */
+function extractSourceRgbaCleanly(
+  sourceCanvas: HTMLCanvasElement,
+  sw: number,
+  sh: number
+): Uint8ClampedArray | null {
+  if (sw <= 0 || sh <= 0) return new Uint8ClampedArray(0);
+  if (
+    typeof document !== 'undefined' &&
+    typeof HTMLCanvasElement !== 'undefined' &&
+    sourceCanvas instanceof HTMLCanvasElement
+  ) {
+    const scratch = document.createElement('canvas');
+    scratch.width = sw;
+    scratch.height = sh;
+    try {
+      const scratchCtx = scratch.getContext('2d', { willReadFrequently: true });
+      if (scratchCtx) {
+        scratchCtx.drawImage(sourceCanvas, 0, 0, sw, sh);
+        return scratchCtx.getImageData(0, 0, sw, sh).data;
+      }
+    } catch {
+      // Fall through to direct sourceCanvas context readback (e.g. synthetic test doubles)
+    } finally {
+      scratch.width = 0;
+      scratch.height = 0;
+    }
+  }
+  const sctx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+  if (!sctx) return null;
+  return sctx.getImageData(0, 0, sw, sh).data;
 }
 
 // ============================================================================
@@ -1882,10 +1919,10 @@ export function buildRiggedCharacterPack(
   anatomy: DrawingAnatomy,
   opts?: BuildRigPackOptions
 ): RiggedCharacterPack {
-  const sw = sourceCanvas.width;
-  const sh = sourceCanvas.height;
-  const sctx = sourceCanvas.getContext('2d', { willReadFrequently: true })!;
-  const srcRgba = sctx.getImageData(0, 0, sw, sh).data;
+  const sw = Math.max(1, Math.floor(sourceCanvas.width || 1));
+  const sh = Math.max(1, Math.floor(sourceCanvas.height || 1));
+  const srcRgba =
+    extractSourceRgbaCleanly(sourceCanvas, sw, sh) ?? new Uint8ClampedArray(sw * sh * 4);
 
   const base = prepareRigPackBaseRGBA(srcRgba, sw, sh, anatomy);
   const creatureClass = resolveCreatureClassFromBaseRGBA(base, opts?.creatureClass);
@@ -1903,20 +1940,38 @@ export async function buildRiggedCharacterPackAsync(
   anatomy: DrawingAnatomy,
   opts?: BuildRigPackOptions
 ): Promise<RiggedCharacterPack> {
-  const sw = sourceCanvas.width;
-  const sh = sourceCanvas.height;
-  const sctx = sourceCanvas.getContext('2d', { willReadFrequently: true });
-  if (!sctx) {
+  if (opts?.signal?.aborted) {
+    const abortErr = new Error('Rig pack build aborted');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
+  const sw = Math.floor(sourceCanvas.width || 0);
+  const sh = Math.floor(sourceCanvas.height || 0);
+  if (sw <= 0 || sh <= 0) {
     return buildRiggedCharacterPack(sourceCanvas, anatomy, opts);
   }
-  const srcRgba = sctx.getImageData(0, 0, sw, sh).data;
+  const srcRgba = extractSourceRgbaCleanly(sourceCanvas, sw, sh);
+  if (!srcRgba) {
+    return buildRiggedCharacterPack(sourceCanvas, anatomy, opts);
+  }
+
+  const workerCallOpts = {
+    channelKey: opts?.channelKey,
+    signal: opts?.signal,
+  };
 
   const fullWorkerRes = await buildFullRigPackInWorkerAsync(srcRgba, sw, sh, anatomy, {
     creatureClass: opts?.creatureClass,
     meshOptions: opts?.meshOptions,
-    channelKey: opts?.channelKey,
-    signal: opts?.signal,
+    ...workerCallOpts,
   });
+
+  if (opts?.signal?.aborted) {
+    const abortErr = new Error('Rig pack build aborted');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
 
   if (fullWorkerRes) {
     return hydrateRigPackFromWorkerData(
@@ -1932,9 +1987,29 @@ export async function buildRiggedCharacterPackAsync(
   const creatureClass = resolveCreatureClassFromBaseRGBA(base, opts?.creatureClass);
   const skinnedMesh =
     creatureClass === 'humanoid'
-      ? await buildHumanoidMeshAsync(base.filledRgba, base.sw, base.sh, base.anatomy, opts?.meshOptions)
-      : await buildCreatureMeshAsync(base.filledRgba, base.sw, base.sh, base.anatomy, creatureClass, opts?.meshOptions);
+      ? await buildHumanoidMeshAsync(
+          base.filledRgba,
+          base.sw,
+          base.sh,
+          base.anatomy,
+          opts?.meshOptions,
+          workerCallOpts
+        )
+      : await buildCreatureMeshAsync(
+          base.filledRgba,
+          base.sw,
+          base.sh,
+          base.anatomy,
+          creatureClass,
+          opts?.meshOptions,
+          workerCallOpts
+        );
+  if (opts?.signal?.aborted) {
+    const abortErr = new Error('Rig pack build aborted');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
   const silhouetteMesh =
-    skinnedMesh ?? (await buildSilhouetteMeshAsync(base.filledRgba, base.sw, base.sh));
+    skinnedMesh ?? (await buildSilhouetteMeshAsync(base.filledRgba, base.sw, base.sh, workerCallOpts));
   return hydrateRigPackFromWorkerData(sourceCanvas, base, skinnedMesh, silhouetteMesh, creatureClass);
 }

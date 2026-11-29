@@ -5,6 +5,18 @@ import type {
   VoiceLipSyncFrame,
   VoiceLipSyncTrack,
 } from '../types/film';
+import {
+  DEFAULT_VIDEO_SEEK_TIMEOUT_MS,
+  decodeAudioBlobSafely,
+  decodeWavPcmSafely,
+  isMediaAudioVideoAbortError,
+  resolveSafeVideoDurationSec,
+  sanitizePcmFloat32Samples,
+  seekVideoFrameSafely,
+  sniffAndValidateLocalVideoBlob,
+  waitForVideoMetadataSafely,
+  type DecodeAudioSafelyOptions,
+} from './mediaAudioVideoGate';
 
 // ============================================================================
 // 0. SILENCE DETECTION & WAV ENCODE/DECODE HELPERS (100% DETERMINISTIC)
@@ -21,14 +33,15 @@ export const VISEME_LABELS: Record<VisemeId, string> = {
 
 /**
  * Protects existing voice tracks from being overwritten by muted/virtual/silent microphones!
- * Returns true if peak < 0.015 or RMS < 0.003.
+ * Scrubs non-finite samples to 0 and returns true if peak < 0.015 or RMS < 0.003.
  */
 export function isAudioBufferSilent(pcm: Float32Array): boolean {
   if (!pcm || pcm.length === 0) return true;
   let peak = 0;
   let sumSq = 0;
   for (let i = 0; i < pcm.length; i++) {
-    const v = Math.abs(pcm[i]);
+    const raw = pcm[i];
+    const v = Number.isFinite(raw) ? Math.abs(raw) : 0;
     if (v > peak) peak = v;
     sumSq += v * v;
   }
@@ -36,11 +49,17 @@ export function isAudioBufferSilent(pcm: Float32Array): boolean {
   return peak < 0.015 || rms < 0.003;
 }
 
-/** Encodes mono Float32 PCM (-1..+1) into a standard 16-bit RIFF/WAVE Blob */
-export function encodeMonoPcmToWavBlob(pcm: Float32Array, sampleRate: number): Blob {
-  const sr = Math.max(8000, Math.round(sampleRate));
-  const totalSamples = pcm.length;
-  const dataBytes = totalSamples * 2;
+/** Encodes mono Float32 PCM (-1..+1) into a standard 16-bit (or 24-bit) RIFF/WAVE Blob with NaN/Inf scrubbing */
+export function encodeMonoPcmToWavBlob(
+  pcm: Float32Array,
+  sampleRate: number,
+  opts?: { bitDepth?: 16 | 24 }
+): Blob {
+  const sr = Math.max(8000, Math.round(Number.isFinite(sampleRate) ? sampleRate : 24000));
+  const bitDepth = opts?.bitDepth === 24 ? 24 : 16;
+  const bytesPerSample = bitDepth >> 3;
+  const totalSamples = pcm ? pcm.length : 0;
+  const dataBytes = totalSamples * bytesPerSample;
   const wavBuf = new ArrayBuffer(44 + dataBytes);
   const view = new DataView(wavBuf);
   const writeStr = (off: number, str: string) => {
@@ -54,115 +73,54 @@ export function encodeMonoPcmToWavBlob(pcm: Float32Array, sampleRate: number): B
   view.setUint16(20, 1, true); // PCM
   view.setUint16(22, 1, true); // Mono
   view.setUint32(24, sr, true);
-  view.setUint32(28, sr * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
+  view.setUint32(28, sr * bytesPerSample, true);
+  view.setUint16(32, bytesPerSample, true);
+  view.setUint16(34, bitDepth, true);
   writeStr(36, 'data');
   view.setUint32(40, dataBytes, true);
 
-  for (let i = 0; i < totalSamples; i++) {
-    const s = Math.max(-1, Math.min(1, pcm[i]));
-    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  if (bitDepth === 24) {
+    for (let i = 0; i < totalSamples; i++) {
+      const raw = pcm[i];
+      const s = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+      const int24 = Math.round(s < 0 ? s * 0x800000 : s * 0x7fffff);
+      const pos = 44 + i * 3;
+      view.setUint8(pos, int24 & 0xff);
+      view.setUint8(pos + 1, (int24 >> 8) & 0xff);
+      view.setUint8(pos + 2, (int24 >> 16) & 0xff);
+    }
+  } else {
+    for (let i = 0; i < totalSamples; i++) {
+      const raw = pcm[i];
+      const s = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+      view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
   }
   return new Blob([wavBuf], { type: 'audio/wav' });
 }
 
-/** Lightweight RIFF/WAVE PCM decoder for headless/Node & fast offline mixing */
+/**
+ * Full-depth RIFF/WAVE PCM & Float decoder (`8-bit`, `16-bit`, `24-bit`, `32-bit` PCM,
+ * `32/64-bit` IEEE float, and `WAVE_FORMAT_EXTENSIBLE`) with `sanitizePcmFloat32Samples` hygiene.
+ */
 export function decodeWavArrayBufferToMonoPcm(
   buf: ArrayBuffer
 ): { pcm: Float32Array; sampleRate: number } | null {
-  if (buf.byteLength < 44) return null;
-  const view = new DataView(buf);
-  const riff =
-    String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
-  const wave =
-    String.fromCharCode(view.getUint8(8), view.getUint8(9), view.getUint8(10), view.getUint8(11));
-  if (riff !== 'RIFF' || wave !== 'WAVE') return null;
-
-  let offset = 12;
-  let audioFormat = 1;
-  let numChannels = 1;
-  let sampleRate = 24000;
-  let bitsPerSample = 16;
-  let dataOffset = -1;
-  let dataSize = 0;
-
-  while (offset + 8 <= buf.byteLength) {
-    const id = String.fromCharCode(
-      view.getUint8(offset),
-      view.getUint8(offset + 1),
-      view.getUint8(offset + 2),
-      view.getUint8(offset + 3)
-    );
-    const sz = view.getUint32(offset + 4, true);
-    if (id === 'fmt ' && offset + 24 <= buf.byteLength) {
-      audioFormat = view.getUint16(offset + 8, true);
-      numChannels = Math.max(1, view.getUint16(offset + 10, true));
-      sampleRate = Math.max(8000, view.getUint32(offset + 12, true));
-      bitsPerSample = view.getUint16(offset + 22, true);
-    } else if (id === 'data') {
-      dataOffset = offset + 8;
-      dataSize = Math.min(sz, buf.byteLength - dataOffset);
-      break;
-    }
-    offset += 8 + sz + (sz % 2);
+  try {
+    const decoded = decodeWavPcmSafely(buf);
+    return decoded ? { pcm: decoded.pcm, sampleRate: decoded.sampleRate } : null;
+  } catch {
+    return null;
   }
-
-  if (dataOffset < 0 || dataSize <= 0) return null;
-  const bytesPerSample = Math.max(1, bitsPerSample >> 3);
-  const frameStride = bytesPerSample * numChannels;
-  const frameCount = Math.floor(dataSize / frameStride);
-  const pcm = new Float32Array(frameCount);
-
-  for (let i = 0; i < frameCount; i++) {
-    let sum = 0;
-    for (let c = 0; c < numChannels; c++) {
-      const p = dataOffset + i * frameStride + c * bytesPerSample;
-      if (audioFormat === 3 && bitsPerSample === 32) {
-        sum += view.getFloat32(p, true);
-      } else if (bitsPerSample === 16) {
-        sum += view.getInt16(p, true) / 32768;
-      } else if (bitsPerSample === 8) {
-        sum += (view.getUint8(p) - 128) / 128;
-      }
-    }
-    pcm[i] = sum / numChannels;
-  }
-  return { pcm, sampleRate };
 }
 
-/** Browser + WAV fallback audio Blob decoder returning mono Float32 PCM */
+/** Magic-byte-validated, timeout-guarded & PCM-sanitized audio Blob decoder returning mono Float32 PCM */
 export async function decodeAudioBlobToMonoPCM(
-  blob: Blob
+  blob: Blob,
+  opts?: DecodeAudioSafelyOptions
 ): Promise<{ pcm: Float32Array; sampleRate: number }> {
-  const arr = await blob.arrayBuffer();
-  const wavFast = decodeWavArrayBufferToMonoPcm(arr);
-  if (wavFast) return wavFast;
-
-  const AC =
-    typeof window !== 'undefined'
-      ? window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-      : undefined;
-  if (!AC) throw new Error('Web Audio API desteklenmiyor');
-  const ctx = new AC();
-  try {
-    const audioBuf = await ctx.decodeAudioData(arr.slice(0));
-    const ch0 = audioBuf.getChannelData(0);
-    let mono = ch0;
-    if (audioBuf.numberOfChannels > 1) {
-      const ch1 = audioBuf.getChannelData(1);
-      mono = new Float32Array(ch0.length);
-      for (let i = 0; i < ch0.length; i++) {
-        mono[i] = (ch0[i] + ch1[i]) * 0.5;
-      }
-    } else {
-      mono = new Float32Array(ch0);
-    }
-    return { pcm: mono, sampleRate: audioBuf.sampleRate };
-  } finally {
-    void ctx.close().catch(() => {});
-  }
+  const decoded = await decodeAudioBlobSafely(blob, opts);
+  return { pcm: decoded.pcm, sampleRate: decoded.sampleRate };
 }
 
 // ============================================================================
@@ -413,7 +371,7 @@ function medianNumber(vals: number[], fallback: number): number {
  *    or low-frequency nasal murmur `E_{120..360} / E_{600..4000} > 4.0` -> mandatory `'closed'`)!
  */
 export function analyzePCMToLipSyncTrack(
-  pcm: Float32Array,
+  rawPcm: Float32Array,
   sampleRate: number,
   meta: {
     audioBlobKey: string;
@@ -422,8 +380,23 @@ export function analyzePCMToLipSyncTrack(
     fps?: number;
   }
 ): VoiceLipSyncTrack {
-  const fps = meta.fps ?? 24;
-  const safeRate = Math.max(8000, sampleRate);
+  let needsSanitize = false;
+  if (rawPcm) {
+    for (let i = 0; i < rawPcm.length; i++) {
+      const v = rawPcm[i];
+      if (!Number.isFinite(v) || v < -1 || v > 1) {
+        needsSanitize = true;
+        break;
+      }
+    }
+  }
+  const pcm = !rawPcm
+    ? new Float32Array(0)
+    : needsSanitize
+      ? sanitizePcmFloat32Samples(new Float32Array(rawPcm)).samples
+      : rawPcm;
+  const fps = Number.isFinite(meta.fps) && (meta.fps ?? 0) > 0 ? meta.fps! : 24;
+  const safeRate = Math.max(8000, Number.isFinite(sampleRate) ? sampleRate : 24000);
   const durationSec = Math.max(0.2, pcm.length / safeRate);
   const frameCount = Math.max(4, Math.ceil(durationSec * fps));
 
@@ -799,9 +772,10 @@ export async function analyzeAudioBlobToLipSyncTrack(
   blob: Blob,
   audioBlobKey: string,
   label: string,
-  source: 'mic' | 'file'
+  source: 'mic' | 'file',
+  opts?: DecodeAudioSafelyOptions
 ): Promise<VoiceLipSyncTrack> {
-  const { pcm, sampleRate } = await decodeAudioBlobToMonoPCM(blob);
+  const { pcm, sampleRate } = await decodeAudioBlobToMonoPCM(blob, opts);
   return analyzePCMToLipSyncTrack(pcm, sampleRate, {
     audioBlobKey,
     label,
@@ -2032,14 +2006,32 @@ export interface ExtractedVideoMocapBundle {
   } | null;
 }
 
+export interface ExtractVideoMocapOptions {
+  signal?: AbortSignal;
+  seekTimeoutMs?: number;
+  maxBytes?: number;
+}
+
 /**
  * Extracts up to 15.0s @ 24 FPS 2.5D KLT MotionCaptureTrack + optional decoded audio Lip-Sync
- * & 16-bit PCM WAV Blob directly from a reference acting video (.mp4 / .webm / .mov) offline!
+ * & 16-bit PCM WAV Blob directly from a validated local MP4 / WebM reference video offline!
+ *
+ * Protected by:
+ * - Pre-decode `sniffAndValidateLocalVideoBlob` (`<= 120 MB`, `video/mp4` | `video/webm` ONLY)
+ * - `waitForVideoMetadataSafely` + `seekVideoFrameSafely` (`1_500 ms` timeout + `AbortSignal`)
+ * - Bounded two-step downscale when video frames exceed `8192 px`
+ * - Deterministic `URL.revokeObjectURL` and `<canvas>.width = 0; .height = 0` cleanup in `finally`
  */
 export async function extractMocapFromVideoFile(
-  file: File,
-  onProgress?: (pct: number) => void
+  file: File | Blob,
+  onProgress?: (pct: number) => void,
+  opts?: ExtractVideoMocapOptions
 ): Promise<ExtractedVideoMocapBundle> {
+  await sniffAndValidateLocalVideoBlob(file, {
+    maxBytes: opts?.maxBytes,
+    signal: opts?.signal,
+  });
+
   const url = URL.createObjectURL(file);
   const video = document.createElement('video');
   video.muted = true;
@@ -2047,15 +2039,14 @@ export async function extractMocapFromVideoFile(
   video.preload = 'auto';
   video.src = url;
   let canvas: HTMLCanvasElement | null = null;
+  let downscaleCanvas: HTMLCanvasElement | null = null;
 
   try {
-    await new Promise<void>((resolve, reject) => {
-      video.onloadedmetadata = () => resolve();
-      video.onerror = () => reject(new Error('Referans video okunamadı'));
-    });
+    await waitForVideoMetadataSafely(video, { signal: opts?.signal });
 
-    // Upgraded: up to 15.0 seconds @ 24 FPS!
-    const dur = Math.max(0.8, Math.min(15.0, video.duration || 3.0));
+    const srcW = Math.max(1, video.videoWidth);
+    const srcH = Math.max(1, video.videoHeight);
+    const dur = Math.max(0.8, resolveSafeVideoDurationSec(video, 3.0, 15.0));
     const fps = 24;
     const totalFrames = Math.max(8, Math.round(dur * fps));
     const W = 160;
@@ -2063,21 +2054,64 @@ export async function extractMocapFromVideoFile(
     canvas = document.createElement('canvas');
     canvas.width = W;
     canvas.height = H;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      throw new Error('2D analiz tuvali oluşturulamadı.');
+    }
 
-    const labelBase = file.name.replace(/\.[^.]+$/, '').slice(0, 24) || 'Referans Video';
+    let downscaleCtx: CanvasRenderingContext2D | null = null;
+    let stageW = W;
+    let stageH = H;
+    if (srcW > 8192 || srcH > 8192) {
+      const scale = Math.min(1024 / srcW, 1024 / srcH);
+      stageW = Math.max(W, Math.round(srcW * scale));
+      stageH = Math.max(H, Math.round(srcH * scale));
+      downscaleCanvas = document.createElement('canvas');
+      downscaleCanvas.width = stageW;
+      downscaleCanvas.height = stageH;
+      downscaleCtx = downscaleCanvas.getContext('2d');
+    }
 
-    // Decode reference video's audio track if present & non-silent!
+    const rawName = typeof (file as Partial<File>).name === 'string' ? (file as File).name : '';
+    const labelBase = rawName.replace(/\.[^.]+$/, '').slice(0, 24) || 'Referans Video';
+
+    // Decode reference video's audio track if present & non-silent (using OfflineAudioContext first!)
     let extractedVoice: ExtractedVideoMocapBundle['extractedVoice'] = null;
     try {
-      const AC =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (AC) {
-        const actx = new AC();
+      if (opts?.signal?.aborted) {
+        throw typeof DOMException !== 'undefined'
+          ? new DOMException('Video mocap aborted.', 'AbortError')
+          : new Error('AbortError');
+      }
+      const OfflineAC =
+        typeof window !== 'undefined'
+          ? window.OfflineAudioContext ||
+            (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+              .webkitOfflineAudioContext
+          : undefined;
+      const LiveAC =
+        typeof window !== 'undefined'
+          ? window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+          : undefined;
+
+      let liveCtx: AudioContext | null = null;
+      const decoderCtx: BaseAudioContext | null = OfflineAC
+        ? new OfflineAC(1, 1, 44_100)
+        : LiveAC
+          ? ((liveCtx = new LiveAC()), liveCtx)
+          : null;
+
+      if (decoderCtx) {
+        let audioTimer: ReturnType<typeof setTimeout> | null = null;
         try {
           const rawBuf = await file.arrayBuffer();
-          const audioBuf = await actx.decodeAudioData(rawBuf.slice(0));
+          const audioBuf = await Promise.race([
+            decoderCtx.decodeAudioData(rawBuf.slice(0)),
+            new Promise<never>((_, reject) => {
+              audioTimer = setTimeout(() => reject(new Error('Audio decode timeout')), 6_000);
+            }),
+          ]);
           const maxSamples = Math.min(audioBuf.length, Math.ceil(dur * audioBuf.sampleRate));
           const mono = new Float32Array(maxSamples);
           const ch0 = audioBuf.getChannelData(0);
@@ -2087,6 +2121,8 @@ export async function extractMocapFromVideoFile(
           } else {
             mono.set(ch0.subarray(0, maxSamples));
           }
+          sanitizePcmFloat32Samples(mono);
+
           if (!isAudioBufferSilent(mono)) {
             const wavBlob = encodeMonoPcmToWavBlob(mono, audioBuf.sampleRate);
             const lipSyncTrack = analyzePCMToLipSyncTrack(mono, audioBuf.sampleRate, {
@@ -2103,30 +2139,46 @@ export async function extractMocapFromVideoFile(
             };
           }
         } finally {
-          void actx.close().catch(() => {});
+          if (audioTimer !== null) clearTimeout(audioTimer);
+          if (liveCtx) {
+            void liveCtx.close().catch(() => {});
+          }
         }
       }
-    } catch {
+    } catch (err) {
+      if (isMediaAudioVideoAbortError(err)) {
+        throw err;
+      }
       // Video has no audio stream or codec without audio — keep motion capture cleanly
       extractedVoice = null;
     }
+
+    const seekTimeoutMs =
+      typeof opts?.seekTimeoutMs === 'number' && opts.seekTimeoutMs > 0
+        ? opts.seekTimeoutMs
+        : DEFAULT_VIDEO_SEEK_TIMEOUT_MS;
 
     let baseline: PoseCalibrationBaseline | null = null;
     let prevSmooth: MotionCaptureSample | null = null;
     const samples: MotionCaptureSample[] = [];
 
     for (let i = 0; i < totalFrames; i++) {
-      const targetT = Math.min(dur - 0.015, i / fps);
-      await new Promise<void>((resolve) => {
-        const onSeeked = () => {
-          video.removeEventListener('seeked', onSeeked);
-          resolve();
-        };
-        video.addEventListener('seeked', onSeeked);
-        video.currentTime = targetT;
+      const targetT = Math.max(0, Math.min(dur - 0.015, i / fps));
+      await seekVideoFrameSafely(video, targetT, {
+        timeoutMs: seekTimeoutMs,
+        signal: opts?.signal,
       });
 
-      ctx.drawImage(video, 0, 0, W, H);
+      if (downscaleCanvas && downscaleCtx) {
+        downscaleCtx.clearRect(0, 0, stageW, stageH);
+        downscaleCtx.drawImage(video, 0, 0, srcW, srcH, 0, 0, stageW, stageH);
+        ctx.clearRect(0, 0, W, H);
+        ctx.drawImage(downscaleCanvas, 0, 0, stageW, stageH, 0, 0, W, H);
+      } else {
+        ctx.clearRect(0, 0, W, H);
+        ctx.drawImage(video, 0, 0, srcW, srcH, 0, 0, W, H);
+      }
+
       const rgba = ctx.getImageData(0, 0, W, H).data;
       if (!baseline) {
         baseline = calibratePoseBaseline(rgba, W, H, false);
@@ -2153,10 +2205,16 @@ export async function extractMocapFromVideoFile(
     };
     return { track, extractedVoice };
   } finally {
+    if (downscaleCanvas) {
+      downscaleCanvas.width = 0;
+      downscaleCanvas.height = 0;
+    }
     if (canvas) {
       canvas.width = 0;
       canvas.height = 0;
     }
+    video.onloadedmetadata = null;
+    video.onerror = null;
     try {
       video.pause();
       video.removeAttribute('src');
@@ -2170,10 +2228,11 @@ export async function extractMocapFromVideoFile(
 
 /** Backward-compatible wrapper returning MotionCaptureTrack directly */
 export async function extractMocapTrackFromVideoFile(
-  file: File,
-  onProgress?: (pct: number) => void
+  file: File | Blob,
+  onProgress?: (pct: number) => void,
+  opts?: ExtractVideoMocapOptions
 ): Promise<MotionCaptureTrack> {
-  const { track } = await extractMocapFromVideoFile(file, onProgress);
+  const { track } = await extractMocapFromVideoFile(file, onProgress, opts);
   return track;
 }
 

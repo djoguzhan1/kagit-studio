@@ -1,12 +1,15 @@
 /**
- * INKTROPE Universal Frame-Accurate Video Export Engine ($0, 100% Client-Side, F1-03 10/10 Upgrade)
+ * INKTROPE Universal Frame-Accurate Video Export Engine ($0, 100% Client-Side, F2-06 Cancellable Hardening)
  *
  * Cross-Browser Strategy:
  *   1. PRIMARY EVERYWHERE: WebCodecs H.264 `VideoEncoder` + `mp4-muxer` (`fastStart: 'in-memory'`, zero `moof` fragments!)
  *      - ITU-T H.264 `MaxFS` + `MaxMBPS` Level selector: Level 3.1 (`1f`) up to 720p30, Level 4.0 (`28`) up to 1080p30 & 9:16 `1080×1920@30`, Level 4.2 (`2a`) / 5.0 (`32`) for `1080p60` & `1080×1920@60` (`489,600 MB/s`) and above!
- *      - Event-driven `ondequeue` backpressure (`encodeQueueSize > 6`) with a single final `flush()` (zero pipeline stalls!).
+ *      - Event-driven `ondequeue` backpressure (`encodeQueueSize > 6`) with `5_000 ms` guarded final `flush()`!
  *      - Dual WebCodecs audio encoder: `mp4a.40.2` (`aac`) first, automatic `opus` (`48 kHz`) fallback when OS lacks patent-encumbered AAC!
- *      - Exact rational microsecond timestamps & minimum playable duration guard so 1-frame projects NEVER output 0-byte or rejected MP4s!
+ *      - Strict 3-Rule Contract (`VETO-S3-08`, `U5-15`):
+ *          * Rule A: Returns `null` ONLY when WebCodecs (`VideoEncoder`/`VideoFrame`) is absent or zero H.264 configs are supported.
+ *          * Rule B: Throws `ExportCancelledError` whenever `opts.signal?.aborted` or `opts.shouldAbort?.()` triggers (NEVER returns `null`, preventing spurious `MediaRecorder` fallback!).
+ *          * Rule C: Rejects `totalFrames <= 0`, guards `encoder.flush()` with a `5_000 ms` watchdog, and rejects corrupt outputs (`0` video chunks or `< 256` bytes).
  *   2. FALLBACK: Audio-aware `MediaRecorder` (MP4 with audio codecs -> WebM VP9/VP8+Opus) returning `null` cleanly when unsupported!
  */
 
@@ -20,6 +23,27 @@ export interface VideoExportSupport {
 }
 
 export type ExportAspectPreset = 'native' | '9:16' | '1:1';
+
+const ENCODER_FLUSH_TIMEOUT_MS = 5_000;
+const MIN_VALID_MP4_BYTES = 256;
+
+export class ExportCancelledError extends Error {
+  readonly code = 'EXPORT_CANCELLED';
+  constructor(msg = 'Export cancelled') {
+    super(msg);
+    this.name = 'ExportCancelledError';
+    Object.setPrototypeOf(this, ExportCancelledError.prototype);
+  }
+}
+
+export function isExportCancelledError(err: unknown): err is ExportCancelledError {
+  if (err instanceof ExportCancelledError) return true;
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; name?: unknown };
+    return rec.code === 'EXPORT_CANCELLED' || rec.name === 'ExportCancelledError';
+  }
+  return false;
+}
 
 const MP4_AUDIO_CAPABLE_MIMES = [
   'video/mp4;codecs=avc1.42001f,mp4a.40.2',
@@ -197,31 +221,124 @@ export function selectH264CodecCandidates(width: number, height: number, fps = 3
   ];
 }
 
-/** Event-driven WebCodecs backpressure helper (`ondequeue` instead of stalling with `flush()`) */
-async function waitForEncoderDrain(encoder: VideoEncoder, maxQueue = 6): Promise<void> {
+function isAbortTriggered(
+  signal?: AbortSignal,
+  shouldAbort?: () => boolean
+): boolean {
+  if (signal?.aborted) return true;
+  if (shouldAbort?.()) return true;
+  return false;
+}
+
+function throwIfAborted(
+  signal?: AbortSignal,
+  shouldAbort?: () => boolean
+): void {
+  if (isAbortTriggered(signal, shouldAbort)) {
+    throw new ExportCancelledError();
+  }
+}
+
+/** Event-driven WebCodecs backpressure helper (`ondequeue` + `AbortSignal` wakeup) */
+async function waitForEncoderDrain(
+  encoder: VideoEncoder,
+  maxQueue = 6,
+  signal?: AbortSignal,
+  shouldAbort?: () => boolean
+): Promise<void> {
   while (encoder.state === 'configured' && encoder.encodeQueueSize > maxQueue) {
-    await new Promise<void>((resolve) => {
+    throwIfAborted(signal, shouldAbort);
+    await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
+      const cleanup = (): void => {
         try {
-          encoder.removeEventListener('dequeue', finish);
+          encoder.removeEventListener('dequeue', onReady);
         } catch {
           // ignore
         }
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
         clearTimeout(timer);
+      };
+      const onReady = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve();
       };
-      const timer = setTimeout(finish, 40);
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new ExportCancelledError());
+      };
+      const timer = setTimeout(onReady, 40);
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       try {
-        encoder.addEventListener('dequeue', finish, { once: true });
+        encoder.addEventListener('dequeue', onReady, { once: true });
       } catch {
-        clearTimeout(timer);
+        cleanup();
         setTimeout(resolve, 4);
       }
     });
   }
+  throwIfAborted(signal, shouldAbort);
+}
+
+/**
+ * Wraps `VideoEncoder.flush()` / `AudioEncoder.flush()` with a `5_000 ms` watchdog and instant
+ * `AbortSignal` cancellation so wedged GPU encoders NEVER hang the export modal indefinitely!
+ */
+async function flushEncoderWithTimeout(
+  encoder: { flush: () => Promise<void> },
+  label: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  shouldAbort?: () => boolean
+): Promise<void> {
+  throwIfAborted(signal, shouldAbort);
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+
+  try {
+    await Promise.race([
+      encoder.flush(),
+      new Promise<never>((_, reject) => {
+        if (signal) {
+          if (signal.aborted) {
+            reject(new ExportCancelledError());
+            return;
+          }
+          onAbort = () => reject(new ExportCancelledError());
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => {
+          if (isAbortTriggered(signal, shouldAbort)) {
+            reject(new ExportCancelledError());
+          } else {
+            reject(new Error(`${label}.flush() timed out after ${timeoutMs}ms.`));
+          }
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  throwIfAborted(signal, shouldAbort);
 }
 
 /** Linearly resamples mono/stereo PCM channel data to 48000 Hz when Opus fallback is chosen */
@@ -257,25 +374,41 @@ export async function encodeFramesToMp4WebCodecs(opts: {
   height: number;
   fps: number;
   totalFrames: number;
-  drawFrame: (ctx: CanvasRenderingContext2D, frameIndex: number, w: number, h: number) => void | Promise<void>;
+  drawFrame: (
+    ctx: CanvasRenderingContext2D,
+    frameIndex: number,
+    w: number,
+    h: number
+  ) => void | Promise<void>;
   audioBuffer?: AudioBuffer | null;
   audioVolume?: number;
+  signal?: AbortSignal;
   shouldAbort?: () => boolean;
   onProgress?: (done: number, total: number) => void;
 }): Promise<Blob | null> {
+  // Rule B: Immediate pre-flight cancellation check (never fall back to MediaRecorder!)
+  throwIfAborted(opts.signal, opts.shouldAbort);
+
+  // Rule C: Reject 0 or non-positive frame counts explicitly (`exportErrEmptyFrames`)
+  if (!Number.isFinite(opts.totalFrames) || Math.floor(opts.totalFrames) <= 0) {
+    throw new Error('Cannot export MP4: totalFrames must be >= 1 (exportErrEmptyFrames).');
+  }
+
+  // Rule A: Return `null` ONLY when WebCodecs API or H.264 encoder support is unavailable
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     return null;
   }
 
+  const rawFrameCount = Math.floor(opts.totalFrames);
   const { width, height } = ensureEvenDimensions(opts.width, opts.height);
   const fps = Math.max(6, Math.min(60, Math.round(opts.fps)));
   const pixels = width * height;
   const targetBitrate =
     pixels > 1_000_000 ? (fps >= 50 ? 9_600_000 : 7_200_000) : 5_000_000;
 
-  // Enforce at least ~0.5s (minimum 6 frames) so 1-frame Draw projects NEVER output 0-byte or unplayable 83ms MP4s!
+  // Enforce at least ~0.5s (minimum 6 frames) for valid >=1-frame projects so 1-frame Draw projects stay playable
   const minPlayableFrames = Math.max(6, Math.ceil(fps * 0.5));
-  const totalEncodedFrames = Math.max(opts.totalFrames, minPlayableFrames);
+  const totalEncodedFrames = Math.max(rawFrameCount, minPlayableFrames);
 
   const codecStrings = selectH264CodecCandidates(width, height, fps);
   const codecConfigs: VideoEncoderConfig[] = [];
@@ -302,14 +435,17 @@ export async function encodeFramesToMp4WebCodecs(opts: {
 
   let chosenVideoConfig: VideoEncoderConfig | null = null;
   for (const cfg of codecConfigs) {
+    throwIfAborted(opts.signal, opts.shouldAbort);
     try {
       const sup = await VideoEncoder.isConfigSupported(cfg);
+      throwIfAborted(opts.signal, opts.shouldAbort);
       if (sup.supported) {
         chosenVideoConfig = cfg;
         break;
       }
-    } catch {
-      // try next config
+    } catch (err) {
+      if (isExportCancelledError(err)) throw err;
+      // try next H.264 profile/level candidate
     }
   }
   if (!chosenVideoConfig) return null;
@@ -342,6 +478,8 @@ export async function encodeFramesToMp4WebCodecs(opts: {
       // try Opus next
     }
 
+    throwIfAborted(opts.signal, opts.shouldAbort);
+
     if (!audioConfig) {
       const opusCandidate: AudioEncoderConfig = {
         codec: 'opus',
@@ -361,7 +499,10 @@ export async function encodeFramesToMp4WebCodecs(opts: {
     }
   }
 
+  throwIfAborted(opts.signal, opts.shouldAbort);
   const { ArrayBufferTarget, Muxer } = await import('mp4-muxer');
+  throwIfAborted(opts.signal, opts.shouldAbort);
+
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
     target,
@@ -383,9 +524,12 @@ export async function encodeFramesToMp4WebCodecs(opts: {
   });
 
   let encoderError: Error | null = null;
+  let videoChunksWritten = 0;
   const videoEncoder = new VideoEncoder({
     output: (chunk, meta) => {
+      if (isAbortTriggered(opts.signal, opts.shouldAbort)) return;
       muxer.addVideoChunk(chunk, meta);
+      videoChunksWritten += 1;
     },
     error: (err) => {
       encoderError = err instanceof Error ? err : new Error(String(err));
@@ -397,6 +541,7 @@ export async function encodeFramesToMp4WebCodecs(opts: {
   if (muxAudioCodec && audioConfig) {
     audioEncoder = new AudioEncoder({
       output: (chunk, meta) => {
+        if (isAbortTriggered(opts.signal, opts.shouldAbort)) return;
         muxer.addAudioChunk(chunk, meta);
       },
       error: () => {
@@ -409,16 +554,37 @@ export async function encodeFramesToMp4WebCodecs(opts: {
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d', { alpha: false })!;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) {
+    try {
+      if (videoEncoder.state !== 'closed') videoEncoder.close();
+    } catch {
+      // ignore
+    }
+    try {
+      if (audioEncoder && audioEncoder.state !== 'closed') audioEncoder.close();
+    } catch {
+      // ignore
+    }
+    canvas.width = 0;
+    canvas.height = 0;
+    throw new Error('Failed to acquire 2D canvas context for MP4 WebCodecs export.');
+  }
 
   const keyFrameInterval = Math.max(12, fps * 2);
+  let openVideoFrame: VideoFrame | null = null;
+  let openAudioData: AudioData | null = null;
 
   try {
-    const srcCount = Math.max(1, opts.totalFrames);
     for (let i = 0; i < totalEncodedFrames; i++) {
-      if (opts.shouldAbort?.() || encoderError) break;
-      const logicalIdx = Math.min(srcCount - 1, i);
+      throwIfAborted(opts.signal, opts.shouldAbort);
+      if (encoderError) throw encoderError;
+
+      const logicalIdx = Math.min(rawFrameCount - 1, i);
       await opts.drawFrame(ctx, logicalIdx, width, height);
+
+      throwIfAborted(opts.signal, opts.shouldAbort);
+      if (encoderError) throw encoderError;
 
       // Drift-free rational microsecond timestamp & duration (exact across 24/30/60 fps)
       const timestampUs = Math.round((i * 1_000_000) / fps);
@@ -429,25 +595,27 @@ export async function encodeFramesToMp4WebCodecs(opts: {
         timestamp: timestampUs,
         duration: durationUs,
       });
+      openVideoFrame = frame;
       try {
         videoEncoder.encode(frame, { keyFrame: i % keyFrameInterval === 0 });
       } finally {
         frame.close();
+        openVideoFrame = null;
       }
 
       if (videoEncoder.encodeQueueSize > 6) {
-        await waitForEncoderDrain(videoEncoder, 6);
+        await waitForEncoderDrain(videoEncoder, 6, opts.signal, opts.shouldAbort);
       }
 
+      throwIfAborted(opts.signal, opts.shouldAbort);
       opts.onProgress?.(i + 1, totalEncodedFrames);
       if (i % 8 === 0) {
         await new Promise<void>((r) => setTimeout(r, 0));
       }
     }
 
-    if (opts.shouldAbort?.() || encoderError) {
-      return null;
-    }
+    throwIfAborted(opts.signal, opts.shouldAbort);
+    if (encoderError) throw encoderError;
 
     if (audioEncoder && opts.audioBuffer && audioConfig) {
       const totalSec = totalEncodedFrames / fps;
@@ -466,6 +634,7 @@ export async function encodeFramesToMp4WebCodecs(opts: {
         }
         const chunkSamples = muxAudioCodec === 'opus' ? 960 : 4096;
         for (let offset = 0; offset < totalSamples; offset += chunkSamples) {
+          throwIfAborted(opts.signal, opts.shouldAbort);
           const count = Math.min(chunkSamples, totalSamples - offset);
           const planar = new Float32Array(count * ch);
           for (let c = 0; c < ch; c++) {
@@ -479,25 +648,72 @@ export async function encodeFramesToMp4WebCodecs(opts: {
             timestamp: Math.round((offset / sr) * 1_000_000),
             data: planar,
           });
+          openAudioData = audioData;
           try {
             audioEncoder.encode(audioData);
           } finally {
             audioData.close();
+            openAudioData = null;
           }
         }
-        await audioEncoder.flush();
+        await flushEncoderWithTimeout(
+          audioEncoder,
+          'AudioEncoder',
+          ENCODER_FLUSH_TIMEOUT_MS,
+          opts.signal,
+          opts.shouldAbort
+        );
       }
     }
 
-    await videoEncoder.flush();
-    muxer.finalize();
-    if (!target.buffer || target.buffer.byteLength < 256) {
-      return null;
+    await flushEncoderWithTimeout(
+      videoEncoder,
+      'VideoEncoder',
+      ENCODER_FLUSH_TIMEOUT_MS,
+      opts.signal,
+      opts.shouldAbort
+    );
+
+    if (encoderError) throw encoderError;
+    throwIfAborted(opts.signal, opts.shouldAbort);
+
+    if (videoChunksWritten === 0) {
+      throw new Error(
+        'Corrupt MP4 output rejected: VideoEncoder produced 0 video chunks (exportErrOutputTooSmall).'
+      );
     }
+
+    muxer.finalize();
+    const outByteLength = target.buffer ? target.buffer.byteLength : 0;
+    if (!target.buffer || outByteLength < MIN_VALID_MP4_BYTES) {
+      throw new Error(
+        `Corrupt MP4 output rejected: expected >= ${MIN_VALID_MP4_BYTES} bytes, got ${outByteLength} bytes (exportErrOutputTooSmall).`
+      );
+    }
+
     return new Blob([target.buffer], { type: 'video/mp4' });
-  } catch {
-    return null;
+  } catch (err) {
+    if (isExportCancelledError(err) || isAbortTriggered(opts.signal, opts.shouldAbort)) {
+      throw isExportCancelledError(err) ? err : new ExportCancelledError();
+    }
+    throw err instanceof Error ? err : new Error(String(err));
   } finally {
+    if (openVideoFrame) {
+      try {
+        openVideoFrame.close();
+      } catch {
+        // ignore
+      }
+      openVideoFrame = null;
+    }
+    if (openAudioData) {
+      try {
+        openAudioData.close();
+      } catch {
+        // ignore
+      }
+      openAudioData = null;
+    }
     try {
       if (videoEncoder.state !== 'closed') videoEncoder.close();
     } catch {

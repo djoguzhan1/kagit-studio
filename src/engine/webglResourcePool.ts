@@ -8,7 +8,8 @@
  *  - Premultiplied `RGBA8` character color texture + Voronoi-extrapolated 2.5D normal texture
  *  - Single `SocketMiniAtlas` texture + dedicated `vaoSocket` (`vboSocket`) for `Pass 0` socket backing
  *  - Deterministic reclamation via `FinalizationRegistry` (with zero back-reference to `mesh`!)
- *    + `MAX_GPU_CHARACTER_HANDLES = 36` LRU cap + explicit `trimIdleGpuCharacterHandles`.
+ *    + `MAX_GPU_CHARACTER_HANDLES = 36` LRU cap + explicit `trimIdleGpuCharacterHandles` /
+ *      `trimIdleGpuCharacterHandlesByAgeMs`.
  */
 
 import { computeDepthAndNormalRGBA } from './normalMapEngine';
@@ -81,7 +82,9 @@ export function getOrComputeCharacterSourcePixels(
 
   let sctx: CanvasRenderingContext2D | null = null;
   try {
-    sctx = sourceCanvas.getContext('2d', { willReadFrequently: true }) ?? sourceCanvas.getContext('2d');
+    sctx =
+      sourceCanvas.getContext('2d', { willReadFrequently: true }) ??
+      sourceCanvas.getContext('2d');
   } catch {
     sctx = null;
   }
@@ -275,6 +278,31 @@ export function trimIdleGpuCharacterHandles(
     }
     const ageFrames = currentFrame - slot.handle.lastUsedFrame;
     if (keepRecentFrames <= 0 || ageFrames > keepRecentFrames) {
+      disposeGpuCharacterHandle(mesh, slot.handle);
+      freed++;
+    }
+  }
+  return freed;
+}
+
+/**
+ * Deterministically releases GPU character handles idle for at least `maxIdleMs` milliseconds
+ * (`maxIdleMs <= 0` immediately purges 100% of cached character GPU handles — `VETO-S3-11`, `VETO-S2-12`).
+ */
+export function trimIdleGpuCharacterHandlesByAgeMs(maxIdleMs = 2500): number {
+  const now = Date.now();
+  let freed = 0;
+  for (let i = _lruList.length - 1; i >= 0; i--) {
+    const slot = _lruList[i];
+    const mesh = slot.meshRef.deref();
+    if (!mesh || slot.handle._cleanup.disposed) {
+      _finalizer?.unregister(slot.handle._cleanup);
+      destroyRawGlToken(slot.handle._cleanup);
+      _lruList.splice(i, 1);
+      freed++;
+      continue;
+    }
+    if (maxIdleMs <= 0 || now - slot.handle.lastUsedMs >= maxIdleMs) {
       disposeGpuCharacterHandle(mesh, slot.handle);
       freed++;
     }
@@ -509,6 +537,7 @@ export function getOrCreateGpuCharacterHandle(
   sourceCanvas: HTMLCanvasElement,
   mesh: ConformingSkinnedMesh
 ): GpuCharacterHandle | null {
+  if (typeof gl.isContextLost === 'function' && gl.isContextLost()) return null;
   syncResourcePoolContextEpoch(contextEpoch);
 
   const srcPixels = getOrComputeCharacterSourcePixels(sourceCanvas);
@@ -594,8 +623,18 @@ export function getOrCreateGpuCharacterHandle(
   };
 
   try {
-    const texColor = createRgba8TextureFromBytes(gl, srcPixels.w, srcPixels.h, srcPixels.premulRgba);
-    const texNormal = createRgba8TextureFromBytes(gl, srcPixels.w, srcPixels.h, srcPixels.normalRgba);
+    const texColor = createRgba8TextureFromBytes(
+      gl,
+      srcPixels.w,
+      srcPixels.h,
+      srcPixels.premulRgba
+    );
+    const texNormal = createRgba8TextureFromBytes(
+      gl,
+      srcPixels.w,
+      srcPixels.h,
+      srcPixels.normalRgba
+    );
     const vboStatic = gl.createBuffer();
     const vboUntangle = gl.createBuffer();
     const iboNormal = gl.createBuffer();
@@ -684,12 +723,13 @@ export function getOrCreateGpuCharacterHandle(
       const vboSocket = gl.createBuffer();
       const iboSocket = gl.createBuffer();
       const vaoSocket = gl.createVertexArray();
-      token.texSocketAtlas = texSocketAtlas;
-      token.vboSocket = vboSocket;
-      token.iboSocket = iboSocket;
-      token.vaoSocket = vaoSocket;
 
       if (texSocketAtlas && vboSocket && iboSocket && vaoSocket) {
+        token.texSocketAtlas = texSocketAtlas;
+        token.vboSocket = vboSocket;
+        token.iboSocket = iboSocket;
+        token.vaoSocket = vaoSocket;
+
         const validPatches = subPatches.filter(
           (sp) => sp.w > 0 && sp.h > 0 && sp.atlasX !== undefined && sp.atlasY !== undefined
         );
@@ -775,10 +815,21 @@ export function getOrCreateGpuCharacterHandle(
 
           socketIndexCount = quadCount * 6;
         }
+      } else {
+        // Release any partially created socket objects immediately so zero VRAM leaks
+        if (vaoSocket) gl.deleteVertexArray(vaoSocket);
+        if (vboSocket) gl.deleteBuffer(vboSocket);
+        if (iboSocket) gl.deleteBuffer(iboSocket);
+        if (texSocketAtlas) gl.deleteTexture(texSocketAtlas);
       }
     }
 
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+    if (typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+      destroyRawGlToken(token);
+      return null;
+    }
 
     const shL = mesh.bones[3]?.start ?? { x: 0.35, y: 0.35 };
     const shR = mesh.bones[5]?.start ?? { x: 0.65, y: 0.35 };

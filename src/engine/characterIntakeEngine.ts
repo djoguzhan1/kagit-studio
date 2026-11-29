@@ -9,6 +9,17 @@ import {
   getCanvasRevision,
 } from './renderParitySpec';
 import {
+  DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+  DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+  MediaIntakeError,
+  decodeValidatedImageToCanvas,
+  releaseCanvasMemory,
+  sniffAndValidateImageHeader,
+  type DecodeValidatedImageOptions,
+  type ValidatedImageHeader,
+} from './mediaIntakeGate';
+import { scopeEpochGuard } from './scopeEpochGuard';
+import {
   buildRiggedCharacterPack,
   buildRiggedCharacterPackAsync,
   type BuildRigPackOptions,
@@ -2225,7 +2236,7 @@ export function prepareCharacterCanvas(
   source: HTMLImageElement | HTMLCanvasElement | ImageBitmap,
   opts?: PrepareCharacterOptions
 ): PreparedCharacterResult {
-  const maxDim = opts?.maxDim ?? 768;
+  const maxDim = Math.max(32, Math.min(4096, opts?.maxDim ?? 768));
   const rawW =
     'naturalWidth' in source && source.naturalWidth > 0
       ? source.naturalWidth
@@ -2234,6 +2245,19 @@ export function prepareCharacterCanvas(
     'naturalHeight' in source && source.naturalHeight > 0
       ? source.naturalHeight
       : source.height || 512;
+
+  if (
+    rawW > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+    rawH > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+    rawW * rawH > DEFAULT_MAX_INTAKE_IMAGE_PIXELS
+  ) {
+    throw new MediaIntakeError(
+      'DIMENSIONS_EXCEEDED',
+      'intakeErrDimensionsExceeded',
+      `Character source dimensions (${rawW}x${rawH}) exceed safe limit (${DEFAULT_MAX_INTAKE_IMAGE_DIMENSION}px / ${DEFAULT_MAX_INTAKE_IMAGE_PIXELS}px).`,
+      { width: rawW, height: rawH }
+    );
+  }
 
   const scale = Math.min(1, maxDim / Math.max(1, rawW, rawH));
   const sw = Math.max(32, Math.round(rawW * scale));
@@ -2313,7 +2337,7 @@ export function prepareCharacterCanvas(
       const out = document.createElement('canvas');
       out.width = outW;
       out.height = outH;
-      const octx = out.getContext('2d')!;
+      const octx = out.getContext('2d', { willReadFrequently: true })!;
       if (outW === bounds.cropW && outH === bounds.cropH) {
         const outImg = octx.createImageData(outW, outH);
         const dstData = outImg.data;
@@ -2429,7 +2453,7 @@ export function prepareCharacterCanvas(
     const out = document.createElement('canvas');
     out.width = outW;
     out.height = outH;
-    const octx = out.getContext('2d')!;
+    const octx = out.getContext('2d', { willReadFrequently: true })!;
     if (outW === bounds.cropW && outH === bounds.cropH) {
       const outImg = octx.createImageData(outW, outH);
       const dstData = outImg.data;
@@ -2474,6 +2498,7 @@ export function prepareCharacterCanvas(
       archetype = classifyArchetypeFastRGBA(fData, outW, 0, 0, outW, outH, anatomy);
     }
     finalCanvas = out;
+    releaseCanvasMemory(work);
   } else {
     wctx.putImageData(im, 0, 0);
     anatomy = analyzeSubrectAnatomyFast(im.data, sw, 0, 0, sw, sh);
@@ -2515,20 +2540,86 @@ interface InflightRigEntry {
   promise: Promise<RiggedCharacterPack>;
 }
 
-const _rigPackCache = new WeakMap<HTMLCanvasElement | ImageBitmap, CachedRigEntry>();
-const _inflightRigPackCache = new WeakMap<HTMLCanvasElement | ImageBitmap, InflightRigEntry>();
+export interface PrepareCharacterFromBlobOptions extends PrepareCharacterOptions {
+  maxBytes?: number;
+  maxPixels?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Validated Blob-to-Character pipeline: verifies magic bytes & header bounds (`0 ms` bomb/XSS guard),
+ * decodes onto a bounded canvas, executes 5-stage character extraction, and zeroes any superseded canvas.
+ */
+export async function prepareCharacterFromBlob(
+  fileOrBlob: Blob,
+  opts?: PrepareCharacterFromBlobOptions
+): Promise<PreparedCharacterResult & { header: ValidatedImageHeader }> {
+  const maxDim = Math.max(32, Math.min(4096, opts?.maxDim ?? 768));
+  const header = await sniffAndValidateImageHeader(fileOrBlob, {
+    maxBytes: opts?.maxBytes,
+    maxDimension: DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+    maxPixels: opts?.maxPixels ?? DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+    signal: opts?.signal,
+  });
+  const decoded = await decodeValidatedImageToCanvas(fileOrBlob, {
+    maxDimension: maxDim,
+    maxBytes: opts?.maxBytes,
+    maxPixels: opts?.maxPixels,
+    signal: opts?.signal,
+  } satisfies DecodeValidatedImageOptions);
+  try {
+    const prepared = prepareCharacterCanvas(decoded.canvas, { ...opts, maxDim });
+    if (prepared.canvas !== decoded.canvas) {
+      releaseCanvasMemory(decoded.canvas);
+    }
+    return { ...prepared, header };
+  } catch (err) {
+    releaseCanvasMemory(decoded.canvas);
+    throw err;
+  }
+}
+
+let _rigPackCache = new WeakMap<HTMLCanvasElement | ImageBitmap, CachedRigEntry>();
+let _inflightRigPackCache = new WeakMap<HTMLCanvasElement | ImageBitmap, InflightRigEntry>();
+let _rigCacheEpoch = 0;
 
 function normalizeRigSourceToCanvas(source: HTMLCanvasElement | ImageBitmap): HTMLCanvasElement {
-  if (typeof HTMLCanvasElement !== 'undefined' && source instanceof HTMLCanvasElement) {
-    return source;
-  }
   const sw = Math.max(16, source.width || 16);
   const sh = Math.max(16, source.height || 16);
+  if (
+    sw > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+    sh > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+    sw * sh > DEFAULT_MAX_INTAKE_IMAGE_PIXELS
+  ) {
+    throw new MediaIntakeError(
+      'DIMENSIONS_EXCEEDED',
+      'intakeErrDimensionsExceeded',
+      `Rig source dimensions (${sw}x${sh}) exceed safe limit.`,
+      { width: sw, height: sh }
+    );
+  }
+  if (
+    typeof HTMLCanvasElement !== 'undefined' &&
+    source instanceof HTMLCanvasElement &&
+    sw <= 2048 &&
+    sh <= 2048
+  ) {
+    return source;
+  }
+  if (
+    typeof HTMLCanvasElement === 'undefined' &&
+    'getContext' in source &&
+    typeof (source as HTMLCanvasElement).getContext === 'function' &&
+    sw <= 2048 &&
+    sh <= 2048
+  ) {
+    return source as HTMLCanvasElement;
+  }
   const scale = Math.min(1, 768 / Math.max(sw, sh));
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(32, Math.round(sw * scale));
   canvas.height = Math.max(32, Math.round(sh * scale));
-  const ctx = canvas.getContext('2d')!;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
   ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   return canvas;
 }
@@ -2555,6 +2646,7 @@ export async function ensureCachedRigPackAsync(
   const sw = Math.max(16, source.width || 16);
   const sh = Math.max(16, source.height || 16);
   const rev = getCanvasRevision(source);
+  const epochSnap = _rigCacheEpoch;
 
   if (!hasCustomMeshOverrides) {
     const hit = peekCachedRigPack(source);
@@ -2570,7 +2662,7 @@ export async function ensureCachedRigPackAsync(
     const canvas = normalizeRigSourceToCanvas(source);
     const anatomy = analyzeCanvasAnatomy(canvas);
     const pack = await buildRiggedCharacterPackAsync(canvas, anatomy, opts);
-    if (!hasCustomMeshOverrides) {
+    if (!hasCustomMeshOverrides && _rigCacheEpoch === epochSnap) {
       const latestRev = getCanvasRevision(source);
       const storeRev = latestRev === rev ? rev : latestRev;
       _rigPackCache.set(source, { w: sw, h: sh, rev: storeRev, pack });
@@ -2591,9 +2683,11 @@ export async function ensureCachedRigPackAsync(
     try {
       return await runPromise;
     } finally {
-      const cur = _inflightRigPackCache.get(source);
-      if (cur && cur.promise === runPromise) {
-        _inflightRigPackCache.delete(source);
+      if (_rigCacheEpoch === epochSnap) {
+        const cur = _inflightRigPackCache.get(source);
+        if (cur && cur.promise === runPromise) {
+          _inflightRigPackCache.delete(source);
+        }
       }
     }
   }
@@ -2624,3 +2718,20 @@ export function getOrBuildCachedRigPack(
   }
   return pack;
 }
+
+/**
+ * Purges WeakMap rig-pack caches and pooled BFS scratch typed-arrays across session transitions (`VETO-S2-12`).
+ */
+export function disposeCharacterIntakeCaches(): void {
+  _rigCacheEpoch += 1;
+  _rigPackCache = new WeakMap<HTMLCanvasElement | ImageBitmap, CachedRigEntry>();
+  _inflightRigPackCache = new WeakMap<HTMLCanvasElement | ImageBitmap, InflightRigEntry>();
+  _stripScratch = null;
+  _isoScratch = null;
+  _pocketScratch = null;
+  _fastSubRgbaScratch = null;
+}
+
+scopeEpochGuard.registerSessionPurgeHook(() => {
+  disposeCharacterIntakeCaches();
+});

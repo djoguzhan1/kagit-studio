@@ -7,6 +7,8 @@ import {
   ChevronUp,
   CircleDot,
   Clapperboard,
+  Download,
+  FileWarning,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -15,7 +17,15 @@ import {
 } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
 import type { StudioProject } from '../../types/studio';
+import {
+  MAX_ARCHIVE_TOTAL_UNCOMPRESSED,
+  archiveErrorToTranslationKey,
+  isArchiveValidationError,
+  validateZipFilePreflight,
+} from '../../engine/archiveValidator';
+import { isChunkLoadError } from '../../engine/lazyWithRetry';
 import { BlobImage, KeycapButton } from '../ui/KeycapButton';
+import { ModalErrorBoundary } from '../ui/ModalErrorBoundary';
 import { PocketFlipbook3DPreview } from '../ui/PocketFlipbook3DPreview';
 import {
   IrisCameraIcon,
@@ -23,7 +33,7 @@ import {
   SketchNibIcon,
 } from '../ui/AnimatedStudioIcons';
 import { soundEngine } from '../../engine/soundEngine';
-import { localizeProjectName, useT, useTFmt } from '../../i18n/translations';
+import { localizeProjectName, useT, useTFmt, type TranslationKey } from '../../i18n/translations';
 import { useModalA11y } from '../../hooks/useModalA11y';
 
 /** 3D Page-Flipping Physical Flipbook Notebook Card */
@@ -42,6 +52,8 @@ function Flipbook3DCard({
   const totalExposures = project.frames.reduce((s, f) => s + Math.max(1, f.hold), 0);
   const durationSec = (totalExposures / project.fps).toFixed(1);
   const sceneCount = project.scenes?.length ?? 1;
+  const localizedName = localizeProjectName(project.name, locale);
+  const deleteAriaAndTitle = `"${localizedName}" ${t('deleteProjectConfirm')}`;
 
   const startFlipPreview = () => {
     if (project.frames.length <= 1) return;
@@ -109,7 +121,7 @@ function Flipbook3DCard({
           {previewFrame?.thumbKey ? (
             <BlobImage
               blobKey={previewFrame.thumbKey}
-              alt={localizeProjectName(project.name, locale)}
+              alt={localizedName}
               className="w-full h-full object-contain pl-3"
             />
           ) : (
@@ -130,7 +142,7 @@ function Flipbook3DCard({
         <div className="p-3 flex-1 flex flex-col justify-between gap-2.5">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <h3 className="font-bold text-sm text-desk-text truncate">{localizeProjectName(project.name, locale)}</h3>
+              <h3 className="font-bold text-sm text-desk-text truncate">{localizedName}</h3>
               <p className="font-mono text-[11px] text-desk-muted mt-0.5">
                 {project.width}×{project.height} · {(project.meshRigs?.length ?? 0) + project.rigs.length}{' '}
                 {t('puppetsWord')}
@@ -141,14 +153,14 @@ function Flipbook3DCard({
               onClick={(e) => {
                 e.stopPropagation();
                 soundEngine.click(0.8);
-                if (window.confirm(`"${localizeProjectName(project.name, locale)}" ${t('deleteProjectConfirm')}`)) {
+                if (window.confirm(deleteAriaAndTitle)) {
                   void deleteProject(project.id);
                   notify(t('projectDeleted'), 'info');
                 }
               }}
               className="p-1.5 rounded-lg text-desk-muted hover:text-ink-vermilion hover:bg-desk-well transition-colors"
-              title="Sil"
-              aria-label="Projeyi Sil"
+              title={deleteAriaAndTitle}
+              aria-label={deleteAriaAndTitle}
             >
               <Trash2 className="w-4 h-4" />
             </button>
@@ -169,6 +181,7 @@ function Flipbook3DCard({
               onClick={() => launch('paper')}
               className="px-1.5 py-1.5 rounded-lg border border-desk-border bg-desk-well/60 text-[11px] font-semibold text-desk-muted hover:text-desk-text hover:border-desk-muted/60 inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0"
               title={t('paperCardTitle')}
+              aria-label={t('paperCardTitle')}
             >
               <IrisCameraIcon className="w-3 h-3 shrink-0" />
             </button>
@@ -177,6 +190,7 @@ function Flipbook3DCard({
               onClick={() => launch('puppet')}
               className="px-1.5 py-1.5 rounded-lg border border-desk-border bg-desk-well/60 text-[11px] font-semibold text-desk-muted hover:text-desk-text hover:border-desk-muted/60 inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0"
               title={t('puppetCardTitle')}
+              aria-label={t('puppetCardTitle')}
             >
               <JointBoneIcon className="w-3 h-3 shrink-0" />
             </button>
@@ -185,6 +199,7 @@ function Flipbook3DCard({
               onClick={() => launch('film')}
               className="px-1.5 py-1.5 rounded-lg border border-desk-border bg-desk-well/60 text-[11px] font-semibold text-ink-blue hover:border-ink-blue/70 inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0"
               title={t('projectorTitle')}
+              aria-label={t('projectorTitle')}
             >
               <Clapperboard className="w-3 h-3 shrink-0" />
             </button>
@@ -235,6 +250,7 @@ function StarterTemplateCard({
       <button
         type="button"
         onClick={onLaunch}
+        aria-label={`${title} — ${ctaLabel}`}
         className={`flipbook-3d-cover w-full text-left flex flex-col transition-colors ${accentBorder}`}
       >
         <div className="px-3.5 py-1.5 bg-desk-well/85 border-b border-desk-border flex items-center justify-between font-mono text-[11px] text-desk-muted">
@@ -273,17 +289,19 @@ interface StudioDrawerProps {
 /**
  * Brass-Handle Pull-Up Wooden Studio Drawer
  * Keeps the Studio Desk Hub 100% calm & single-screen while giving 1-click access
- * to user notebooks, 3 starter templates, backup import, and instant Resume!
+ * to user notebooks, 3 starter templates, 250 MB validated backup import, quarantine recovery, and instant Resume!
  */
 export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProps) {
   const {
     projects,
     locale,
+    storageHealth,
     openProject,
     importProject,
     openSamplePaperDemo,
     openSampleMeshPuppetDemo,
     openBounceExerciseTemplate,
+    downloadEmergencyBackupZip,
     openLegal,
     notify,
   } = useStudioStore();
@@ -300,6 +318,7 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
 
   const [shelfFilter, setShelfFilter] = useState<'all' | 'projects' | 'templates'>('all');
   const [flipPreviewOpen, setFlipPreviewOpen] = useState(false);
+  const [quarantineExportBusy, setQuarantineExportBusy] = useState(false);
   const backupInputRef = useRef<HTMLInputElement>(null);
   const latestProject = projects[0] ?? null;
 
@@ -320,18 +339,63 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
     onToggle(next);
   };
 
+  const resolveBackupImportErrorKey = (err: unknown): TranslationKey => {
+    if (isArchiveValidationError(err)) {
+      switch (err.code) {
+        case 'ARCHIVE_TOO_LARGE':
+          return 'archiveErrTooLarge';
+        case 'ENTRY_TOO_LARGE':
+          return 'archiveErrEntryTooLarge';
+        case 'TOO_MANY_ENTRIES':
+          return 'archiveErrTooManyEntries';
+        case 'UNSAFE_CONTENT':
+          return 'archiveErrUnsafeContent';
+        case 'INVALID_FORMAT':
+        default:
+          return 'archiveErrInvalidFormat';
+      }
+    }
+    if (isChunkLoadError(err)) {
+      return 'errChunkOfflineDesc';
+    }
+    const classified = archiveErrorToTranslationKey(err);
+    return classified || 'drawerRestoreErr';
+  };
+
   const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const { importPortableBackupZip } = await import('../../engine/exportEngine');
-      const restored = await importPortableBackupZip(file);
+      // O(1) 250 MB preflight check BEFORE arrayBuffer() enters RAM!
+      validateZipFilePreflight(file, MAX_ARCHIVE_TOTAL_UNCOMPRESSED);
+      const { importPortableBackupZip } = await import('../../engine/portableVaultArchive');
+      const restored = await importPortableBackupZip(file, locale);
       importProject(restored);
       notify(tf('drawerRestoreOk', { name: localizeProjectName(restored.name, locale) }));
     } catch (err) {
-      notify(err instanceof Error ? err.message : t('drawerRestoreErr'), 'error');
+      // 100% zero-jargon TR/EN localized message (0 raw English exception strings!)
+      const fallbackMsg = t('drawerRestoreErr');
+      const key = resolveBackupImportErrorKey(err);
+      notify(t(key) || fallbackMsg, 'error');
     } finally {
       if (backupInputRef.current) backupInputRef.current.value = '';
+    }
+  };
+
+  const handleDownloadQuarantineEmergencyBackup = async () => {
+    if (quarantineExportBusy) return;
+    setQuarantineExportBusy(true);
+    try {
+      const ok = await downloadEmergencyBackupZip();
+      if (!ok) {
+        const { exportEmergencyStudioBackupZip } = await import('../../engine/portableVaultArchive');
+        await exportEmergencyStudioBackupZip({ projects });
+      }
+      notify(t('archiveImportSuccessToast'));
+    } catch (err) {
+      notify(isChunkLoadError(err) ? t('errChunkOfflineDesc') : t('exportFailed'), 'error');
+    } finally {
+      setQuarantineExportBusy(false);
     }
   };
 
@@ -349,6 +413,7 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
               }}
               className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-desk-muted hover:text-ink-brass transition-colors shrink-0"
               title={t('legalFooterBtn')}
+              aria-label={t('legalFooterBtn')}
             >
               <ShieldCheck className="w-3.5 h-3.5 text-ink-emerald shrink-0" />
               <span className="truncate max-w-[160px] lg:max-w-[220px]">{t('legalFooterBtn')}</span>
@@ -363,6 +428,7 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
             type="button"
             onClick={() => setOpenWithSound(!open)}
             aria-expanded={open}
+            aria-label={t('drawerHandle')}
             className="justify-self-center group inline-flex items-center gap-2.5 px-4 py-1.5 rounded-full console-well border border-ink-brass/50 hover:border-ink-brass text-xs font-bold text-desk-text transition-all shadow-sm cursor-pointer whitespace-nowrap"
           >
             <span
@@ -389,6 +455,7 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
                 soundEngine.paperFlip();
                 openProject(latestProject.id, 'draw');
               }}
+              aria-label={`${t('drawerContinue')}: ${localizeProjectName(latestProject.name, locale)}`}
               className="hidden sm:inline-flex justify-self-end items-center gap-1.5 px-2.5 py-1 rounded-lg border border-desk-border bg-desk-well/75 hover:border-ink-brass text-[11px] font-semibold text-desk-text transition-colors max-w-[230px]"
             >
               <span className="font-mono text-[11px] uppercase text-ink-brass font-bold shrink-0">
@@ -431,7 +498,9 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
               <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <BookOpen className="w-4 h-4 text-ink-brass" />
-                  <h2 id="studio-drawer-heading" className="text-base font-extrabold text-desk-text">{t('shelfHeading')}</h2>
+                  <h2 id="studio-drawer-heading" className="text-base font-extrabold text-desk-text">
+                    {t('shelfHeading')}
+                  </h2>
 
                   <div className="flex items-center gap-1 p-0.5 rounded-lg console-well border border-desk-border font-mono text-[11px]">
                     {(
@@ -469,6 +538,7 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
                         void useStudioStore.getState().ensureStarterProjectHydrated();
                         setFlipPreviewOpen((v) => !v);
                       }}
+                      aria-label={t('flip3dTitle')}
                       className={`px-2.5 py-1.5 rounded-lg border text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
                         flipPreviewOpen
                           ? 'bg-ink-brass/20 border-ink-brass text-desk-text'
@@ -483,6 +553,7 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
                     onClick={() => backupInputRef.current?.click()}
                     className="px-2.5 py-1.5 rounded-lg border border-desk-border bg-desk-well/70 text-xs font-semibold text-desk-muted hover:text-desk-text hover:border-ink-brass inline-flex items-center gap-1.5 transition-colors"
                     title={t('importBackupTitle')}
+                    aria-label={t('importBackupTitle')}
                   >
                     <Upload className="w-3.5 h-3.5" />
                     <span>{t('importBackup')}</span>
@@ -491,6 +562,7 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
                     ref={backupInputRef}
                     type="file"
                     accept=".inktrope.zip,.kagit.zip,.zip"
+                    aria-label={t('importBackupTitle')}
                     className="hidden"
                     onChange={handleImportBackup}
                   />
@@ -498,8 +570,9 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
                   <button
                     type="button"
                     onClick={() => setOpenWithSound(false)}
-                    className="p-1.5 rounded-lg console-well border border-desk-border text-desk-muted hover:text-desk-text"
-                    aria-label="Kapat"
+                    className="min-w-[40px] min-h-[40px] p-1.5 rounded-lg inline-flex items-center justify-center console-well border border-desk-border text-desk-muted hover:text-desk-text"
+                    aria-label={t('drawerCloseAria')}
+                    title={t('drawerCloseAria')}
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -509,15 +582,48 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
 
             {/* Scrollable Drawer Body */}
             <div className="overflow-y-auto px-4 sm:px-6 py-5 space-y-4">
+              {storageHealth.quarantinedCount > 0 && (
+                <div
+                  role="status"
+                  className="max-w-7xl mx-auto rounded-2xl border border-amber-500/50 bg-amber-950/80 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-amber-50"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <FileWarning className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
+                    <p className="text-xs font-semibold leading-snug">
+                      {tf('storageQuarantineNotice', { count: storageHealth.quarantinedCount })}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <KeycapButton
+                      variant="brass"
+                      size="sm"
+                      disabled={quarantineExportBusy}
+                      onClick={() => void handleDownloadQuarantineEmergencyBackup()}
+                      aria-label={t('storageDownloadBackupBtn')}
+                    >
+                      <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>{t('storageQuarantineExportBtn')}</span>
+                    </KeycapButton>
+                  </div>
+                </div>
+              )}
+
               {flipPreviewOpen && latestProject && (
                 <div className="max-w-2xl mx-auto">
-                  <PocketFlipbook3DPreview
-                    frames={latestProject.frames}
-                    fps={latestProject.fps}
-                    paperColor={latestProject.paperColor}
-                    projectName={localizeProjectName(latestProject.name, locale)}
+                  <ModalErrorBoundary
+                    moduleKey="DrawerPocketFlipbook3DPreview"
+                    locale={locale}
+                    title={t('flip3dTitle')}
                     onClose={() => setFlipPreviewOpen(false)}
-                  />
+                  >
+                    <PocketFlipbook3DPreview
+                      frames={latestProject.frames}
+                      fps={latestProject.fps}
+                      paperColor={latestProject.paperColor}
+                      projectName={localizeProjectName(latestProject.name, locale)}
+                      onClose={() => setFlipPreviewOpen(false)}
+                    />
+                  </ModalErrorBoundary>
                 </div>
               )}
               <div className="max-w-7xl mx-auto">

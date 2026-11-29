@@ -1262,26 +1262,76 @@ function quantizeFrameWithLookup(
  * plus eliminates boxed JS `number[]` output growth via typed `Uint8Array` sub-block buffering.
  */
 const LZW_DICT_SLOTS = 4096 * 256;
-const _lzwDictCode = new Int32Array(LZW_DICT_SLOTS);
-const _lzwDictGen = new Int32Array(LZW_DICT_SLOTS);
-const _lzwSubBlock = new Uint8Array(256);
-let _lzwCurGen = 0;
+const LZW_IDLE_RELEASE_MS = 15_000;
 
-function nextLzwGeneration(): number {
-  _lzwCurGen = (_lzwCurGen + 1) | 0;
-  if (_lzwCurGen <= 0 || _lzwCurGen >= 0x7ffffff0) {
-    _lzwDictGen.fill(0);
-    _lzwCurGen = 1;
-  }
-  return _lzwCurGen;
+interface LzwWorkspace {
+  dictCode: Int32Array;
+  dictGen: Int32Array;
+  subBlock: Uint8Array;
+  curGen: number;
 }
 
-function lzwEncode(indices: Uint8Array, minCodeSize = 8): Uint8Array {
+/**
+ * Lazy, auto-reclaimed LZW dictionary workspace (`~8 MiB`):
+ * Allocated ONLY when `gif-encode` / `encodeGif89a` actually runs (`0 B` during paper scan,
+ * corner detect, flood fill, or grid slice) and released after `15_000 ms` of GIF inactivity.
+ */
+let _lzwWorkspace: LzwWorkspace | null = null;
+let _lzwIdleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function acquireLzwWorkspace(): LzwWorkspace {
+  if (_lzwIdleTimer !== null) {
+    clearTimeout(_lzwIdleTimer);
+    _lzwIdleTimer = null;
+  }
+  if (!_lzwWorkspace) {
+    _lzwWorkspace = {
+      dictCode: new Int32Array(LZW_DICT_SLOTS),
+      dictGen: new Int32Array(LZW_DICT_SLOTS),
+      subBlock: new Uint8Array(256),
+      curGen: 0,
+    };
+  }
+  return _lzwWorkspace;
+}
+
+export function releaseLzwTablesNow(): void {
+  if (_lzwIdleTimer !== null) {
+    clearTimeout(_lzwIdleTimer);
+    _lzwIdleTimer = null;
+  }
+  _lzwWorkspace = null;
+}
+
+function scheduleLzwWorkspaceRelease(): void {
+  if (_lzwIdleTimer !== null) {
+    clearTimeout(_lzwIdleTimer);
+  }
+  _lzwIdleTimer = setTimeout(() => {
+    _lzwIdleTimer = null;
+    _lzwWorkspace = null;
+  }, LZW_IDLE_RELEASE_MS);
+  (_lzwIdleTimer as unknown as { unref?: () => void })?.unref?.();
+}
+
+function nextLzwGeneration(ws: LzwWorkspace): number {
+  ws.curGen = (ws.curGen + 1) | 0;
+  if (ws.curGen <= 0 || ws.curGen >= 0x7ffffff0) {
+    ws.dictGen.fill(0);
+    ws.curGen = 1;
+  }
+  return ws.curGen;
+}
+
+function lzwEncode(indices: Uint8Array, minCodeSize = 8, ws: LzwWorkspace = acquireLzwWorkspace()): Uint8Array {
+  const _lzwDictCode = ws.dictCode;
+  const _lzwDictGen = ws.dictGen;
+  const _lzwSubBlock = ws.subBlock;
   const clearCode = 1 << minCodeSize;
   const endCode = clearCode + 1;
   let nextCode = endCode + 1;
   let codeSize = minCodeSize + 1;
-  let gen = nextLzwGeneration();
+  let gen = nextLzwGeneration(ws);
 
   let outCap = Math.max(1024, (indices.length >> 1) + 64);
   let outBuf = new Uint8Array(outCap);
@@ -1323,7 +1373,7 @@ function lzwEncode(indices: Uint8Array, minCodeSize = 8): Uint8Array {
   };
 
   const resetDict = () => {
-    gen = nextLzwGeneration();
+    gen = nextLzwGeneration(ws);
     nextCode = endCode + 1;
     codeSize = minCodeSize + 1;
   };
@@ -1368,6 +1418,11 @@ function lzwEncode(indices: Uint8Array, minCodeSize = 8): Uint8Array {
 
 export function encodeGif89a(params: GifEncodeParams): Uint8Array {
   const { width, height, delayCs, frames } = params;
+  if (!frames || frames.length === 0 || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    throw new Error('exportErrEmptyFrames');
+  }
+  const lzwWs = acquireLzwWorkspace();
+  try {
   const samples: RGB[] = [];
   const stride = Math.max(4, Math.floor((width * height) / 4000));
 
@@ -1421,7 +1476,7 @@ export function encodeGif89a(params: GifEncodeParams): Uint8Array {
       ])
     );
     const indexed = quantizeFrameWithLookup(frame.rgba, width, height, palette, 256, lut);
-    chunks.push(lzwEncode(indexed, 8));
+    chunks.push(lzwEncode(indexed, 8, lzwWs));
   }
 
   chunks.push(new Uint8Array([0x3b]));
@@ -1435,16 +1490,21 @@ export function encodeGif89a(params: GifEncodeParams): Uint8Array {
     pos += c.length;
   }
   return out;
+  } finally {
+    scheduleLzwWorkspaceRelease();
+  }
 }
 
 // Only attach Worker message listener when actually executing inside a Web Worker context
 if (typeof self !== 'undefined' && typeof (self as unknown as Worker).postMessage === 'function') {
   self.onmessage = (event: MessageEvent) => {
+    if (!event?.data || typeof event.data !== 'object') return;
     const { id, type, payload } = event.data as {
       id: number;
       type: 'paper' | 'auto-corners' | 'fill' | 'grid-slice' | 'gif';
       payload: unknown;
     };
+    if (typeof id !== 'number') return;
     try {
       if (type === 'paper') {
         const res = processPaperScan(payload as PaperProcessParams);

@@ -28,7 +28,17 @@ import type {
 import { BlobImage, KeycapButton } from '../ui/KeycapButton';
 import { ToggleLeverSwitch } from '../ui/Studio3DControls';
 import { OnionLayersIcon } from '../ui/AnimatedStudioIcons';
-import { makeId, saveBlob } from '../../engine/db';
+import { StorageQuotaError, deleteBlob, makeId, saveBlobForExactScope } from '../../engine/db';
+import { isStalePersistAbortError } from '../../engine/canvasEngine';
+import {
+  MediaIntakeError,
+  isMediaIntakeAbortError,
+  mediaErrorToTranslationKey,
+  prepareValidatedStudioImage,
+  releaseCanvasMemory,
+  resetFileInput,
+} from '../../engine/mediaIntakeGate';
+import { scopeEpochGuard } from '../../engine/scopeEpochGuard';
 import { localizeLayerName, useT, type TranslationKey } from '../../i18n/translations';
 import { useModalA11y } from '../../hooks/useModalA11y';
 
@@ -57,21 +67,15 @@ const ATMOSPHERES: { id: SceneAtmosphereId; labelKey: TranslationKey }[] = [
   { id: 'vintage-1970', labelKey: 'railAtmoVintage' },
 ];
 
-/** Samples 6 dominant usable ink/color swatches from an uploaded character model sheet */
-async function extractSwatchesFromFile(file: File): Promise<string[]> {
-  const url = URL.createObjectURL(file);
+/** Samples 6 dominant usable ink/color swatches directly from a validated normalized raster canvas */
+function extractSwatchesFromCanvas(sourceCanvas: HTMLCanvasElement): string[] {
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 64;
   try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = reject;
-      el.src = url;
-    });
-    const c = document.createElement('canvas');
-    c.width = 64;
-    c.height = 64;
-    const ctx = c.getContext('2d')!;
-    ctx.drawImage(img, 0, 0, 64, 64);
+    const ctx = c.getContext('2d');
+    if (!ctx) return [];
+    ctx.drawImage(sourceCanvas, 0, 0, 64, 64);
     const data = ctx.getImageData(0, 0, 64, 64).data;
     const buckets = new Map<string, number>();
 
@@ -97,7 +101,7 @@ async function extractSwatchesFromFile(file: File): Promise<string[]> {
       .slice(0, 6)
       .map(([hex]) => hex);
   } finally {
-    URL.revokeObjectURL(url);
+    releaseCanvasMemory(c);
   }
 }
 
@@ -149,6 +153,14 @@ export default function LayerReferenceRail({
   const [renameDraft, setRenameDraft] = useState('');
   const refInput = useRef<HTMLInputElement>(null);
   const bgInput = useRef<HTMLInputElement>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
+    };
+  }, [activeProjectId]);
 
   useEffect(() => {
     if (!mobileOpen || !onCloseMobile) return;
@@ -173,65 +185,137 @@ export default function LayerReferenceRail({
       tiltDeg: 0,
     };
 
-  const validateUploadedImageFile = async (file: File): Promise<boolean> => {
-    if (file.size > 35 * 1024 * 1024) {
-      notify(t('paperImageTooLargeErr'), 'error');
-      return false;
-    }
-    const url = URL.createObjectURL(file);
-    try {
-      const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve({ w: el.naturalWidth, h: el.naturalHeight });
-        el.onerror = reject;
-        el.src = url;
-      });
-      if (dims.w * dims.h > 64_000_000 || dims.w < 1 || dims.h < 1) {
-        notify(t('paperImageTooLargeErr'), 'error');
-        return false;
-      }
-      return true;
-    } catch {
-      notify(t('paperImageTooLargeErr'), 'error');
-      return false;
-    } finally {
-      URL.revokeObjectURL(url);
-    }
-  };
-
   const handleUploadReference = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const ticket = scopeEpochGuard.captureTicket('scope');
+    const targetProjId = project.id;
+    uploadAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    uploadAbortRef.current = ctrl;
+    const onScopeAbort = () => ctrl.abort();
+    ticket.signal.addEventListener('abort', onScopeAbort, { once: true });
+
     try {
-      if (!(await validateUploadedImageFile(file))) return;
-      const blobKey = await saveBlob(file);
-      const swatches = await extractSwatchesFromFile(file);
+      const prepared = await prepareValidatedStudioImage(file, {
+        maxDimension: 2048,
+        preserveAlpha: true,
+        signal: ctrl.signal,
+      });
+      let swatches: string[] = [];
+      try {
+        swatches = extractSwatchesFromCanvas(prepared.canvas);
+      } finally {
+        releaseCanvasMemory(prepared.canvas);
+      }
+      if (
+        ctrl.signal.aborted ||
+        !ticket.isCurrentScope() ||
+        useStudioStore.getState().activeProjectId !== targetProjId
+      ) {
+        return;
+      }
+      const blobKey = await saveBlobForExactScope(
+        ticket.activeScope,
+        prepared.blob,
+        undefined,
+        { expectedAuthEpoch: ticket.authEpoch, signal: ctrl.signal }
+      );
+      if (
+        ctrl.signal.aborted ||
+        !ticket.isCurrentScope() ||
+        useStudioStore.getState().activeProjectId !== targetProjId
+      ) {
+        if (ticket.isCurrentScope()) void deleteBlob(blobKey);
+        return;
+      }
       addReference({
         id: makeId('ref'),
-        name: file.name.replace(/\.[^.]+$/, ''),
+        name: file.name.replace(/\.[^.]+$/, '') || 'Referans',
         blobKey,
         swatches,
       });
       notify(t('refAddedToast'));
-    } catch {
-      notify(t('refErrorToast'), 'error');
+    } catch (err) {
+      if (isMediaIntakeAbortError(err) || isStalePersistAbortError(err)) return;
+      const errKey: TranslationKey =
+        err instanceof MediaIntakeError
+          ? mediaErrorToTranslationKey(err)
+          : err instanceof StorageQuotaError
+            ? 'storageQuotaExceededTitle'
+            : 'refErrorToast';
+      notify(t(errKey), 'error');
     } finally {
-      if (refInput.current) refInput.current.value = '';
+      ticket.signal.removeEventListener('abort', onScopeAbort);
+      if (uploadAbortRef.current === ctrl) {
+        uploadAbortRef.current = null;
+      }
+      resetFileInput(refInput.current);
     }
   };
 
   const handleUploadBg = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const ticket = scopeEpochGuard.captureTicket('scope');
+    const targetProjId = project.id;
+    const targetSceneId = project.activeSceneId;
+    uploadAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    uploadAbortRef.current = ctrl;
+    const onScopeAbort = () => ctrl.abort();
+    ticket.signal.addEventListener('abort', onScopeAbort, { once: true });
+
     try {
-      if (!(await validateUploadedImageFile(file))) return;
-      const key = await saveBlob(file);
+      const prepared = await prepareValidatedStudioImage(file, {
+        maxDimension: 2048,
+        preserveAlpha: true,
+        signal: ctrl.signal,
+      });
+      releaseCanvasMemory(prepared.canvas);
+      if (
+        ctrl.signal.aborted ||
+        !ticket.isCurrentScope() ||
+        useStudioStore.getState().activeProjectId !== targetProjId
+      ) {
+        return;
+      }
+      const key = await saveBlobForExactScope(
+        ticket.activeScope,
+        prepared.blob,
+        undefined,
+        { expectedAuthEpoch: ticket.authEpoch, signal: ctrl.signal }
+      );
+      const latestProj = useStudioStore
+        .getState()
+        .projects.find((p) => p.id === targetProjId);
+      if (
+        ctrl.signal.aborted ||
+        !ticket.isCurrentScope() ||
+        !latestProj ||
+        useStudioStore.getState().activeProjectId !== targetProjId ||
+        latestProj.activeSceneId !== targetSceneId
+      ) {
+        if (ticket.isCurrentScope()) void deleteBlob(key);
+        return;
+      }
       setSceneBackground(key);
       notify(t('bgAddedToast'));
-    } catch {
-      notify(t('bgErrorToast'), 'error');
+    } catch (err) {
+      if (isMediaIntakeAbortError(err) || isStalePersistAbortError(err)) return;
+      const errKey: TranslationKey =
+        err instanceof MediaIntakeError
+          ? mediaErrorToTranslationKey(err)
+          : err instanceof StorageQuotaError
+            ? 'storageQuotaExceededTitle'
+            : 'bgErrorToast';
+      notify(t(errKey), 'error');
     } finally {
-      if (bgInput.current) bgInput.current.value = '';
+      ticket.signal.removeEventListener('abort', onScopeAbort);
+      if (uploadAbortRef.current === ctrl) {
+        uploadAbortRef.current = null;
+      }
+      resetFileInput(bgInput.current);
     }
   };
 

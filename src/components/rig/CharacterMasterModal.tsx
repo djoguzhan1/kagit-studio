@@ -26,7 +26,7 @@ import type {
   ViewAnchors,
   WeightStroke,
 } from '../../types/masterRig';
-import { countRigViews, defaultViewAnchors } from '../../types/masterRig';
+import { VIEW_ANGLE_ORDER, countRigViews, defaultViewAnchors } from '../../types/masterRig';
 import type { CustomSlitLine, UniversalCreatureClass } from '../../engine/conformingMeshEngine';
 import { UNIVERSAL_CREATURE_CATALOG } from '../../engine/universalCreatureRig';
 import {
@@ -34,7 +34,7 @@ import {
   applyStyleLockToCanvas,
   assignItemsToViewAngles,
   extractViewAnchorsFromCanvas,
-  splitMultiPoseSheetCanvas,
+  splitMultiPoseSheetBlob,
 } from '../../engine/turnaroundSlicer';
 import {
   disposeMasterRigRuntimeCache,
@@ -52,6 +52,32 @@ import {
 import { buildRiggedCharacterPackAsync, type RiggedCharacterPack } from '../../engine/skeletonSkinEngine';
 import { prepareCharacterCanvas } from '../../engine/characterIntakeEngine';
 import {
+  DEFAULT_MAX_INTAKE_IMAGE_BYTES,
+  DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+  DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+  MediaIntakeError,
+  decodeValidatedImageToCanvas,
+  encodeCanvasToCloudSafeBlob,
+  isMediaIntakeAbortError,
+  mediaErrorToTranslationKey,
+  releaseCanvasMemory,
+  resetFileInput,
+  type DecodedValidatedImage,
+} from '../../engine/mediaIntakeGate';
+import {
+  StorageQuotaError,
+  deleteBlobInExactScope,
+  getActiveStorageScope,
+  markProjectDirtyInTab,
+  saveAllProjectsForScope,
+  withTransientBlobLease,
+} from '../../engine/db';
+import { StaleScopeEpochError, scopeEpochGuard, type VaultScope } from '../../engine/scopeEpochGuard';
+import {
+  collectMasterRigBlobKeys,
+  sanitizeMasterRigDataUrls,
+} from '../../engine/projectSchemaValidator';
+import {
   getSavedByokGeminiKey,
   requestAiSideProfileGuide,
   setSavedByokGeminiKey,
@@ -68,6 +94,10 @@ interface CharacterMasterModalProps {
   onClose: () => void;
   onSave: (rig: CharacterMasterRig) => void;
 }
+
+const SAFE_IMAGE_ACCEPT = 'image/png,image/jpeg,image/webp';
+const MODAL_VIEW_MAX_DECODE_DIM = 1024;
+const MODAL_MOUTH_MAX_DECODE_DIM = 512;
 
 const CREATURE_OPTIONS: Array<{ id: UniversalCreatureClass; icon: string; key: TranslationKey }> = [
   { id: 'humanoid', icon: '🧍', key: 'v4CreatureHumanoid' },
@@ -147,25 +177,35 @@ function computeAnatomyJointDefaults(
   anatomy: DrawingAnatomy,
   pack?: RiggedCharacterPack | null
 ): Record<string, { x: number; y: number }> {
-  const bones = pack?.creatureClass === 'humanoid' && pack.skinnedMesh && pack.skinnedMesh.bones.length >= 11
-    ? pack.skinnedMesh.bones
-    : null;
+  const bones =
+    pack?.creatureClass === 'humanoid' && pack.skinnedMesh && pack.skinnedMesh.bones.length >= 11
+      ? pack.skinnedMesh.bones
+      : null;
 
   const shL = bones ? bones[3].start : { x: anatomy.shoulderLeftX, y: anatomy.shoulderY };
   const elL = bones
     ? bones[3].end
-    : { x: (anatomy.shoulderLeftX + anatomy.handLeftX) * 0.5, y: (anatomy.shoulderY + anatomy.handLeftY) * 0.5 + 0.02 };
+    : {
+        x: (anatomy.shoulderLeftX + anatomy.handLeftX) * 0.5,
+        y: (anatomy.shoulderY + anatomy.handLeftY) * 0.5 + 0.02,
+      };
   const wrL = bones ? bones[4].end : { x: anatomy.handLeftX, y: anatomy.handLeftY };
 
   const shR = bones ? bones[5].start : { x: anatomy.shoulderRightX, y: anatomy.shoulderY };
   const elR = bones
     ? bones[5].end
-    : { x: (anatomy.shoulderRightX + anatomy.handRightX) * 0.5, y: (anatomy.shoulderY + anatomy.handRightY) * 0.5 + 0.02 };
+    : {
+        x: (anatomy.shoulderRightX + anatomy.handRightX) * 0.5,
+        y: (anatomy.shoulderY + anatomy.handRightY) * 0.5 + 0.02,
+      };
   const wrR = bones ? bones[6].end : { x: anatomy.handRightX, y: anatomy.handRightY };
 
   const hipL = bones
     ? bones[7].start
-    : { x: Math.max(0.18, Math.min(anatomy.centerX - 0.05, anatomy.footLeftX * 0.7 + anatomy.centerX * 0.3)), y: anatomy.hipV };
+    : {
+        x: Math.max(0.18, Math.min(anatomy.centerX - 0.05, anatomy.footLeftX * 0.7 + anatomy.centerX * 0.3)),
+        y: anatomy.hipV,
+      };
   const knL = bones
     ? bones[7].end
     : { x: (hipL.x + anatomy.footLeftX) * 0.5, y: (anatomy.hipV + anatomy.groundV) * 0.5 };
@@ -173,7 +213,10 @@ function computeAnatomyJointDefaults(
 
   const hipR = bones
     ? bones[9].start
-    : { x: Math.min(0.82, Math.max(anatomy.centerX + 0.05, anatomy.footRightX * 0.7 + anatomy.centerX * 0.3)), y: anatomy.hipV };
+    : {
+        x: Math.min(0.82, Math.max(anatomy.centerX + 0.05, anatomy.footRightX * 0.7 + anatomy.centerX * 0.3)),
+        y: anatomy.hipV,
+      };
   const knR = bones
     ? bones[9].end
     : { x: (hipR.x + anatomy.footRightX) * 0.5, y: (anatomy.hipV + anatomy.groundV) * 0.5 };
@@ -197,38 +240,156 @@ function computeAnatomyJointDefaults(
   };
 }
 
-function loadCanvasFromUrl(url: string): Promise<HTMLCanvasElement> {
-  return new Promise((resolve, reject) => {
+/**
+ * Strict magic-byte & bounded-dimension image validator/decoder (`mediaIntakeGate.ts`).
+ * Rejects `0 B`, `> 25 MB`, `.svg` / `.png`-disguised `<svg>`/`<html>` XSS, `HEIC`/`AVIF`,
+ * corrupt bitstreams, and `> 8192 px` / `> 25 MP` (`400 MB` RGBA) bombs BEFORE browser decode!
+ */
+async function validateAndNormalizeImageFile(
+  fileOrBlob: Blob,
+  maxDimension = MODAL_VIEW_MAX_DECODE_DIM,
+  signal?: AbortSignal
+): Promise<DecodedValidatedImage> {
+  return decodeValidatedImageToCanvas(fileOrBlob, {
+    maxDimension,
+    maxBytes: DEFAULT_MAX_INTAKE_IMAGE_BYTES,
+    maxPixels: DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+    preserveAlpha: true,
+    signal,
+  });
+}
+
+function parseRasterDataUrlToBlob(dataUrl: string): Blob {
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+    throw new MediaIntakeError(
+      'UNSUPPORTED_FORMAT',
+      'intakeErrUnsupportedFormat',
+      'Only raster data:image/* sources are permitted.'
+    );
+  }
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) {
+    throw new MediaIntakeError('CORRUPT_DECODE', 'intakeErrCorruptDecode', 'Malformed data URL.');
+  }
+  const meta = dataUrl.slice(0, comma).toLowerCase();
+  if (meta.includes('svg') || meta.includes('html') || meta.includes('xml') || !meta.includes(';base64')) {
+    throw new MediaIntakeError(
+      'UNSAFE_MARKUP',
+      'intakeErrUnsafeMarkup',
+      'Vector or script data URLs are forbidden.'
+    );
+  }
+  const mimeMatch = /^data:(image\/(?:png|jpeg|jpg|webp));base64$/i.exec(meta);
+  if (!mimeMatch) {
+    throw new MediaIntakeError(
+      'UNSUPPORTED_FORMAT',
+      'intakeErrUnsupportedFormat',
+      'Unsupported data URL raster MIME.'
+    );
+  }
+  const b64 = dataUrl.slice(comma + 1).trim();
+  if (!b64 || b64.length > Math.ceil(DEFAULT_MAX_INTAKE_IMAGE_BYTES * 1.4)) {
+    throw new MediaIntakeError(
+      b64 ? 'FILE_TOO_LARGE' : 'EMPTY_FILE',
+      b64 ? 'intakeErrFileTooLarge' : 'intakeErrEmptyFile',
+      'Data URL payload out of bounds.'
+    );
+  }
+  let bin = '';
+  try {
+    bin = atob(b64);
+  } catch {
+    throw new MediaIntakeError('CORRUPT_DECODE', 'intakeErrCorruptDecode', 'Invalid base64 payload.');
+  }
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  const normMime = mimeMatch[1] === 'image/jpg' ? 'image/jpeg' : mimeMatch[1];
+  return new Blob([bytes as unknown as BlobPart], { type: normMime });
+}
+
+/**
+ * Bounded URL-to-Canvas loader (never uses `FileReader.readAsDataURL` and never allocates `> 1024px`
+ * or `10000x10000` `400 MB` RGBA canvases).
+ */
+async function decodeSafeRasterUrlToCanvas(
+  url: string,
+  maxDimension = MODAL_VIEW_MAX_DECODE_DIM,
+  signal?: AbortSignal
+): Promise<HTMLCanvasElement> {
+  if (url.startsWith('data:')) {
+    const blob = parseRasterDataUrlToBlob(url);
+    const decoded = await validateAndNormalizeImageFile(blob, maxDimension, signal);
+    return decoded.canvas;
+  }
+  if (!url.startsWith('blob:')) {
+    throw new MediaIntakeError(
+      'UNSUPPORTED_FORMAT',
+      'intakeErrUnsupportedFormat',
+      'External or unsafe image URL blocked.'
+    );
+  }
+  if (typeof Image === 'undefined' || typeof document === 'undefined') {
+    throw new MediaIntakeError('CORRUPT_DECODE', 'intakeErrCorruptDecode', 'Image decoder unavailable.');
+  }
+  return new Promise<HTMLCanvasElement>((resolve, reject) => {
     const img = new Image();
+    const onAbort = () => {
+      img.onload = null;
+      img.onerror = null;
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     img.onload = () => {
+      signal?.removeEventListener('abort', onAbort);
+      const nw = img.naturalWidth || img.width || 0;
+      const nh = img.naturalHeight || img.height || 0;
+      if (nw <= 0 || nh <= 0) {
+        reject(new MediaIntakeError('CORRUPT_DECODE', 'intakeErrCorruptDecode', 'Empty image dimensions.'));
+        return;
+      }
+      if (
+        nw > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+        nh > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+        nw * nh > DEFAULT_MAX_INTAKE_IMAGE_PIXELS
+      ) {
+        reject(
+          new MediaIntakeError(
+            'DIMENSIONS_EXCEEDED',
+            'intakeErrDimensionsExceeded',
+            `Image dimensions (${nw}x${nh}) exceed safe limit.`
+          )
+        );
+        return;
+      }
+      const scale = Math.min(1, maxDimension / Math.max(1, nw, nh));
+      const dw = Math.max(1, Math.round(nw * scale));
+      const dh = Math.max(1, Math.round(nh * scale));
       const c = document.createElement('canvas');
-      c.width = img.naturalWidth || 512;
-      c.height = img.naturalHeight || 512;
+      c.width = dw;
+      c.height = dh;
       const ctx = c.getContext('2d');
-      if (ctx) ctx.drawImage(img, 0, 0);
+      if (!ctx) {
+        releaseCanvasMemory(c);
+        reject(new MediaIntakeError('CORRUPT_DECODE', 'intakeErrCorruptDecode', 'Canvas 2D unavailable.'));
+        return;
+      }
+      ctx.drawImage(img, 0, 0, dw, dh);
       resolve(c);
     };
-    img.onerror = () => reject(new Error('image_load_failed'));
+    img.onerror = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new MediaIntakeError('CORRUPT_DECODE', 'intakeErrCorruptDecode', 'Blob image decode failed.'));
+    };
     img.src = url;
   });
-}
-
-function loadFileToCanvas(file: File): Promise<HTMLCanvasElement> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result || '');
-      loadCanvasFromUrl(dataUrl).then(resolve).catch(reject);
-    };
-    reader.onerror = () => reject(new Error('file_read_failed'));
-    reader.readAsDataURL(file);
-  });
-}
-
-function releaseTempCanvas(canvas: HTMLCanvasElement | null | undefined): void {
-  if (!canvas) return;
-  canvas.width = 0;
-  canvas.height = 0;
 }
 
 function zeroMaterializedModalCanvasProp(obj: object | null | undefined, prop: string): void {
@@ -244,12 +405,12 @@ function zeroMaterializedModalCanvasProp(obj: object | null | undefined, prop: s
 
 function releaseFrontPackCanvases(pack: RiggedCharacterPack | null | undefined): void {
   if (!pack) return;
-  // Never touch caller-owned `sourceCanvas` and never trigger lazy `Object.defineProperty` getters!
   (pack as { disposeLazyCanvases?: () => void }).disposeLazyCanvases?.();
   zeroMaterializedModalCanvasProp(pack, 'filledCanvas');
   zeroMaterializedModalCanvasProp(pack, 'nightFilledCanvas');
   const partsDesc = Object.getOwnPropertyDescriptor(pack, 'parts');
-  const partsObj = partsDesc && 'value' in partsDesc ? (partsDesc.value as Record<string, object> | undefined) : undefined;
+  const partsObj =
+    partsDesc && 'value' in partsDesc ? (partsDesc.value as Record<string, object> | undefined) : undefined;
   if (partsObj) {
     for (const key of Object.keys(partsObj)) {
       const pDesc = Object.getOwnPropertyDescriptor(partsObj, key);
@@ -264,6 +425,234 @@ function releaseFrontPackCanvases(pack: RiggedCharacterPack | null | undefined):
   }
 }
 
+/**
+ * Exhaustively collects every blob key referenced on a `CharacterMasterRig`
+ * (`views.*`, `faceSprites.mouthBlobKeys.*`, `faceSprites.eyeBlobKeys.*`, plus any legacy/part keys).
+ */
+function collectRigBlobKeys(rig: CharacterMasterRig | null | undefined): Set<string> {
+  const keys = collectMasterRigBlobKeys(rig);
+  if (!rig || typeof rig !== 'object') return keys;
+  const raw = rig as unknown as Record<string, unknown>;
+  if (typeof raw.frontBlobKey === 'string' && raw.frontBlobKey) {
+    keys.add(raw.frontBlobKey);
+  }
+  const collectRecord = (rec: unknown) => {
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return;
+    for (const val of Object.values(rec as Record<string, unknown>)) {
+      if (typeof val === 'string' && val.startsWith('blob_')) {
+        keys.add(val);
+      } else if (val && typeof val === 'object') {
+        const bk = (val as Record<string, unknown>).blobKey;
+        if (typeof bk === 'string' && bk) keys.add(bk);
+      }
+    }
+  };
+  collectRecord(raw.angles);
+  collectRecord(raw.customMouths);
+  collectRecord(raw.parts);
+  return keys;
+}
+
+/**
+ * Persists a single validated raster `Blob` in the active vault scope using `withTransientBlobLease`
+ * + `lease.saveLeasedBlob(blob)` (never overwriting `existingKey` in place so rollback & cancel stay atomic).
+ */
+async function persistSingleLeasedRigBlob(
+  blob: Blob,
+  existingKey: string | null | undefined,
+  signal: AbortSignal | undefined,
+  isModalOpenRef: { readonly current: boolean },
+  stagedDraftBlobKeys: Set<string>
+): Promise<string> {
+  const ticket = scopeEpochGuard.captureTicket('scope');
+  return withTransientBlobLease(
+    async (lease) => {
+      if (!ticket.isCurrentScope() || signal?.aborted || !isModalOpenRef.current) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      if (existingKey) {
+        lease.pinExistingKey(existingKey);
+      }
+      const key = await lease.saveLeasedBlob(blob);
+      if (!ticket.isCurrentScope() || signal?.aborted || !isModalOpenRef.current) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      stagedDraftBlobKeys.add(key);
+      lease.commit();
+      return key;
+    },
+    { scope: ticket.activeScope, rollbackOnError: true }
+  );
+}
+
+/**
+ * Ensures every view slot (`front`, `side`, `back`, `threeQuarter`) and custom mouth sprite on
+ * `rig` has a durable `blobKey` committed atomically via `withTransientBlobLease` + `lease.saveLeasedBlob`.
+ */
+async function ensureAllMasterRigBlobsPersisted(
+  rig: CharacterMasterRig,
+  pendingBlobs: ReadonlyMap<string, Blob>,
+  signal: AbortSignal | undefined,
+  isModalOpenRef: { readonly current: boolean },
+  stagedDraftBlobKeys: Set<string>
+): Promise<{ rig: CharacterMasterRig; scope: VaultScope; authEpoch: number }> {
+  const ticket = scopeEpochGuard.captureTicket('scope');
+  const persisted = await withTransientBlobLease(
+    async (lease) => {
+      const createdKeys: string[] = [];
+      const nextViews: Partial<Record<CharacterViewAngle, RigViewSlot>> = {};
+
+      for (const angle of VIEW_ANGLE_ORDER) {
+        const slot = rig.views[angle];
+        if (!slot) continue;
+        if (!ticket.isCurrentScope() || signal?.aborted || !isModalOpenRef.current) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        if (slot.blobKey) {
+          lease.pinExistingKey(slot.blobKey);
+        }
+        let blobToSave: Blob | null = !slot.blobKey
+          ? (pendingBlobs.get(`view:${angle}`) ?? null)
+          : null;
+        if (!blobToSave && !slot.blobKey && slot.dataUrl) {
+          try {
+            blobToSave = parseRasterDataUrlToBlob(slot.dataUrl);
+          } catch {
+            blobToSave = null;
+          }
+        }
+        if (blobToSave) {
+          const savedKey = await lease.saveLeasedBlob(blobToSave);
+          if (!ticket.isCurrentScope() || signal?.aborted || !isModalOpenRef.current) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          createdKeys.push(savedKey);
+          nextViews[angle] = { ...slot, blobKey: savedKey };
+        } else {
+          nextViews[angle] = { ...slot };
+        }
+      }
+
+      let nextFaceSprites = rig.faceSprites ? { ...rig.faceSprites } : undefined;
+      if (rig.faceSprites?.mouths) {
+        const nextMouths = { ...rig.faceSprites.mouths };
+        const nextMouthBlobKeys = { ...(rig.faceSprites.mouthBlobKeys ?? {}) };
+        for (const mSpec of MOUTH_KEYS) {
+          const mKey = mSpec.id;
+          const mUrl = nextMouths[mKey];
+          if (!mUrl) {
+            delete nextMouthBlobKeys[mKey];
+            continue;
+          }
+          if (!ticket.isCurrentScope() || signal?.aborted || !isModalOpenRef.current) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          const existingBlobKey = nextMouthBlobKeys[mKey];
+          if (existingBlobKey) {
+            lease.pinExistingKey(existingBlobKey);
+          }
+          let blobToSave: Blob | null = !existingBlobKey
+            ? (pendingBlobs.get(`mouth:${mKey}`) ?? null)
+            : null;
+          if (!blobToSave && !existingBlobKey) {
+            try {
+              blobToSave = parseRasterDataUrlToBlob(mUrl);
+            } catch {
+              blobToSave = null;
+            }
+          }
+          if (blobToSave) {
+            const savedMouthKey = await lease.saveLeasedBlob(blobToSave);
+            if (!ticket.isCurrentScope() || signal?.aborted || !isModalOpenRef.current) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            createdKeys.push(savedMouthKey);
+            nextMouthBlobKeys[mKey] = savedMouthKey;
+          }
+        }
+        nextFaceSprites = {
+          ...rig.faceSprites,
+          autoInkStyle: rig.faceSprites.autoInkStyle ?? true,
+          mouths: nextMouths,
+          mouthBlobKeys: nextMouthBlobKeys,
+        };
+      }
+
+      if (!ticket.isCurrentScope() || signal?.aborted || !isModalOpenRef.current) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      const candidate: CharacterMasterRig = {
+        ...rig,
+        views: nextViews,
+        ...(nextFaceSprites ? { faceSprites: nextFaceSprites } : {}),
+        updatedAt: Date.now(),
+      };
+      const sanitized = sanitizeMasterRigDataUrls(candidate) ?? candidate;
+      for (const k of createdKeys) {
+        stagedDraftBlobKeys.add(k);
+      }
+      lease.commit();
+      return sanitized;
+    },
+    { scope: ticket.activeScope, rollbackOnError: true }
+  );
+
+  return { rig: persisted, scope: ticket.activeScope, authEpoch: ticket.authEpoch };
+}
+
+/**
+ * Binds `MasterRig` into BOTH Zustand RAM (`setActiveMasterRig`) AND active `StudioProject.masterRig`
+ * schema persistence (`upsertProjectMasterRig` if available, else direct scoped project update).
+ */
+function bindMasterRigToStoreAndProject(
+  rig: CharacterMasterRig,
+  expectedScope: VaultScope,
+  expectedAuthEpoch: number
+): void {
+  const snap = scopeEpochGuard.getSnapshot();
+  if (snap.activeScope !== expectedScope || snap.authEpoch !== expectedAuthEpoch) {
+    return;
+  }
+
+  const store = useStudioStore.getState() as ReturnType<typeof useStudioStore.getState> & {
+    upsertProjectMasterRig?: (masterRig: CharacterMasterRig) => void;
+  };
+
+  store.setActiveMasterRig(rig);
+
+  if (typeof store.upsertProjectMasterRig === 'function') {
+    store.upsertProjectMasterRig(rig);
+    return;
+  }
+
+  const targetId = store.activeProjectId ?? store.projects[0]?.id ?? null;
+  if (!targetId) return;
+
+  let updated = false;
+  const nowIso = new Date().toISOString();
+  const nextProjects = store.projects.map((p) => {
+    if (p.id !== targetId) return p;
+    updated = true;
+    return {
+      ...p,
+      isUntouchedStarterDemo: false,
+      masterRig: rig,
+      updatedAt: nowIso,
+    };
+  });
+
+  if (!updated) return;
+  markProjectDirtyInTab(targetId, expectedScope);
+  useStudioStore.setState({
+    projects: nextProjects,
+    activeMasterRig: rig,
+  });
+  void saveAllProjectsForScope(expectedScope, nextProjects, {
+    vaultGeneration: snap.vaultGeneration,
+  }).catch(() => {});
+}
+
 export default function CharacterMasterModal({
   open,
   initialRig,
@@ -272,15 +661,23 @@ export default function CharacterMasterModal({
 }: CharacterMasterModalProps) {
   const t = useT();
   const locale = useStudioStore((st) => st.locale);
-  const modalDialogRef = useModalA11y<HTMLDivElement>({
-    open,
-    onClose,
-    modal: true,
-  });
   const [draft, setDraft] = useState<CharacterMasterRig>(initialRig);
   const [activeTab, setActiveTab] = useState<'angles' | 'joints' | 'face'>('angles');
   const [previewAngleDeg, setPreviewAngleDeg] = useState<number>(0);
   const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'amber' | 'info' } | null>(null);
+  const [savingRig, setSavingRig] = useState(false);
+
+  // Managed Preview ObjectURLs & Session Draft Blob Tracking (DBT-QA3-02: 0 orphan blobs on Escape/cancel)
+  const [slotPreviewUrls, setSlotPreviewUrls] = useState<Record<string, string>>({});
+  const slotPreviewUrlsRef = useRef<Map<string, string>>(new Map());
+  const pendingSlotBlobsRef = useRef<Map<string, Blob>>(new Map());
+  const modalIntakeAbortRef = useRef<AbortController | null>(null);
+  const initialBlobKeysRef = useRef<Set<string>>(collectRigBlobKeys(initialRig));
+  const modalScopeRef = useRef<VaultScope>(getActiveStorageScope());
+  const stagedDraftBlobKeysRef = useRef<Set<string>>(new Set());
+  const savedCommittedRef = useRef<boolean>(false);
+  const wasOpenRef = useRef<boolean>(false);
+  const lastSessionRigIdRef = useRef<string>('');
 
   // Light-Table Tracing Canvas state
   const [tracingAngle, setTracingAngle] = useState<Exclude<CharacterViewAngle, 'front'> | null>(null);
@@ -299,6 +696,7 @@ export default function CharacterMasterModal({
     angle: Exclude<CharacterViewAngle, 'front'>;
     rawUrl: string;
     styledUrl: string;
+    styledBlob: Blob | null;
     styledSlot: RigViewSlot;
     cached?: boolean;
   } | null>(null);
@@ -345,7 +743,7 @@ export default function CharacterMasterModal({
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
 
-  // Hidden file inputs
+  // Hidden file inputs (4 dedicated intake slots)
   const singleSlotInputRef = useRef<HTMLInputElement | null>(null);
   const singleSlotTargetRef = useRef<CharacterViewAngle>('side');
   const batchPhotosInputRef = useRef<HTMLInputElement | null>(null);
@@ -353,9 +751,99 @@ export default function CharacterMasterModal({
   const mouthInputRef = useRef<HTMLInputElement | null>(null);
   const mouthTargetRef = useRef<CustomMouthKey>('A');
 
+  const getActiveIntakeSignal = useCallback((): AbortSignal => {
+    if (!modalIntakeAbortRef.current || modalIntakeAbortRef.current.signal.aborted) {
+      modalIntakeAbortRef.current = new AbortController();
+    }
+    return modalIntakeAbortRef.current.signal;
+  }, []);
+
+  const updateSlotPreviewUrl = useCallback((slotKey: string, blob: Blob | null) => {
+    const prevUrl = slotPreviewUrlsRef.current.get(slotKey);
+    if (prevUrl) {
+      try {
+        URL.revokeObjectURL(prevUrl);
+      } catch {
+        // ignore mock revoke failure
+      }
+      slotPreviewUrlsRef.current.delete(slotKey);
+    }
+    if (blob) {
+      pendingSlotBlobsRef.current.set(slotKey, blob);
+      const nextUrl = URL.createObjectURL(blob);
+      slotPreviewUrlsRef.current.set(slotKey, nextUrl);
+      if (isModalOpenRef.current) {
+        setSlotPreviewUrls((prev) => ({ ...prev, [slotKey]: nextUrl }));
+      }
+    } else {
+      pendingSlotBlobsRef.current.delete(slotKey);
+      if (isModalOpenRef.current) {
+        setSlotPreviewUrls((prev) => {
+          if (!(slotKey in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[slotKey];
+          return copy;
+        });
+      }
+    }
+  }, []);
+
+  const revokeAllSlotPreviewUrls = useCallback(() => {
+    for (const url of slotPreviewUrlsRef.current.values()) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }
+    slotPreviewUrlsRef.current.clear();
+    pendingSlotBlobsRef.current.clear();
+  }, []);
+
+  const purgeUncommittedDraftBlobs = useCallback(() => {
+    if (savedCommittedRef.current) return;
+    const scope = modalScopeRef.current;
+    const keepKeys = initialBlobKeysRef.current;
+    const staged = Array.from(stagedDraftBlobKeysRef.current);
+    stagedDraftBlobKeysRef.current.clear();
+    for (const key of staged) {
+      if (!keepKeys.has(key)) {
+        void deleteBlobInExactScope(scope, key).catch(() => {});
+      }
+    }
+  }, []);
+
+  const handleRequestClose = useCallback(() => {
+    isModalOpenRef.current = false;
+    modalIntakeAbortRef.current?.abort();
+    purgeUncommittedDraftBlobs();
+    onClose();
+  }, [onClose, purgeUncommittedDraftBlobs]);
+
+  const modalDialogRef = useModalA11y<HTMLDivElement>({
+    open,
+    onClose: handleRequestClose,
+    modal: true,
+  });
+
   useEffect(() => {
-    if (open) {
+    if (open && (!wasOpenRef.current || lastSessionRigIdRef.current !== initialRig.id)) {
+      if (wasOpenRef.current && !savedCommittedRef.current) {
+        purgeUncommittedDraftBlobs();
+      }
+      wasOpenRef.current = true;
+      lastSessionRigIdRef.current = initialRig.id;
+      isModalOpenRef.current = true;
+      savedCommittedRef.current = false;
+      modalScopeRef.current = getActiveStorageScope();
+      initialBlobKeysRef.current = collectRigBlobKeys(initialRig);
+      stagedDraftBlobKeysRef.current = new Set();
+      modalIntakeAbortRef.current?.abort();
+      modalIntakeAbortRef.current = new AbortController();
+      revokeAllSlotPreviewUrls();
+      setSlotPreviewUrls({});
       setDraft(initialRig);
+      setSavingRig(false);
       setActiveTab('angles');
       setTracingAngle(null);
       setTraceUnderlayUrl(null);
@@ -370,13 +858,17 @@ export default function CharacterMasterModal({
       if (initialRig.views.front?.width && initialRig.views.front?.height) {
         setFrontDims({ w: initialRig.views.front.width, h: initialRig.views.front.height });
       }
+    } else if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      isModalOpenRef.current = false;
+      purgeUncommittedDraftBlobs();
     }
-  }, [open, initialRig]);
+  }, [open, initialRig, purgeUncommittedDraftBlobs, revokeAllSlotPreviewUrls]);
 
   const latestDraftRef = useRef<CharacterMasterRig>(draft);
   latestDraftRef.current = draft;
 
-  // Lightweight runtime cache sync (handles secondary angle slots & custom mouth sprites without rebuilding front rig!)
+  // Lightweight runtime cache sync
   useEffect(() => {
     if (!open) return;
     if (!rigCacheRef.current) {
@@ -386,7 +878,7 @@ export default function CharacterMasterModal({
     }
   }, [open, draft]);
 
-  // Structural signature for front-view rig build ONLY (ignores `draft.name`, `faceSprites`, & secondary views!)
+  // Structural signature for front-view rig build ONLY
   const frontRigBuildSig = useMemo(() => {
     const frontUrl = draft.views.front?.dataUrl ?? '';
     if (!frontUrl) return '';
@@ -412,7 +904,7 @@ export default function CharacterMasterModal({
     draft.weightStrokes,
   ]);
 
-  // Non-blocking off-main-thread Worker rig build keyed strictly to `frontRigBuildSig`!
+  // Non-blocking off-main-thread Worker rig build keyed strictly to `frontRigBuildSig`
   useEffect(() => {
     if (!open || !frontRigBuildSig) return;
     const snapDraft = latestDraftRef.current;
@@ -421,22 +913,21 @@ export default function CharacterMasterModal({
     let cancelled = false;
     const abortCtrl = new AbortController();
 
-    void loadCanvasFromUrl(frontUrl)
+    void decodeSafeRasterUrlToCanvas(frontUrl, MODAL_VIEW_MAX_DECODE_DIM, abortCtrl.signal)
       .then(async (canvas) => {
         if (cancelled || !isModalOpenRef.current) {
-          releaseTempCanvas(canvas);
+          releaseCanvasMemory(canvas);
           return;
         }
         setFrontDims({ w: Math.max(16, canvas.width), h: Math.max(16, canvas.height) });
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (!ctx) {
-          releaseTempCanvas(canvas);
+          releaseCanvasMemory(canvas);
           return;
         }
         const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
         const anatomy = analyzeDrawingAnatomyFromPixels(rgba, canvas.width, canvas.height);
 
-        // Immediately seed joints from fast (<1 ms) pixel anatomy before Worker finishes!
         if (!frontPackRef.current) {
           setDetectedJoints(computeAnatomyJointDefaults(anatomy, null));
         }
@@ -451,15 +942,13 @@ export default function CharacterMasterModal({
           channelKey: 'master-modal-front',
           signal: abortCtrl.signal,
         });
-        releaseTempCanvas(canvas);
+        releaseCanvasMemory(canvas);
         if (cancelled || !isModalOpenRef.current) {
           releaseFrontPackCanvases(pack);
           return;
         }
         frontPackRef.current = pack;
         rigCacheRef.current?.prewarmAngle('front', pack, frontUrl);
-
-        // Refine default joint positions from medial-axis skeleton when no custom override exists on a joint
         setDetectedJoints(computeAnatomyJointDefaults(pack.anatomy, pack));
       })
       .catch(() => {
@@ -473,25 +962,37 @@ export default function CharacterMasterModal({
     };
   }, [open, frontRigBuildSig]);
 
-  // Dispose preview cache, temporary history buffers & worker channels on close or unmount
-  const cleanupModalRuntimeResources = useCallback((rigIdToClean: string) => {
-    if (traceInitTimerRef.current !== null) {
-      clearTimeout(traceInitTimerRef.current);
-      traceInitTimerRef.current = null;
-    }
-    traceHistoryRef.current = [];
-    cancelRigChannel('master-modal-front');
-    if (rigCacheRef.current) {
-      rigCacheRef.current.dispose();
-      rigCacheRef.current = null;
-    }
-    disposeMasterRigRuntimeCache(rigIdToClean);
-    frontPackRef.current = null;
-  }, []);
+  // Dispose preview cache, ObjectURLs, uncommitted draft blobs, history buffers & worker channels on close/unmount
+  const cleanupModalRuntimeResources = useCallback(
+    (rigIdToClean: string) => {
+      modalIntakeAbortRef.current?.abort();
+      modalIntakeAbortRef.current = null;
+      purgeUncommittedDraftBlobs();
+      if (traceInitTimerRef.current !== null) {
+        clearTimeout(traceInitTimerRef.current);
+        traceInitTimerRef.current = null;
+      }
+      traceHistoryRef.current = [];
+      revokeAllSlotPreviewUrls();
+      cancelRigChannel('master-modal-front');
+      for (const ang of VIEW_ANGLE_ORDER) {
+        cancelRigChannel(`master-cache:${rigIdToClean}:${ang}`);
+        cancelRigChannel(`master-prewarm:${rigIdToClean}:${ang}`);
+      }
+      if (rigCacheRef.current) {
+        rigCacheRef.current.dispose();
+        rigCacheRef.current = null;
+      }
+      disposeMasterRigRuntimeCache(rigIdToClean);
+      frontPackRef.current = null;
+    },
+    [purgeUncommittedDraftBlobs, revokeAllSlotPreviewUrls]
+  );
 
   useEffect(() => {
     if (!open) {
       cleanupModalRuntimeResources(activeRigIdRef.current);
+      setSlotPreviewUrls({});
     }
   }, [open, cleanupModalRuntimeResources]);
 
@@ -502,10 +1003,9 @@ export default function CharacterMasterModal({
     };
   }, [cleanupModalRuntimeResources]);
 
-  // Live 360° animated preview loop (cycles visemes on Tab 3 when custom mouths are present!)
+  // Live 360° animated preview loop
   const hasCustomMouthSprites = Boolean(
-    draft.faceSprites?.mouths &&
-      Object.values(draft.faceSprites.mouths).some((v) => Boolean(v))
+    draft.faceSprites?.mouths && Object.values(draft.faceSprites.mouths).some((v) => Boolean(v))
   );
   const hasCustomMouthRef = useRef(hasCustomMouthSprites);
   hasCustomMouthRef.current = hasCustomMouthSprites;
@@ -566,7 +1066,6 @@ export default function CharacterMasterModal({
   const refAnchors: ViewAnchors = draft.views.front?.anchors ?? defaultViewAnchors();
   const viewCount = countRigViews(draft);
 
-  // Resolve effective UV for every canonical joint (<0.1 ms, zero Worker call during drag!)
   const effectiveJointPositions = useMemo(() => {
     const out: Record<string, { x: number; y: number }> = {};
     const ov = draft.jointOverrides ?? {};
@@ -589,114 +1088,244 @@ export default function CharacterMasterModal({
     [draft.weightStrokes, livePaintStrokes]
   );
 
+  // Slot 1: Validated Single View Upload (0 FileReader, 0 400 MB Canvas, Leased Blob Persistence)
   const handleUploadSlotFile = useCallback(
     async (file: File, angle: CharacterViewAngle) => {
+      const signal = getActiveIntakeSignal();
       let rawCanvas: HTMLCanvasElement | null = null;
       let cleanCanvas: HTMLCanvasElement | null = null;
       try {
-        rawCanvas = await loadFileToCanvas(file);
-        if (!isModalOpenRef.current) return;
-        const prepared = prepareCharacterCanvas(rawCanvas);
+        const decoded = await validateAndNormalizeImageFile(file, MODAL_VIEW_MAX_DECODE_DIM, signal);
+        rawCanvas = decoded.canvas;
+        if (!isModalOpenRef.current || signal.aborted) return;
+
+        const prepared = prepareCharacterCanvas(rawCanvas, { maxDim: 768 });
         cleanCanvas = prepared.canvas;
+        if (prepared.empty) {
+          setNotice({ text: t('intakeErrEmptyFile'), tone: 'amber' });
+          return;
+        }
+
+        let builtSlot: RigViewSlot;
+        let encodedBlob: Blob;
+
         if (angle === 'front') {
           const anchors = extractViewAnchorsFromCanvas(cleanCanvas);
-          const slot: RigViewSlot = {
+          const encoded = await encodeCanvasToCloudSafeBlob(cleanCanvas, {
+            hasAlpha: true,
+            signal,
+          });
+          encodedBlob = encoded.blob;
+          const blobKey = await persistSingleLeasedRigBlob(
+            encodedBlob,
+            latestDraftRef.current.views.front?.blobKey,
+            signal,
+            isModalOpenRef,
+            stagedDraftBlobKeysRef.current
+          );
+          if (!isModalOpenRef.current || signal.aborted) return;
+          builtSlot = {
             angle: 'front',
             dataUrl: cleanCanvas.toDataURL('image/png'),
+            blobKey,
             source: 'original_drawing',
             anchors,
             width: cleanCanvas.width,
             height: cleanCanvas.height,
             createdAt: Date.now(),
           };
-          setDraft((prev) => ({
-            ...prev,
-            views: { ...prev.views, front: slot },
-            updatedAt: Date.now(),
-          }));
         } else {
-          const aligned = alignViewCanvasToReference(cleanCanvas, refAnchors, angle, 'original_drawing', 512);
-          setDraft((prev) => ({
-            ...prev,
-            views: { ...prev.views, [angle]: aligned },
-            updatedAt: Date.now(),
-          }));
+          const aligned = alignViewCanvasToReference(
+            cleanCanvas,
+            refAnchors,
+            angle,
+            'original_drawing',
+            512
+          );
+          encodedBlob = parseRasterDataUrlToBlob(aligned.dataUrl);
+          const blobKey = await persistSingleLeasedRigBlob(
+            encodedBlob,
+            latestDraftRef.current.views[angle]?.blobKey,
+            signal,
+            isModalOpenRef,
+            stagedDraftBlobKeysRef.current
+          );
+          if (!isModalOpenRef.current || signal.aborted) return;
+          builtSlot = { ...aligned, blobKey };
+        }
+
+        updateSlotPreviewUrl(`view:${angle}`, encodedBlob);
+        setDraft((prev) => ({
+          ...prev,
+          views: { ...prev.views, [angle]: builtSlot },
+          updatedAt: Date.now(),
+        }));
+        if (angle !== 'front') {
           setPreviewAngleDeg(angle === 'side' ? 90 : angle === 'back' ? 180 : 45);
         }
         soundEngine.click(1.18);
         setNotice(null);
-      } catch {
+      } catch (err) {
+        if (isMediaIntakeAbortError(err) || err instanceof StaleScopeEpochError) return;
         if (isModalOpenRef.current) {
-          setNotice({ text: t('rigErrReadSingle'), tone: 'amber' });
+          const key: TranslationKey =
+            err instanceof StorageQuotaError
+              ? 'storageQuotaExceededDesc'
+              : err instanceof MediaIntakeError
+                ? mediaErrorToTranslationKey(err)
+                : 'rigErrReadSingle';
+          setNotice({ text: t(key), tone: 'amber' });
         }
       } finally {
-        if (cleanCanvas !== rawCanvas) releaseTempCanvas(cleanCanvas);
-        releaseTempCanvas(rawCanvas);
+        if (cleanCanvas && cleanCanvas !== rawCanvas) releaseCanvasMemory(cleanCanvas);
+        releaseCanvasMemory(rawCanvas);
       }
     },
-    [refAnchors, t]
+    [getActiveIntakeSignal, refAnchors, t, updateSlotPreviewUrl]
   );
 
+  // Slot 2 + Drag-Drop / Clipboard: Validated Batch Photos with Partial Recovery & Zero Fake Success Toast
   const handleUploadBatchPhotos = useCallback(
     async (files: File[]) => {
-      const images = files.filter((f) => f.type.startsWith('image/')).slice(0, 4);
-      if (images.length === 0) return;
+      if (files.length === 0) return;
+      const signal = getActiveIntakeSignal();
+      const candidates = files.slice(0, 4);
+      const validatedItems: Array<{ name: string; canvas: HTMLCanvasElement }> = [];
+      let rejectedCount = 0;
+      let firstRejectKey: TranslationKey | null = null;
+
       try {
-        const hasExistingFront = Boolean(draft.views.front?.dataUrl);
-        const emptyAngles = (['front', 'side', 'back', 'threeQuarter'] as CharacterViewAngle[]).filter(
-          (a) => !draft.views[a]
-        );
-        const mapped = assignItemsToViewAngles(images, {
-          requireFront: !hasExistingFront,
-          preferEmptyAngles: emptyAngles.length >= images.length ? emptyAngles : undefined,
-        });
-
-        let activeRef = refAnchors;
-        const nextUpdates: Partial<Record<CharacterViewAngle, RigViewSlot>> = {};
-        let addedCount = 0;
-
-        for (const entry of mapped) {
-          let rawCanvas: HTMLCanvasElement | null = null;
+        for (const candidate of candidates) {
+          if (!isModalOpenRef.current || signal.aborted) return;
+          let decodedCanvas: HTMLCanvasElement | null = null;
           let cleanCanvas: HTMLCanvasElement | null = null;
           try {
-            rawCanvas = await loadFileToCanvas(entry.item);
-            if (!isModalOpenRef.current) return;
-            const prepared = prepareCharacterCanvas(rawCanvas);
+            const decoded = await validateAndNormalizeImageFile(
+              candidate,
+              MODAL_VIEW_MAX_DECODE_DIM,
+              signal
+            );
+            decodedCanvas = decoded.canvas;
+            const prepared = prepareCharacterCanvas(decodedCanvas, { maxDim: 768 });
             cleanCanvas = prepared.canvas;
-            if (prepared.empty) continue;
-            if (entry.angle === 'front') {
-              const anchors = extractViewAnchorsFromCanvas(cleanCanvas);
-              activeRef = anchors;
-              nextUpdates.front = {
-                angle: 'front',
-                dataUrl: cleanCanvas.toDataURL('image/png'),
-                source: 'original_drawing',
-                anchors,
-                width: cleanCanvas.width,
-                height: cleanCanvas.height,
-                createdAt: Date.now(),
-              };
-            } else {
-              nextUpdates[entry.angle] = alignViewCanvasToReference(
-                cleanCanvas,
-                activeRef,
-                entry.angle,
-                'original_drawing',
-                512
-              );
+            if (cleanCanvas !== decodedCanvas) {
+              releaseCanvasMemory(decodedCanvas);
+              decodedCanvas = null;
             }
-            addedCount++;
-          } finally {
-            if (cleanCanvas !== rawCanvas) releaseTempCanvas(cleanCanvas);
-            releaseTempCanvas(rawCanvas);
+            if (prepared.empty) {
+              releaseCanvasMemory(cleanCanvas);
+              cleanCanvas = null;
+              rejectedCount++;
+              firstRejectKey ??= 'intakeErrEmptyFile';
+              continue;
+            }
+            validatedItems.push({ name: candidate.name, canvas: cleanCanvas });
+            cleanCanvas = null;
+          } catch (err) {
+            if (cleanCanvas && cleanCanvas !== decodedCanvas) releaseCanvasMemory(cleanCanvas);
+            releaseCanvasMemory(decodedCanvas);
+            if (isMediaIntakeAbortError(err) || err instanceof StaleScopeEpochError) return;
+            rejectedCount++;
+            firstRejectKey ??= mediaErrorToTranslationKey(err);
           }
         }
 
-        if (addedCount === 0) {
-          setNotice({ text: t('rigErrReadSingle'), tone: 'amber' });
+        if (validatedItems.length === 0) {
+          if (isModalOpenRef.current) {
+            setNotice({
+              text: t(firstRejectKey ?? 'intakeErrCorruptDecode'),
+              tone: 'amber',
+            });
+          }
           return;
         }
 
+        const hasExistingFront = Boolean(draft.views.front?.dataUrl);
+        const emptyAngles = VIEW_ANGLE_ORDER.filter((a) => !draft.views[a]);
+        const mapped = assignItemsToViewAngles(validatedItems, {
+          requireFront: !hasExistingFront,
+          preferEmptyAngles: emptyAngles.length >= validatedItems.length ? emptyAngles : undefined,
+        });
+
+        const ticket = scopeEpochGuard.captureTicket('scope');
+        let activeRef = refAnchors;
+        const nextUpdates: Partial<Record<CharacterViewAngle, RigViewSlot>> = {};
+        const nextBlobs = new Map<CharacterViewAngle, Blob>();
+
+        await withTransientBlobLease(
+          async (lease) => {
+            const createdKeys: string[] = [];
+            for (const entry of mapped) {
+              if (!ticket.isCurrentScope() || signal.aborted || !isModalOpenRef.current) {
+                throw new DOMException('Aborted', 'AbortError');
+              }
+              const prevKey = latestDraftRef.current.views[entry.angle]?.blobKey;
+              if (prevKey) {
+                lease.pinExistingKey(prevKey);
+              }
+              const srcCanvas = entry.item.canvas;
+              if (entry.angle === 'front') {
+                const anchors = extractViewAnchorsFromCanvas(srcCanvas);
+                activeRef = anchors;
+                const encoded = await encodeCanvasToCloudSafeBlob(srcCanvas, {
+                  hasAlpha: true,
+                  signal,
+                });
+                if (!ticket.isCurrentScope() || signal.aborted || !isModalOpenRef.current) {
+                  throw new DOMException('Aborted', 'AbortError');
+                }
+                const blobKey = await lease.saveLeasedBlob(encoded.blob);
+                if (!ticket.isCurrentScope() || signal.aborted || !isModalOpenRef.current) {
+                  throw new DOMException('Aborted', 'AbortError');
+                }
+                createdKeys.push(blobKey);
+                nextBlobs.set('front', encoded.blob);
+                nextUpdates.front = {
+                  angle: 'front',
+                  dataUrl: srcCanvas.toDataURL('image/png'),
+                  blobKey,
+                  source: 'original_drawing',
+                  anchors,
+                  width: srcCanvas.width,
+                  height: srcCanvas.height,
+                  createdAt: Date.now(),
+                };
+              } else {
+                const aligned = alignViewCanvasToReference(
+                  srcCanvas,
+                  activeRef,
+                  entry.angle,
+                  'original_drawing',
+                  512
+                );
+                const alignedBlob = parseRasterDataUrlToBlob(aligned.dataUrl);
+                const blobKey = await lease.saveLeasedBlob(alignedBlob);
+                if (!ticket.isCurrentScope() || signal.aborted || !isModalOpenRef.current) {
+                  throw new DOMException('Aborted', 'AbortError');
+                }
+                createdKeys.push(blobKey);
+                nextBlobs.set(entry.angle, alignedBlob);
+                nextUpdates[entry.angle] = { ...aligned, blobKey };
+              }
+            }
+            if (!ticket.isCurrentScope() || signal.aborted || !isModalOpenRef.current) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            for (const k of createdKeys) {
+              stagedDraftBlobKeysRef.current.add(k);
+            }
+            lease.commit();
+          },
+          { scope: ticket.activeScope, rollbackOnError: true }
+        );
+
+        if (!isModalOpenRef.current || signal.aborted) return;
+
+        for (const [ang, b] of nextBlobs.entries()) {
+          updateSlotPreviewUrl(`view:${ang}`, b);
+        }
+
+        const addedCount = Object.keys(nextUpdates).length;
         setDraft((prev) => ({
           ...prev,
           views: { ...prev.views, ...nextUpdates },
@@ -704,28 +1333,94 @@ export default function CharacterMasterModal({
         }));
         setPreviewAngleDeg(nextUpdates.side ? 90 : nextUpdates.back ? 180 : 45);
         soundEngine.click(1.22);
-        setNotice({ text: `✓ ${addedCount} ${t('v4MultiPhotosSuccess')}`, tone: 'ok' });
-      } catch {
-        setNotice({ text: t('rigErrReadMulti'), tone: 'amber' });
+        if (rejectedCount > 0 && firstRejectKey) {
+          setNotice({
+            text: `✓ ${addedCount} ${t('v4MultiPhotosSuccess')} · ${t(firstRejectKey)}`,
+            tone: 'amber',
+          });
+        } else {
+          setNotice({ text: `✓ ${addedCount} ${t('v4MultiPhotosSuccess')}`, tone: 'ok' });
+        }
+      } catch (err) {
+        if (isMediaIntakeAbortError(err) || err instanceof StaleScopeEpochError) return;
+        if (isModalOpenRef.current) {
+          const key: TranslationKey =
+            err instanceof StorageQuotaError
+              ? 'storageQuotaExceededDesc'
+              : err instanceof MediaIntakeError
+                ? mediaErrorToTranslationKey(err)
+                : 'rigErrReadMulti';
+          setNotice({ text: t(key), tone: 'amber' });
+        }
+      } finally {
+        for (const item of validatedItems) {
+          releaseCanvasMemory(item.canvas);
+        }
       }
     },
-    [draft.views, refAnchors, t]
+    [draft.views, getActiveIntakeSignal, refAnchors, t, updateSlotPreviewUrl]
   );
 
+  // Slot 3: Validated A4 Multi-Pose Turnaround Sheet Slicer
   const handleUploadMultiPoseA4 = useCallback(
     async (file: File) => {
-      let rawCanvas: HTMLCanvasElement | null = null;
+      const signal = getActiveIntakeSignal();
       try {
-        rawCanvas = await loadFileToCanvas(file);
-        if (!isModalOpenRef.current) return;
-        const { slots } = splitMultiPoseSheetCanvas(rawCanvas, 512);
+        const { slots } = await splitMultiPoseSheetBlob(file, 512, {
+          maxDimension: 2048,
+          maxBytes: DEFAULT_MAX_INTAKE_IMAGE_BYTES,
+          signal,
+        });
+        if (!isModalOpenRef.current || signal.aborted) return;
         if (slots.length < 2) {
           setNotice({ text: t('v4MultiPoseSingleWarn'), tone: 'amber' });
           return;
         }
+
+        const ticket = scopeEpochGuard.captureTicket('scope');
+        const persistedSlots: RigViewSlot[] = [];
+        const slotBlobs = new Map<CharacterViewAngle, Blob>();
+
+        await withTransientBlobLease(
+          async (lease) => {
+            const createdKeys: string[] = [];
+            for (const s of slots) {
+              if (!ticket.isCurrentScope() || signal.aborted || !isModalOpenRef.current) {
+                throw new DOMException('Aborted', 'AbortError');
+              }
+              const prevKey = latestDraftRef.current.views[s.angle]?.blobKey;
+              if (prevKey) {
+                lease.pinExistingKey(prevKey);
+              }
+              const sBlob = parseRasterDataUrlToBlob(s.dataUrl);
+              const blobKey = await lease.saveLeasedBlob(sBlob);
+              if (!ticket.isCurrentScope() || signal.aborted || !isModalOpenRef.current) {
+                throw new DOMException('Aborted', 'AbortError');
+              }
+              createdKeys.push(blobKey);
+              slotBlobs.set(s.angle, sBlob);
+              persistedSlots.push({ ...s, blobKey });
+            }
+            if (!ticket.isCurrentScope() || signal.aborted || !isModalOpenRef.current) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            for (const k of createdKeys) {
+              stagedDraftBlobKeysRef.current.add(k);
+            }
+            lease.commit();
+          },
+          { scope: ticket.activeScope, rollbackOnError: true }
+        );
+
+        if (!isModalOpenRef.current || signal.aborted) return;
+
+        for (const [ang, b] of slotBlobs.entries()) {
+          updateSlotPreviewUrl(`view:${ang}`, b);
+        }
+
         setDraft((prev) => {
           const nextViews = { ...prev.views };
-          for (const s of slots) {
+          for (const s of persistedSlots) {
             nextViews[s.angle] = s;
           }
           return {
@@ -736,16 +1431,21 @@ export default function CharacterMasterModal({
         });
         setPreviewAngleDeg(45);
         soundEngine.click(1.24);
-        setNotice({ text: `✓ ${slots.length} ${t('v4MultiPoseSuccess')}`, tone: 'ok' });
-      } catch {
+        setNotice({ text: `✓ ${persistedSlots.length} ${t('v4MultiPoseSuccess')}`, tone: 'ok' });
+      } catch (err) {
+        if (isMediaIntakeAbortError(err) || err instanceof StaleScopeEpochError) return;
         if (isModalOpenRef.current) {
-          setNotice({ text: t('v4MultiPoseSingleWarn'), tone: 'amber' });
+          const key =
+            err instanceof StorageQuotaError
+              ? 'storageQuotaExceededDesc'
+              : err instanceof MediaIntakeError
+                ? mediaErrorToTranslationKey(err)
+                : 'v4MultiPoseSingleWarn';
+          setNotice({ text: t(key), tone: 'amber' });
         }
-      } finally {
-        releaseTempCanvas(rawCanvas);
       }
     },
-    [t]
+    [getActiveIntakeSignal, t, updateSlotPreviewUrl]
   );
 
   // Light-Table Tracing Canvas handlers
@@ -768,16 +1468,18 @@ export default function CharacterMasterModal({
         ctx.clearRect(0, 0, c.width, c.height);
         const existingUrl = !underlayUrl ? draft.views[angle]?.dataUrl : null;
         if (existingUrl) {
-          void loadCanvasFromUrl(existingUrl).then((imgCanvas) => {
-            if (isModalOpenRef.current && traceCanvasRef.current === c) {
-              ctx.drawImage(imgCanvas, 0, 0, c.width, c.height);
-            }
-            releaseTempCanvas(imgCanvas);
-          });
+          void decodeSafeRasterUrlToCanvas(existingUrl, 512, getActiveIntakeSignal())
+            .then((imgCanvas) => {
+              if (isModalOpenRef.current && traceCanvasRef.current === c) {
+                ctx.drawImage(imgCanvas, 0, 0, c.width, c.height);
+              }
+              releaseCanvasMemory(imgCanvas);
+            })
+            .catch(() => {});
         }
       }, 30);
     },
-    [draft.views]
+    [draft.views, getActiveIntakeSignal]
   );
 
   const getTraceCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -835,27 +1537,51 @@ export default function CharacterMasterModal({
     traceLastPtRef.current = null;
   };
 
-  const handleSaveTracedAngle = () => {
+  const handleSaveTracedAngle = async () => {
     const c = traceCanvasRef.current;
     if (!c || !tracingAngle) return;
-    const aligned = alignViewCanvasToReference(c, refAnchors, tracingAngle, 'traced_drawing', 512);
-    setDraft((prev) => ({
-      ...prev,
-      views: { ...prev.views, [tracingAngle]: aligned },
-      updatedAt: Date.now(),
-    }));
-    setPreviewAngleDeg(tracingAngle === 'side' ? 90 : tracingAngle === 'back' ? 180 : 45);
-    setTracingAngle(null);
-    setTraceUnderlayUrl(null);
-    soundEngine.click(1.2);
+    const targetAngle = tracingAngle;
+    const signal = getActiveIntakeSignal();
+    try {
+      const aligned = alignViewCanvasToReference(c, refAnchors, targetAngle, 'traced_drawing', 512);
+      const tracedBlob = parseRasterDataUrlToBlob(aligned.dataUrl);
+      const blobKey = await persistSingleLeasedRigBlob(
+        tracedBlob,
+        latestDraftRef.current.views[targetAngle]?.blobKey,
+        signal,
+        isModalOpenRef,
+        stagedDraftBlobKeysRef.current
+      );
+      if (!isModalOpenRef.current || signal.aborted) return;
+      updateSlotPreviewUrl(`view:${targetAngle}`, tracedBlob);
+      setDraft((prev) => ({
+        ...prev,
+        views: { ...prev.views, [targetAngle]: { ...aligned, blobKey } },
+        updatedAt: Date.now(),
+      }));
+      setPreviewAngleDeg(targetAngle === 'side' ? 90 : targetAngle === 'back' ? 180 : 45);
+      setTracingAngle(null);
+      setTraceUnderlayUrl(null);
+      soundEngine.click(1.2);
+    } catch (err) {
+      if (isMediaIntakeAbortError(err) || err instanceof StaleScopeEpochError) return;
+      if (isModalOpenRef.current) {
+        setNotice({ text: t(mediaErrorToTranslationKey(err)), tone: 'amber' });
+      }
+    }
   };
 
   // Optional AI Side-Profile Guide handler
   const handleRunAiDraft = async (mode: 'trace' | 'style_lock') => {
     const frontUrl = draft.views.front?.dataUrl;
     if (!frontUrl || !aiDrawerAngle) return;
+    const signal = getActiveIntakeSignal();
     setAiBusy(true);
     setNotice(null);
+    let aiCanvas: HTMLCanvasElement | null = null;
+    let frontCanvas: HTMLCanvasElement | null = null;
+    let cleanAi: HTMLCanvasElement | null = null;
+    let styledAi: HTMLCanvasElement | null = null;
     try {
       const res = await requestAiSideProfileGuide({
         frontDataUrl: frontUrl,
@@ -863,49 +1589,57 @@ export default function CharacterMasterModal({
         targetAngle: aiDrawerAngle,
         byokGeminiKey: byokKey.trim() || undefined,
       });
+      if (!isModalOpenRef.current || signal.aborted) return;
       if (!res.ok || !res.imageDataUrl) {
         setNotice({
-          text: res.code === 'daily_limit' || res.code === 'budget_capped' ? t('v4AiLimitNotice') : (res.error || t('v4AiLimitNotice')),
+          text:
+            res.code === 'daily_limit' || res.code === 'budget_capped'
+              ? t('v4AiLimitNotice')
+              : res.error || t('v4AiLimitNotice'),
           tone: 'amber',
         });
         return;
       }
 
+      // Validate AI dataUrl through strict raster gate before any decode/DOM insertion
+      aiCanvas = await decodeSafeRasterUrlToCanvas(res.imageDataUrl, MODAL_VIEW_MAX_DECODE_DIM, signal);
+      if (!isModalOpenRef.current || signal.aborted) return;
+
       if (mode === 'trace') {
+        const safeGuideUrl = aiCanvas.toDataURL('image/png');
         const target = aiDrawerAngle;
         setAiDrawerAngle(null);
-        openTracePad(target, res.imageDataUrl);
+        openTracePad(target, safeGuideUrl);
         return;
       }
 
-      const [aiCanvas, frontCanvas] = await Promise.all([
-        loadCanvasFromUrl(res.imageDataUrl),
-        loadCanvasFromUrl(frontUrl),
-      ]);
-      let cleanAi: HTMLCanvasElement | null = null;
-      let styledAi: HTMLCanvasElement | null = null;
-      let alignedSlot: RigViewSlot;
-      try {
-        if (!isModalOpenRef.current) return;
-        cleanAi = prepareCharacterCanvas(aiCanvas).canvas;
-        styledAi = applyStyleLockToCanvas(cleanAi, frontCanvas, 0.78);
-        alignedSlot = alignViewCanvasToReference(styledAi, refAnchors, aiDrawerAngle, 'ai_style_locked', 512);
-      } finally {
-        if (styledAi && styledAi !== cleanAi) releaseTempCanvas(styledAi);
-        if (cleanAi && cleanAi !== aiCanvas) releaseTempCanvas(cleanAi);
-        releaseTempCanvas(aiCanvas);
-        releaseTempCanvas(frontCanvas);
-      }
+      frontCanvas = await decodeSafeRasterUrlToCanvas(frontUrl, MODAL_VIEW_MAX_DECODE_DIM, signal);
+      if (!isModalOpenRef.current || signal.aborted) return;
+
+      cleanAi = prepareCharacterCanvas(aiCanvas, { maxDim: 768 }).canvas;
+      styledAi = applyStyleLockToCanvas(cleanAi, frontCanvas, 0.78);
+      const alignedSlot = alignViewCanvasToReference(styledAi, refAnchors, aiDrawerAngle, 'ai_style_locked', 512);
+      const styledBlob = parseRasterDataUrlToBlob(alignedSlot.dataUrl);
+      updateSlotPreviewUrl('ai:pending', styledBlob);
 
       setPendingAiApproval({
         angle: aiDrawerAngle,
         rawUrl: res.imageDataUrl,
-        styledUrl: alignedSlot.dataUrl,
+        styledUrl: slotPreviewUrlsRef.current.get('ai:pending') ?? alignedSlot.dataUrl,
+        styledBlob,
         styledSlot: alignedSlot,
         cached: res.cached,
       });
+    } catch (err) {
+      if (!isMediaIntakeAbortError(err) && isModalOpenRef.current) {
+        setNotice({ text: t(mediaErrorToTranslationKey(err)), tone: 'amber' });
+      }
     } finally {
-      setAiBusy(false);
+      if (styledAi && styledAi !== cleanAi) releaseCanvasMemory(styledAi);
+      if (cleanAi && cleanAi !== aiCanvas) releaseCanvasMemory(cleanAi);
+      releaseCanvasMemory(aiCanvas);
+      releaseCanvasMemory(frontCanvas);
+      if (isModalOpenRef.current) setAiBusy(false);
     }
   };
 
@@ -943,7 +1677,6 @@ export default function CharacterMasterModal({
   const handleJointPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const uv = getJointUV(e);
     if (draggingPinId) {
-      // < 1 ms local SVG skeleton preview — NEVER calls setDraft or buildRiggedCharacterPack during move!
       const next = {
         id: draggingPinId,
         x: Number(uv.x.toFixed(4)),
@@ -1029,38 +1762,139 @@ export default function CharacterMasterModal({
     }
   };
 
-  const handleUploadCustomMouth = async (file: File, mouthKey: CustomMouthKey) => {
-    let rawCanvas: HTMLCanvasElement | null = null;
-    let clean: HTMLCanvasElement | null = null;
-    try {
-      rawCanvas = await loadFileToCanvas(file);
-      if (!isModalOpenRef.current) return;
-      clean = prepareCharacterCanvas(rawCanvas).canvas;
-      const url = clean.toDataURL('image/png');
-      setDraft((prev) => ({
-        ...prev,
-        faceSprites: {
-          autoInkStyle: true,
-          ...(prev.faceSprites ?? {}),
-          mouths: {
-            ...(prev.faceSprites?.mouths ?? {}),
-            [mouthKey]: url,
+  // Slot 4: Validated Custom Mouth Sprite Upload (`mediaIntakeGate.ts` + `withTransientBlobLease`)
+  const handleUploadCustomMouth = useCallback(
+    async (file: File, mouthKey: CustomMouthKey) => {
+      const signal = getActiveIntakeSignal();
+      let rawCanvas: HTMLCanvasElement | null = null;
+      let clean: HTMLCanvasElement | null = null;
+      try {
+        const decoded = await validateAndNormalizeImageFile(file, MODAL_MOUTH_MAX_DECODE_DIM, signal);
+        rawCanvas = decoded.canvas;
+        if (!isModalOpenRef.current || signal.aborted) return;
+
+        const prepared = prepareCharacterCanvas(rawCanvas, { maxDim: 256 });
+        clean = prepared.canvas;
+        if (prepared.empty) {
+          setNotice({ text: t('intakeErrEmptyFile'), tone: 'amber' });
+          return;
+        }
+
+        const encoded = await encodeCanvasToCloudSafeBlob(clean, {
+          hasAlpha: true,
+          signal,
+        });
+        const blobKey = await persistSingleLeasedRigBlob(
+          encoded.blob,
+          latestDraftRef.current.faceSprites?.mouthBlobKeys?.[mouthKey],
+          signal,
+          isModalOpenRef,
+          stagedDraftBlobKeysRef.current
+        );
+        if (!isModalOpenRef.current || signal.aborted) return;
+
+        const url = clean.toDataURL('image/png');
+        updateSlotPreviewUrl(`mouth:${mouthKey}`, encoded.blob);
+        setDraft((prev) => ({
+          ...prev,
+          faceSprites: {
+            autoInkStyle: true,
+            ...(prev.faceSprites ?? {}),
+            mouths: {
+              ...(prev.faceSprites?.mouths ?? {}),
+              [mouthKey]: url,
+            },
+            mouthBlobKeys: {
+              ...(prev.faceSprites?.mouthBlobKeys ?? {}),
+              [mouthKey]: blobKey,
+            },
           },
-        },
-        updatedAt: Date.now(),
-      }));
-      soundEngine.click(1.14);
-    } catch {
-      // ignore
+          updatedAt: Date.now(),
+        }));
+        setNotice(null);
+        soundEngine.click(1.14);
+      } catch (err) {
+        if (isMediaIntakeAbortError(err) || err instanceof StaleScopeEpochError) return;
+        if (isModalOpenRef.current) {
+          const key =
+            err instanceof StorageQuotaError
+              ? 'storageQuotaExceededDesc'
+              : mediaErrorToTranslationKey(err);
+          setNotice({ text: t(key), tone: 'amber' });
+        }
+      } finally {
+        if (clean && clean !== rawCanvas) releaseCanvasMemory(clean);
+        releaseCanvasMemory(rawCanvas);
+      }
+    },
+    [getActiveIntakeSignal, t, updateSlotPreviewUrl]
+  );
+
+  // Clipboard Paste Intake (routes pasted files through `validateAndNormalizeImageFile`)
+  const handleModalPaste = useCallback(
+    (e: React.ClipboardEvent<HTMLDivElement>) => {
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && (targetEl.tagName === 'INPUT' || targetEl.tagName === 'TEXTAREA')) return;
+      const files = Array.from(e.clipboardData?.files ?? []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      if (activeTabRef.current === 'face') {
+        void handleUploadCustomMouth(files[0], mouthTargetRef.current);
+      } else if (files.length === 1 && !draft.views[singleSlotTargetRef.current]) {
+        void handleUploadSlotFile(files[0], singleSlotTargetRef.current);
+      } else {
+        void handleUploadBatchPhotos(files);
+      }
+    },
+    [draft.views, handleUploadBatchPhotos, handleUploadCustomMouth, handleUploadSlotFile]
+  );
+
+  const handleCommitMasterRigSave = useCallback(async () => {
+    if (savingRig) return;
+    setSavingRig(true);
+    const signal = getActiveIntakeSignal();
+    try {
+      soundEngine.click(1.2);
+      const { rig: finalRig, scope, authEpoch } = await ensureAllMasterRigBlobsPersisted(
+        latestDraftRef.current,
+        pendingSlotBlobsRef.current,
+        signal,
+        isModalOpenRef,
+        stagedDraftBlobKeysRef.current
+      );
+      if (!isModalOpenRef.current || signal.aborted) return;
+      savedCommittedRef.current = true;
+      const finalKeys = collectRigBlobKeys(finalRig);
+      const initialKeys = initialBlobKeysRef.current;
+      const targetScope = modalScopeRef.current;
+      const stagedSnapshot = Array.from(stagedDraftBlobKeysRef.current);
+      stagedDraftBlobKeysRef.current.clear();
+      for (const key of stagedSnapshot) {
+        if (!finalKeys.has(key) && !initialKeys.has(key)) {
+          void deleteBlobInExactScope(targetScope, key).catch(() => {});
+        }
+      }
+      initialBlobKeysRef.current = new Set([...initialKeys, ...finalKeys]);
+      bindMasterRigToStoreAndProject(finalRig, scope, authEpoch);
+      onSave(finalRig);
+    } catch (err) {
+      if (isMediaIntakeAbortError(err) || err instanceof StaleScopeEpochError) return;
+      if (isModalOpenRef.current) {
+        const key =
+          err instanceof StorageQuotaError
+            ? 'storageQuotaExceededDesc'
+            : mediaErrorToTranslationKey(err);
+        setNotice({ text: t(key), tone: 'amber' });
+      }
     } finally {
-      if (clean && clean !== rawCanvas) releaseTempCanvas(clean);
-      releaseTempCanvas(rawCanvas);
+      if (isModalOpenRef.current) {
+        setSavingRig(false);
+      }
     }
-  };
+  }, [getActiveIntakeSignal, onSave, savingRig, t]);
 
   if (!open) return null;
 
-  // Compute unclipped exact aspect-fitted calibration box dimensions (fits 100% inside 1280×800 without scrolling!)
   const maxCalibH = 388;
   const maxCalibW = 332;
   const aspect = Math.max(0.45, Math.min(1.6, frontDims.w / Math.max(1, frontDims.h)));
@@ -1068,10 +1902,11 @@ export default function CharacterMasterModal({
   const fitH = Math.round(fitW / aspect);
 
   const activeBadgePinId = draggingPinId ?? hoveredPinId ?? selectedPinId;
+  const frontDisplaySrc = slotPreviewUrls['view:front'] ?? draft.views.front?.dataUrl;
 
   const modalNode = (
     <div
-      onClick={onClose}
+      onClick={handleRequestClose}
       className="fixed inset-0 z-[9999] flex items-center justify-center p-2 sm:p-3 bg-black/75 backdrop-blur-sm"
     >
       <div
@@ -1079,52 +1914,53 @@ export default function CharacterMasterModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="char-master-modal-title"
+        onPaste={handleModalPaste}
         onClick={(e) => e.stopPropagation()}
         className="relative w-full max-w-3xl max-h-[calc(100dvh-1rem)] flex flex-col rounded-2xl bg-desk-panel/95 border border-ink-brass/40 shadow-2xl overflow-hidden text-desk-ink"
       >
-        {/* Hidden file inputs */}
+        {/* 4 Validated Hidden File Inputs */}
         <input
           ref={singleSlotInputRef}
           type="file"
-          accept="image/*"
+          accept={SAFE_IMAGE_ACCEPT}
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
-            e.target.value = '';
+            resetFileInput(e.currentTarget);
             if (f) void handleUploadSlotFile(f, singleSlotTargetRef.current);
           }}
         />
         <input
           ref={batchPhotosInputRef}
           type="file"
-          accept="image/*"
+          accept={SAFE_IMAGE_ACCEPT}
           multiple
           className="hidden"
           onChange={(e) => {
             const files = Array.from(e.target.files ?? []);
-            e.target.value = '';
+            resetFileInput(e.currentTarget);
             if (files.length > 0) void handleUploadBatchPhotos(files);
           }}
         />
         <input
           ref={multiSheetInputRef}
           type="file"
-          accept="image/*"
+          accept={SAFE_IMAGE_ACCEPT}
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
-            e.target.value = '';
+            resetFileInput(e.currentTarget);
             if (f) void handleUploadMultiPoseA4(f);
           }}
         />
         <input
           ref={mouthInputRef}
           type="file"
-          accept="image/*"
+          accept={SAFE_IMAGE_ACCEPT}
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
-            e.target.value = '';
+            resetFileInput(e.currentTarget);
             if (f) void handleUploadCustomMouth(f, mouthTargetRef.current);
           }}
         />
@@ -1149,7 +1985,7 @@ export default function CharacterMasterModal({
             </div>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleRequestClose}
               className="min-w-[40px] min-h-[40px] p-1.5 rounded-lg inline-flex items-center justify-center text-desk-muted hover:text-desk-ink hover:bg-white/5 transition-colors"
               aria-label={t('exportCloseAria')}
             >
@@ -1293,17 +2129,32 @@ export default function CharacterMasterModal({
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
                 e.preventDefault();
-                const files = Array.from(e.dataTransfer.files ?? []).filter((f) => f.type.startsWith('image/'));
+                const files = Array.from(e.dataTransfer.files ?? []);
                 if (files.length > 0) void handleUploadBatchPhotos(files);
               }}
             >
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 {ANGLE_CARDS.map(({ angle, labelKey, yawSnap }) => {
                   const slot = draft.views[angle];
+                  const slotDisplayUrl = slotPreviewUrls[`view:${angle}`] ?? slot?.dataUrl;
                   const isFront = angle === 'front';
                   return (
                     <div
                       key={angle}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const dropped = Array.from(e.dataTransfer.files ?? []);
+                        if (dropped.length === 1) {
+                          void handleUploadSlotFile(dropped[0], angle);
+                        } else if (dropped.length > 1) {
+                          void handleUploadBatchPhotos(dropped);
+                        }
+                      }}
                       className={`rounded-xl border p-2 flex flex-col gap-2 transition-all ${
                         slot
                           ? 'bg-desk-surface/75 border-ink-brass/45'
@@ -1343,9 +2194,9 @@ export default function CharacterMasterModal({
                         }}
                         className="relative aspect-square w-full rounded-lg bg-[#F8F4EC] border border-black/10 overflow-hidden flex items-center justify-center group"
                       >
-                        {slot ? (
+                        {slot && slotDisplayUrl ? (
                           <img
-                            src={slot.dataUrl}
+                            src={slotDisplayUrl}
                             alt={t(labelKey)}
                             className="w-full h-full object-contain p-1.5"
                           />
@@ -1399,6 +2250,7 @@ export default function CharacterMasterModal({
                                 type="button"
                                 onClick={() => {
                                   soundEngine.click(1.1);
+                                  updateSlotPreviewUrl('ai:pending', null);
                                   setAiDrawerAngle((cur) => (cur === angle ? null : angle));
                                   setPendingAiApproval(null);
                                 }}
@@ -1416,6 +2268,9 @@ export default function CharacterMasterModal({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  updateSlotPreviewUrl(`view:${angle}`, null);
+                                  cancelRigChannel(`master-cache:${draft.id}:${angle}`);
+                                  cancelRigChannel(`master-prewarm:${draft.id}:${angle}`);
                                   setDraft((prev) => {
                                     const next = { ...prev.views };
                                     delete next[angle];
@@ -1516,7 +2371,7 @@ export default function CharacterMasterModal({
                         <div className="rounded-lg bg-[#F8F4EC] p-2 text-center">
                           <div className="text-[11px] font-bold text-neutral-700 mb-1">{t('v4BadgeOriginal')}</div>
                           <img
-                            src={draft.views.front?.dataUrl}
+                            src={frontDisplaySrc}
                             alt="Front"
                             className="w-full h-36 object-contain"
                           />
@@ -1535,7 +2390,10 @@ export default function CharacterMasterModal({
                       <div className="flex items-center justify-end gap-2">
                         <button
                           type="button"
-                          onClick={() => setPendingAiApproval(null)}
+                          onClick={() => {
+                            updateSlotPreviewUrl('ai:pending', null);
+                            setPendingAiApproval(null);
+                          }}
                           className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs font-bold"
                         >
                           {t('v4AiRejectBtn')}
@@ -1543,16 +2401,38 @@ export default function CharacterMasterModal({
                         <button
                           type="button"
                           onClick={() => {
-                            const { angle, styledSlot } = pendingAiApproval;
-                            setDraft((prev) => ({
-                              ...prev,
-                              views: { ...prev.views, [angle]: styledSlot },
-                              updatedAt: Date.now(),
-                            }));
-                            setPreviewAngleDeg(angle === 'back' ? 180 : 90);
-                            setPendingAiApproval(null);
-                            setAiDrawerAngle(null);
-                            soundEngine.click(1.22);
+                            const { angle, styledSlot, styledBlob } = pendingAiApproval;
+                            updateSlotPreviewUrl('ai:pending', null);
+                            void (async () => {
+                              try {
+                                let finalSlot = styledSlot;
+                                if (styledBlob) {
+                                  const blobKey = await persistSingleLeasedRigBlob(
+                                    styledBlob,
+                                    latestDraftRef.current.views[angle]?.blobKey,
+                                    getActiveIntakeSignal(),
+                                    isModalOpenRef,
+                                    stagedDraftBlobKeysRef.current
+                                  );
+                                  if (!isModalOpenRef.current) return;
+                                  finalSlot = { ...styledSlot, blobKey };
+                                  updateSlotPreviewUrl(`view:${angle}`, styledBlob);
+                                }
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  views: { ...prev.views, [angle]: finalSlot },
+                                  updatedAt: Date.now(),
+                                }));
+                                setPreviewAngleDeg(angle === 'back' ? 180 : 90);
+                                setPendingAiApproval(null);
+                                setAiDrawerAngle(null);
+                                soundEngine.click(1.22);
+                              } catch (err) {
+                                if (!isMediaIntakeAbortError(err) && isModalOpenRef.current) {
+                                  setNotice({ text: t(mediaErrorToTranslationKey(err)), tone: 'amber' });
+                                }
+                              }
+                            })();
                           }}
                           className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1"
                         >
@@ -1666,6 +2546,7 @@ export default function CharacterMasterModal({
                 <button
                   type="button"
                   onClick={() => {
+                    traceHistoryRef.current = [];
                     setTracingAngle(null);
                     setTraceUnderlayUrl(null);
                   }}
@@ -1675,7 +2556,7 @@ export default function CharacterMasterModal({
                 </button>
                 <button
                   type="button"
-                  onClick={handleSaveTracedAngle}
+                  onClick={() => void handleSaveTracedAngle()}
                   className="px-4 py-1.5 rounded-lg bg-ink-brass text-neutral-950 text-xs font-bold inline-flex items-center gap-1 shadow"
                 >
                   <Check className="w-3.5 h-3.5" />
@@ -1685,10 +2566,9 @@ export default function CharacterMasterModal({
             </div>
           )}
 
-          {/* ================= TAB 2: 2-COLUMN UNCLIPPED CALIBRATOR (PINS + SCISSORS + REGION PAINT) ================= */}
+          {/* ================= TAB 2: 2-COLUMN UNCLIPPED CALIBRATOR ================= */}
           {activeTab === 'joints' && (
             <div className="grid grid-cols-1 md:grid-cols-[minmax(0,344px)_1fr] gap-3 items-start">
-              {/* LEFT: Exact Aspect-Fitted Unclipped Character Frame (Hat to Shoes visible at 1280×800!) */}
               <div className="flex flex-col items-center justify-center rounded-xl bg-desk-surface/45 border border-desk-border p-2">
                 <div
                   ref={jointSurfaceRef}
@@ -1701,21 +2581,19 @@ export default function CharacterMasterModal({
                     jointTool === 'scissors' || jointTool === 'paint' ? 'cursor-crosshair' : 'cursor-default'
                   }`}
                 >
-                  {draft.views.front?.dataUrl && (
+                  {frontDisplaySrc && (
                     <img
-                      src={draft.views.front.dataUrl}
+                      src={frontDisplaySrc}
                       alt="Calibration"
                       className="w-full h-full block pointer-events-none"
                     />
                   )}
 
-                  {/* SVG Overlay: Weight Paint Heatmap + Anatomical Bone Links + Scissors Slits */}
                   <svg
                     viewBox="0 0 100 100"
                     className="absolute inset-0 w-full h-full pointer-events-none"
                     preserveAspectRatio="none"
                   >
-                    {/* Color-coded weight brush heatmap strokes */}
                     {displayedWeightStrokes.map((st, idx) => {
                       const regSpec = PAINT_REGIONS.find((r) => r.region === st.region) ?? PAINT_REGIONS[0];
                       return (
@@ -1730,7 +2608,6 @@ export default function CharacterMasterModal({
                       );
                     })}
 
-                    {/* Semi-transparent anatomical skeleton bone connections */}
                     {jointTool === 'pin' &&
                       SKELETON_BONE_LINKS.map(([aId, bId]) => {
                         const a = effectiveJointPositions[aId];
@@ -1751,7 +2628,6 @@ export default function CharacterMasterModal({
                         );
                       })}
 
-                    {/* Existing & Live Scissors Slit Lines */}
                     {(draft.customSlitLines ?? []).map((ln, i) => (
                       <line
                         key={`slit-${i}`}
@@ -1777,7 +2653,6 @@ export default function CharacterMasterModal({
                     )}
                   </svg>
 
-                  {/* Draggable Canonical Joint Pins + >= 11px Readable Badge */}
                   {jointTool === 'pin' &&
                     CANONICAL_JOINT_PINS.map((pin) => {
                       const pos = effectiveJointPositions[pin.id] ?? { x: 0.5, y: 0.5 };
@@ -1832,7 +2707,6 @@ export default function CharacterMasterModal({
                 </div>
               </div>
 
-              {/* RIGHT: 3-Tool Switcher + Region Paint Palette + Pin Selector */}
               <div className="space-y-3 min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
@@ -2024,15 +2898,26 @@ export default function CharacterMasterModal({
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   {MOUTH_KEYS.map((m) => {
                     const customUrl = draft.faceSprites?.mouths?.[m.id];
+                    const mouthDisplayUrl = slotPreviewUrls[`mouth:${m.id}`] ?? customUrl;
                     return (
                       <div
                         key={m.id}
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const f = e.dataTransfer.files?.[0];
+                          if (f) void handleUploadCustomMouth(f, m.id);
+                        }}
                         className="rounded-xl border border-desk-border bg-desk-surface/40 p-2 flex flex-col items-center gap-1.5"
                       >
                         <span className="text-[11px] font-bold">{m.labelKey ? t(m.labelKey) : m.literal}</span>
                         <div className="w-16 h-12 rounded-lg bg-[#FAF6ED] border border-black/10 flex items-center justify-center overflow-hidden">
-                          {customUrl ? (
-                            <img src={customUrl} alt={m.labelKey ? t(m.labelKey) : m.literal} className="w-full h-full object-contain p-1" />
+                          {customUrl && mouthDisplayUrl ? (
+                            <img
+                              src={mouthDisplayUrl}
+                              alt={m.labelKey ? t(m.labelKey) : m.literal}
+                              className="w-full h-full object-contain p-1"
+                            />
                           ) : (
                             <span className="text-[11px] text-neutral-500">{t('rigAutoBadge')}</span>
                           )}
@@ -2052,14 +2937,19 @@ export default function CharacterMasterModal({
                             <button
                               type="button"
                               onClick={() => {
+                                updateSlotPreviewUrl(`mouth:${m.id}`, null);
                                 setDraft((prev) => {
                                   const nextMouths = { ...(prev.faceSprites?.mouths ?? {}) };
+                                  const nextMouthKeys = { ...(prev.faceSprites?.mouthBlobKeys ?? {}) };
                                   delete nextMouths[m.id];
+                                  delete nextMouthKeys[m.id];
                                   return {
                                     ...prev,
                                     faceSprites: {
+                                      ...(prev.faceSprites ?? {}),
                                       autoInkStyle: prev.faceSprites?.autoInkStyle ?? true,
                                       mouths: nextMouths,
+                                      mouthBlobKeys: nextMouthKeys,
                                     },
                                     updatedAt: Date.now(),
                                   };
@@ -2085,18 +2975,16 @@ export default function CharacterMasterModal({
         <div className="px-4 py-2.5 border-t border-desk-border bg-desk-surface/60 flex items-center justify-end gap-2 shrink-0">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-xs font-bold transition-colors"
           >
             {t('v4Cancel')}
           </button>
           <button
             type="button"
-            onClick={() => {
-              soundEngine.click(1.2);
-              onSave({ ...draft, updatedAt: Date.now() });
-            }}
-            className="px-4 py-2 rounded-xl bg-ink-brass hover:brightness-110 text-neutral-950 text-xs font-extrabold inline-flex items-center gap-1.5 shadow transition-all active:scale-95"
+            disabled={savingRig}
+            onClick={() => void handleCommitMasterRigSave()}
+            className="px-4 py-2 rounded-xl bg-ink-brass hover:brightness-110 disabled:opacity-60 text-neutral-950 text-xs font-extrabold inline-flex items-center gap-1.5 shadow transition-all active:scale-95"
           >
             <Check className="w-4 h-4" />
             {t('v4SaveApply')}

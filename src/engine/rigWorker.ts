@@ -24,6 +24,8 @@ import {
  * with zero DOM dependency and zero-copy Transferable ArrayBuffers!
  */
 
+const MAX_RIG_WORKER_DIM = 8_192;
+
 export interface RigWorkerRequest {
   id: number;
   kind:
@@ -59,9 +61,30 @@ export interface RigWorkerResponse {
 }
 
 function addNonEmptyBuffer(view: ArrayBufferView | undefined | null, into: Set<Transferable>): void {
-  if (view && view.byteLength > 0) {
+  if (view && view.byteLength > 0 && view.buffer.byteLength > 0) {
     into.add(view.buffer);
   }
+}
+
+function sanitizeBuiltMesh(mesh: ConformingSkinnedMesh | null | undefined): ConformingSkinnedMesh | null {
+  if (!mesh) return null;
+  if (
+    !Number.isFinite(mesh.vertexCount) ||
+    mesh.vertexCount < 3 ||
+    !mesh.triangles ||
+    mesh.triangles.length < 3 ||
+    mesh.triangles.length % 3 !== 0 ||
+    !mesh.restUV ||
+    mesh.restUV.length !== mesh.vertexCount * 2
+  ) {
+    return null;
+  }
+  for (let i = 0; i < mesh.restUV.length; i++) {
+    if (!Number.isFinite(mesh.restUV[i])) {
+      return null;
+    }
+  }
+  return mesh;
 }
 
 function collectMeshTransferables(mesh: ConformingSkinnedMesh | null, into: Set<Transferable>): void {
@@ -106,16 +129,100 @@ function collectBaseTransferables(base: PreparedRigPackBaseRGBA, into: Set<Trans
   }
 }
 
+function postWorkerResponseSafe(
+  workerSelf: Worker,
+  resp: RigWorkerResponse,
+  xfer?: Iterable<Transferable>,
+  excludeBuffer?: ArrayBuffer
+): void {
+  if (!xfer) {
+    workerSelf.postMessage(resp);
+    return;
+  }
+  const safeXfer: Transferable[] = [];
+  for (const item of xfer) {
+    if (item instanceof ArrayBuffer) {
+      if (item.byteLength > 0 && item !== excludeBuffer) {
+        safeXfer.push(item);
+      }
+    } else {
+      safeXfer.push(item);
+    }
+  }
+  try {
+    workerSelf.postMessage(resp, safeXfer);
+  } catch (postErr) {
+    workerSelf.postMessage({
+      id: resp.id,
+      ok: false,
+      elapsedMs: resp.elapsedMs,
+      error: postErr instanceof Error ? postErr.message : 'RigWorker transferable post failed',
+    } satisfies RigWorkerResponse);
+  }
+}
+
 if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: unknown }).postMessage === 'function') {
+  const workerSelf = self as unknown as Worker;
+
   self.onmessage = (evt: MessageEvent<RigWorkerRequest>) => {
-    const req = evt.data;
+    const req = evt?.data;
     const t0 = performance.now();
+
+    if (!req || typeof req !== 'object' || typeof req.id !== 'number') {
+      return;
+    }
+
+    const width = Math.floor(Number(req.width));
+    const height = Math.floor(Number(req.height));
+    if (
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0 ||
+      width > MAX_RIG_WORKER_DIM ||
+      height > MAX_RIG_WORKER_DIM
+    ) {
+      postWorkerResponseSafe(workerSelf, {
+        id: req.id,
+        ok: false,
+        mesh: null,
+        elapsedMs: performance.now() - t0,
+        error: `Invalid rig dimensions (${String(req.width)}x${String(req.height)})`,
+      });
+      return;
+    }
+
+    const expectedByteLen = width * height * 4;
+    if (
+      !(req.rgbaBuffer instanceof ArrayBuffer) ||
+      req.rgbaBuffer.byteLength < expectedByteLen ||
+      expectedByteLen <= 0
+    ) {
+      postWorkerResponseSafe(workerSelf, {
+        id: req.id,
+        ok: false,
+        mesh: null,
+        elapsedMs: performance.now() - t0,
+        error: 'Invalid, empty, or detached RGBA buffer',
+      });
+      return;
+    }
+
     try {
-      const rgba = new Uint8ClampedArray(req.rgbaBuffer);
+      const rgba = new Uint8ClampedArray(req.rgbaBuffer, 0, expectedByteLen);
       if (req.kind === 'build-full-pack' && req.anatomy) {
-        const base = prepareRigPackBaseRGBA(rgba, req.width, req.height, req.anatomy);
+        const base = prepareRigPackBaseRGBA(rgba, width, height, req.anatomy);
+        if (base.sw <= 0 || base.sh <= 0 || base.filledRgba.length < base.sw * base.sh * 4) {
+          postWorkerResponseSafe(workerSelf, {
+            id: req.id,
+            ok: false,
+            elapsedMs: performance.now() - t0,
+            error: 'Empty or degenerate rig base buffer',
+          });
+          return;
+        }
         const creatureClass = resolveCreatureClassFromBaseRGBA(base, req.creatureClass);
-        const skinnedMesh =
+        const rawSkinned =
           creatureClass === 'humanoid'
             ? buildConformingSkinnedMeshRGBA(base.filledRgba, base.sw, base.sh, base.anatomy, req.meshOptions)
             : buildUniversalCreatureMeshRGBA(
@@ -126,8 +233,10 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
                 creatureClass,
                 req.meshOptions
               );
-        const silhouetteMesh =
+        const skinnedMesh = sanitizeBuiltMesh(rawSkinned);
+        const rawSilhouette =
           skinnedMesh ?? buildSilhouetteConformingMeshRGBA(base.filledRgba, base.sw, base.sh);
+        const silhouetteMesh = sanitizeBuiltMesh(rawSilhouette);
 
         const xfer = new Set<Transferable>();
         collectBaseTransferables(base, xfer);
@@ -147,26 +256,10 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
           },
           elapsedMs: performance.now() - t0,
         };
-        (self as unknown as Worker).postMessage(resp, Array.from(xfer));
+        postWorkerResponseSafe(workerSelf, resp, xfer, req.rgbaBuffer);
       } else if (req.kind === 'build-humanoid-mesh' && req.anatomy) {
-        const mesh = buildConformingSkinnedMeshRGBA(rgba, req.width, req.height, req.anatomy, req.meshOptions);
-        const xfer = new Set<Transferable>();
-        collectMeshTransferables(mesh, xfer);
-        const resp: RigWorkerResponse = {
-          id: req.id,
-          ok: true,
-          mesh,
-          elapsedMs: performance.now() - t0,
-        };
-        (self as unknown as Worker).postMessage(resp, Array.from(xfer));
-      } else if (req.kind === 'build-creature-mesh' && req.anatomy && req.creatureClass) {
-        const mesh = buildUniversalCreatureMeshRGBA(
-          rgba,
-          req.width,
-          req.height,
-          req.anatomy,
-          req.creatureClass,
-          req.meshOptions
+        const mesh = sanitizeBuiltMesh(
+          buildConformingSkinnedMeshRGBA(rgba, width, height, req.anatomy, req.meshOptions)
         );
         const xfer = new Set<Transferable>();
         collectMeshTransferables(mesh, xfer);
@@ -176,9 +269,18 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
           mesh,
           elapsedMs: performance.now() - t0,
         };
-        (self as unknown as Worker).postMessage(resp, Array.from(xfer));
-      } else if (req.kind === 'build-silhouette-mesh') {
-        const mesh = buildSilhouetteConformingMeshRGBA(rgba, req.width, req.height);
+        postWorkerResponseSafe(workerSelf, resp, xfer, req.rgbaBuffer);
+      } else if (req.kind === 'build-creature-mesh' && req.anatomy && req.creatureClass) {
+        const mesh = sanitizeBuiltMesh(
+          buildUniversalCreatureMeshRGBA(
+            rgba,
+            width,
+            height,
+            req.anatomy,
+            req.creatureClass,
+            req.meshOptions
+          )
+        );
         const xfer = new Set<Transferable>();
         collectMeshTransferables(mesh, xfer);
         const resp: RigWorkerResponse = {
@@ -187,9 +289,20 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
           mesh,
           elapsedMs: performance.now() - t0,
         };
-        (self as unknown as Worker).postMessage(resp, Array.from(xfer));
+        postWorkerResponseSafe(workerSelf, resp, xfer, req.rgbaBuffer);
+      } else if (req.kind === 'build-silhouette-mesh') {
+        const mesh = sanitizeBuiltMesh(buildSilhouetteConformingMeshRGBA(rgba, width, height));
+        const xfer = new Set<Transferable>();
+        collectMeshTransferables(mesh, xfer);
+        const resp: RigWorkerResponse = {
+          id: req.id,
+          ok: true,
+          mesh,
+          elapsedMs: performance.now() - t0,
+        };
+        postWorkerResponseSafe(workerSelf, resp, xfer, req.rgbaBuffer);
       } else if (req.kind === 'compute-normals') {
-        const { depthRgba, normalRgba } = computeDepthAndNormalRGBA(rgba, req.width, req.height);
+        const { depthRgba, normalRgba } = computeDepthAndNormalRGBA(rgba, width, height);
         const depthBuf = depthRgba.buffer as ArrayBuffer;
         const normalBuf = normalRgba.buffer as ArrayBuffer;
         const resp: RigWorkerResponse = {
@@ -199,24 +312,22 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
           normalBuffer: normalBuf,
           elapsedMs: performance.now() - t0,
         };
-        (self as unknown as Worker).postMessage(resp, [depthBuf, normalBuf]);
+        postWorkerResponseSafe(workerSelf, resp, [depthBuf, normalBuf], req.rgbaBuffer);
       } else {
-        const resp: RigWorkerResponse = {
+        postWorkerResponseSafe(workerSelf, {
           id: req.id,
           ok: false,
           elapsedMs: performance.now() - t0,
-          error: 'Unknown rig worker request',
-        };
-        (self as unknown as Worker).postMessage(resp);
+          error: 'Unknown or incomplete rig worker request',
+        });
       }
     } catch (err) {
-      const resp: RigWorkerResponse = {
+      postWorkerResponseSafe(workerSelf, {
         id: req.id,
         ok: false,
         elapsedMs: performance.now() - t0,
         error: err instanceof Error ? err.message : String(err),
-      };
-      (self as unknown as Worker).postMessage(resp);
+      });
     }
   };
 }

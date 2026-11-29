@@ -1,7 +1,8 @@
 import { translate, type StudioLocale } from '../i18n/translations';
+import { ExportCancelledError } from './videoExportEngine';
 
 /**
- * Zero-dependency PDF 1.4 generator for A4 Printable Pocket Flipbooks (F1-03 10/10 Upgrade):
+ * Zero-dependency PDF 1.4 generator for A4 Printable Pocket Flipbooks (F1-03 / F2-06 Hardened):
  * - True PDF 1.4 §3.4.1 binary file marker (`%PDF-1.4\n%\xE2\xE3\xCF\xD3\n` — 4 high-bit bytes >= 0x80)
  * - Full native Turkish vector typography (`ğ, Ğ, ş, Ş, ı, İ, ç, Ç, ö, Ö, ü, Ü`) via PDF Type1
  *   `/WinAnsiEncoding` + `/Differences` CP1254 glyph table (`/Gbreve`, `/Idotaccent`, `/Scedilla`, etc.)
@@ -9,7 +10,11 @@ import { translate, type StudioLocale } from '../i18n/translations';
  * - Exact `frame.hold` exposure card expansion while deduplicating underlying JPEG `/ImX` XObjects!
  * - Right-thumb-edge flush image alignment (`0 mm` dead thumb strip on `9:16` / `1:1` / `16:9`!)
  *   + automatic `2×5` landscape card layout for wide `16:9` projects (`< 9%` vertical waste!)
+ * - F2-06 `U2-04` hardening: 0-frame deterministic guard, resilient blank-card fallback on corrupt/detached
+ *   frame sources, `AbortSignal` / `shouldAbort` cancellation, `< 256 B` output lock & `0x0` `<canvas>` release!
  */
+
+const MIN_VALID_PDF_BYTES = 256;
 
 interface PdfUniqueImage {
   bytes: Uint8Array;
@@ -22,6 +27,30 @@ export interface FlipbookPdfOptions {
   holds?: number[];
   /** Active UI locale for localized header & cut/staple guide */
   locale?: StudioLocale;
+  /** Optional cancellation signal (`ExportCancelledError`) */
+  signal?: AbortSignal;
+  /** Optional synchronous cancellation predicate */
+  shouldAbort?: () => boolean;
+}
+
+function throwIfPdfAborted(
+  locale: StudioLocale,
+  signal?: AbortSignal,
+  shouldAbort?: () => boolean
+): void {
+  if (signal?.aborted || shouldAbort?.()) {
+    throw new ExportCancelledError(translate(locale, 'exportCancelledToast'));
+  }
+}
+
+function zeroCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  try {
+    canvas.width = 0;
+    canvas.height = 0;
+  } catch {
+    // ignore non-DOM test stubs
+  }
 }
 
 function latin1Bytes(str: string): Uint8Array {
@@ -115,15 +144,34 @@ export function truncatePdfTextToWidth(text: string, fontSizePt: number, maxWidt
   return out.trimEnd() + ellipsis;
 }
 
+/** Minimal valid 1x1 white baseline JPEG fallback when `toBlob` fails on a corrupt environment */
+const FALLBACK_WHITE_1X1_JPEG = new Uint8Array([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+  0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03,
+  0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x04, 0x06, 0x04, 0x04, 0x04, 0x04, 0x04, 0x08, 0x06,
+  0x06, 0x05, 0x06, 0x09, 0x08, 0x0a, 0x0a, 0x09, 0x08, 0x09, 0x09, 0x0a, 0x0c, 0x0f, 0x0c, 0x0a,
+  0x0b, 0x0e, 0x0b, 0x09, 0x09, 0x0d, 0x11, 0x0d, 0x0e, 0x0f, 0x10, 0x10, 0x11, 0x10, 0x0a, 0x0c,
+  0x12, 0x13, 0x12, 0x10, 0x13, 0x0f, 0x10, 0x10, 0x10, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01,
+  0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0xff, 0xc4, 0x00, 0x14,
+  0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xdf, 0xff, 0xd9,
+]);
+
 async function canvasToJpegBytes(canvas: HTMLCanvasElement, quality = 0.88): Promise<Uint8Array> {
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error('JPEG encode failed'))),
-      'image/jpeg',
-      quality
-    );
-  });
-  return new Uint8Array(await blob.arrayBuffer());
+  try {
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('JPEG encode failed'))),
+        'image/jpeg',
+        quality
+      );
+    });
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    return bytes.byteLength > 0 ? bytes : FALLBACK_WHITE_1X1_JPEG;
+  } catch {
+    return FALLBACK_WHITE_1X1_JPEG;
+  }
 }
 
 export async function generateFlipbookPdfBlob(
@@ -133,32 +181,65 @@ export async function generateFlipbookPdfBlob(
   options?: FlipbookPdfOptions
 ): Promise<Blob> {
   const locale: StudioLocale = options?.locale ?? 'tr';
+  throwIfPdfAborted(locale, options?.signal, options?.shouldAbort);
+
+  if (!Array.isArray(frameCanvases) || frameCanvases.length === 0) {
+    throw new Error(translate(locale, 'exportErrEmptyFrames'));
+  }
 
   // Encode each unique frame canvas ONCE (zero duplicate JPEG bloat!), then expand exposure slots via `holds`!
   const uniqueImages: PdfUniqueImage[] = [];
   const exposureToImageIdx: number[] = [];
 
   for (let i = 0; i < frameCanvases.length; i++) {
-    const src = frameCanvases[i];
+    throwIfPdfAborted(locale, options?.signal, options?.shouldAbort);
+
+    const src = frameCanvases[i] as HTMLCanvasElement | null | undefined;
+    const rawW = src && Number.isFinite(src.width) && src.width > 0 ? src.width : 640;
+    const rawH = src && Number.isFinite(src.height) && src.height > 0 ? src.height : 360;
     const maxW = 640;
-    const scale = Math.min(1, maxW / Math.max(1, src.width));
-    const w = Math.max(16, Math.round(src.width * scale));
-    const h = Math.max(16, Math.round(src.height * scale));
+    const scale = Math.min(1, maxW / Math.max(1, rawW));
+    const w = Math.max(16, Math.round(rawW * scale));
+    const h = Math.max(16, Math.round(rawH * scale));
+
     const tmp = document.createElement('canvas');
-    tmp.width = w;
-    tmp.height = h;
-    const ctx = tmp.getContext('2d')!;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, w, h);
-    ctx.drawImage(src, 0, 0, w, h);
-    const bytes = await canvasToJpegBytes(tmp, 0.88);
+    let bytes: Uint8Array;
+    try {
+      tmp.width = w;
+      tmp.height = h;
+      const ctx = tmp.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, w, h);
+        if (src && src.width > 0 && src.height > 0) {
+          try {
+            ctx.drawImage(src, 0, 0, w, h);
+          } catch {
+            // Corrupt/detached frame source (`U2-04`) -> safely keep clean white paper card without crashing!
+          }
+        }
+      }
+      bytes = await canvasToJpegBytes(tmp, 0.88);
+    } finally {
+      zeroCanvas(tmp);
+    }
+
     const imgIdx = uniqueImages.length;
     uniqueImages.push({ bytes, width: w, height: h });
 
-    const hold = Math.max(1, Math.min(24, Math.round(options?.holds?.[i] ?? 1)));
+    const holdRaw = options?.holds?.[i];
+    const hold = Math.max(
+      1,
+      Math.min(24, Math.round(Number.isFinite(holdRaw) ? (holdRaw as number) : 1))
+    );
     for (let k = 0; k < hold; k++) {
       exposureToImageIdx.push(imgIdx);
     }
+  }
+
+  throwIfPdfAborted(locale, options?.signal, options?.shouldAbort);
+  if (exposureToImageIdx.length === 0) {
+    throw new Error(translate(locale, 'exportErrEmptyFrames'));
   }
 
   // A4 Portrait in PDF points: 595.28 x 841.89 pt
@@ -241,6 +322,8 @@ export async function generateFlipbookPdfBlob(
   const pageObjIds: number[] = [];
 
   for (let p = 0; p < numPages; p++) {
+    throwIfPdfAborted(locale, options?.signal, options?.shouldAbort);
+
     const sliceStart = p * PER_PAGE;
     const sliceEnd = Math.min(totalCards, sliceStart + PER_PAGE);
 
@@ -374,5 +457,10 @@ export async function generateFlipbookPdfBlob(
     ...objects.map((o) => o as BlobPart),
     footerBytes as BlobPart,
   ];
-  return new Blob(blobParts, { type: 'application/pdf' });
+  const pdfBlob = new Blob(blobParts, { type: 'application/pdf' });
+  if (pdfBlob.size < MIN_VALID_PDF_BYTES) {
+    throw new Error(translate(locale, 'exportErrOutputTooSmall'));
+  }
+  throwIfPdfAborted(locale, options?.signal, options?.shouldAbort);
+  return pdfBlob;
 }

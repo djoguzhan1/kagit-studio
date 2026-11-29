@@ -1,3 +1,4 @@
+import { scopeEpochGuard } from './scopeEpochGuard';
 import type {
   AutoCornerParams,
   FloodFillParams,
@@ -8,23 +9,35 @@ import type {
 } from './paperWorker';
 
 /**
- * Self-Healing, Idle-Reclaiming Client for `paperWorker.ts`.
- * - Zero static value imports of `./paperWorker` (`import type` only; main-thread fallback loads
- *   lazily via `await import('./paperWorker')` only in Node/Vitest or when Worker fails).
- * - Recovers cleanly from `onerror` / `onmessageerror` by terminating the broken Worker and
- *   respawning on subsequent requests (`consecutiveFailures` + temporary cooldown).
- * - Automatically calls `terminate()` after `45_000 ms` of inactivity so background heap drops to 0 MB.
- * - Supports optional `AbortSignal` per call with automatic listener cleanup.
+ * Single-Flight FIFO, Watchdog-Protected, Idle-Reclaiming Client for `paperWorker.ts` (`VETO-S1-08`).
+ * - Strictly `1 in-flight` FIFO execution so a hung/timed-out job never kills innocent concurrent ops.
+ * - Call-time synchronous pixel snapshots (`slice()`) guarantee zero `Detached ArrayBuffer` or
+ *   mutated canvas buffer races even while queued.
+ * - Zero auto-retry and ZERO main-thread synchronous GIF fallback on timeout, abort, or browser
+ *   Worker failure (eliminating 15–20s UI thread freezes on heavy GIF encodes).
+ * - Automatically terminates idle Worker after `45_000 ms` and purges pending jobs on session switch.
  */
 
+export const PAPER_WORKER_OP_TIMEOUT_MS = 10_000;
+const GIF_MIN_TIMEOUT_MS = 15_000;
+const GIF_MAX_TIMEOUT_MS = 60_000;
+const GIF_MS_PER_FRAME = 450;
 const PAPER_WORKER_IDLE_MS = 45_000;
 const MAX_CONSECUTIVE_FAILURES = 3;
 const FAILURE_COOLDOWN_MS = 5_000;
 
-interface PendingPaperRequest {
+type PaperJobType = 'paper' | 'auto-corners' | 'fill' | 'grid-slice' | 'gif';
+
+interface QueuedPaperJob {
+  id: number;
+  type: PaperJobType;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  buildMessage: () => { payload: unknown; transfers: Transferable[] };
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
   cleanupAbort?: () => void;
+  settled: boolean;
 }
 
 let workerInstance: Worker | null = null;
@@ -32,13 +45,35 @@ let workerUnsupported = false;
 let consecutiveFailures = 0;
 let cooldownUntil = 0;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
+let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let seq = 1;
-const pending = new Map<number, PendingPaperRequest>();
+let inFlightJob: QueuedPaperJob | null = null;
+const fifoQueue: QueuedPaperJob[] = [];
 
 function makeAbortError(): Error {
   const err = new Error('PaperWorker request aborted');
   err.name = 'AbortError';
   return err;
+}
+
+function makeWorkerTimeoutError(): Error {
+  const err = new Error('workerErrTimeout');
+  err.name = 'TimeoutError';
+  return err;
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === 'AbortError' ||
+    err.name === 'TimeoutError' ||
+    err.message === 'workerErrTimeout'
+  );
+}
+
+function clampGifTimeoutMs(frameCount: number): number {
+  const scaled = Math.max(1, frameCount) * GIF_MS_PER_FRAME;
+  return Math.max(GIF_MIN_TIMEOUT_MS, Math.min(GIF_MAX_TIMEOUT_MS, scaled));
 }
 
 function clearIdleTimer(): void {
@@ -48,12 +83,35 @@ function clearIdleTimer(): void {
   }
 }
 
+function clearWatchdogTimer(): void {
+  if (watchdogTimer !== null) {
+    clearTimeout(watchdogTimer);
+    watchdogTimer = null;
+  }
+}
+
+function settleResolve(job: QueuedPaperJob, val: unknown): void {
+  if (job.settled) return;
+  job.settled = true;
+  job.cleanupAbort?.();
+  job.cleanupAbort = undefined;
+  job.resolve(val);
+}
+
+function settleReject(job: QueuedPaperJob, err: Error): void {
+  if (job.settled) return;
+  job.settled = true;
+  job.cleanupAbort?.();
+  job.cleanupAbort = undefined;
+  job.reject(err);
+}
+
 function scheduleIdleTerminate(): void {
   clearIdleTimer();
-  if (!workerInstance || pending.size > 0) return;
+  if (!workerInstance || inFlightJob !== null || fifoQueue.length > 0) return;
   idleTimer = setTimeout(() => {
     idleTimer = null;
-    if (pending.size === 0) {
+    if (inFlightJob === null && fifoQueue.length === 0) {
       terminatePaperWorkerNow();
     }
   }, PAPER_WORKER_IDLE_MS);
@@ -75,17 +133,58 @@ function disposeWorker(w: Worker | null): void {
 /** Explicitly terminates the idle or active PaperWorker instance (auto-respawns on next request) */
 export function terminatePaperWorkerNow(): void {
   clearIdleTimer();
+  clearWatchdogTimer();
   const prev = workerInstance;
   workerInstance = null;
   disposeWorker(prev);
-  if (pending.size > 0) {
-    const entries = Array.from(pending.values());
-    pending.clear();
-    for (const p of entries) {
-      p.cleanupAbort?.();
-      p.reject(new Error('PaperWorker terminated'));
-    }
+
+  if (inFlightJob) {
+    const active = inFlightJob;
+    inFlightJob = null;
+    settleReject(
+      active,
+      active.signal?.aborted ? makeAbortError() : new Error('PaperWorker terminated')
+    );
   }
+  while (fifoQueue.length > 0) {
+    const queued = fifoQueue.shift()!;
+    settleReject(
+      queued,
+      queued.signal?.aborted ? makeAbortError() : new Error('PaperWorker terminated')
+    );
+  }
+}
+
+scopeEpochGuard.registerSessionPurgeHook(() => {
+  while (fifoQueue.length > 0) {
+    const queued = fifoQueue.shift()!;
+    settleReject(queued, makeAbortError());
+  }
+  if (inFlightJob) {
+    const active = inFlightJob;
+    inFlightJob = null;
+    settleReject(active, makeAbortError());
+  }
+  terminatePaperWorkerNow();
+});
+
+function armWatchdog(activeWorker: Worker, job: QueuedPaperJob): void {
+  clearWatchdogTimer();
+  watchdogTimer = setTimeout(() => {
+    watchdogTimer = null;
+    if (inFlightJob !== job) return;
+    if (workerInstance === activeWorker) {
+      workerInstance = null;
+    }
+    clearIdleTimer();
+    disposeWorker(activeWorker);
+    inFlightJob = null;
+
+    // Timeout does NOT increment `consecutiveFailures` and NEVER retries or falls back to UI thread
+    settleReject(job, job.signal?.aborted ? makeAbortError() : makeWorkerTimeoutError());
+    pumpFifoQueue();
+  }, job.timeoutMs);
+  (watchdogTimer as unknown as { unref?: () => void }).unref?.();
 }
 
 function handleWorkerCrash(crashed: Worker, message: string): void {
@@ -93,6 +192,7 @@ function handleWorkerCrash(crashed: Worker, message: string): void {
     workerInstance = null;
   }
   clearIdleTimer();
+  clearWatchdogTimer();
   disposeWorker(crashed);
 
   consecutiveFailures++;
@@ -100,12 +200,21 @@ function handleWorkerCrash(crashed: Worker, message: string): void {
     cooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
   }
 
-  const entries = Array.from(pending.values());
-  pending.clear();
-  for (const p of entries) {
-    p.cleanupAbort?.();
-    p.reject(new Error(message));
+  if (inFlightJob) {
+    const active = inFlightJob;
+    inFlightJob = null;
+    settleReject(active, active.signal?.aborted ? makeAbortError() : new Error(message));
   }
+
+  if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+    while (fifoQueue.length > 0) {
+      const queued = fifoQueue.shift()!;
+      settleReject(queued, queued.signal?.aborted ? makeAbortError() : new Error(message));
+    }
+    return;
+  }
+
+  pumpFifoQueue();
 }
 
 function getOrSpawnWorker(): Worker | null {
@@ -126,7 +235,7 @@ function getOrSpawnWorker(): Worker | null {
       type: 'module',
     });
     w.onmessage = (e: MessageEvent) => {
-      const { id, ok, result, error } = e.data as {
+      const { id, ok, result, error } = (e.data ?? {}) as {
         id: number;
         ok: boolean;
         result?: unknown;
@@ -135,18 +244,22 @@ function getOrSpawnWorker(): Worker | null {
       if (ok) {
         consecutiveFailures = 0;
       }
-      const entry = pending.get(id);
-      if (!entry) {
-        if (pending.size === 0) scheduleIdleTerminate();
+      const active = inFlightJob;
+      if (!active || active.id !== id) {
+        if (!inFlightJob && fifoQueue.length === 0) scheduleIdleTerminate();
         return;
       }
-      pending.delete(id);
-      entry.cleanupAbort?.();
-      if (pending.size === 0) {
-        scheduleIdleTerminate();
+      clearWatchdogTimer();
+      inFlightJob = null;
+
+      if (active.signal?.aborted) {
+        settleReject(active, makeAbortError());
+      } else if (ok) {
+        settleResolve(active, result);
+      } else {
+        settleReject(active, new Error(error ?? 'İşlem başarısız'));
       }
-      if (ok) entry.resolve(result);
-      else entry.reject(new Error(error ?? 'İşlem başarısız'));
+      pumpFifoQueue();
     };
     w.onerror = (err) => {
       handleWorkerCrash(w, err?.message || 'Worker hatası');
@@ -167,9 +280,114 @@ function getOrSpawnWorker(): Worker | null {
   }
 }
 
-async function callWorkerWithFallback<T>(
-  type: 'paper' | 'auto-corners' | 'fill' | 'grid-slice' | 'gif',
-  buildPayload: () => { payload: unknown; transfers: Transferable[] },
+function pumpFifoQueue(): void {
+  if (inFlightJob !== null) return;
+  if (fifoQueue.length === 0) {
+    scheduleIdleTerminate();
+    return;
+  }
+
+  clearIdleTimer();
+  const worker = getOrSpawnWorker();
+  if (!worker) {
+    while (fifoQueue.length > 0) {
+      const job = fifoQueue.shift()!;
+      settleReject(
+        job,
+        job.signal?.aborted ? makeAbortError() : new Error('PaperWorker unavailable')
+      );
+    }
+    return;
+  }
+
+  while (fifoQueue.length > 0) {
+    const next = fifoQueue.shift()!;
+    if (next.settled || next.signal?.aborted) {
+      settleReject(next, makeAbortError());
+      continue;
+    }
+    inFlightJob = next;
+    try {
+      const { payload, transfers } = next.buildMessage();
+      armWatchdog(worker, next);
+      worker.postMessage({ id: next.id, type: next.type, payload }, transfers);
+      return;
+    } catch (postErr) {
+      clearWatchdogTimer();
+      inFlightJob = null;
+      settleReject(next, postErr instanceof Error ? postErr : new Error(String(postErr)));
+    }
+  }
+
+  scheduleIdleTerminate();
+}
+
+function enqueueSingleFlightPaperJob<T>(
+  type: PaperJobType,
+  timeoutMs: number,
+  buildMessage: () => { payload: unknown; transfers: Transferable[] },
+  opts?: { signal?: AbortSignal }
+): Promise<T> {
+  if (opts?.signal?.aborted) {
+    return Promise.reject(makeAbortError());
+  }
+
+  const id = seq++;
+  return new Promise<T>((resolve, reject) => {
+    if (opts?.signal?.aborted) {
+      reject(makeAbortError());
+      return;
+    }
+
+    const job: QueuedPaperJob = {
+      id,
+      type,
+      timeoutMs,
+      signal: opts?.signal,
+      buildMessage,
+      resolve: (v) => resolve(v as T),
+      reject,
+      settled: false,
+    };
+
+    if (opts?.signal) {
+      const sig = opts.signal;
+      const onAbort = () => {
+        const qIdx = fifoQueue.indexOf(job);
+        if (qIdx >= 0) {
+          fifoQueue.splice(qIdx, 1);
+          settleReject(job, makeAbortError());
+          if (!inFlightJob && fifoQueue.length === 0) {
+            scheduleIdleTerminate();
+          }
+          return;
+        }
+        if (inFlightJob === job) {
+          clearWatchdogTimer();
+          inFlightJob = null;
+          // Heavy `gif-encode` is single-flight: terminating immediately frees CPU & 8 MiB LZW
+          // without harming any queued job (queued jobs have not been posted yet!).
+          if (type === 'gif' || fifoQueue.length === 0) {
+            const activeW = workerInstance;
+            workerInstance = null;
+            disposeWorker(activeW);
+          }
+          settleReject(job, makeAbortError());
+          pumpFifoQueue();
+        }
+      };
+      sig.addEventListener('abort', onAbort, { once: true });
+      job.cleanupAbort = () => sig.removeEventListener('abort', onAbort);
+    }
+
+    fifoQueue.push(job);
+    pumpFifoQueue();
+  });
+}
+
+async function runInteractiveOpWithFallback<T>(
+  type: Exclude<PaperJobType, 'gif'>,
+  buildMessage: () => { payload: unknown; transfers: Transferable[] },
   fallback: () => Promise<T>,
   opts?: { signal?: AbortSignal }
 ): Promise<T> {
@@ -182,51 +400,16 @@ async function callWorkerWithFallback<T>(
     return fallback();
   }
 
-  clearIdleTimer();
-  const id = seq++;
-
   try {
-    return await new Promise<T>((resolve, reject) => {
-      if (opts?.signal?.aborted) {
-        if (pending.size === 0) scheduleIdleTerminate();
-        reject(makeAbortError());
-        return;
-      }
-
-      const entry: PendingPaperRequest = {
-        resolve: (v) => resolve(v as T),
-        reject,
-      };
-
-      if (opts?.signal) {
-        const sig = opts.signal;
-        const onAbort = () => {
-          const existing = pending.get(id);
-          if (!existing) return;
-          pending.delete(id);
-          existing.cleanupAbort = undefined;
-          if (pending.size === 0) {
-            scheduleIdleTerminate();
-          }
-          reject(makeAbortError());
-        };
-        sig.addEventListener('abort', onAbort, { once: true });
-        entry.cleanupAbort = () => sig.removeEventListener('abort', onAbort);
-      }
-
-      pending.set(id, entry);
-      try {
-        const { payload, transfers } = buildPayload();
-        worker.postMessage({ id, type, payload }, transfers);
-      } catch (postErr) {
-        pending.delete(id);
-        entry.cleanupAbort?.();
-        if (pending.size === 0) scheduleIdleTerminate();
-        reject(postErr instanceof Error ? postErr : new Error(String(postErr)));
-      }
-    });
+    return await enqueueSingleFlightPaperJob<T>(
+      type,
+      PAPER_WORKER_OP_TIMEOUT_MS,
+      buildMessage,
+      opts
+    );
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
+    // NEVER retry or fall back to main thread on explicit abort or watchdog timeout (`VETO-S1-08`)!
+    if (isAbortOrTimeoutError(err)) {
       throw err;
     }
     if (opts?.signal?.aborted) {
@@ -247,15 +430,21 @@ export async function runPaperProcess(
   centroidX: number;
   centroidY: number;
 }> {
-  return callWorkerWithFallback(
+  if (opts?.signal?.aborted) throw makeAbortError();
+  // Call-time copy prevents caller buffer mutation/detachment while waiting in FIFO queue
+  const rgbaSnapshot = params.rgba.slice();
+  const safeParams: PaperProcessParams = { ...params, rgba: rgbaSnapshot };
+
+  return runInteractiveOpWithFallback(
     'paper',
     () => {
-      const copy = new Uint8ClampedArray(params.rgba);
-      return { payload: { ...params, rgba: copy }, transfers: [copy.buffer] };
+      const xferCopy = rgbaSnapshot.slice();
+      return { payload: { ...safeParams, rgba: xferCopy }, transfers: [xferCopy.buffer] };
     },
     async () => {
+      if (opts?.signal?.aborted) throw makeAbortError();
       const { processPaperScan } = await import('./paperWorker');
-      return processPaperScan(params);
+      return processPaperScan(safeParams);
     },
     opts
   );
@@ -265,15 +454,20 @@ export async function runAutoDetectCorners(
   params: AutoCornerParams,
   opts?: { signal?: AbortSignal }
 ): Promise<QuadCorners> {
-  const res = await callWorkerWithFallback<{ corners: QuadCorners }>(
+  if (opts?.signal?.aborted) throw makeAbortError();
+  const rgbaSnapshot = params.rgba.slice();
+  const safeParams: AutoCornerParams = { ...params, rgba: rgbaSnapshot };
+
+  const res = await runInteractiveOpWithFallback<{ corners: QuadCorners }>(
     'auto-corners',
     () => {
-      const copy = new Uint8ClampedArray(params.rgba);
-      return { payload: { ...params, rgba: copy }, transfers: [copy.buffer] };
+      const xferCopy = rgbaSnapshot.slice();
+      return { payload: { ...safeParams, rgba: xferCopy }, transfers: [xferCopy.buffer] };
     },
     async () => {
+      if (opts?.signal?.aborted) throw makeAbortError();
       const { detectPaperCorners } = await import('./paperWorker');
-      return { corners: detectPaperCorners(params) };
+      return { corners: detectPaperCorners(safeParams) };
     },
     opts
   );
@@ -284,21 +478,31 @@ export async function runSmartFloodFill(
   params: FloodFillParams,
   opts?: { signal?: AbortSignal }
 ): Promise<Uint8ClampedArray> {
-  const res = await callWorkerWithFallback<{ rgba: Uint8ClampedArray }>(
+  if (opts?.signal?.aborted) throw makeAbortError();
+  const targetSnapshot = params.targetRgba.slice();
+  const barrierSnapshot = params.barrierRgba ? params.barrierRgba.slice() : undefined;
+  const safeParams: FloodFillParams = {
+    ...params,
+    targetRgba: targetSnapshot,
+    barrierRgba: barrierSnapshot,
+  };
+
+  const res = await runInteractiveOpWithFallback<{ rgba: Uint8ClampedArray }>(
     'fill',
     () => {
-      const targetCopy = new Uint8ClampedArray(params.targetRgba);
-      const barrierCopy = params.barrierRgba ? new Uint8ClampedArray(params.barrierRgba) : undefined;
-      const transfers: Transferable[] = [targetCopy.buffer];
-      if (barrierCopy) transfers.push(barrierCopy.buffer);
+      const targetXfer = targetSnapshot.slice();
+      const barrierXfer = barrierSnapshot ? barrierSnapshot.slice() : undefined;
+      const transfers: Transferable[] = [targetXfer.buffer];
+      if (barrierXfer) transfers.push(barrierXfer.buffer);
       return {
-        payload: { ...params, targetRgba: targetCopy, barrierRgba: barrierCopy },
+        payload: { ...safeParams, targetRgba: targetXfer, barrierRgba: barrierXfer },
         transfers,
       };
     },
     async () => {
+      if (opts?.signal?.aborted) throw makeAbortError();
       const { smartFloodFill } = await import('./paperWorker');
-      return { rgba: smartFloodFill(params) };
+      return { rgba: smartFloodFill(safeParams) };
     },
     opts
   );
@@ -309,15 +513,20 @@ export async function runGridSlice(
   params: GridSliceParams,
   opts?: { signal?: AbortSignal }
 ): Promise<Uint8ClampedArray[]> {
-  const res = await callWorkerWithFallback<{ cells: Uint8ClampedArray[] }>(
+  if (opts?.signal?.aborted) throw makeAbortError();
+  const rgbaSnapshot = params.rgba.slice();
+  const safeParams: GridSliceParams = { ...params, rgba: rgbaSnapshot };
+
+  const res = await runInteractiveOpWithFallback<{ cells: Uint8ClampedArray[] }>(
     'grid-slice',
     () => {
-      const copy = new Uint8ClampedArray(params.rgba);
-      return { payload: { ...params, rgba: copy }, transfers: [copy.buffer] };
+      const xferCopy = rgbaSnapshot.slice();
+      return { payload: { ...safeParams, rgba: xferCopy }, transfers: [xferCopy.buffer] };
     },
     async () => {
+      if (opts?.signal?.aborted) throw makeAbortError();
       const { sliceGridCells } = await import('./paperWorker');
-      return { cells: sliceGridCells(params) };
+      return { cells: sliceGridCells(safeParams) };
     },
     opts
   );
@@ -328,22 +537,58 @@ export async function runGifEncode(
   params: GifEncodeParams,
   opts?: { signal?: AbortSignal }
 ): Promise<Blob> {
-  const res = await callWorkerWithFallback<{ bytes: Uint8Array }>(
+  if (opts?.signal?.aborted) {
+    throw makeAbortError();
+  }
+  if (
+    !params.frames ||
+    params.frames.length === 0 ||
+    !Number.isFinite(params.width) ||
+    !Number.isFinite(params.height) ||
+    params.width <= 0 ||
+    params.height <= 0
+  ) {
+    throw new Error('exportErrEmptyFrames');
+  }
+
+  // Headless Node/Vitest environment (no browser Worker API): direct pure-JS execution
+  if (typeof Worker === 'undefined' || typeof window === 'undefined') {
+    const { encodeGif89a } = await import('./paperWorker');
+    if (opts?.signal?.aborted) throw makeAbortError();
+    const bytes = encodeGif89a(params);
+    const exactBuf =
+      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? (bytes.buffer as ArrayBuffer)
+        : (bytes.slice().buffer as ArrayBuffer);
+    return new Blob([exactBuf], { type: 'image/gif' });
+  }
+
+  // Browser path: snapshot frames synchronously at call-time, run strictly inside FIFO Worker,
+  // and NEVER fall back to synchronous main-thread GIF encoding (`VETO-S1-08` zero UI freeze!).
+  const clonedFrames = params.frames.map((f) => ({
+    rgba: f.rgba.slice(),
+    hold: f.hold,
+  }));
+  const timeoutMs = clampGifTimeoutMs(clonedFrames.length);
+
+  const res = await enqueueSingleFlightPaperJob<{ bytes: Uint8Array }>(
     'gif',
+    timeoutMs,
     () => {
-      const clonedFrames = params.frames.map((f) => ({
-        rgba: new Uint8ClampedArray(f.rgba),
-        hold: f.hold,
-      }));
       const transfers = clonedFrames.map((f) => f.rgba.buffer);
-      return { payload: { ...params, frames: clonedFrames }, transfers };
-    },
-    async () => {
-      const { encodeGif89a } = await import('./paperWorker');
-      return { bytes: encodeGif89a(params) };
+      return {
+        payload: {
+          width: params.width,
+          height: params.height,
+          delayCs: params.delayCs,
+          frames: clonedFrames,
+        } satisfies GifEncodeParams,
+        transfers,
+      };
     },
     opts
   );
+
   const exactBytes =
     res.bytes.byteOffset === 0 && res.bytes.byteLength === res.bytes.buffer.byteLength
       ? (res.bytes.buffer as ArrayBuffer)

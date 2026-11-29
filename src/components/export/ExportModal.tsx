@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   BookOpen,
@@ -18,6 +18,7 @@ import {
 import type { StudioProject } from '../../types/studio';
 import { flushActiveCanvasNow, useStudioStore } from '../../store/useStudioStore';
 import {
+  ExportCancelledError,
   createProjectShareLink,
   exportAnimatedGif,
   exportBeforeAfterReel,
@@ -26,14 +27,18 @@ import {
   exportPrintableFlipbookPdf,
   exportSpriteSheetZip,
   exportVideoWithAudio,
+  isExportCancelledError,
 } from '../../engine/exportEngine';
 import {
   resolveExportDimensions,
   shareFileOnMobileIfSupported,
   type ExportAspectPreset,
 } from '../../engine/videoExportEngine';
+import { isArchiveValidationError } from '../../engine/archiveValidator';
+import { isChunkLoadError } from '../../engine/lazyWithRetry';
 import { timelapseRecorder } from '../../engine/timelapseRecorder';
 import { BlobImage, KeycapButton } from '../ui/KeycapButton';
+import { ModalErrorBoundary } from '../ui/ModalErrorBoundary';
 import { ToggleLeverSwitch } from '../ui/Studio3DControls';
 import { TrayExportIcon } from '../ui/AnimatedStudioIcons';
 import { PocketFlipbook3DPreview } from '../ui/PocketFlipbook3DPreview';
@@ -44,7 +49,11 @@ interface LastExportedArtifact {
   filename: string;
   blob: Blob;
   mimeType: string;
+  objectUrl?: string;
 }
+
+const RAW_TECHNICAL_ERR_REGEX =
+  /failed to fetch|networkerror|load failed|typeerror|referenceerror|syntaxerror|domexception|abortcontroller|chunkloaderror|quotaexceeded|indexeddb/i;
 
 export default function ExportModal() {
   const { projects, activeProjectId, exportOpen, setExportOpen, notify } = useStudioStore();
@@ -64,28 +73,82 @@ export default function ExportModal() {
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [shareCopiedOk, setShareCopiedOk] = useState(false);
   const [lastExported, setLastExported] = useState<LastExportedArtifact | null>(null);
-
-  const dialogRef = useModalA11y<HTMLDivElement>({
-    open: exportOpen,
-    onClose: () => setExportOpen(false),
-    closeDisabled: busy || shareBusy,
-    modal: true,
-  });
   const [progressLabel, setProgressLabel] = useState('');
   const [progressPct, setProgressPct] = useState(0);
 
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const lastArtifactUrlRef = useRef<string | null>(null);
+
+  const revokePartialArtifactUrl = useCallback(() => {
+    if (lastArtifactUrlRef.current) {
+      try {
+        URL.revokeObjectURL(lastArtifactUrlRef.current);
+      } catch {
+        // ignore
+      }
+      lastArtifactUrlRef.current = null;
+    }
+  }, []);
+
+  const cancelActiveExport = useCallback(() => {
+    const ctrl = exportAbortRef.current;
+    if (ctrl && !ctrl.signal.aborted) {
+      try {
+        ctrl.abort(new ExportCancelledError(t('exportCancelledToast')));
+      } catch {
+        // ignore
+      }
+    }
+    exportAbortRef.current = null;
+    revokePartialArtifactUrl();
+    setProgressPct(0);
+    setProgressLabel('');
+  }, [revokePartialArtifactUrl, t]);
+
+  const handleCloseOrCancel = useCallback(() => {
+    if (busy) {
+      cancelActiveExport();
+      return;
+    }
+    if (!shareBusy) {
+      setExportOpen(false);
+    }
+  }, [busy, shareBusy, cancelActiveExport, setExportOpen]);
+
+  const dialogRef = useModalA11y<HTMLDivElement>({
+    open: exportOpen,
+    onClose: handleCloseOrCancel,
+    closeDisabled: false,
+    modal: true,
+  });
+
   useEffect(() => {
     if (!exportOpen) {
+      cancelActiveExport();
       setShareUrl(null);
       setShareCopiedOk(false);
       return;
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy && !shareBusy) setExportOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (busy) {
+          cancelActiveExport();
+        } else if (!shareBusy) {
+          setExportOpen(false);
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [exportOpen, busy, shareBusy, setExportOpen]);
+  }, [exportOpen, busy, shareBusy, cancelActiveExport, setExportOpen]);
+
+  useEffect(
+    () => () => {
+      cancelActiveExport();
+    },
+    [cancelActiveExport]
+  );
 
   if (!exportOpen || !project) return null;
 
@@ -116,21 +179,85 @@ export default function ExportModal() {
     return st.projects.find((p) => p.id === st.activeProjectId) ?? project;
   };
 
+  const resolveLocalizedExportError = (err: unknown): string => {
+    if (isArchiveValidationError(err)) {
+      return t(err.translationKey);
+    }
+    if (isChunkLoadError(err)) {
+      return t('errChunkOfflineDesc');
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+    if (/timed out|timeout/i.test(rawMsg)) {
+      return t('workerErrTimeout');
+    }
+    if (/totalFrames|emptyFrames/i.test(rawMsg)) {
+      return t('exportErrEmptyFrames');
+    }
+    if (/truncated|outputTooSmall|<\s*256/i.test(rawMsg)) {
+      return t('exportErrOutputTooSmall');
+    }
+    if (/not supported in this browser|MediaRecorder/i.test(rawMsg)) {
+      return t('exportWebViewFallbackToast');
+    }
+    if (err instanceof Error && rawMsg && !RAW_TECHNICAL_ERR_REGEX.test(rawMsg)) {
+      return rawMsg;
+    }
+    return t('exportFailed');
+  };
+
+  const resolveLocalizedShareError = (err: unknown): string => {
+    if (isChunkLoadError(err)) {
+      return t('errChunkOfflineDesc');
+    }
+    const status =
+      err && typeof err === 'object' && 'status' in err
+        ? Number((err as { status?: unknown }).status)
+        : 0;
+    const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+
+    if (status === 429 || /\b429\b|rate.?limit|too many/i.test(rawMsg)) {
+      return t('shareErrRateLimited');
+    }
+    if (status === 413 || /\b413\b|payload too large|entity too large|512\s*kb/i.test(rawMsg)) {
+      return t('intakeErrFileTooLarge');
+    }
+    if (
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      /failed to fetch|networkerror|load failed|offline|network/i.test(rawMsg)
+    ) {
+      return t('cloudErrNetworkOffline');
+    }
+    return t('shareErrInvalidLink');
+  };
+
   const runExport = async (
     task: (
-      freshProject: StudioProject
+      freshProject: StudioProject,
+      signal: AbortSignal,
+      shouldAbort: () => boolean
     ) => Promise<string | { filename: string; blob?: Blob; mimeType?: string }>
   ) => {
     if (busy) return;
+    const ctrl = new AbortController();
+    exportAbortRef.current = ctrl;
+    const shouldAbort = () => ctrl.signal.aborted;
+
     setBusy(true);
     setProgressPct(5);
     setProgressLabel(t('exportPreparing'));
     try {
       await flushActiveCanvasNow();
+      if (ctrl.signal.aborted) {
+        throw new ExportCancelledError(t('exportCancelledToast'));
+      }
       const fresh = getFreshProject();
-      const res = await task(fresh);
+      const res = await task(fresh, ctrl.signal, shouldAbort);
+      if (ctrl.signal.aborted) {
+        throw new ExportCancelledError(t('exportCancelledToast'));
+      }
       const name = typeof res === 'string' ? res : res.filename;
       if (typeof res !== 'string' && res.blob) {
+        revokePartialArtifactUrl();
         setLastExported({
           filename: res.filename,
           blob: res.blob,
@@ -139,8 +266,21 @@ export default function ExportModal() {
       }
       notify(`${t('exportDownloadedPrefix')} ${name}`);
     } catch (err) {
-      notify(err instanceof Error ? err.message : t('exportFailed'), 'error');
+      if (isExportCancelledError(err) || ctrl.signal.aborted) {
+        // Silently recover on user cancellation: clear partial artifacts/progress and unlock modal cleanly!
+        revokePartialArtifactUrl();
+        setProgressPct(0);
+        setProgressLabel('');
+        notify(t('exportCancelledToast'), 'info');
+      } else {
+        setProgressPct(0);
+        setProgressLabel('');
+        notify(resolveLocalizedExportError(err), 'error');
+      }
     } finally {
+      if (exportAbortRef.current === ctrl) {
+        exportAbortRef.current = null;
+      }
       setBusy(false);
     }
   };
@@ -166,11 +306,15 @@ export default function ExportModal() {
     try {
       await flushActiveCanvasNow();
       const fresh = getFreshProject();
+      if (!fresh.frames || fresh.frames.length === 0) {
+        notify(t('exportErrEmptyFrames'), 'error');
+        return;
+      }
       const link = await createProjectShareLink(fresh);
       setShareUrl(link);
       await copyUrlSafely(link);
     } catch (err) {
-      notify(err instanceof Error ? err.message : t('exportFailed'), 'error');
+      notify(resolveLocalizedShareError(err), 'error');
     } finally {
       setShareBusy(false);
     }
@@ -201,13 +345,16 @@ export default function ExportModal() {
   };
 
   const onProgress = (label: string, pct: number) => {
+    if (exportAbortRef.current?.signal.aborted) return;
     setProgressLabel(label);
     setProgressPct(pct);
   };
 
   return (
     <div
-      onClick={() => !busy && !shareBusy && setExportOpen(false)}
+      onClick={() => {
+        if (!busy && !shareBusy) setExportOpen(false);
+      }}
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div
@@ -219,8 +366,8 @@ export default function ExportModal() {
         className="w-full max-w-3xl max-h-[calc(100dvh-1.5rem)] overflow-y-auto rounded-3xl bg-desk-surface border border-desk-border shadow-2xl"
       >
         {/* Header */}
-        <div className="px-6 py-4 border-b border-desk-border flex items-center justify-between">
-          <div>
+        <div className="px-6 py-4 border-b border-desk-border flex items-center justify-between gap-3">
+          <div className="min-w-0">
             <h2 id="export-console-title" className="text-lg font-extrabold text-desk-text">
               {t('exportTitle')}
             </h2>
@@ -233,15 +380,30 @@ export default function ExportModal() {
                 : ''}
             </p>
           </div>
-          <button
-            type="button"
-            disabled={busy || shareBusy}
-            onClick={() => setExportOpen(false)}
-            className="min-w-[44px] min-h-[44px] p-2 rounded-xl inline-flex items-center justify-center console-well border border-desk-border text-desk-muted hover:text-desk-text"
-            aria-label={t('exportCloseAria')}
-          >
-            <X className="w-4 h-4" />
-          </button>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {busy && (
+              <KeycapButton
+                variant="vermilion"
+                size="sm"
+                onClick={cancelActiveExport}
+                aria-label={t('exportCancelBtn')}
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>{t('filmExportCancel')}</span>
+              </KeycapButton>
+            )}
+            <button
+              type="button"
+              disabled={shareBusy}
+              onClick={handleCloseOrCancel}
+              className="min-w-[44px] min-h-[44px] p-2 rounded-xl inline-flex items-center justify-center console-well border border-desk-border text-desk-muted hover:text-desk-text"
+              aria-label={busy ? t('exportCancelBtn') : t('exportCloseAria')}
+              title={busy ? t('exportCancelBtn') : t('exportCloseAria')}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Dedicated 1-Click Project Share Link & Mobile Send Strip */}
@@ -411,13 +573,16 @@ export default function ExportModal() {
               sheenPulse
               disabled={busy}
               onClick={() =>
-                void runExport((fresh) =>
+                void runExport((fresh, signal, shouldAbort) =>
                   exportVideoWithAudio(fresh, {
                     hideRoughBlue,
                     scale: videoScale,
                     aspectPreset,
                     allScenes,
                     includeSeal,
+                    locale,
+                    signal,
+                    shouldAbort,
                     onProgress,
                   })
                 )
@@ -464,11 +629,18 @@ export default function ExportModal() {
             </div>
 
             {show3DFlipbook && (
-              <PocketFlipbook3DPreview
-                frames={activeFramesList}
-                paperColor={project.paperColor}
-                fps={project.fps}
-              />
+              <ModalErrorBoundary
+                moduleKey="PocketFlipbook3DPreview"
+                locale={locale}
+                title={t('exportFlipbookTitle')}
+                onClose={() => setShow3DFlipbook(false)}
+              >
+                <PocketFlipbook3DPreview
+                  frames={activeFramesList}
+                  paperColor={project.paperColor}
+                  fps={project.fps}
+                />
+              </ModalErrorBoundary>
             )}
 
             <div className="flex items-center gap-2">
@@ -485,11 +657,13 @@ export default function ExportModal() {
                 size="md"
                 disabled={busy}
                 onClick={() =>
-                  void runExport((fresh) =>
+                  void runExport((fresh, signal, shouldAbort) =>
                     exportPrintableFlipbookPdf(fresh, {
                       hideRoughBlue,
                       allScenes,
                       locale,
+                      signal,
+                      shouldAbort,
                       onProgress,
                     })
                   )
@@ -516,11 +690,14 @@ export default function ExportModal() {
               size="sm"
               disabled={busy}
               onClick={() =>
-                void runExport((fresh) =>
+                void runExport((fresh, signal, shouldAbort) =>
                   exportAnimatedGif(fresh, {
                     hideRoughBlue,
                     aspectPreset,
                     allScenes,
+                    locale,
+                    signal,
+                    shouldAbort,
                     onProgress,
                   })
                 )
@@ -544,8 +721,12 @@ export default function ExportModal() {
               type="button"
               disabled={busy}
               onClick={() =>
-                void runExport((fresh) =>
-                  exportBeforeAfterReel(fresh, onProgress, includeSeal, aspectPreset)
+                void runExport((fresh, signal, shouldAbort) =>
+                  exportBeforeAfterReel(fresh, onProgress, includeSeal, aspectPreset, {
+                    locale,
+                    signal,
+                    shouldAbort,
+                  })
                 )
               }
               className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-desk-surface border border-desk-border hover:border-ink-vermilion text-xs font-bold text-desk-text transition-colors"
@@ -567,7 +748,9 @@ export default function ExportModal() {
               type="button"
               disabled={busy || timelapseSteps < 2}
               onClick={() =>
-                void runExport((fresh) => timelapseRecorder.exportVideo(fresh.name, onProgress))
+                void runExport((fresh, signal, shouldAbort) =>
+                  timelapseRecorder.exportVideo(fresh.name, onProgress, { signal, shouldAbort })
+                )
               }
               className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-desk-surface border border-desk-border hover:border-ink-brass text-xs font-bold text-desk-text disabled:opacity-40 transition-colors"
             >
@@ -588,11 +771,14 @@ export default function ExportModal() {
               type="button"
               disabled={busy}
               onClick={() =>
-                void runExport((fresh) =>
+                void runExport((fresh, signal, shouldAbort) =>
                   exportPngSequenceZip(fresh, {
                     hideRoughBlue,
                     transparentBg: transparentPng,
                     allScenes,
+                    locale,
+                    signal,
+                    shouldAbort,
                     onProgress,
                   })
                 )
@@ -616,11 +802,14 @@ export default function ExportModal() {
               type="button"
               disabled={busy}
               onClick={() =>
-                void runExport((fresh) =>
+                void runExport((fresh, signal, shouldAbort) =>
                   exportSpriteSheetZip(fresh, {
                     hideRoughBlue,
                     transparentBg: transparentPng,
                     allScenes,
+                    locale,
+                    signal,
+                    shouldAbort,
                     onProgress,
                   })
                 )
@@ -643,7 +832,11 @@ export default function ExportModal() {
             <button
               type="button"
               disabled={busy}
-              onClick={() => void runExport((fresh) => exportPortableBackupZip(fresh, onProgress))}
+              onClick={() =>
+                void runExport((fresh, signal, shouldAbort) =>
+                  exportPortableBackupZip(fresh, onProgress, { locale, signal, shouldAbort })
+                )
+              }
               className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-desk-surface border border-desk-border hover:border-desk-muted text-xs font-bold text-desk-text transition-colors"
             >
               {t('exportBackupBtn')}
@@ -652,10 +845,22 @@ export default function ExportModal() {
         </div>
 
         {(busy || progressPct > 0) && (
-          <div className="px-6 pb-5 space-y-1.5">
-            <div className="flex justify-between font-mono text-[11px] text-desk-muted">
+          <div className="px-6 pb-5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-desk-muted">
               <span>{progressLabel}</span>
-              <span>{progressPct}%</span>
+              <div className="flex items-center gap-2">
+                <span>{progressPct}%</span>
+                {busy && (
+                  <button
+                    type="button"
+                    onClick={cancelActiveExport}
+                    className="min-h-[32px] px-2.5 py-1 rounded-lg bg-ink-vermilion/15 border border-ink-vermilion/60 hover:border-ink-vermilion text-[11px] font-bold text-ink-vermilion inline-flex items-center gap-1 transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>{t('exportCancelBtn')}</span>
+                  </button>
+                )}
+              </div>
             </div>
             <div className="h-2 rounded-full console-well overflow-hidden border border-desk-border">
               <div

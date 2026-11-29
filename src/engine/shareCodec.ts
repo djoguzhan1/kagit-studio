@@ -1,6 +1,8 @@
 import type { CartoonMoodId, StorybookWorldId } from './cartoonMotionEngine';
 import type { VoiceEffectId } from './liveAudioStudio';
 import { deflateRawSync, inflateRawSync } from './zipBuilder';
+import { parseSafeJson } from './archiveValidator';
+import { sanitizeRasterDataUrl } from './projectSchemaValidator';
 
 export type StagePropId = 'none' | 'umbrella' | 'cape' | 'ball';
 
@@ -14,12 +16,19 @@ export interface SharedStagePayload {
   v: 1;
   strokes: ShareStrokeRecord[];
   buddyStrokes?: ShareStrokeRecord[];
+  dataUrl?: string;
+  buddyDataUrl?: string;
   toy: 'dance' | 'talk' | 'film' | 'pull';
   world: StorybookWorldId;
   mood: CartoonMoodId;
   prop: StagePropId;
   voiceFx: VoiceEffectId;
 }
+
+export const MAX_SHARE_TOKEN_CHARS = 24_000;
+export const MAX_SHARE_COMPRESSED_BYTES = 256 * 1024;
+export const MAX_SHARE_INFLATED_BYTES = 512 * 1024;
+const MAX_SHARE_PALETTE_ENTRIES = 256;
 
 const VALID_TOYS = new Set(['dance', 'talk', 'film', 'pull']);
 const VALID_WORLDS = new Set(['rainy', 'meadow', 'space', 'concert', 'escape']);
@@ -113,7 +122,7 @@ function packStrokesDelta(
 ): [number, number, number[]][] {
   return strokes
     .slice(0, maxStrokes)
-    .filter((s) => s.points.length > 0)
+    .filter((s) => Array.isArray(s?.points) && s.points.length > 0)
     .map((s) => {
       const normColor = /^#[0-9a-fA-F]{3,8}$/.test(s.color) ? s.color.toUpperCase() : '#1C1917';
       let cIdx = paletteMap.get(normColor);
@@ -154,9 +163,13 @@ function unpackStrokesDelta(raw: unknown, palette: string[], maxStrokes: number)
   for (const item of raw.slice(0, maxStrokes)) {
     if (!Array.isArray(item) || item.length < 3) continue;
     const cIdx = Number(item[0]);
-    const rawColor = Number.isInteger(cIdx) && cIdx >= 0 && cIdx < palette.length ? palette[cIdx] : '#1C1917';
+    const rawColor =
+      Number.isInteger(cIdx) && cIdx >= 0 && cIdx < palette.length ? palette[cIdx] : '#1C1917';
     const color = /^#[0-9a-fA-F]{3,8}$/.test(rawColor) ? rawColor : '#1C1917';
-    const width = typeof item[1] === 'number' && Number.isFinite(item[1]) ? Math.max(2, Math.min(36, item[1])) : 9;
+    const width =
+      typeof item[1] === 'number' && Number.isFinite(item[1])
+        ? Math.max(2, Math.min(36, item[1]))
+        : 9;
     const deltas = item[2];
     if (!Array.isArray(deltas) || deltas.length < 2) continue;
 
@@ -188,8 +201,12 @@ function unpackLegacyV1Strokes(raw: unknown): ShareStrokeRecord[] {
   const out: ShareStrokeRecord[] = [];
   for (const item of raw.slice(0, 64)) {
     if (!Array.isArray(item) || item.length < 3) continue;
-    const color = typeof item[0] === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(item[0]) ? item[0] : '#1C1917';
-    const width = typeof item[1] === 'number' && Number.isFinite(item[1]) ? Math.max(2, Math.min(36, item[1])) : 9;
+    const color =
+      typeof item[0] === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(item[0]) ? item[0] : '#1C1917';
+    const width =
+      typeof item[1] === 'number' && Number.isFinite(item[1])
+        ? Math.max(2, Math.min(36, item[1]))
+        : 9;
     const flat = item[2];
     if (!Array.isArray(flat) || flat.length < 2) continue;
     const points: { x: number; y: number }[] = [];
@@ -216,7 +233,13 @@ function bytesToBase64Url(bytes: Uint8Array): string {
 }
 
 function base64UrlToBytes(b64: string): Uint8Array {
+  if (!b64 || !/^[A-Za-z0-9\-_+/=]+$/.test(b64)) {
+    throw new Error('Invalid Base64URL share token');
+  }
   const norm = b64.replace(/-/g, '+').replace(/_/g, '/');
+  if (norm.length % 4 === 1) {
+    throw new Error('Malformed Base64URL token length');
+  }
   const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
   const bin = atob(norm + pad);
   const bytes = new Uint8Array(bin.length);
@@ -235,12 +258,19 @@ export function encodeSharedStage(
   const palette: string[] = [];
   const paletteMap = new Map<string, number>();
 
-  const heroValid = payload.strokes.filter((s) => s.points.length > 0);
-  const buddyValid = (payload.buddyStrokes ?? []).filter((s) => s.points.length > 0);
+  const heroValid = payload.strokes.filter((s) => Array.isArray(s?.points) && s.points.length > 0);
+  const buddyValid = (payload.buddyStrokes ?? []).filter(
+    (s) => Array.isArray(s?.points) && s.points.length > 0
+  );
   if (statsOut) {
     statsOut.droppedHeroStrokes = Math.max(0, heroValid.length - MAX_ENCODED_HERO_STROKES);
     statsOut.droppedBuddyStrokes = Math.max(0, buddyValid.length - MAX_ENCODED_BUDDY_STROKES);
   }
+
+  const safeHeroDataUrl = payload.dataUrl ? sanitizeRasterDataUrl(payload.dataUrl) ?? undefined : undefined;
+  const safeBuddyDataUrl = payload.buddyDataUrl
+    ? sanitizeRasterDataUrl(payload.buddyDataUrl) ?? undefined
+    : undefined;
 
   const compactV2 = {
     v: 2,
@@ -250,6 +280,8 @@ export function encodeSharedStage(
       buddyValid.length > 0
         ? packStrokesDelta(buddyValid, palette, paletteMap, MAX_ENCODED_BUDDY_STROKES)
         : undefined,
+    ...(safeHeroDataUrl ? { u: safeHeroDataUrl } : {}),
+    ...(safeBuddyDataUrl ? { bu: safeBuddyDataUrl } : {}),
     t: payload.toy,
     w: payload.world,
     m: payload.mood,
@@ -262,34 +294,55 @@ export function encodeSharedStage(
   return `z.${bytesToBase64Url(deflated)}`;
 }
 
-/** Safely decodes both new compressed `z.` v2 tokens AND legacy v1 `#inktrope=` / `#kagit=` tokens! */
+/**
+ * Safely decodes both new compressed `z.` v2 tokens AND legacy v1 `#inktrope=` / `#kagit=` tokens!
+ * Enforces `parseSafeJson` (blocks `__proto__`, `constructor`, `prototype` & deep JSON bombs),
+ * strict byte caps, and `sanitizeRasterDataUrl` on any embedded raster `dataUrl` fields (`VETO-S2-09`).
+ */
 export function decodeSharedStage(token: string): SharedStagePayload | null {
   try {
+    if (typeof token !== 'string') return null;
     let raw = token.trim();
+    if (!raw || raw.length > MAX_SHARE_TOKEN_CHARS + 64) return null;
     try {
       raw = decodeURIComponent(raw);
     } catch {
       // keep raw if already unencoded
     }
-    const clean = raw.replace(/^#?(?:inktrope|kagit)=/, '');
-    if (!clean || clean.length > 24000) return null;
+    const clean = raw.replace(/^#?(?:inktrope|kagit)=/, '').trim();
+    if (!clean || clean.length > MAX_SHARE_TOKEN_CHARS) return null;
 
-    let parsed: Record<string, unknown>;
+    let decodedJsonText: string;
     if (clean.startsWith('z.')) {
       const compressed = base64UrlToBytes(clean.slice(2));
-      const inflated = inflateRawSync(compressed, 512 * 1024);
-      parsed = JSON.parse(new TextDecoder().decode(inflated)) as Record<string, unknown>;
+      if (compressed.byteLength === 0 || compressed.byteLength > MAX_SHARE_COMPRESSED_BYTES) {
+        return null;
+      }
+      const inflated = inflateRawSync(compressed, MAX_SHARE_INFLATED_BYTES);
+      decodedJsonText = new TextDecoder('utf-8', { fatal: true }).decode(inflated);
     } else {
       const legacyBytes = base64UrlToBytes(clean);
-      parsed = JSON.parse(new TextDecoder().decode(legacyBytes)) as Record<string, unknown>;
+      if (legacyBytes.byteLength === 0 || legacyBytes.byteLength > MAX_SHARE_INFLATED_BYTES) {
+        return null;
+      }
+      decodedJsonText = new TextDecoder('utf-8', { fatal: true }).decode(legacyBytes);
     }
 
-    if (!parsed || (parsed.v !== 1 && parsed.v !== 2)) return null;
+    const parsed = parseSafeJson<Record<string, unknown>>(decodedJsonText, {
+      maxBytes: MAX_SHARE_INFLATED_BYTES,
+      maxDepth: 16,
+      maxNodes: 100_000,
+    });
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (parsed.v !== 1 && parsed.v !== 2) return null;
 
     let strokes: ShareStrokeRecord[];
     let buddyStrokes: ShareStrokeRecord[];
     if (parsed.v === 2) {
-      const palette = Array.isArray(parsed.c) ? parsed.c.map((x) => String(x)) : ['#1C1917'];
+      const palette = Array.isArray(parsed.c)
+        ? parsed.c.slice(0, MAX_SHARE_PALETTE_ENTRIES).map((x) => String(x))
+        : ['#1C1917'];
       strokes = unpackStrokesDelta(parsed.s, palette, MAX_ENCODED_HERO_STROKES);
       buddyStrokes = unpackStrokesDelta(parsed.b, palette, MAX_ENCODED_BUDDY_STROKES);
     } else {
@@ -297,11 +350,35 @@ export function decodeSharedStage(token: string): SharedStagePayload | null {
       buddyStrokes = unpackLegacyV1Strokes(parsed.b);
     }
 
-    if (strokes.length === 0) return null;
+    const rawHeroUrl = parsed.u ?? parsed.dataUrl ?? parsed.imageDataUrl;
+    const rawBuddyUrl = parsed.bu ?? parsed.buddyDataUrl;
+    let safeHeroDataUrl: string | undefined;
+    if (rawHeroUrl !== undefined && rawHeroUrl !== null && rawHeroUrl !== '') {
+      const cleanUrl = sanitizeRasterDataUrl(rawHeroUrl);
+      if (!cleanUrl) {
+        // Explicit embedded image URL was unsafe (`image/svg+xml`, `https://` tracker, or pixel bomb) -> reject!
+        return null;
+      }
+      safeHeroDataUrl = cleanUrl;
+    }
+
+    let safeBuddyDataUrl: string | undefined;
+    if (rawBuddyUrl !== undefined && rawBuddyUrl !== null && rawBuddyUrl !== '') {
+      const cleanBuddyUrl = sanitizeRasterDataUrl(rawBuddyUrl);
+      if (!cleanBuddyUrl) {
+        return null;
+      }
+      safeBuddyDataUrl = cleanBuddyUrl;
+    }
+
+    if (strokes.length === 0 && !safeHeroDataUrl) return null;
+
     return {
       v: 1,
       strokes,
       buddyStrokes: buddyStrokes.length > 0 ? buddyStrokes : undefined,
+      ...(safeHeroDataUrl ? { dataUrl: safeHeroDataUrl } : {}),
+      ...(safeBuddyDataUrl ? { buddyDataUrl: safeBuddyDataUrl } : {}),
       toy: VALID_TOYS.has(String(parsed.t)) ? (parsed.t as SharedStagePayload['toy']) : 'film',
       world: VALID_WORLDS.has(String(parsed.w)) ? (parsed.w as StorybookWorldId) : 'rainy',
       mood: VALID_MOODS.has(String(parsed.m)) ? (parsed.m as CartoonMoodId) : 'joy',

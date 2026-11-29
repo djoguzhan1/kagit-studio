@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BookOpen, Pause, Play, X } from 'lucide-react';
 import type { CelFrame } from '../../types/studio';
-import { BlobImage } from './KeycapButton';
+import { getActiveStorageScope, loadBlobForScope } from '../../engine/db';
+import { scopeEpochGuard } from '../../engine/scopeEpochGuard';
+import { sniffCanonicalMediaMime } from '../../engine/canonicalMediaMime';
 import { soundEngine } from '../../engine/soundEngine';
 import { localizeProjectName, useT } from '../../i18n/translations';
 import { useStudioStore } from '../../store/useStudioStore';
@@ -20,10 +22,208 @@ export interface PocketFlipbook3DPreviewProps {
   compact?: boolean;
 }
 
+function resolveCandidateFrameBlobKey(frame: CelFrame | null | undefined): string | null {
+  if (!frame) return null;
+  if (typeof frame.thumbKey === 'string' && frame.thumbKey.trim().length > 0) {
+    return frame.thumbKey;
+  }
+  const fallbackLayer = frame.layers?.find(
+    (lyr) => lyr.visible && typeof lyr.blobKey === 'string' && lyr.blobKey.trim().length > 0
+  );
+  return fallbackLayer?.blobKey ?? null;
+}
+
+interface SafeFlipbookPageSurfaceProps {
+  frame: CelFrame | null | undefined;
+  frameNumber: number;
+  alt: string;
+  className: string;
+  showFallbackStamp?: boolean;
+}
+
+/**
+ * Leak-proof, corruption-resilient flipbook leaf surface:
+ * - Resolves missing (`loadBlobForScope === null`), empty, non-image, or corrupt frame blobs into
+ *   a clean editorial paper fallback sheet without throwing or leaking `ObjectURL` / `ImageBitmap`.
+ * - Immediately revokes every `ObjectURL` and closes any `ImageBitmap` probe on frame switch,
+ *   decode failure, account scope change, or unmount.
+ */
+function SafeFlipbookPageSurface({
+  frame,
+  frameNumber,
+  alt,
+  className,
+  showFallbackStamp = true,
+}: SafeFlipbookPageSurfaceProps) {
+  const blobKey = resolveCandidateFrameBlobKey(frame);
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const activeUrlRef = useRef<string | null>(null);
+
+  const revokeCurrentUrl = useCallback(() => {
+    const cur = activeUrlRef.current;
+    if (!cur) return;
+    activeUrlRef.current = null;
+    try {
+      URL.revokeObjectURL(cur);
+    } catch {
+      // Ignore synthetic environment revoke errors
+    }
+  }, []);
+
+  useEffect(() => {
+    revokeCurrentUrl();
+    if (!blobKey) {
+      setResolvedUrl(null);
+      setFailed(false);
+      return;
+    }
+
+    let cancelled = false;
+    const bitmapHolder: { current: ImageBitmap | null } = { current: null };
+    const closePendingBitmap = () => {
+      const bmp = bitmapHolder.current;
+      if (!bmp) return;
+      bitmapHolder.current = null;
+      try {
+        bmp.close();
+      } catch {
+        // ignore
+      }
+    };
+    const startScope = getActiveStorageScope();
+    const ticket = scopeEpochGuard.captureTicket('scope');
+
+    setResolvedUrl(null);
+    setFailed(false);
+
+    void (async () => {
+      try {
+        const blob = await loadBlobForScope(startScope, blobKey);
+        if (
+          cancelled ||
+          !blob ||
+          blob.size <= 0 ||
+          (!scopeEpochGuard.isScopeCurrent(ticket) && getActiveStorageScope() !== startScope)
+        ) {
+          if (!cancelled) {
+            setResolvedUrl(null);
+            setFailed(true);
+          }
+          return;
+        }
+
+        // Pre-sniff magic bytes so corrupt / non-image blobs never reach <img> or leak decoders
+        const headerSlice = blob.slice(0, Math.min(blob.size, 4096));
+        const headerBuf =
+          typeof headerSlice.arrayBuffer === 'function'
+            ? new Uint8Array(await headerSlice.arrayBuffer())
+            : new Uint8Array(0);
+
+        if (cancelled) return;
+
+        if (headerBuf.byteLength > 0) {
+          const sniff = sniffCanonicalMediaMime(headerBuf, blob.type || undefined, {
+            allowLocalVideo: false,
+          });
+          if (!sniff.ok || sniff.kind !== 'image') {
+            setResolvedUrl(null);
+            setFailed(true);
+            return;
+          }
+        }
+
+        // Optional lightweight ImageBitmap decode sanity check when available (immediately closed!)
+        if (typeof createImageBitmap === 'function' && blob.size > 8) {
+          try {
+            const bmp = await createImageBitmap(blob);
+            bitmapHolder.current = bmp;
+            const validDims = bmp.width > 0 && bmp.height > 0;
+            closePendingBitmap();
+            if (cancelled) return;
+            if (!validDims) {
+              setResolvedUrl(null);
+              setFailed(true);
+              return;
+            }
+          } catch {
+            closePendingBitmap();
+            if (!cancelled) {
+              setResolvedUrl(null);
+              setFailed(true);
+            }
+            return;
+          }
+        }
+
+        if (
+          cancelled ||
+          (!scopeEpochGuard.isScopeCurrent(ticket) && getActiveStorageScope() !== startScope)
+        ) {
+          return;
+        }
+
+        const createdUrl = URL.createObjectURL(blob);
+        if (cancelled) {
+          try {
+            URL.revokeObjectURL(createdUrl);
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        activeUrlRef.current = createdUrl;
+        setResolvedUrl(createdUrl);
+        setFailed(false);
+      } catch {
+        if (!cancelled) {
+          setResolvedUrl(null);
+          setFailed(true);
+        }
+      } finally {
+        closePendingBitmap();
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      closePendingBitmap();
+      revokeCurrentUrl();
+    };
+  }, [blobKey, revokeCurrentUrl]);
+
+  if (resolvedUrl && !failed) {
+    return (
+      <img
+        src={resolvedUrl}
+        alt={alt}
+        className={className}
+        draggable={false}
+        onError={() => {
+          revokeCurrentUrl();
+          setResolvedUrl(null);
+          setFailed(true);
+        }}
+      />
+    );
+  }
+
+  if (!showFallbackStamp) {
+    return null;
+  }
+
+  return (
+    <div className="w-full h-full flex items-center justify-center font-mono text-[11px] text-neutral-500 pl-3 select-none pointer-events-none">
+      #{frameNumber}
+    </div>
+  );
+}
+
 /**
  * Interactive 3D Physical Pocket Flipbook Thumb-Flipper:
  * - True double-sided 3D turning leaf (`backface-visibility: hidden` front + warm paper back face, zero mirrored ghosting!).
  * - Cleans up `prevIdx` on animation end, pause, and `prefers-reduced-motion` (never freezes on previous frame!).
+ * - Leak-proof `requestAnimationFrame` auto-flipper and corruption-safe `SafeFlipbookPageSurface` fallback.
  */
 export function PocketFlipbook3DPreview({
   frames,
@@ -39,18 +239,23 @@ export function PocketFlipbook3DPreview({
 }: PocketFlipbook3DPreviewProps) {
   const locale = useStudioStore((s) => s.locale);
   const t = useT();
-  const count = Math.max(1, frames.length);
+  const safeFrames = Array.isArray(frames) ? frames : [];
+  const count = Math.max(1, safeFrames.length);
   const [idx, setIdx] = useState(0);
   const [prevIdx, setPrevIdx] = useState<number | null>(null);
   const [flipSeq, setFlipSeq] = useState(0);
   const [autoPlay, setAutoPlay] = useState(false);
   const dragRef = useRef<{ startX: number; startIdx: number } | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const autoRafRef = useRef<number | null>(null);
+  const leafTimerRef = useRef<number | null>(null);
 
-  const safeIdx = idx % count;
-  const activeFrame = frames[safeIdx] ?? frames[0];
-  const turningFrame = prevIdx !== null ? frames[prevIdx % count] : null;
-  const displayTitle = title ?? (projectName ? localizeProjectName(projectName, locale) : undefined) ?? t('flip3dTitle');
+  const safeIdx = ((idx % count) + count) % count;
+  const activeFrame = safeFrames[safeIdx] ?? safeFrames[0] ?? null;
+  const turningFrame =
+    prevIdx !== null ? (safeFrames[((prevIdx % count) + count) % count] ?? null) : null;
+  const displayTitle =
+    title ?? (projectName ? localizeProjectName(projectName, locale) : undefined) ?? t('flip3dTitle');
 
   const stepTo = useCallback(
     (nextRaw: number, playAudio = true) => {
@@ -67,31 +272,75 @@ export function PocketFlipbook3DPreview({
     [count, safeIdx]
   );
 
+  // VSync-aligned requestAnimationFrame auto-play loop with zero leaked rAF handles on pause/unmount
   useEffect(() => {
+    if (autoRafRef.current !== null) {
+      cancelAnimationFrame(autoRafRef.current);
+      autoRafRef.current = null;
+    }
     if (!autoPlay || count <= 1) {
       setPrevIdx(null);
       return;
     }
+
+    let cancelled = false;
     const reduced =
       typeof window !== 'undefined' &&
       Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    const ms = Math.max(75, Math.round(1000 / Math.min(15, fps)));
-    const iv = window.setInterval(() => {
-      setIdx((cur) => {
-        const next = (cur + 1) % count;
-        setPrevIdx(reduced ? null : cur);
-        setFlipSeq((s) => s + 1);
-        return next;
-      });
-    }, ms);
-    return () => window.clearInterval(iv);
+    const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 12;
+    const intervalMs = Math.max(75, Math.round(1000 / Math.min(15, safeFps)));
+    let lastStepAt = performance.now();
+
+    const loop = (now: number) => {
+      autoRafRef.current = null;
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        lastStepAt = now;
+        autoRafRef.current = requestAnimationFrame(loop);
+        return;
+      }
+      if (now - lastStepAt >= intervalMs) {
+        lastStepAt = now;
+        setIdx((cur) => {
+          const curMod = ((cur % count) + count) % count;
+          const next = (curMod + 1) % count;
+          setPrevIdx(reduced ? null : curMod);
+          setFlipSeq((s) => s + 1);
+          return next;
+        });
+      }
+      if (!cancelled) {
+        autoRafRef.current = requestAnimationFrame(loop);
+      }
+    };
+
+    autoRafRef.current = requestAnimationFrame(loop);
+    return () => {
+      cancelled = true;
+      if (autoRafRef.current !== null) {
+        cancelAnimationFrame(autoRafRef.current);
+        autoRafRef.current = null;
+      }
+    };
   }, [autoPlay, count, fps]);
 
   // Clear turning leaf cleanly after 240ms even if CSS animationend is skipped
   useEffect(() => {
+    if (leafTimerRef.current !== null) {
+      window.clearTimeout(leafTimerRef.current);
+      leafTimerRef.current = null;
+    }
     if (prevIdx === null) return;
-    const t = window.setTimeout(() => setPrevIdx(null), 240);
-    return () => window.clearTimeout(t);
+    leafTimerRef.current = window.setTimeout(() => {
+      leafTimerRef.current = null;
+      setPrevIdx(null);
+    }, 240);
+    return () => {
+      if (leafTimerRef.current !== null) {
+        window.clearTimeout(leafTimerRef.current);
+        leafTimerRef.current = null;
+      }
+    };
   }, [flipSeq, prevIdx]);
 
   // Non-passive wheel listener so preventDefault never logs browser intervention warnings
@@ -125,6 +374,9 @@ export function PocketFlipbook3DPreview({
   const handlePointerUp = () => {
     dragRef.current = null;
   };
+
+  const turningFrameNum =
+    prevIdx !== null ? (((prevIdx % count) + count) % count) + 1 : safeIdx + 1;
 
   return (
     <div
@@ -184,17 +436,13 @@ export function PocketFlipbook3DPreview({
               <span className="w-1 h-2.5 rounded-full bg-neutral-700/80" />
             </div>
 
-            {activeFrame?.thumbKey ? (
-              <BlobImage
-                blobKey={activeFrame.thumbKey}
-                alt={`Flipbook #${safeIdx + 1}`}
-                className="w-full h-full object-contain pl-3 pointer-events-none"
-              />
-            ) : (
-              <div className="w-full h-full flex items-center justify-center font-mono text-[11px] text-neutral-500 pl-3">
-                #{safeIdx + 1}
-              </div>
-            )}
+            <SafeFlipbookPageSurface
+              frame={activeFrame}
+              frameNumber={safeIdx + 1}
+              alt={`Flipbook #${safeIdx + 1}`}
+              className="w-full h-full object-contain pl-3 pointer-events-none"
+              showFallbackStamp
+            />
 
             {/* Double-Sided 3D Turning Top Leaf (Front Artwork + Clean Back Paper Sheet!) */}
             {turningFrame && flipSeq > 0 && (
@@ -208,13 +456,13 @@ export function PocketFlipbook3DPreview({
                   className="absolute inset-0 rounded-md border border-black/20 overflow-hidden shadow-md [backface-visibility:hidden]"
                   style={{ backgroundColor: paperColor }}
                 >
-                  {turningFrame.thumbKey && (
-                    <BlobImage
-                      blobKey={turningFrame.thumbKey}
-                      alt=""
-                      className="w-full h-full object-contain pl-3"
-                    />
-                  )}
+                  <SafeFlipbookPageSurface
+                    frame={turningFrame}
+                    frameNumber={turningFrameNum}
+                    alt=""
+                    className="w-full h-full object-contain pl-3"
+                    showFallbackStamp={false}
+                  />
                 </div>
                 {/* Back Paper Face (-90deg -> -135deg — prevents mirrored image bleed!) */}
                 <div
@@ -266,8 +514,14 @@ export function PocketFlipbook3DPreview({
             className="px-2.5 py-1 rounded-lg bg-desk-surface border border-desk-border text-[11px] font-mono font-bold text-desk-text hover:border-ink-brass inline-flex items-center gap-1.5 transition-colors"
             title={t('flip3dAutoTitle')}
           >
-            {autoPlay ? <Pause className="w-3 h-3 text-ink-vermilion" /> : <Play className="w-3 h-3 text-ink-brass" />}
-            <span>{autoPlay ? t('flip3dPause') : t('flip3dAuto')} · {safeIdx + 1}/{count}</span>
+            {autoPlay ? (
+              <Pause className="w-3 h-3 text-ink-vermilion" />
+            ) : (
+              <Play className="w-3 h-3 text-ink-brass" />
+            )}
+            <span>
+              {autoPlay ? t('flip3dPause') : t('flip3dAuto')} · {safeIdx + 1}/{count}
+            </span>
           </button>
 
           {actionLabel && onAction && (
@@ -287,3 +541,5 @@ export function PocketFlipbook3DPreview({
     </div>
   );
 }
+
+export default PocketFlipbook3DPreview;

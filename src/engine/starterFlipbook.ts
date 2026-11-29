@@ -1,5 +1,15 @@
 import type { CelFrame, StudioProject } from '../types/studio';
-import { canvasToPngBlob, canvasToWebpOrJpegBlob, makeId, saveBlob, saveBlobsBatch } from './db';
+import {
+  canvasToPngBlob,
+  canvasToWebpOrJpegBlob,
+  makeId,
+  saveBlobsBatch,
+  withTransientBlobLease,
+} from './db';
+import {
+  createStarterFlipbookShellProject,
+  isUntouchedStarterProject,
+} from './starterFlipbookShell';
 
 /**
  * Calligraphic variable-weight ink curve (simulating a hand-inked G-Pen dip nib).
@@ -110,9 +120,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.clearRect(0, 0, W, H);
     ictx.clearRect(0, 0, W, H);
 
-    // ------------------------------------------------------------------
-    // 1. NON-PHOTO BLUE ANIMATOR CONSTRUCTION & FLIGHT ARC LAYER
-    // ------------------------------------------------------------------
     rctx.save();
     rctx.strokeStyle = 'rgba(37, 99, 235, 0.30)';
     rctx.fillStyle = 'rgba(37, 99, 235, 0.48)';
@@ -143,11 +150,7 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     }
     rctx.restore();
 
-    // ------------------------------------------------------------------
-    // 2. WARM EDITORIAL WATERCOLOR / CEL ATMOSPHERE LAYER
-    // ------------------------------------------------------------------
     cctx.save();
-    // Soft warm golden-hour upper sky wash
     const skyGrad = cctx.createLinearGradient(0, 0, 0, 520);
     skyGrad.addColorStop(0, 'rgba(217, 155, 38, 0.09)');
     skyGrad.addColorStop(0.65, 'rgba(229, 98, 46, 0.04)');
@@ -155,7 +158,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.fillStyle = skyGrad;
     cctx.fillRect(0, 0, W, 520);
 
-    // Layered warm sun halo & glowing disc
     const sunHalo = cctx.createRadialGradient(1020, 175, 22, 1020, 175, 195);
     sunHalo.addColorStop(0, 'rgba(235, 176, 60, 0.34)');
     sunHalo.addColorStop(0.55, 'rgba(229, 98, 46, 0.11)');
@@ -170,7 +172,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.arc(1020, 175, 72, 0, Math.PI * 2);
     cctx.fill();
 
-    // Gently drifting painterly clouds (parallax drift)
     const cloudDrift = i * 4.5;
     cctx.fillStyle = 'rgba(255, 252, 245, 0.72)';
     for (const cl of [
@@ -184,7 +185,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
       cctx.fill();
     }
 
-    // Distant misty ochre ridge behind the main hill
     cctx.fillStyle = 'rgba(168, 126, 84, 0.14)';
     cctx.beginPath();
     cctx.moveTo(0, 610);
@@ -195,7 +195,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.closePath();
     cctx.fill();
 
-    // Foreground warm earth-umber hillside
     const hillGrad = cctx.createLinearGradient(0, 500, 0, 720);
     hillGrad.addColorStop(0, 'rgba(139, 94, 60, 0.22)');
     hillGrad.addColorStop(1, 'rgba(92, 62, 42, 0.34)');
@@ -209,7 +208,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.closePath();
     cctx.fill();
 
-    // Grounded soft character cast shadow on hilltop
     const charX = 274;
     const charY = 532;
     cctx.fillStyle = 'rgba(28, 25, 23, 0.16)';
@@ -217,12 +215,10 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.ellipse(charX - 6, charY + 34, 66, 13, -0.05, 0, Math.PI * 2);
     cctx.fill();
 
-    // Stylized editorial young animator silhouette (full cape/coat + boots + beret + multi-fold scarf)
     cctx.save();
     cctx.translate(charX, charY);
     cctx.rotate(torsoLean);
 
-    // Shaded ochre boots + trousers
     cctx.fillStyle = '#3A322C';
     cctx.beginPath();
     cctx.moveTo(-22, -26);
@@ -246,7 +242,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.ellipse(36, 25, 18, 8, 0.08, 0, Math.PI * 2);
     cctx.fill();
 
-    // Flowing charcoal-umber studio coat with wind-billowed hem & warm sunlight rim
     cctx.fillStyle = '#26221F';
     cctx.beginPath();
     cctx.moveTo(-54 - windWave * 11, -14);
@@ -257,7 +252,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.closePath();
     cctx.fill();
 
-    // Coat warm sunlight highlight on right front edge
     cctx.fillStyle = 'rgba(235, 176, 60, 0.16)';
     cctx.beginPath();
     cctx.moveTo(12, -156);
@@ -268,7 +262,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.closePath();
     cctx.fill();
 
-    // Throwing coat sleeve + warm ivory hand
     const handX = 32 + Math.cos(armPull - 0.56) * 72;
     const handY = -142 + Math.sin(armPull - 0.56) * 60;
     cctx.strokeStyle = '#26221F';
@@ -284,7 +277,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.arc(handX, handY, 8.5, 0, Math.PI * 2);
     cctx.fill();
 
-    // Warm cream face profile + rosy wind-flushed cheek
     cctx.fillStyle = '#F4E9D6';
     cctx.beginPath();
     cctx.ellipse(4, -196, 30, 31, 0.04, 0, Math.PI * 2);
@@ -294,7 +286,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.ellipse(16, -188, 7.5, 4.5, 0, 0, Math.PI * 2);
     cctx.fill();
 
-    // Expressive dark hair silhouette + tilted ochre artist beret!
     cctx.fillStyle = '#1E1B18';
     cctx.beginPath();
     cctx.arc(-2, -203, 30, Math.PI * 0.65, Math.PI * 1.98);
@@ -306,7 +297,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.ellipse(-6, -225, 39, 14, -0.22, 0, Math.PI * 2);
     cctx.fill();
 
-    // Two-tail billowing vermilion studio scarf with deep crimson shadow fold!
     cctx.fillStyle = '#B8331B';
     cctx.beginPath();
     cctx.moveTo(-24, -158);
@@ -325,13 +315,11 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.closePath();
     cctx.fill();
 
-    // Scarf collar wrap
     cctx.beginPath();
     cctx.roundRect(-29, -170, 60, 23, 10);
     cctx.fill();
     cctx.restore();
 
-    // 3D-Banked Origami Paper Plane with warm sunlit top wing & shaded belly
     cctx.save();
     cctx.translate(p.x, p.y);
     cctx.rotate(p.ang);
@@ -339,7 +327,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     const wingSpanTop = -24 + p.bank * 14;
     const wingSpanBot = 21 + p.bank * 10;
 
-    // Bright sunlit top wing
     cctx.fillStyle = '#FFFDF9';
     cctx.beginPath();
     cctx.moveTo(52, 0);
@@ -348,7 +335,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.closePath();
     cctx.fill();
 
-    // Inner crease shadow fold
     cctx.fillStyle = '#E4D8C1';
     cctx.beginPath();
     cctx.moveTo(52, 0);
@@ -357,7 +343,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.closePath();
     cctx.fill();
 
-    // Signature vermilion studio stripe along nose wing
     cctx.fillStyle = '#E54D2E';
     cctx.beginPath();
     cctx.moveTo(20, -2);
@@ -367,7 +352,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     cctx.fill();
     cctx.restore();
 
-    // Drifting golden embers & autumn wind leaves across foreground/midground
     for (let s = 0; s < 5; s++) {
       const sx = ((260 + i * 52 + s * 215) % 1120) + 70;
       const sy = 210 + (s % 3) * 125 + Math.sin(tNorm * Math.PI * 2 + s * 1.7) * 32;
@@ -382,16 +366,12 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     }
     cctx.restore();
 
-    // ------------------------------------------------------------------
-    // 3. HAND-INKED CALLIGRAPHIC SUMI INK LAYER
-    // ------------------------------------------------------------------
     ictx.save();
     ictx.strokeStyle = '#1C1917';
     ictx.fillStyle = '#1C1917';
     ictx.lineCap = 'round';
     ictx.lineJoin = 'round';
 
-    // Hillside contour + dynamic wind-bent grass blades
     drawInkStroke(ictx, 30, 594, 310, 496, 650, 586, 2.2, 5.4, 28);
     drawInkStroke(ictx, 650, 586, 960, 648, 1250, 560, 1.8, 4.4, 26);
     const tuftClusters = [78, 164, 298, 412, 548, 694, 832, 978, 1116, 1210];
@@ -418,7 +398,6 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
       }
     }
 
-    // Calligraphic air-stream ribbon trailing the paper plane
     if (i >= 2) {
       const tailLen = Math.min(i, 6);
       for (let t = 0; t < tailLen; t++) {
@@ -442,21 +421,17 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
       ictx.globalAlpha = 1;
     }
 
-    // Character crisp calligraphic ink outlines
     ictx.save();
     ictx.translate(charX, charY);
     ictx.rotate(torsoLean);
 
-    // Coat billowing silhouette
     drawInkStroke(ictx, -28, -162, -68 - windWave * 12, -96, -54 - windWave * 11, -14, 4.2, 6.2, 20);
     drawInkStroke(ictx, 26, -158, 48, -94, 38, -18, 4.0, 5.6, 20);
     drawInkStroke(ictx, -54 - windWave * 11, -14, -4, -6 + windWave * 5, 38, -18, 3.2, 5.0, 14);
 
-    // Beret contour + stem
     drawInkStroke(ictx, -42, -218, -8, -246, 30, -230, 3.6, 5.4, 16);
     drawInkStroke(ictx, -12, -237, -14, -249, -4, -252, 3.2, 2.0, 8);
 
-    // Face contour + wind-swept hair strands + bright gaze toward plane
     drawInkStroke(ictx, 22, -216, 38, -194, 18, -168, 3.2, 4.8, 14);
     drawInkStroke(ictx, -18, -212, -46 - windWave * 7, -218, -62 - windWave * 10, -198, 4.6, 1.2, 10);
     drawInkStroke(ictx, -22, -200, -48 - windWave * 6, -202, -64 - windWave * 9, -182, 3.8, 1.1, 10);
@@ -475,12 +450,10 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     ictx.arc(21, -183, 6.2, 0.25, Math.PI * 0.85);
     ictx.stroke();
 
-    // Billowing scarf ink contours
     drawInkStroke(ictx, -22, -168, -92, -176 + windWave * 20, -178, -150 - windWave2 * 24, 4.4, 2.0, 18);
     drawInkStroke(ictx, -178, -150 - windWave2 * 24, -84, -146 + windWave * 15, -18, -142, 2.0, 4.4, 18);
     ictx.restore();
 
-    // Crisp Inked 3D Origami Plane
     ictx.save();
     ictx.translate(p.x, p.y);
     ictx.rotate(p.ang);
@@ -568,7 +541,13 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     });
   }
 
-  await saveBlobsBatch(pendingBlobs);
+  await withTransientBlobLease(async (lease) => {
+    for (const item of pendingBlobs) {
+      lease.pinExistingKey(item.key);
+    }
+    await saveBlobsBatch(pendingBlobs, { scope: lease.scope });
+    lease.commit();
+  });
 
   const sceneId = makeId('scn');
   const now = new Date().toISOString();
@@ -582,6 +561,7 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
     paperColor: '#F7F3E9',
     paperStyle: 'bristol',
     paperGrain: 0.35,
+    isUntouchedStarterDemo: true,
     frames,
     scenes: [
       {
@@ -622,16 +602,19 @@ export async function createStarterFlipbookProject(): Promise<StudioProject> {
  * 0ms Synchronous Starter Shell (Zero cold-boot PNG/IDB blocking!).
  * Hydrates full 16-frame cels cleanly in idle background or on-demand when opened in Draw/Export.
  */
-export { createStarterFlipbookShellProject } from './starterFlipbookShell';
+export { createStarterFlipbookShellProject, isUntouchedStarterProject };
 
 export async function hydrateStarterFlipbookProject(shell: StudioProject): Promise<StudioProject> {
+  const untouched = isUntouchedStarterProject(shell);
   const generated = await createStarterFlipbookProject();
   return {
     ...generated,
     id: shell.id,
     name: shell.name,
     createdAt: shell.createdAt,
+    updatedAt: untouched ? shell.createdAt : generated.updatedAt,
     starterPendingHydration: false,
+    isUntouchedStarterDemo: untouched,
   };
 }
 
@@ -640,7 +623,9 @@ export async function hydrateStarterFlipbookProject(shell: StudioProject): Promi
  * (Frame 1 pre-inked with a squash-and-stretch vermilion ball at contact position,
  * frames 2..12 clean and ready to trace over the Richard Williams Bounce underlay guide!).
  */
-export async function createBounceExerciseProject(name = '12 Kare Zıplayan Top Egzersizi'): Promise<StudioProject> {
+export async function createBounceExerciseProject(
+  name = '12 Kare Zıplayan Top Egzersizi'
+): Promise<StudioProject> {
   const W = 1280;
   const H = 720;
   const frames: CelFrame[] = [];
@@ -660,7 +645,6 @@ export async function createBounceExerciseProject(name = '12 Kare Zıplayan Top 
   thumbCanvas.height = 288;
   const tctx = thumbCanvas.getContext('2d')!;
 
-  // Frame 1: Squashed contact ball at start of bounce arc (x = 14%, y = ground 82% - 28px)
   const bx = W * 0.14;
   const by = H * 0.82 - 28;
   cctx.fillStyle = '#E54D2E';
@@ -678,15 +662,29 @@ export async function createBounceExerciseProject(name = '12 Kare Zıplayan Top 
   ictx.ellipse(bx, by, 32, 21, 0, 0, Math.PI * 2);
   ictx.stroke();
 
-  const [f1ColorKey, f1InkKey] = await Promise.all([
-    canvasToPngBlob(colorCanvas).then((b) => saveBlob(b)),
-    canvasToPngBlob(inkCanvas).then((b) => saveBlob(b)),
-  ]);
   tctx.fillStyle = '#F7F3E9';
   tctx.fillRect(0, 0, 512, 288);
   tctx.drawImage(colorCanvas, 0, 0, 512, 288);
   tctx.drawImage(inkCanvas, 0, 0, 512, 288);
-  const f1ThumbKey = await saveBlob(await canvasToWebpOrJpegBlob(thumbCanvas, 0.86));
+
+  const { f1ColorKey, f1InkKey, f1ThumbKey } = await withTransientBlobLease(async (lease) => {
+    const [colorBlob, inkBlob, thumbBlob] = await Promise.all([
+      canvasToPngBlob(colorCanvas),
+      canvasToPngBlob(inkCanvas),
+      canvasToWebpOrJpegBlob(thumbCanvas, 0.86),
+    ]);
+    const [savedColorKey, savedInkKey, savedThumbKey] = await Promise.all([
+      lease.saveLeasedBlob(colorBlob),
+      lease.saveLeasedBlob(inkBlob),
+      lease.saveLeasedBlob(thumbBlob),
+    ]);
+    lease.commit();
+    return {
+      f1ColorKey: savedColorKey,
+      f1InkKey: savedInkKey,
+      f1ThumbKey: savedThumbKey,
+    };
+  });
 
   const notes = [
     '1: Temas (Ezilme)',
@@ -757,6 +755,7 @@ export async function createBounceExerciseProject(name = '12 Kare Zıplayan Top 
     paperColor: '#F7F3E9',
     paperStyle: 'acme12',
     paperGrain: 0.3,
+    isUntouchedStarterDemo: false,
     frames,
     scenes: [
       {

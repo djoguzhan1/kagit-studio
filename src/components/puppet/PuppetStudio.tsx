@@ -28,7 +28,36 @@ import type {
   PuppetPart,
   PuppetRig,
 } from '../../types/studio';
-import { canvasToPngBlob, getBlobBitmap, makeId, saveBlob } from '../../engine/db';
+import {
+  canvasToPngBlob,
+  KeyedBitmapLeaseBag,
+  makeId,
+  StorageQuotaError,
+  withTransientBlobLease,
+} from '../../engine/db';
+import {
+  decodeValidatedImageToCanvas,
+  encodeCanvasToCloudSafeBlob,
+  isMediaIntakeAbortError,
+  MediaIntakeError,
+  mediaErrorToTranslationKey,
+  releaseCanvasMemory,
+  resetFileInput,
+} from '../../engine/mediaIntakeGate';
+import {
+  audioVideoErrorToTranslationKey,
+  isMediaAudioVideoAbortError,
+  MediaAudioVideoError,
+  sniffAndValidateAudioBlob,
+} from '../../engine/mediaAudioVideoGate';
+import {
+  acquireManagedUserMedia,
+  classifyMediaCaptureError,
+  mediaFailureToTranslationKey,
+  pickSupportedMediaRecorderMime,
+  stopMediaStreamSafely,
+  type ManagedMediaLease,
+} from '../../engine/mediaCaptureGuard';
 import {
   autoSplitCanvasToPuppetParts,
   computeRigWorldGeometry,
@@ -44,6 +73,8 @@ import {
 import { prepareCharacterCanvas } from '../../engine/characterIntakeEngine';
 import {
   encodeFramesToMp4WebCodecs,
+  ExportCancelledError,
+  isExportCancelledError,
   pickBestMediaRecorderFormat,
 } from '../../engine/videoExportEngine';
 import { renderFrameComposite } from '../../engine/frameComposite';
@@ -51,7 +82,6 @@ import {
   analyzeAndStoreAudio,
   decodeAudioBlobToMonoPCM,
   isAudioBufferSilent,
-  MicVoiceRecorder,
   renderAudioTrackOffline,
   rmsToMouthViseme,
   StudioAudioPlayer,
@@ -101,6 +131,7 @@ export default function PuppetStudio() {
 
   const cutCanvasRef = useRef<HTMLCanvasElement>(null);
   const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sourceCanvasKeyRef = useRef<string | null>(null);
   const [lassoPts, setLassoPts] = useState<{ x: number; y: number }[]>([]);
   const [drawingLasso, setDrawingLasso] = useState(false);
 
@@ -109,7 +140,7 @@ export default function PuppetStudio() {
   const futureRef = useRef<PuppetRig[]>([]);
   const [histCounts, setHistCounts] = useState({ past: 0, future: 0 });
 
-  // Export state for Cutout Mode
+  // Export state for Cutout Mode (`VETO-S3-08`)
   const [exportingKind, setExportingKind] = useState<null | 'video' | 'gif' | 'draw'>(null);
   const activeTourMode = useStudioStore((st) => st.activeTourMode);
   useEffect(() => {
@@ -125,7 +156,10 @@ export default function PuppetStudio() {
   });
   const [exportPct, setExportPct] = useState(0);
   const [exportLabel, setExportLabel] = useState('');
+  const mountedRef = useRef(true);
   const exportAbortRef = useRef(false);
+  const exportAbortControllerRef = useRef<AbortController | null>(null);
+  const intakeAbortRef = useRef<AbortController | null>(null);
 
   // Smooth On-Canvas Bone Gizmo drag state (commits once on pointerUp!)
   const gizmoDragRef = useRef<{
@@ -144,12 +178,20 @@ export default function PuppetStudio() {
   const stageCanvasRef = useRef<HTMLCanvasElement>(null);
   const timelineRangeRef = useRef<HTMLInputElement>(null);
   const frameReadoutRef = useRef<HTMLSpanElement>(null);
+  const partBitmapBagRef = useRef<KeyedBitmapLeaseBag | null>(null);
+  const sourceBitmapBagRef = useRef<KeyedBitmapLeaseBag | null>(null);
   const partBitmapMapRef = useRef<Map<string, CanvasImageSource>>(new Map());
-  const ownedPartBitmapsRef = useRef<Map<string, ImageBitmap>>(new Map());
   const customMouthImagesRef = useRef<Partial<Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>>>({});
   const audioPlayerRef = useRef<StudioAudioPlayer | null>(null);
-  const recorderRef = useRef<MicVoiceRecorder | null>(null);
+
+  // Managed microphone recording state (`acquireManagedUserMedia` + `pickSupportedMediaRecorderMime`)
+  const micLeaseRef = useRef<ManagedMediaLease | null>(null);
+  const micRecorderRef = useRef<MediaRecorder | null>(null);
+  const micAudioCtxRef = useRef<AudioContext | null>(null);
+  const micAbortRef = useRef<AbortController | null>(null);
+  const micStoppingIntentionallyRef = useRef(false);
   const [recording, setRecording] = useState(false);
+
   const [rigFrame, setRigFrame] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [easing, setEasing] = useState<EasingType>('easeInOut');
@@ -160,77 +202,111 @@ export default function PuppetStudio() {
   const rigFrameRef = useRef(rigFrame);
   rigFrameRef.current = rigFrame;
 
-  // Pre-warm component-owned part ImageBitmaps in RAM & deterministically .close() evicted/unmounted clones
-  useEffect(() => {
-    if (!activeRig) {
-      for (const owned of ownedPartBitmapsRef.current.values()) {
-        try {
-          owned.close();
-        } catch {
-          // ignore
+  const getPartBitmapBag = useCallback((): KeyedBitmapLeaseBag => {
+    if (!partBitmapBagRef.current || partBitmapBagRef.current.isDisposed) {
+      partBitmapBagRef.current = new KeyedBitmapLeaseBag();
+    }
+    return partBitmapBagRef.current;
+  }, []);
+
+  const getSourceBitmapBag = useCallback((): KeyedBitmapLeaseBag => {
+    if (!sourceBitmapBagRef.current || sourceBitmapBagRef.current.isDisposed) {
+      sourceBitmapBagRef.current = new KeyedBitmapLeaseBag();
+    }
+    return sourceBitmapBagRef.current;
+  }, []);
+
+  const cleanupActiveMicSession = useCallback(() => {
+    if (micAbortRef.current) {
+      const ctrl = micAbortRef.current;
+      micAbortRef.current = null;
+      ctrl.abort();
+    }
+    if (micRecorderRef.current) {
+      const rec = micRecorderRef.current;
+      micRecorderRef.current = null;
+      try {
+        rec.ondataavailable = null;
+        rec.onstop = null;
+        rec.onerror = null;
+        if (rec.state !== 'inactive') {
+          rec.stop();
         }
+      } catch {
+        // ignore inactive transition
       }
-      ownedPartBitmapsRef.current.clear();
+    }
+    if (micAudioCtxRef.current) {
+      const actx = micAudioCtxRef.current;
+      micAudioCtxRef.current = null;
+      void actx.close().catch(() => undefined);
+    }
+    if (micLeaseRef.current) {
+      const lease = micLeaseRef.current;
+      micLeaseRef.current = null;
+      stopMediaStreamSafely(lease.stream);
+      lease.release();
+    }
+    setRecording(false);
+  }, []);
+
+  // Pre-warm part ImageBitmaps via `KeyedBitmapLeaseBag` & deterministically release evicted/unmounted leases (`VETO-S1-10`)
+  useEffect(() => {
+    const bag = getPartBitmapBag();
+    const activeKeys = activeRig
+      ? activeRig.parts.map((p) => p.blobKey).filter((k): k is string => Boolean(k))
+      : [];
+    bag.retainOnlyKeys(activeKeys);
+
+    if (!activeRig) {
       partBitmapMapRef.current.clear();
       return;
     }
+
     let cancelled = false;
     void (async () => {
       const next = new Map<string, CanvasImageSource>();
-      const nextOwned = new Map<string, ImageBitmap>();
-      const freshClones: ImageBitmap[] = [];
       for (const part of activeRig.parts) {
-        if (next.has(part.blobKey)) continue;
-        const cached = partBitmapMapRef.current.get(part.blobKey);
-        const existingOwned = ownedPartBitmapsRef.current.get(part.blobKey);
-        if (cached) {
-          next.set(part.blobKey, cached);
-          if (existingOwned) nextOwned.set(part.blobKey, existingOwned);
-        } else {
-          const sharedBmp = await getBlobBitmap(part.blobKey);
-          if (cancelled) break;
-          if (sharedBmp) {
-            let localBmp: CanvasImageSource = sharedBmp;
-            if (typeof createImageBitmap === 'function') {
-              try {
-                const cloned = await createImageBitmap(sharedBmp);
-                freshClones.push(cloned);
-                localBmp = cloned;
-                nextOwned.set(part.blobKey, cloned);
-              } catch {
-                localBmp = sharedBmp;
-              }
-            }
-            next.set(part.blobKey, localBmp);
-          }
+        if (!part.blobKey || next.has(part.blobKey)) continue;
+        const bmp = await bag.acquireKey(part.blobKey);
+        if (cancelled) return;
+        if (bmp) {
+          next.set(part.blobKey, bmp);
         }
       }
-      if (cancelled) {
-        for (const cloned of freshClones) {
-          try {
-            cloned.close();
-          } catch {
-            // ignore
-          }
-        }
-        return;
+      if (!cancelled) {
+        partBitmapMapRef.current = next;
       }
-      for (const [oldKey, oldOwned] of ownedPartBitmapsRef.current.entries()) {
-        if (!nextOwned.has(oldKey)) {
-          try {
-            oldOwned.close();
-          } catch {
-            // ignore
-          }
-        }
-      }
-      ownedPartBitmapsRef.current = nextOwned;
-      partBitmapMapRef.current = next;
     })();
+
     return () => {
       cancelled = true;
     };
-  }, [activeRig]);
+  }, [activeRig, getPartBitmapBag]);
+
+  // Evict stale source bitmap & zero cached source canvas when switching cutout rigs
+  useEffect(() => {
+    const srcBag = getSourceBitmapBag();
+    const key = activeRig?.sourceBlobKey ?? null;
+    srcBag.retainOnlyKeys(key ? [key] : []);
+    if (sourceCanvasKeyRef.current && sourceCanvasKeyRef.current !== key) {
+      releaseCanvasMemory(sourceCanvasRef.current);
+      sourceCanvasRef.current = null;
+      sourceCanvasKeyRef.current = null;
+    }
+  }, [activeRig?.sourceBlobKey, getSourceBitmapBag]);
+
+  // Cleanly stop active Cutout mic/export if user switches back to `mesh` tab
+  useEffect(() => {
+    if (engineTab !== 'cutout') {
+      cleanupActiveMicSession();
+      if (exportAbortControllerRef.current) {
+        exportAbortRef.current = true;
+        exportAbortControllerRef.current.abort();
+      }
+      intakeAbortRef.current?.abort();
+    }
+  }, [engineTab, cleanupActiveMicSession]);
 
   useEffect(() => {
     const mouths = activeMasterRig?.faceSprites?.mouths;
@@ -324,42 +400,73 @@ export default function PuppetStudio() {
     soundEngine.click(1.08);
   }, [upsertRig]);
 
-  const createRigFromCanvas = async (canvas: HTMLCanvasElement, name: string) => {
-    const blob = await canvasToPngBlob(canvas);
-    const sourceBlobKey = await saveBlob(blob);
-    const rig: PuppetRig = {
-      id: makeId('rig'),
-      name,
-      sourceBlobKey,
-      sourceW: canvas.width,
-      sourceH: canvas.height,
-      parts: [],
-      keyframes: [
-        {
-          id: makeId('kf'),
-          frame: 0,
-          easing: 'easeInOut',
-          transforms: {},
+  const createRigFromCanvas = useCallback(
+    async (canvas: HTMLCanvasElement, name: string, signal?: AbortSignal) => {
+      const encoded = await encodeCanvasToCloudSafeBlob(canvas, {
+        hasAlpha: true,
+        signal,
+      });
+      const rig = await withTransientBlobLease(
+        async (lease) => {
+          const sourceBlobKey = await lease.saveLeasedBlob(encoded.blob);
+          const created: PuppetRig = {
+            id: makeId('rig'),
+            name,
+            sourceBlobKey,
+            sourceW: canvas.width,
+            sourceH: canvas.height,
+            parts: [],
+            keyframes: [
+              {
+                id: makeId('kf'),
+                frame: 0,
+                easing: 'easeInOut',
+                transforms: {},
+              },
+            ],
+            totalFrames: 24,
+          };
+          lease.commit();
+          return created;
         },
-      ],
-      totalFrames: 24,
-    };
-    upsertRig(rig);
-    setActiveRigId(rig.id);
-    setSubMode('cut');
-    setConfirmDeleteRig(false);
-    notify(tf('puppetCutLoadedToast', { name: localizeActorName(name, locale) }));
-  };
+        { rollbackOnError: true }
+      );
+      if (signal?.aborted) return;
+      upsertRig(rig);
+      setActiveRigId(rig.id);
+      setSubMode('cut');
+      setConfirmDeleteRig(false);
+      notify(tf('puppetCutLoadedToast', { name: localizeActorName(name, locale) }));
+    },
+    [locale, notify, tf, upsertRig]
+  );
 
   const handleLoadSampleCutout = async () => {
-    const sample = await createSampleMeshWarpRig();
-    const bmp = await getBlobBitmap(sample.sourceBlobKey);
-    if (!bmp) return;
-    const c = document.createElement('canvas');
-    c.width = sample.sourceW;
-    c.height = sample.sourceH;
-    c.getContext('2d')!.drawImage(bmp, 0, 0, c.width, c.height);
-    await createRigFromCanvas(c, localizeActorName('Şapkalı Baron', locale));
+    let c: HTMLCanvasElement | null = null;
+    try {
+      const sample = await createSampleMeshWarpRig();
+      const srcBag = getSourceBitmapBag();
+      srcBag.retainOnlyKeys([sample.sourceBlobKey]);
+      const bmp = await srcBag.acquireKey(sample.sourceBlobKey);
+      if (!bmp) return;
+      c = document.createElement('canvas');
+      c.width = sample.sourceW;
+      c.height = sample.sourceH;
+      c.getContext('2d')!.drawImage(bmp, 0, 0, c.width, c.height);
+      await createRigFromCanvas(c, localizeActorName('Şapkalı Baron', locale));
+    } catch (err) {
+      if (!isMediaIntakeAbortError(err)) {
+        const key: TranslationKey =
+          err instanceof StorageQuotaError
+            ? 'storageQuotaExceededDesc'
+            : err instanceof MediaIntakeError
+              ? mediaErrorToTranslationKey(err)
+              : 'puppetErrReadImage';
+        notify(t(key), 'error');
+      }
+    } finally {
+      releaseCanvasMemory(c);
+    }
   };
 
   const handleLoadFromCurrentFrame = async () => {
@@ -369,57 +476,142 @@ export default function PuppetStudio() {
       notify(t('puppetBlankFrameInfo'), 'info');
       return;
     }
-    const raw = await renderFrameComposite(project, frame, {
-      transparentBg: true,
-      hideRoughBlue: true,
-    });
-    const prepared = prepareCharacterCanvas(raw, { maxDim: 768, stripPaper: false });
-    await createRigFromCanvas(
-      prepared.canvas,
-      tf('puppetFramePuppetName', { num: activeFrameIndex + 1 })
-    );
-  };
-
-  const handleUploadSource = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const url = URL.createObjectURL(file);
+    let raw: HTMLCanvasElement | null = null;
+    let preparedCanvas: HTMLCanvasElement | null = null;
     try {
-      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = reject;
-        el.src = url;
+      raw = await renderFrameComposite(project, frame, {
+        transparentBg: true,
+        hideRoughBlue: true,
       });
-      // Unified BFS paper removal (preserves white eyes/teeth!) + faint pencil boost + tight auto-crop!
-      const prepared = prepareCharacterCanvas(img, { maxDim: 768, stripPaper: true });
+      const prepared = prepareCharacterCanvas(raw, { maxDim: 768, stripPaper: false });
+      preparedCanvas = prepared.canvas;
       if (prepared.empty) {
         notify(t('puppetEmptyUploadError'), 'error');
         return;
       }
-      await createRigFromCanvas(prepared.canvas, file.name.replace(/\.[^.]+$/, '').slice(0, 26) || localizeActorName('Kukla', locale));
-    } catch {
-      notify(t('puppetErrReadImage'), 'error');
+      await createRigFromCanvas(
+        prepared.canvas,
+        tf('puppetFramePuppetName', { num: activeFrameIndex + 1 })
+      );
+    } catch (err) {
+      if (!isMediaIntakeAbortError(err)) {
+        const key: TranslationKey =
+          err instanceof StorageQuotaError
+            ? 'storageQuotaExceededDesc'
+            : err instanceof MediaIntakeError
+              ? mediaErrorToTranslationKey(err)
+              : 'puppetErrReadImage';
+        notify(t(key), 'error');
+      }
     } finally {
-      URL.revokeObjectURL(url);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      releaseCanvasMemory(raw);
+      releaseCanvasMemory(preparedCanvas);
     }
   };
+
+  // Unified 10-MIME, OOM & Orphan-Blob Shield for Cutout `<input type="file">`, `onDrop` & `onPaste`
+  const importCutoutImageFile = useCallback(
+    async (file: File) => {
+      intakeAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      intakeAbortRef.current = ctrl;
+      let decodedCanvas: HTMLCanvasElement | null = null;
+      let preparedCanvas: HTMLCanvasElement | null = null;
+      try {
+        const decoded = await decodeValidatedImageToCanvas(file, {
+          maxDimension: 2048,
+          preserveAlpha: true,
+          signal: ctrl.signal,
+        });
+        decodedCanvas = decoded.canvas;
+        // Unified BFS paper removal (preserves white eyes/teeth!) + faint pencil boost + tight auto-crop!
+        const prepared = prepareCharacterCanvas(decoded.canvas, { maxDim: 768, stripPaper: true });
+        preparedCanvas = prepared.canvas;
+        if (prepared.empty) {
+          notify(t('puppetEmptyUploadError'), 'error');
+          return;
+        }
+        await createRigFromCanvas(
+          prepared.canvas,
+          file.name.replace(/\.[^.]+$/, '').slice(0, 26) || localizeActorName('Kukla', locale),
+          ctrl.signal
+        );
+      } catch (err) {
+        if (!isMediaIntakeAbortError(err)) {
+          const key: TranslationKey =
+            err instanceof StorageQuotaError
+              ? 'storageQuotaExceededDesc'
+              : err instanceof MediaIntakeError
+                ? mediaErrorToTranslationKey(err)
+                : 'puppetErrReadImage';
+          notify(t(key), 'error');
+        }
+      } finally {
+        releaseCanvasMemory(decodedCanvas);
+        releaseCanvasMemory(preparedCanvas);
+        resetFileInput(fileInputRef.current);
+      }
+    },
+    [createRigFromCanvas, locale, notify, t]
+  );
+
+  const handleUploadSource = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) {
+      resetFileInput(fileInputRef.current);
+      return;
+    }
+    await importCutoutImageFile(file);
+  };
+
+  // Support Ctrl+V clipboard paste in Cutout mode (routed through `importCutoutImageFile` 10-MIME shield)
+  useEffect(() => {
+    if (engineTab !== 'cutout') return;
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) {
+            e.preventDefault();
+            void importCutoutImageFile(f);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [engineTab, importCutoutImageFile]);
 
   const handleAutoCutParts = async () => {
     if (!activeRig || autoSplitting) return;
     setAutoSplitting(true);
     try {
       let src = sourceCanvasRef.current;
-      if (!src) {
-        const bmp = await getBlobBitmap(activeRig.sourceBlobKey);
+      if (!src || sourceCanvasKeyRef.current !== activeRig.sourceBlobKey) {
+        const srcBag = getSourceBitmapBag();
+        srcBag.retainOnlyKeys([activeRig.sourceBlobKey]);
+        const bmp = await srcBag.acquireKey(activeRig.sourceBlobKey);
         if (!bmp) return;
+        releaseCanvasMemory(sourceCanvasRef.current);
         const c = document.createElement('canvas');
         c.width = activeRig.sourceW;
         c.height = activeRig.sourceH;
         c.getContext('2d')!.drawImage(bmp, 0, 0, c.width, c.height);
         src = c;
         sourceCanvasRef.current = c;
+        sourceCanvasKeyRef.current = activeRig.sourceBlobKey;
       }
       const autoParts = await autoSplitCanvasToPuppetParts(src, locale);
       if (autoParts.length === 0) {
@@ -445,6 +637,12 @@ export default function PuppetStudio() {
       setSubMode('animate');
       soundEngine.clapperSnap();
       notify(tf('puppetAutoSplitToast', { count: autoParts.length }));
+    } catch (err) {
+      const key: TranslationKey =
+        err instanceof StorageQuotaError
+          ? 'storageQuotaExceededDesc'
+          : 'puppetErrDetectParts';
+      notify(t(key), 'error');
     } finally {
       setAutoSplitting(false);
     }
@@ -454,15 +652,27 @@ export default function PuppetStudio() {
     const canvas = cutCanvasRef.current;
     if (!canvas || !activeRig) return;
 
-    const bmp = await getBlobBitmap(activeRig.sourceBlobKey);
+    const srcBag = getSourceBitmapBag();
+    srcBag.retainOnlyKeys([activeRig.sourceBlobKey]);
+    const bmp = await srcBag.acquireKey(activeRig.sourceBlobKey);
     if (!bmp) return;
 
-    const src = document.createElement('canvas');
-    src.width = activeRig.sourceW;
-    src.height = activeRig.sourceH;
-    src.getContext('2d')!.drawImage(bmp, 0, 0, activeRig.sourceW, activeRig.sourceH);
-    sourceCanvasRef.current = src;
+    if (
+      !sourceCanvasRef.current ||
+      sourceCanvasKeyRef.current !== activeRig.sourceBlobKey ||
+      sourceCanvasRef.current.width !== activeRig.sourceW ||
+      sourceCanvasRef.current.height !== activeRig.sourceH
+    ) {
+      releaseCanvasMemory(sourceCanvasRef.current);
+      const src = document.createElement('canvas');
+      src.width = activeRig.sourceW;
+      src.height = activeRig.sourceH;
+      src.getContext('2d')!.drawImage(bmp, 0, 0, activeRig.sourceW, activeRig.sourceH);
+      sourceCanvasRef.current = src;
+      sourceCanvasKeyRef.current = activeRig.sourceBlobKey;
+    }
 
+    const src = sourceCanvasRef.current;
     canvas.width = activeRig.sourceW;
     canvas.height = activeRig.sourceH;
     const ctx = canvas.getContext('2d')!;
@@ -501,7 +711,7 @@ export default function PuppetStudio() {
       ctx.stroke();
       ctx.fill();
     }
-  }, [activeRig, selectedPartId, lassoPts, project?.paperColor]);
+  }, [activeRig, getSourceBitmapBag, selectedPartId, lassoPts, project?.paperColor]);
 
   // FIXED: includes `engineTab` so returning to Cutout ALWAYS paints the full-res cutter canvas!
   useEffect(() => {
@@ -654,23 +864,28 @@ export default function PuppetStudio() {
     };
   }, [engineTab, playing, project, soundEnabled, redrawAnimStage]);
 
+  // Deterministic unmount cleanup (`KeyedBitmapLeaseBag.dispose`, canvas zeroing, mic stream & export cancel)
   useEffect(() => {
-    const ownedMapRef = ownedPartBitmapsRef;
+    mountedRef.current = true;
     const partMapRef = partBitmapMapRef;
     return () => {
-      for (const owned of ownedMapRef.current.values()) {
-        try {
-          owned.close();
-        } catch {
-          // ignore
-        }
-      }
-      ownedMapRef.current.clear();
+      mountedRef.current = false;
+      intakeAbortRef.current?.abort();
+      exportAbortRef.current = true;
+      exportAbortControllerRef.current?.abort();
+      cleanupActiveMicSession();
+      releaseCanvasMemory(sourceCanvasRef.current);
+      sourceCanvasRef.current = null;
+      sourceCanvasKeyRef.current = null;
       partMapRef.current.clear();
-      recorderRef.current?.cleanup();
+      partBitmapBagRef.current?.dispose();
+      partBitmapBagRef.current = null;
+      sourceBitmapBagRef.current?.dispose();
+      sourceBitmapBagRef.current = null;
       audioPlayerRef.current?.dispose();
+      audioPlayerRef.current = null;
     };
-  }, []);
+  }, [cleanupActiveMicSession]);
 
   const updatePartTransform = useCallback(
     (partId: string, patch: Partial<PartTransform>, recordHistory = true) => {
@@ -857,37 +1072,54 @@ export default function PuppetStudio() {
     if (lassoPts.length >= 4) {
       const cut = extractLassoCutout(sourceCanvasRef.current, lassoPts);
       if (cut) {
-        const blob = await canvasToPngBlob(cut.canvas);
-        const blobKey = await saveBlob(blob);
-        const rootPart = activeRig.parts.find((p) => p.parentId === null);
-        const newPart: PuppetPart = {
-          id: makeId('prt'),
-          name: partNameDraft.trim() || `${t('puppetPartPrefix')} ${activeRig.parts.length + 1}`,
-          parentId: activeRig.parts.length === 0 ? null : rootPart?.id ?? null,
-          blobKey,
-          x: cut.x,
-          y: cut.y,
-          w: cut.w,
-          h: cut.h,
-          pivotX: cut.w / 2,
-          pivotY: cut.h / 2,
-          zIndex: activeRig.parts.length + 1,
-          mouthSlot: null,
-        };
-        const updated: PuppetRig = {
-          ...activeRig,
-          parts: [...activeRig.parts, newPart],
-          keyframes: activeRig.keyframes.map((kf) => ({
-            ...kf,
-            transforms: { ...kf.transforms, [newPart.id]: { ...IDENTITY_TRANSFORM } },
-          })),
-        };
-        commitRig(updated);
-        setSelectedPartId(newPart.id);
-        const baseSuggestions = ['Gövde', 'Baş', 'Sağ Kol', 'Sol Kol', 'Sağ Bacak', 'Sol Bacak', 'Kuyruk'];
-        setPartNameDraft(localizePinOrPartLabel(baseSuggestions[(activeRig.parts.length + 1) % baseSuggestions.length], locale));
-        soundEngine.shutter();
-        notify(tf('puppetPartCutToast', { name: localizePinOrPartLabel(newPart.name, locale) }));
+        try {
+          const newPart = await withTransientBlobLease(
+            async (lease) => {
+              const blob = await canvasToPngBlob(cut.canvas);
+              const blobKey = await lease.saveLeasedBlob(blob);
+              const rootPart = activeRig.parts.find((p) => p.parentId === null);
+              const part: PuppetPart = {
+                id: makeId('prt'),
+                name: partNameDraft.trim() || `${t('puppetPartPrefix')} ${activeRig.parts.length + 1}`,
+                parentId: activeRig.parts.length === 0 ? null : rootPart?.id ?? null,
+                blobKey,
+                x: cut.x,
+                y: cut.y,
+                w: cut.w,
+                h: cut.h,
+                pivotX: cut.w / 2,
+                pivotY: cut.h / 2,
+                zIndex: activeRig.parts.length + 1,
+                mouthSlot: null,
+              };
+              lease.commit();
+              return part;
+            },
+            { rollbackOnError: true }
+          );
+          const updated: PuppetRig = {
+            ...activeRig,
+            parts: [...activeRig.parts, newPart],
+            keyframes: activeRig.keyframes.map((kf) => ({
+              ...kf,
+              transforms: { ...kf.transforms, [newPart.id]: { ...IDENTITY_TRANSFORM } },
+            })),
+          };
+          commitRig(updated);
+          setSelectedPartId(newPart.id);
+          const baseSuggestions = ['Gövde', 'Baş', 'Sağ Kol', 'Sol Kol', 'Sağ Bacak', 'Sol Bacak', 'Kuyruk'];
+          setPartNameDraft(localizePinOrPartLabel(baseSuggestions[(activeRig.parts.length + 1) % baseSuggestions.length], locale));
+          soundEngine.shutter();
+          notify(tf('puppetPartCutToast', { name: localizePinOrPartLabel(newPart.name, locale) }));
+        } catch (err) {
+          const key: TranslationKey =
+            err instanceof StorageQuotaError
+              ? 'storageQuotaExceededDesc'
+              : 'puppetErrReadImage';
+          notify(t(key), 'error');
+        } finally {
+          releaseCanvasMemory(cut.canvas);
+        }
       }
     }
     setLassoPts([]);
@@ -910,19 +1142,44 @@ export default function PuppetStudio() {
     soundEngine.click(0.92);
   };
 
-  // Fast Single-Canvas Send to Draw + Direct GIF/Video/PNG Exports for Cutout Mode!
+  const handleCancelCutoutExport = useCallback(() => {
+    exportAbortRef.current = true;
+    exportAbortControllerRef.current?.abort();
+  }, []);
+
+  const resolveCutoutExportError = useCallback(
+    (err: unknown, fallbackKey: TranslationKey): string => {
+      const msg = (err as Error)?.message ?? '';
+      if (msg.includes('exportErrEmptyFrames')) return t('exportErrEmptyFrames');
+      if (msg.includes('exportErrOutputTooSmall')) return t('exportErrOutputTooSmall');
+      if (msg.includes('exportWebViewFallbackToast')) return t('exportWebViewFallbackToast');
+      if (err instanceof StorageQuotaError) return t('storageQuotaExceededDesc');
+      return t(fallbackKey);
+    },
+    [t]
+  );
+
+  // Fast Single-Canvas Send to Draw + Direct GIF/Video/PNG Exports for Cutout Mode (`VETO-S3-08`)!
   const handleSendCutoutToDraw = async () => {
     if (!activeRig || !project || activeRig.parts.length === 0 || exportingKind) return;
     setPlaying(false);
+    exportAbortRef.current = false;
+    exportAbortControllerRef.current?.abort();
+    const ctrl = new AbortController();
+    exportAbortControllerRef.current = ctrl;
     setExportingKind('draw');
     setExportPct(5);
     const preRendered: ImageBitmap[] = [];
+    let work: HTMLCanvasElement | null = null;
     try {
-      const work = document.createElement('canvas');
+      work = document.createElement('canvas');
       work.width = project.width;
       work.height = project.height;
       const wctx = work.getContext('2d')!;
       for (let f = 0; f < activeRig.totalFrames; f++) {
+        if (exportAbortRef.current || ctrl.signal.aborted) {
+          throw new ExportCancelledError();
+        }
         await renderPuppetFrame(wctx, activeRig, f, project.width, project.height, {
           audio: project.audio,
           showSkeleton: false,
@@ -938,6 +1195,7 @@ export default function PuppetStudio() {
           notePrefix: t('puppetNotePrefix'),
           layerName: t('puppetLayerSceneName'),
           topLayerName: t('filmLayerTopEffects'),
+          signal: ctrl.signal,
           onProgress: (done, total) => {
             setExportPct(45 + Math.round((done / total) * 55));
             setExportLabel(`${t('puppetSendingToDraw')}… ${done}/${total}`);
@@ -947,7 +1205,20 @@ export default function PuppetStudio() {
       setPuppetExportOpen(false);
       soundEngine.clapperSnap();
       notify(tf('puppetFramesSentDraw', { count: added }));
+    } catch (err) {
+      if (
+        isExportCancelledError(err) ||
+        isMediaIntakeAbortError(err) ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        exportAbortRef.current ||
+        ctrl.signal.aborted
+      ) {
+        if (mountedRef.current) notify(t('exportCancelledToast'), 'info');
+      } else if (mountedRef.current) {
+        notify(resolveCutoutExportError(err, 'puppetErrVideoExport'), 'error');
+      }
     } finally {
+      releaseCanvasMemory(work);
       for (const b of preRendered) {
         try {
           b.close();
@@ -955,8 +1226,13 @@ export default function PuppetStudio() {
           // ignore
         }
       }
-      setExportingKind(null);
-      setExportPct(0);
+      if (exportAbortControllerRef.current === ctrl) {
+        exportAbortControllerRef.current = null;
+      }
+      if (mountedRef.current) {
+        setExportingKind(null);
+        setExportPct(0);
+      }
     }
   };
 
@@ -964,18 +1240,24 @@ export default function PuppetStudio() {
     if (!activeRig || !project || activeRig.parts.length === 0 || exportingKind) return;
     setPlaying(false);
     exportAbortRef.current = false;
+    exportAbortControllerRef.current?.abort();
+    const ctrl = new AbortController();
+    exportAbortControllerRef.current = ctrl;
     setExportingKind('gif');
     setExportPct(5);
+    let off: HTMLCanvasElement | null = null;
     try {
       const W = 540;
       const H = 304;
-      const off = document.createElement('canvas');
+      off = document.createElement('canvas');
       off.width = W;
       off.height = H;
       const ctx = off.getContext('2d', { willReadFrequently: true })!;
       const frames: { rgba: Uint8ClampedArray; hold: number }[] = [];
       for (let f = 0; f < activeRig.totalFrames; f++) {
-        if (exportAbortRef.current) return;
+        if (exportAbortRef.current || ctrl.signal.aborted) {
+          throw new ExportCancelledError();
+        }
         await renderPuppetFrame(ctx, activeRig, f, W, H, {
           audio: project.audio,
           showSkeleton: false,
@@ -985,21 +1267,49 @@ export default function PuppetStudio() {
         setExportPct(5 + Math.round(((f + 1) / activeRig.totalFrames) * 70));
         await new Promise<void>((r) => setTimeout(r, 0));
       }
-      if (exportAbortRef.current) return;
-      const gifBlob = await runGifEncode({
-        width: W,
-        height: H,
-        delayCs: Math.max(3, Math.round(100 / project.fps)),
-        frames,
-      });
+      if (exportAbortRef.current || ctrl.signal.aborted) {
+        throw new ExportCancelledError();
+      }
+      const gifBlob = await runGifEncode(
+        {
+          width: W,
+          height: H,
+          delayCs: Math.max(3, Math.round(100 / project.fps)),
+          frames,
+        },
+        { signal: ctrl.signal }
+      );
+      if (exportAbortRef.current || ctrl.signal.aborted) {
+        throw new ExportCancelledError();
+      }
       const safe = activeRig.name.replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_').slice(0, 32) || 'kukla';
       triggerDownload(gifBlob, `${safe}.gif`);
       soundEngine.clapperSnap();
-      notify(t('puppetGifDownloaded'));
-      setPuppetExportOpen(false);
+      if (mountedRef.current) {
+        notify(t('puppetGifDownloaded'));
+        setPuppetExportOpen(false);
+      }
+    } catch (err) {
+      if (
+        isExportCancelledError(err) ||
+        isMediaIntakeAbortError(err) ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        exportAbortRef.current ||
+        ctrl.signal.aborted
+      ) {
+        if (mountedRef.current) notify(t('exportCancelledToast'), 'info');
+      } else if (mountedRef.current) {
+        notify(resolveCutoutExportError(err, 'puppetErrGifExport'), 'error');
+      }
     } finally {
-      setExportingKind(null);
-      setExportPct(0);
+      releaseCanvasMemory(off);
+      if (exportAbortControllerRef.current === ctrl) {
+        exportAbortControllerRef.current = null;
+      }
+      if (mountedRef.current) {
+        setExportingKind(null);
+        setExportPct(0);
+      }
     }
   };
 
@@ -1007,18 +1317,19 @@ export default function PuppetStudio() {
     if (!activeRig || !project || activeRig.parts.length === 0 || exportingKind) return;
     setPlaying(false);
     exportAbortRef.current = false;
+    exportAbortControllerRef.current?.abort();
+    const ctrl = new AbortController();
+    exportAbortControllerRef.current = ctrl;
     setExportingKind('video');
     setExportPct(5);
     const exportPlayer = new StudioAudioPlayer();
     let capturedVideoStream: MediaStream | null = null;
     const capturedTracks: MediaStreamTrack[] = [];
+    let off: HTMLCanvasElement | null = null;
+    let recorder: MediaRecorder | null = null;
     try {
       const W = 1280;
       const H = 720;
-      const off = document.createElement('canvas');
-      off.width = W;
-      off.height = H;
-      const ctx = off.getContext('2d', { alpha: false })!;
       const totalSteps = activeRig.totalFrames * 2;
       let offlineAudio: AudioBuffer | null = null;
       if (project.audio && !project.audio.muted && project.audio.volume > 0.001) {
@@ -1035,34 +1346,48 @@ export default function PuppetStudio() {
         }
       }
 
-      if (typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined') {
-        const mp4Blob = await encodeFramesToMp4WebCodecs({
-          width: W,
-          height: H,
-          fps: project.fps,
-          totalFrames: totalSteps,
-          audioBuffer: offlineAudio,
-          audioVolume: 1,
-          shouldAbort: () => exportAbortRef.current,
-          onProgress: (done, total) => setExportPct(Math.min(96, Math.round((done / Math.max(1, total)) * 90) + 5)),
-          drawFrame: async (wctx, i) => {
-            await renderPuppetFrame(wctx, activeRig, i % activeRig.totalFrames, W, H, {
-              audio: project.audio,
-              showSkeleton: false,
-              paperColor: project.paperColor,
-            });
-            if (i >= totalSteps - Math.round(project.fps * 0.4)) drawKagitSealStamp(wctx, W, H, 0.85);
-          },
-        });
-        if (mp4Blob) {
-          const safe = activeRig.name.replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_').slice(0, 32) || 'kukla';
-          triggerDownload(mp4Blob, `${safe}.mp4`);
-          soundEngine.clapperSnap();
-          notify(t('puppetMp4Downloaded'));
-          setPuppetExportOpen(false);
-          return;
-        }
+      if (exportAbortRef.current || ctrl.signal.aborted) {
+        throw new ExportCancelledError();
       }
+
+      // PATH 1: WebCodecs H.264 MP4 (`VETO-S3-08`: throws ExportCancelledError on cancel -> NEVER fall back to MediaRecorder!)
+      const mp4Blob = await encodeFramesToMp4WebCodecs({
+        width: W,
+        height: H,
+        fps: project.fps,
+        totalFrames: totalSteps,
+        audioBuffer: offlineAudio,
+        audioVolume: 1,
+        signal: ctrl.signal,
+        shouldAbort: () => exportAbortRef.current || ctrl.signal.aborted,
+        onProgress: (done, total) => setExportPct(Math.min(96, Math.round((done / Math.max(1, total)) * 90) + 5)),
+        drawFrame: async (wctx, i) => {
+          await renderPuppetFrame(wctx, activeRig, i % activeRig.totalFrames, W, H, {
+            audio: project.audio,
+            showSkeleton: false,
+            paperColor: project.paperColor,
+          });
+          if (i >= totalSteps - Math.round(project.fps * 0.4)) drawKagitSealStamp(wctx, W, H, 0.85);
+        },
+      });
+      if (mp4Blob) {
+        const safe = activeRig.name.replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_').slice(0, 32) || 'kukla';
+        triggerDownload(mp4Blob, `${safe}.mp4`);
+        soundEngine.clapperSnap();
+        notify(t('puppetMp4Downloaded'));
+        setPuppetExportOpen(false);
+        return;
+      }
+
+      if (exportAbortRef.current || ctrl.signal.aborted) {
+        throw new ExportCancelledError();
+      }
+
+      // PATH 2: MediaRecorder fallback ONLY when WebCodecs returned `null` (unavailable)
+      off = document.createElement('canvas');
+      off.width = W;
+      off.height = H;
+      const ctx = off.getContext('2d', { alpha: false })!;
       const chosen = pickBestMediaRecorderFormat(Boolean(project.audio && !project.audio.muted));
       if (!chosen || typeof off.captureStream !== 'function') {
         notify(t('exportWebViewFallbackToast'), 'info');
@@ -1084,16 +1409,28 @@ export default function PuppetStudio() {
           startSilent = att.start;
         }
       }
-      const recorder = new MediaRecorder(new MediaStream(tracks), { mimeType: mime, videoBitsPerSecond: 5_000_000 });
+      recorder = new MediaRecorder(new MediaStream(tracks), { mimeType: mime, videoBitsPerSecond: 5_000_000 });
       const chunks: Blob[] = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunks.push(ev.data);
       };
+      const stopped = new Promise<void>((res) => {
+        recorder!.onstop = () => res();
+      });
+      const onAbortStop = () => {
+        try {
+          if (recorder && recorder.state !== 'inactive') recorder.stop();
+        } catch {
+          // ignore
+        }
+      };
+      ctrl.signal.addEventListener('abort', onAbortStop, { once: true });
+
       const stepMs = Math.round(1000 / Math.max(8, project.fps));
       recorder.start();
       startSilent?.();
       for (let i = 0; i < totalSteps; i++) {
-        if (exportAbortRef.current) break;
+        if (exportAbortRef.current || ctrl.signal.aborted) break;
         await renderPuppetFrame(ctx, activeRig, i % activeRig.totalFrames, W, H, {
           audio: project.audio,
           showSkeleton: false,
@@ -1103,20 +1440,45 @@ export default function PuppetStudio() {
         setExportPct(Math.min(95, Math.round(((i + 1) / totalSteps) * 90) + 5));
         await new Promise((r) => setTimeout(r, stepMs));
       }
+      ctrl.signal.removeEventListener('abort', onAbortStop);
       exportPlayer.stop();
-      const stopped = new Promise<void>((res) => {
-        recorder.onstop = () => res();
-      });
       if (recorder.state !== 'inactive') recorder.stop();
       await stopped;
-      if (exportAbortRef.current) return;
+      if (exportAbortRef.current || ctrl.signal.aborted) {
+        throw new ExportCancelledError();
+      }
+      const outBlob = new Blob(chunks, { type: mime });
+      if (outBlob.size < 256) {
+        throw new Error('exportErrOutputTooSmall');
+      }
       const ext = mime.includes('mp4') ? 'mp4' : 'webm';
       const safe = activeRig.name.replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_').slice(0, 32) || 'kukla';
-      triggerDownload(new Blob(chunks, { type: mime }), `${safe}.${ext}`);
+      triggerDownload(outBlob, `${safe}.${ext}`);
       soundEngine.clapperSnap();
-      notify(t('puppetVideoDownloaded'));
-      setPuppetExportOpen(false);
+      if (mountedRef.current) {
+        notify(t('puppetVideoDownloaded'));
+        setPuppetExportOpen(false);
+      }
+    } catch (err) {
+      if (
+        isExportCancelledError(err) ||
+        isMediaIntakeAbortError(err) ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        exportAbortRef.current ||
+        ctrl.signal.aborted
+      ) {
+        if (mountedRef.current) notify(t('exportCancelledToast'), 'info');
+      } else if (mountedRef.current) {
+        notify(resolveCutoutExportError(err, 'puppetErrVideoExport'), 'error');
+      }
     } finally {
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // ignore
+        }
+      }
       for (const tr of capturedTracks) {
         try {
           tr.stop();
@@ -1131,9 +1493,15 @@ export default function PuppetStudio() {
           // ignore
         }
       });
+      releaseCanvasMemory(off);
       exportPlayer.dispose();
-      setExportingKind(null);
-      setExportPct(0);
+      if (exportAbortControllerRef.current === ctrl) {
+        exportAbortControllerRef.current = null;
+      }
+      if (mountedRef.current) {
+        setExportingKind(null);
+        setExportPct(0);
+      }
     }
   };
 
@@ -1142,25 +1510,74 @@ export default function PuppetStudio() {
     const c = document.createElement('canvas');
     c.width = project.width;
     c.height = project.height;
-    const ctx = c.getContext('2d')!;
-    await renderPuppetFrame(ctx, activeRig, rigFrame, project.width, project.height, {
-      audio: project.audio,
-      showSkeleton: false,
-      paperColor: project.paperColor,
-    });
-    const blob = await canvasToPngBlob(c);
-    const safe = activeRig.name.replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_').slice(0, 32) || 'kukla';
-    triggerDownload(blob, `${safe}_kare${rigFrame + 1}.png`);
-    soundEngine.shutter();
-    notify(t('puppetPngDownloaded'));
+    try {
+      const ctx = c.getContext('2d')!;
+      await renderPuppetFrame(ctx, activeRig, rigFrame, project.width, project.height, {
+        audio: project.audio,
+        showSkeleton: false,
+        paperColor: project.paperColor,
+      });
+      const blob = await canvasToPngBlob(c);
+      const safe = activeRig.name.replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_').slice(0, 32) || 'kukla';
+      triggerDownload(blob, `${safe}_kare${rigFrame + 1}.png`);
+      soundEngine.shutter();
+      notify(t('puppetPngDownloaded'));
+    } finally {
+      releaseCanvasMemory(c);
+    }
   };
 
+  // Hardened Microphone Capture (`acquireManagedUserMedia` + `pickSupportedMediaRecorderMime` + `AudioContext.close()`)
   const toggleMicRecord = async () => {
     if (!project) return;
-    if (recording && recorderRef.current) {
+    if (recording && micRecorderRef.current) {
+      micStoppingIntentionallyRef.current = true;
+      const rec = micRecorderRef.current;
+      const lease = micLeaseRef.current;
+      const actx = micAudioCtxRef.current;
+      micRecorderRef.current = null;
+      micLeaseRef.current = null;
+      micAudioCtxRef.current = null;
+      micAbortRef.current = null;
+      setRecording(false);
+
       try {
-        const blob = await recorderRef.current.stop();
-        setRecording(false);
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          let settled = false;
+          const chunks: Blob[] =
+            (rec as unknown as { __kagitChunks?: Blob[] }).__kagitChunks ?? [];
+          const resolvedMime = rec.mimeType || pickSupportedMediaRecorderMime('audio') || 'audio/webm';
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(new Blob(chunks, { type: resolvedMime }));
+          };
+          const timer = setTimeout(finish, 3000);
+          rec.onstop = finish;
+          rec.onerror = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error('Recorder error'));
+          };
+          try {
+            if (rec.state !== 'inactive') rec.stop();
+            else finish();
+          } catch {
+            finish();
+          }
+        });
+
+        if (actx) {
+          await actx.close().catch(() => undefined);
+        }
+        if (lease) {
+          stopMediaStreamSafely(lease.stream);
+          lease.release();
+        }
+
+        await sniffAndValidateAudioBlob(blob);
         const { pcm } = await decodeAudioBlobToMonoPCM(blob);
         let peak = 0;
         let sumSq = 0;
@@ -1181,19 +1598,102 @@ export default function PuppetStudio() {
         );
         setAudioTrack(track);
         notify(t('puppetVoiceLipReady'));
-      } catch {
-        setRecording(false);
-        recorderRef.current?.cleanup();
+      } catch (err) {
+        if (actx) void actx.close().catch(() => undefined);
+        if (lease) {
+          stopMediaStreamSafely(lease.stream);
+          lease.release();
+        }
+        if (!isMediaAudioVideoAbortError(err)) {
+          const key: TranslationKey =
+            err instanceof StorageQuotaError
+              ? 'storageQuotaExceededDesc'
+              : err instanceof MediaAudioVideoError
+                ? audioVideoErrorToTranslationKey(err)
+                : 'puppetMicDeniedErr';
+          notify(t(key), 'error');
+        }
       }
       return;
     }
+
+    cleanupActiveMicSession();
+    const ctrl = new AbortController();
+    micAbortRef.current = ctrl;
+    micStoppingIntentionallyRef.current = false;
+
     try {
-      const rec = new MicVoiceRecorder();
-      await rec.start();
-      recorderRef.current = rec;
+      const lease = await acquireManagedUserMedia(
+        { audio: true },
+        {
+          signal: ctrl.signal,
+          bindNavEpoch: true,
+          onHardwareTrackEnded: () => {
+            if (micStoppingIntentionallyRef.current) return;
+            cleanupActiveMicSession();
+            notify(t('micErrBusy'), 'error');
+          },
+        }
+      );
+
+      if (ctrl.signal.aborted || lease.isReleased) {
+        stopMediaStreamSafely(lease.stream);
+        lease.release();
+        return;
+      }
+
+      micLeaseRef.current = lease;
+
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtxCtor) {
+        try {
+          const actx = new AudioCtxCtor();
+          const src = actx.createMediaStreamSource(lease.stream);
+          const analyser = actx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          micAudioCtxRef.current = actx;
+        } catch {
+          // Optional metering context; ignore if unavailable
+        }
+      }
+
+      const preferredMime = pickSupportedMediaRecorderMime('audio');
+      let rec: MediaRecorder;
+      if (preferredMime) {
+        try {
+          rec = new MediaRecorder(lease.stream, { mimeType: preferredMime });
+        } catch {
+          rec = new MediaRecorder(lease.stream);
+        }
+      } else {
+        rec = new MediaRecorder(lease.stream);
+      }
+
+      const chunks: Blob[] = [];
+      (rec as unknown as { __kagitChunks?: Blob[] }).__kagitChunks = chunks;
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      rec.onerror = () => {
+        if (micStoppingIntentionallyRef.current) return;
+        cleanupActiveMicSession();
+        notify(t('micErrBusy'), 'error');
+      };
+
+      rec.start(120);
+      micRecorderRef.current = rec;
       setRecording(true);
-    } catch {
-      notify(t('puppetMicDeniedErr'), 'error');
+    } catch (err) {
+      cleanupActiveMicSession();
+      const kind = classifyMediaCaptureError(err);
+      if (kind !== 'aborted') {
+        const key: TranslationKey =
+          kind === 'unknown' ? 'puppetMicDeniedErr' : mediaFailureToTranslationKey(kind, 'mic');
+        notify(t(key), 'error');
+      }
     }
   };
 
@@ -1327,7 +1827,19 @@ export default function PuppetStudio() {
       {engineTab === 'mesh' ? (
         <MeshWarpStage />
       ) : (
-        <div className="flex-1 flex flex-col min-h-0 overflow-hidden p-3 gap-2.5">
+        <div
+          className="flex-1 flex flex-col min-h-0 overflow-hidden p-3 gap-2.5"
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes('Files')) {
+              e.preventDefault();
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            const file = e.dataTransfer.files?.[0];
+            if (file) void importCutoutImageFile(file);
+          }}
+        >
           <input
             ref={fileInputRef}
             type="file"
@@ -1961,6 +2473,15 @@ export default function PuppetStudio() {
                         className="h-full bg-gradient-to-r from-ink-vermilion to-ink-brass transition-all duration-150"
                         style={{ width: `${exportPct}%` }}
                       />
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={handleCancelCutoutExport}
+                        className="px-3 py-1 rounded-lg bg-desk-panel border border-desk-border hover:border-ink-vermilion font-mono text-[11px] font-bold text-ink-vermilion"
+                      >
+                        {t('exportCancelBtn')}
+                      </button>
                     </div>
                   </div>
                 )}

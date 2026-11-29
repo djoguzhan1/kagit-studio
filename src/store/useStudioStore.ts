@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import {
   ASPECT_DIMENSIONS,
+  toUserVaultScope,
   type AspectPreset,
   type AudioTrackData,
   type BrushSettings,
@@ -9,17 +10,20 @@ import {
   type CelLayer,
   type ExportPrewarmTarget,
   type FieldGuideConfig,
+  type GoogleOAuthLinkPromptState,
   type LayerRole,
   type MeshWarpRig,
   type OnionSkinConfig,
   type PuppetRig,
   type ReferenceItem,
   type SceneAtmosphereId,
+  type StorageHealthSnapshot,
   type StudioLocale,
   type StudioMode,
   type StudioProject,
   type StudioScene,
   type StudioTheme,
+  type VaultScope,
 } from '../types/studio';
 import type { FilmProjectGraph } from '../types/film';
 import type { CharacterMasterRig } from '../types/masterRig';
@@ -27,35 +31,76 @@ import {
   canvasToPngBlob,
   canvasToWebpOrJpegBlob,
   clearScopedStorage,
+  clearSessionSecretsOnly,
   collectAllReferencedBlobKeys,
+  drainRamMirrorToIdb,
+  getActiveStorageScope,
   getBlobBitmap,
-  loadAllProjects,
-  loadBlob,
+  getStorageHealth,
+  isBlobDirtyForScope,
+  isProjectDirtyLocally,
+  loadAllProjectsForScope,
+  loadBlobForScope,
   loadGuestBlob,
   loadGuestProjectsOnly,
+  loadLocalTombstones,
   makeId,
+  markProjectDirtyInTab,
+  recordLocalTombstone,
   requestPersistentStorage,
-  saveAllProjects,
-  saveBlob,
+  saveAllProjectsForScope,
+  saveBlobForExactScope,
   setActiveStorageScope,
   StorageQuotaError,
+  subscribeStorageHealth,
   sweepUnreferencedBlobs,
+  withTransientBlobLease,
 } from '../engine/db';
 import {
+  claimCleanGoogleOAuthAccount,
+  confirmGoogleOAuthLinkExisting,
   deleteCloudAccount,
   deleteCloudProject,
+  dismissGoogleOAuthLinkChallenge,
   fetchAuthMe,
+  fetchGoogleOAuthLinkStatus,
+  getRememberedGoogleEnabled,
+  isProjectSyncedInCloudMemo,
   isStarterDemoProject,
   logoutAccount,
+  markSessionUnsealedOnLocalWipe,
   pushLocalChangesToCloud,
   resetCloudSyncMemo,
   syncUserVault,
   type CloudSyncStatus,
   type CloudUser,
 } from '../engine/cloudSync';
-import { createBounceExerciseProject, createStarterFlipbookProject, createStarterFlipbookShellProject, hydrateStarterFlipbookProject } from '../engine/starterFlipbook';
+import {
+  scopeEpochGuard,
+  StaleScopeEpochError,
+  type ScopeEpochTicket,
+} from '../engine/scopeEpochGuard';
+import {
+  computeProjectsDigest,
+  publishTabSyncMessage,
+  registerTabFlushResponder,
+  requestOtherTabsFlush,
+  subscribeTabSync,
+  withCrossTabSyncLock,
+} from '../engine/tabSyncChannel';
+import {
+  createBounceExerciseProject,
+  createStarterFlipbookShellProject,
+  hydrateStarterFlipbookProject,
+} from '../engine/starterFlipbook';
 import { soundEngine } from '../engine/soundEngine';
-import { applyDocumentLocale, registerStudioLocaleHook, translate, translateFmt } from '../i18n/translations';
+import {
+  applyDocumentLocale,
+  registerStudioLocaleHook,
+  translate,
+  translateFmt,
+  type TranslationKey,
+} from '../i18n/translations';
 import { timelapseRecorder } from '../engine/timelapseRecorder';
 import { loadTourProgress, saveTourProgress } from '../engine/tourConfig';
 import {
@@ -64,15 +109,42 @@ import {
   type PerformancePref,
 } from '../engine/deviceTierEngine';
 
+export interface CanvasFlushResult {
+  ok: boolean;
+  timedOut?: boolean;
+  error?: unknown;
+}
+
+export interface CanvasActivityState {
+  busy: boolean;
+  dirty?: boolean;
+  projectId: string | null;
+  frameId: string | null;
+}
+
+export interface SignOutAccountOptions {
+  forceDiscard?: boolean;
+  checkUnsynced?: boolean;
+}
+
 let registeredCanvasFlusher: (() => Promise<void>) | null = null;
 let inFlightCanvasFlush: Promise<void> | null = null;
-let _navEpoch = 0;
+let registeredCanvasActivityProbe: (() => CanvasActivityState) | null = null;
 let _exportReqToken = 0;
+let _activeBootRunId = 0;
+let _inExplicitAuthTransition = false;
+let _applyingExternalTabSync = false;
+let _lastSyncedTabDigest = '';
+const _thumbRenderSeq = new Map<string, number>();
 const exportPrewarmBarriers = new Map<ExportPrewarmTarget, () => Promise<void>>();
 
-/** Monotonic navigation epoch incremented on every mode/project transition to guard async races */
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingPersistTicket: ScopeEpochTicket | null = null;
+let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Monotonic navigation epoch incremented on every mode/project/auth transition to guard async races */
 export function getNavigationEpoch(): number {
-  return _navEpoch;
+  return scopeEpochGuard.getSnapshot().navEpoch;
 }
 
 /** Registers an optional async pre-warm barrier for Draw / Puppet / Film export modals */
@@ -85,6 +157,33 @@ export function registerExportPrewarmBarrier(
   } else {
     exportPrewarmBarriers.delete(target);
   }
+}
+
+/** Registers an optional live stroke/canvas-dirty probe from `DrawingStage` (`VETO-S1-07`) */
+export function registerCanvasActivityProbe(
+  fn: (() => CanvasActivityState) | null
+): void {
+  registeredCanvasActivityProbe = fn;
+}
+
+export function isCanvasDirtyOrDrawing(): CanvasActivityState {
+  if (registeredCanvasActivityProbe) {
+    try {
+      return registeredCanvasActivityProbe();
+    } catch {
+      // fall through
+    }
+  }
+  const st = useStudioStore.getState();
+  const activeProj = st.projects.find((p) => p.id === st.activeProjectId);
+  const activeFrame = activeProj?.frames[st.activeFrameIndex];
+  const flushing = inFlightCanvasFlush !== null;
+  return {
+    busy: flushing,
+    dirty: flushing,
+    projectId: st.activeProjectId,
+    frameId: activeFrame?.id ?? null,
+  };
 }
 
 function prewarmProjectBitmapsInBackground(
@@ -129,19 +228,28 @@ export async function awaitExportPrewarmBarrier(target?: ExportPrewarmTarget): P
   ];
   if (target) {
     const fn = exportPrewarmBarriers.get(target);
-    if (fn) tasks.push(fn());
+    if (fn) tasks.push(fn().catch(() => {}));
   } else {
     for (const fn of exportPrewarmBarriers.values()) {
-      tasks.push(fn());
+      tasks.push(fn().catch(() => {}));
     }
   }
-  await Promise.all(tasks);
+  await Promise.all(tasks).catch(() => {});
 }
 
 function triggerIdleWebGLTrimFor2DMode(mode: StudioMode): void {
-  if (mode === 'draw' || mode === 'paper') {
+  if (mode === 'draw' || mode === 'paper' || mode === 'desk') {
     void import('../engine/webglSkinnedRenderer')
-      .then((m) => (m as { trimWebGLIdleBuffers?: () => void }).trimWebGLIdleBuffers?.())
+      .then((m) => {
+        const mod = m as {
+          shrinkWebGLMasterBuffersFor2DMode?: () => void;
+          trimWebGLIdleBuffers?: (maxAgeFrames?: number) => void;
+        };
+        if (mode === 'draw' || mode === 'paper') {
+          mod.shrinkWebGLMasterBuffersFor2DMode?.();
+        }
+        mod.trimWebGLIdleBuffers?.(0);
+      })
       .catch(() => {});
   }
 }
@@ -151,38 +259,124 @@ export function registerCanvasFlusher(fn: (() => Promise<void>) | null): void {
   registeredCanvasFlusher = fn;
 }
 
-export function flushActiveCanvasNow(): Promise<void> {
-  if (!registeredCanvasFlusher) {
-    return inFlightCanvasFlush ?? Promise.resolve();
+/**
+ * Fault-isolated, non-poisoning active canvas flush bounded by a hard `2_500 ms` timeout (`VETO-S1-04`).
+ * Never throws/rejects so callers (`void flushActiveCanvasNow()` or `await flushActiveCanvasNow()`)
+ * can never stall transitions or emit `UnhandledRejection`.
+ */
+export async function flushActiveCanvasNow(opts?: {
+  timeoutMs?: number;
+}): Promise<CanvasFlushResult> {
+  if (!registeredCanvasFlusher && !inFlightCanvasFlush) {
+    return { ok: true };
   }
-  const currentFlush = registeredCanvasFlusher();
-  const chained = (inFlightCanvasFlush ? inFlightCanvasFlush.then(() => currentFlush) : currentFlush).finally(() => {
-    if (inFlightCanvasFlush === chained) {
+  const timeoutMs = opts?.timeoutMs ?? 2_500;
+  const invokeFlusherSafely = (): Promise<void> => {
+    if (!registeredCanvasFlusher) return Promise.resolve();
+    try {
+      return Promise.resolve(registeredCanvasFlusher());
+    } catch (syncErr) {
+      return Promise.reject(syncErr);
+    }
+  };
+  const currentRun = inFlightCanvasFlush
+    ? inFlightCanvasFlush.catch(() => undefined).then(invokeFlusherSafely)
+    : invokeFlusherSafely();
+  const settledChain = currentRun
+    .then(
+      () => undefined,
+      () => undefined
+    )
+    .finally(() => {
+      if (inFlightCanvasFlush === settledChain) {
+        inFlightCanvasFlush = null;
+      }
+    });
+  inFlightCanvasFlush = settledChain;
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      currentRun,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('CANVAS_FLUSH_TIMEOUT')), timeoutMs);
+      }),
+    ]);
+    return { ok: true };
+  } catch (err) {
+    const timedOut = (err as Error | undefined)?.message === 'CANVAS_FLUSH_TIMEOUT';
+    if (timedOut && inFlightCanvasFlush === settledChain) {
       inFlightCanvasFlush = null;
     }
-  });
-  inFlightCanvasFlush = chained;
-  return chained;
+    return { ok: false, timedOut, error: err };
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }
 
-export function flushScheduledPersistNow(): Promise<void> {
-  if (persistTimer) {
+export function cancelPendingPersistenceTimers(): void {
+  if (persistTimer !== null) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  return saveAllProjects(useStudioStore.getState().projects).catch(() => {});
+  pendingPersistTicket = null;
+  if (cloudSyncTimer !== null) {
+    clearTimeout(cloudSyncTimer);
+    cloudSyncTimer = null;
+  }
+}
+
+/**
+ * Flushes any queued 180ms `schedulePersist` write to its exact captured `ScopeEpochTicket.activeScope`
+ * BEFORE switching auth scopes or closing the page (`VETO-S1-05`).
+ */
+async function flushPendingPersistBeforeTransition(): Promise<void> {
+  const ticket = pendingPersistTicket;
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  pendingPersistTicket = null;
+  if (!ticket || !ticket.isCurrentVault()) {
+    return;
+  }
+  const liveProjects = useStudioStore.getState().projects;
+  try {
+    await saveAllProjectsForScope(ticket.activeScope, liveProjects, {
+      vaultGeneration: ticket.vaultGeneration,
+    });
+    broadcastProjectsUpdatedIfChanged(ticket.activeScope, liveProjects);
+  } catch {
+    // RAM mirror inside db.ts preserves unsaved projects on failure
+  }
+}
+
+export async function flushScheduledPersistNow(): Promise<void> {
+  if (persistTimer !== null && pendingPersistTicket) {
+    await flushPendingPersistBeforeTransition();
+    return;
+  }
+  const scope = getActiveStorageScope();
+  const snap = scopeEpochGuard.getSnapshot();
+  await saveAllProjectsForScope(scope, useStudioStore.getState().projects, {
+    vaultGeneration: snap.vaultGeneration,
+  }).catch(() => {});
 }
 
 if (typeof window !== 'undefined') {
   const onPageLeave = () => {
-    void flushActiveCanvasNow().then(() => flushScheduledPersistNow());
+    void flushActiveCanvasNow({ timeoutMs: 800 }).then(() => flushScheduledPersistNow());
   };
   window.addEventListener('pagehide', onPageLeave);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      onPageLeave();
-    }
-  });
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        onPageLeave();
+      }
+    });
+  }
 }
 
 /** Pure helpers to keep 2D camera keyframe indices synced when frames are inserted, deleted, or reordered */
@@ -244,70 +438,193 @@ interface UiPrefs {
 
 function loadUiPrefs(): UiPrefs {
   try {
-    const raw = localStorage.getItem(PREFS_KEY);
-    if (raw) {
-      const p = JSON.parse(raw) as Partial<UiPrefs>;
-      return {
-        theme: p.theme === 'day' ? 'day' : 'night',
-        locale: p.locale === 'tr' ? 'tr' : p.locale ? 'en' : 'tr',
-        soundEnabled: p.soundEnabled ?? true,
-        lightboxDim: typeof p.lightboxDim === 'number' ? p.lightboxDim : 1,
-      };
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(PREFS_KEY);
+      if (raw) {
+        const p = JSON.parse(raw) as Partial<UiPrefs>;
+        return {
+          theme: p.theme === 'day' ? 'day' : 'night',
+          locale: p.locale === 'tr' ? 'tr' : p.locale ? 'en' : 'tr',
+          soundEnabled: p.soundEnabled ?? true,
+          lightboxDim: typeof p.lightboxDim === 'number' ? p.lightboxDim : 1,
+        };
+      }
     }
   } catch {
-    // ignore
+    // ignore restricted localStorage
   }
   return { theme: 'night', locale: 'tr', soundEnabled: true, lightboxDim: 1 };
 }
 
 function saveUiPrefs(prefs: UiPrefs): void {
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    }
   } catch {
     // ignore
   }
 }
 
-let persistTimer: ReturnType<typeof setTimeout> | null = null;
-let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
-
-function scheduleCloudPush(): void {
-  const user = useStudioStore.getState().cloudUser;
-  if (!user) return;
-  if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
-  cloudSyncTimer = setTimeout(() => {
-    cloudSyncTimer = null;
-    const state = useStudioStore.getState();
-    if (!state.cloudUser) return;
-    const uid = state.cloudUser.id;
-    useStudioStore.setState({ cloudSyncStatus: 'syncing' });
-    void pushLocalChangesToCloud(uid, state.projects)
-      .then(() => {
-        if (useStudioStore.getState().cloudUser?.id === uid) {
-          useStudioStore.setState({ cloudSyncStatus: 'synced', cloudLastSyncedAt: Date.now() });
-        }
-      })
-      .catch(() => {
-        if (useStudioStore.getState().cloudUser?.id === uid) {
-          useStudioStore.setState({
-            cloudSyncStatus: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error',
-          });
-        }
-      });
-  }, 1400);
+function collectProtectedUndoBlobKeys(
+  entry: {
+    projectId: string;
+    sceneId?: string;
+    index: number;
+    frame: CelFrame;
+  } | null
+): string[] {
+  if (!entry || !entry.frame) return [];
+  const keys: string[] = [];
+  if (entry.frame.thumbKey) keys.push(entry.frame.thumbKey);
+  if (entry.frame.paperOriginalBlobKey) keys.push(entry.frame.paperOriginalBlobKey);
+  for (const l of entry.frame.layers || []) {
+    if (l?.blobKey) keys.push(l.blobKey);
+  }
+  return keys;
 }
 
-function schedulePersist(projects: StudioProject[]): void {
-  if (persistTimer) clearTimeout(persistTimer);
+function broadcastProjectsUpdatedIfChanged(
+  scope: VaultScope,
+  projects: StudioProject[]
+): void {
+  if (_applyingExternalTabSync) return;
+  const digest = computeProjectsDigest(projects);
+  if (digest === _lastSyncedTabDigest) return;
+  _lastSyncedTabDigest = digest;
+  publishTabSyncMessage({
+    type: 'PROJECTS_UPDATED',
+    scope,
+    digest,
+    updatedProjectIds: projects.map((p) => p.id),
+  });
+}
+
+function scheduleCloudPush(originTicket?: ScopeEpochTicket): void {
+  if (_applyingExternalTabSync) return;
+  const state = useStudioStore.getState();
+  const user = state.cloudUser;
+  if (!user) return;
+
+  const ticket = originTicket ?? scopeEpochGuard.issueTicket('scope');
+  if (ticket.activeScope !== user.id) return;
+
+  if (cloudSyncTimer !== null) clearTimeout(cloudSyncTimer);
+  cloudSyncTimer = setTimeout(() => {
+    cloudSyncTimer = null;
+    if (!ticket.isCurrentScope()) return;
+    const curState = useStudioStore.getState();
+    if (!curState.cloudUser || curState.cloudUser.id !== user.id) return;
+
+    const uid = curState.cloudUser.id;
+    void withCrossTabSyncLock(
+      `cloud-push:${uid}`,
+      async () => {
+        if (!ticket.isCurrentScope()) return;
+        useStudioStore.setState({
+          cloudSyncStatus: 'syncing',
+          cloudSyncErrorKey: null,
+          cloudSyncErrorMessage: null,
+        });
+
+        const liveProjects = useStudioStore.getState().projects;
+        const pushRes = await pushLocalChangesToCloud(uid, liveProjects, {
+          signal: ticket.signal,
+        });
+
+        if (!ticket.isCurrentScope() || useStudioStore.getState().cloudUser?.id !== uid) {
+          return;
+        }
+
+        if (pushRes.ok) {
+          useStudioStore.setState({
+            cloudSyncStatus: 'synced',
+            cloudLastSyncedAt: Date.now(),
+            cloudSyncErrorKey: null,
+            cloudSyncErrorMessage: null,
+          });
+        } else {
+          const loc = useStudioStore.getState().locale;
+          const errKey = pushRes.errorKey ?? 'cloudErrServerGeneric';
+          useStudioStore.setState({
+            cloudSyncStatus: pushRes.status,
+            cloudSyncErrorKey: errKey,
+            cloudSyncErrorMessage: translate(loc, errKey),
+          });
+        }
+      },
+      { ifAvailable: true }
+    ).catch(() => {
+      if (ticket.isCurrentScope() && useStudioStore.getState().cloudUser?.id === user.id) {
+        const loc = useStudioStore.getState().locale;
+        useStudioStore.setState({
+          cloudSyncStatus: 'offline-pending',
+          cloudSyncErrorKey: 'cloudErrNetworkOffline',
+          cloudSyncErrorMessage: translate(loc, 'cloudErrNetworkOffline'),
+        });
+      }
+    });
+  }, 1_400);
+}
+
+/**
+ * Scope- & generation-sealed debounced persistence (`VETO-S1-05`, `VETO-S3-08`):
+ * - Preserves exact `(_hintProjects?: StudioProject[]) => void` call signature across all call-sites.
+ * - Never captures a stale `projects` array closure; reads live `useStudioStore.getState().projects`
+ *   when firing and writes strictly to `ticket.activeScope` only if `ticket.isCurrentVault()` holds.
+ */
+function schedulePersist(hintProjects?: StudioProject[]): void {
+  if (_applyingExternalTabSync) return;
+
+  const ticket = scopeEpochGuard.issueTicket('scope');
+  pendingPersistTicket = ticket;
+
+  // Track modified non-starter projects in this tab so multi-tab disk merge & clock-skew protection know what changed
+  const prevById = new Map(
+    useStudioStore.getState().projects.map((p) => [p.id, p.updatedAt])
+  );
+  if (hintProjects) {
+    for (const p of hintProjects) {
+      if (isStarterDemoProject(p)) continue;
+      if (!prevById.has(p.id) || prevById.get(p.id) !== p.updatedAt) {
+        markProjectDirtyInTab(p.id, ticket.activeScope);
+      }
+    }
+  } else {
+    const activePid = useStudioStore.getState().activeProjectId;
+    if (activePid) {
+      markProjectDirtyInTab(activePid, ticket.activeScope);
+    }
+  }
+
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+  }
+
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    void saveAllProjects(projects)
+    if (pendingPersistTicket === ticket) {
+      pendingPersistTicket = null;
+    }
+    if (!ticket.isCurrentVault()) {
+      return;
+    }
+
+    const liveProjects = useStudioStore.getState().projects;
+    void saveAllProjectsForScope(ticket.activeScope, liveProjects, {
+      vaultGeneration: ticket.vaultGeneration,
+    })
       .then(() => {
-        scheduleCloudPush();
+        if (!ticket.isCurrentVault()) return;
+        broadcastProjectsUpdatedIfChanged(ticket.activeScope, liveProjects);
+        scheduleCloudPush(ticket);
       })
       .catch((err) => {
-        if (err instanceof StorageQuotaError) {
-          useStudioStore.getState().notify(err.message, 'error');
+        if (err instanceof StorageQuotaError && ticket.isCurrentScope()) {
+          const loc = useStudioStore.getState().locale;
+          useStudioStore
+            .getState()
+            .notify(translate(loc, 'storageQuotaExceededDesc'), 'error');
         }
       });
   }, 180);
@@ -397,18 +714,21 @@ function normalizeProject(p: StudioProject): StudioProject {
   };
 }
 
-/** Helper to update the active scene and mirror its fields to project.frames / background / camera */
-function patchActiveScene(
+/** Updates a specific scene by ID (or the active scene when `sceneId` is omitted) and stamps `isUntouchedStarterDemo: false` */
+function patchSceneById(
   proj: StudioProject,
+  targetSceneId: string | undefined,
   updater: (scene: StudioScene) => StudioScene
 ): StudioProject {
   const norm = normalizeProject(proj);
+  const resolvedSceneId = targetSceneId ?? norm.activeSceneId;
   const scenes = (norm.scenes ?? []).map((sc) =>
-    sc.id === norm.activeSceneId ? updater(sc) : sc
+    sc.id === resolvedSceneId ? updater(sc) : sc
   );
   const active = scenes.find((s) => s.id === norm.activeSceneId) ?? scenes[0];
   return {
     ...norm,
+    isUntouchedStarterDemo: false,
     scenes,
     frames: active.frames,
     backgroundBlobKey: active.backgroundBlobKey ?? null,
@@ -419,7 +739,154 @@ function patchActiveScene(
   };
 }
 
-interface StudioState {
+function patchActiveScene(
+  proj: StudioProject,
+  updater: (scene: StudioScene) => StudioScene
+): StudioProject {
+  return patchSceneById(proj, undefined, updater);
+}
+
+/**
+ * Monotonic, fault-isolated async frame thumbnail refresher (`U5-06` IIFE race fix).
+ * Coalesces rapid layer visibility/order/delete edits per `frameId` without clobbering newer edits.
+ */
+function scheduleFrameThumbRefresh(
+  projectId: string,
+  sceneId: string | undefined,
+  frameId: string,
+  hideRoughBlue = false
+): void {
+  if (typeof document === 'undefined') return;
+  const ticket = scopeEpochGuard.issueTicket('scope');
+  const nextSeq = (_thumbRenderSeq.get(frameId) ?? 0) + 1;
+  _thumbRenderSeq.set(frameId, nextSeq);
+
+  void (async () => {
+    try {
+      const curState = useStudioStore.getState();
+      const curProj = curState.projects.find((p) => p.id === projectId);
+      if (!curProj) return;
+      const norm = normalizeProject(curProj);
+      const targetSc =
+        (norm.scenes ?? []).find((sc) => (sceneId ? sc.id === sceneId : sc.id === norm.activeSceneId)) ??
+        norm.scenes?.[0];
+      const curFrame = targetSc?.frames.find((f) => f.id === frameId);
+      if (!curFrame) return;
+
+      const { renderFrameComposite } = await import('../engine/frameComposite');
+      if (!ticket.isCurrentScope() || _thumbRenderSeq.get(frameId) !== nextSeq) return;
+
+      const tw = 512;
+      const th = Math.max(180, Math.round((curProj.height / curProj.width) * tw));
+      const tc = await renderFrameComposite(curProj, curFrame, {
+        width: tw,
+        height: th,
+        hideRoughBlue,
+      });
+      if (!ticket.isCurrentScope() || _thumbRenderSeq.get(frameId) !== nextSeq) {
+        tc.width = 0;
+        tc.height = 0;
+        return;
+      }
+
+      const tb = await canvasToWebpOrJpegBlob(tc, 0.86).catch(() => null);
+      tc.width = 0;
+      tc.height = 0;
+      if (!tb || !ticket.isCurrentScope() || _thumbRenderSeq.get(frameId) !== nextSeq) return;
+
+      const newThumbKey = await saveBlobForExactScope(
+        ticket.activeScope,
+        tb,
+        curFrame.thumbKey ?? undefined
+      );
+      if (!ticket.isCurrentScope() || _thumbRenderSeq.get(frameId) !== nextSeq) return;
+
+      let changed = false;
+      const updated = useStudioStore.getState().projects.map((proj) => {
+        if (proj.id !== projectId) return proj;
+        const latestNorm = normalizeProject(proj);
+        const scenes = (latestNorm.scenes ?? []).map((sc) => {
+          if (sceneId && sc.id !== sceneId) return sc;
+          return {
+            ...sc,
+            frames: sc.frames.map((f) => {
+              if (f.id !== frameId) return f;
+              changed = true;
+              return { ...f, thumbKey: newThumbKey };
+            }),
+          };
+        });
+        const active = scenes.find((s) => s.id === latestNorm.activeSceneId) ?? scenes[0];
+        return { ...latestNorm, scenes, frames: active.frames };
+      });
+
+      if (changed && ticket.isCurrentScope()) {
+        schedulePersist(updated);
+        useStudioStore.setState({ projects: updated });
+      }
+    } catch {
+      // Fault-isolated: thumbnail refresh errors never crash UI or produce UnhandledRejection
+    }
+  })();
+}
+
+/**
+ * Merges incoming sibling-tab project updates while strictly protecting any `(projectId, frameId)`
+ * currently being drawn on in this tab (`VETO-S1-07`).
+ */
+function mergeIncomingTabProjectsSafely(
+  currentProjects: StudioProject[],
+  incomingProjects: StudioProject[],
+  activity: CanvasActivityState
+): StudioProject[] {
+  const normalizedIncoming = incomingProjects.map(normalizeProject);
+  if (!activity.busy || !activity.projectId) {
+    return normalizedIncoming;
+  }
+
+  const busyLocalProj = currentProjects.find((p) => p.id === activity.projectId);
+  if (!busyLocalProj) {
+    return normalizedIncoming;
+  }
+
+  const localNorm = normalizeProject(busyLocalProj);
+  const busyFrameId = activity.frameId;
+  const incomingHasBusyProj = normalizedIncoming.some((p) => p.id === localNorm.id);
+  if (!incomingHasBusyProj) {
+    return [localNorm, ...normalizedIncoming];
+  }
+
+  return normalizedIncoming.map((incProj) => {
+    if (incProj.id !== localNorm.id) return incProj;
+    if (!busyFrameId) return localNorm;
+
+    const localScenesById = new Map((localNorm.scenes ?? []).map((s) => [s.id, s]));
+    const mergedScenes = (incProj.scenes ?? []).map((incSc) => {
+      const locSc = localScenesById.get(incSc.id);
+      if (!locSc) return incSc;
+      const localBusyFrame = locSc.frames.find((f) => f.id === busyFrameId);
+      if (!localBusyFrame) return incSc;
+      const hasFrame = incSc.frames.some((f) => f.id === busyFrameId);
+      const nextFrames = hasFrame
+        ? incSc.frames.map((f) => (f.id === busyFrameId ? localBusyFrame : f))
+        : [...incSc.frames, localBusyFrame];
+      return { ...incSc, frames: nextFrames };
+    });
+
+    const activeSc =
+      mergedScenes.find((s) => s.id === localNorm.activeSceneId) ??
+      mergedScenes[0] ??
+      incProj.scenes?.[0];
+    return {
+      ...incProj,
+      activeSceneId: activeSc?.id ?? incProj.activeSceneId,
+      scenes: mergedScenes,
+      frames: activeSc ? activeSc.frames : incProj.frames,
+    };
+  });
+}
+
+export interface StudioState {
   ready: boolean;
   projects: StudioProject[];
   activeProjectId: string | null;
@@ -438,20 +905,28 @@ interface StudioState {
   completedTours: StudioMode[];
   guideSeen: boolean;
 
-  // Legal/Privacy Center & Adaptive Device Performance Tier
+  // Legal/Privacy Center, Storage Health & Adaptive Device Performance Tier
   legalOpen: boolean;
   legalTab: 'privacy' | 'terms' | 'storage' | 'perf';
   performancePref: PerformancePref;
+  storageHealth: StorageHealthSnapshot;
+  storageBannerDismissed: boolean;
+  dismissStorageBanner: () => void;
+  retryStoragePersistNow: () => Promise<boolean>;
 
-  // Optional Cloud Account & Per-User Isolated Sync Vault (Cloudflare Workers + D1)
+  // Optional Cloud Account, Honest Sync State, Safe Sign-Out Guard & OAuth Branch-C Prompt
   cloudUser: CloudUser | null;
   googleAuthEnabled: boolean;
   cloudApiAvailable: boolean;
   cloudSyncStatus: CloudSyncStatus;
+  cloudSyncErrorKey: TranslationKey | null;
+  cloudSyncErrorMessage: string | null;
   cloudLastSyncedAt: number | null;
   cloudBlobBytes: number;
   accountModalOpen: boolean;
   guestImportableCount: number;
+  signOutGuardOpen: boolean;
+  oauthLinkPrompt: GoogleOAuthLinkPromptState | null;
 
   theme: StudioTheme;
   locale: StudioLocale;
@@ -506,10 +981,17 @@ interface StudioState {
   // Cloud Account & Isolated Vault Actions
   openAccountModal: () => void;
   closeAccountModal: () => void;
+  closeSignOutGuard: () => void;
+  hasUnsyncedCloudChanges: () => boolean;
+  requestSafeSignOut: () => Promise<'signed-out' | 'guard-opened'>;
+  downloadEmergencyBackupZip: () => Promise<boolean>;
+  dismissOAuthLinkPrompt: () => void;
+  submitOAuthLinkExistingPassword: (password: string) => Promise<void>;
+  submitOAuthClaimCleanVault: () => Promise<void>;
   completeCloudSignIn: (user: CloudUser, googleEnabled?: boolean) => Promise<void>;
   syncCloudNow: (silent?: boolean) => Promise<void>;
   importGuestProjectsToAccount: () => Promise<number>;
-  signOutAccount: () => Promise<void>;
+  signOutAccount: (opts?: SignOutAccountOptions) => Promise<void>;
   permanentlyDeleteAccount: () => Promise<void>;
 
   // Brush / Onion / Guides
@@ -545,7 +1027,10 @@ interface StudioState {
   openSampleMeshPuppetDemo: () => Promise<void>;
   openBounceExerciseTemplate: () => Promise<void>;
   openFilmDirectorDemo: () => Promise<void>;
-  commitDeskSketchToProject: (sketchCanvas: HTMLCanvasElement, frameIndex: number) => Promise<void>;
+  commitDeskSketchToProject: (
+    sketchCanvas: HTMLCanvasElement,
+    frameIndex: number
+  ) => Promise<void>;
   commitDeskSketchToStudio: (
     sketchCanvas: HTMLCanvasElement,
     destination: 'draw' | 'puppet' | 'film',
@@ -618,6 +1103,7 @@ interface StudioState {
       layerName?: string;
       topLayerName?: string;
       onProgress?: (done: number, total: number) => void;
+      signal?: AbortSignal;
     }
   ) => Promise<number>;
   setAudioTrack: (audio: AudioTrackData | null) => void;
@@ -639,6 +1125,7 @@ if (typeof document !== 'undefined') {
 }
 
 let starterHydrationPromise: Promise<void> | null = null;
+let _suppressNextAuthBroadcast = false;
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   ready: false,
@@ -661,37 +1148,82 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   legalOpen: false,
   legalTab: 'privacy',
   performancePref: loadPerformancePref(),
+  storageHealth: getStorageHealth(),
+  storageBannerDismissed: false,
+  dismissStorageBanner: () => set({ storageBannerDismissed: true }),
+  retryStoragePersistNow: async () => {
+    try {
+      await flushActiveCanvasNow();
+      const scope = getActiveStorageScope();
+      const drained = await drainRamMirrorToIdb(scope);
+      if (drained) {
+        await saveAllProjectsForScope(scope, get().projects);
+        set({ storageHealth: getStorageHealth(scope), storageBannerDismissed: false });
+        get().notify(translate(get().locale, 'storageRecoveredToast'), 'ok');
+        return true;
+      }
+      set({ storageHealth: getStorageHealth(scope) });
+      return false;
+    } catch {
+      return false;
+    }
+  },
 
   cloudUser: null,
-  googleAuthEnabled: false,
+  googleAuthEnabled: getRememberedGoogleEnabled(),
   cloudApiAvailable: false,
   cloudSyncStatus: 'guest',
+  cloudSyncErrorKey: null,
+  cloudSyncErrorMessage: null,
   cloudLastSyncedAt: null,
   cloudBlobBytes: 0,
   accountModalOpen: false,
   guestImportableCount: 0,
+  signOutGuardOpen: false,
+  oauthLinkPrompt: null,
+
   activeMasterRig: null,
   setActiveMasterRig: (rig) => set({ activeMasterRig: rig }),
+
   ensureStarterProjectHydrated: async () => {
-    const pending = get().projects.find((p) => p.starterPendingHydration);
-    if (!pending) return;
-    if (starterHydrationPromise) return starterHydrationPromise;
-    starterHydrationPromise = (async () => {
-      try {
-        const hydrated = normalizeProject(await hydrateStarterFlipbookProject(pending));
-        const curProjects = get().projects.map((p) => (p.id === pending.id ? hydrated : p));
-        await saveAllProjects(curProjects);
-        const isCurrent = get().activeProjectId === pending.id;
-        const inkLyr = hydrated.frames[0]?.layers.find((l) => l.role === 'ink') ?? hydrated.frames[0]?.layers[0];
-        set({
-          projects: curProjects,
-          ...(isCurrent ? { activeLayerId: inkLyr?.id ?? null } : {}),
-        });
-      } finally {
-        starterHydrationPromise = null;
-      }
-    })();
-    return starterHydrationPromise;
+    try {
+      const pending = get().projects.find((p) => p.starterPendingHydration);
+      if (!pending) return;
+      if (starterHydrationPromise) return await starterHydrationPromise;
+      const ticket = scopeEpochGuard.issueTicket('scope');
+      starterHydrationPromise = (async () => {
+        try {
+          const hydrated = normalizeProject(await hydrateStarterFlipbookProject(pending));
+          if (!ticket.isCurrentScope()) return;
+          let updated = false;
+          const curProjects = get().projects.map((p) => {
+            if (p.id !== pending.id || !p.starterPendingHydration) return p;
+            updated = true;
+            return hydrated;
+          });
+          if (!updated) return;
+          await saveAllProjectsForScope(ticket.activeScope, curProjects, {
+            vaultGeneration: ticket.vaultGeneration,
+          });
+          if (!ticket.isCurrentScope()) return;
+          const isCurrent = get().activeProjectId === pending.id;
+          const inkLyr =
+            hydrated.frames[0]?.layers.find((l) => l.role === 'ink') ??
+            hydrated.frames[0]?.layers[0];
+          set({
+            projects: curProjects,
+            ...(isCurrent ? { activeLayerId: inkLyr?.id ?? null } : {}),
+          });
+        } catch {
+          // Non-fatal: synchronous starter shell remains usable even if canvas/IDB hydration fails
+        } finally {
+          starterHydrationPromise = null;
+        }
+      })();
+      await starterHydrationPromise;
+    } catch {
+      // Never reject public store action (`ORG-VETO-03`)
+    }
   },
 
   theme: initialPrefs.theme,
@@ -741,208 +1273,496 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   toast: null,
 
   bootstrap: async () => {
-    const bootEpoch = ++_navEpoch;
-    void requestPersistentStorage();
-    setActiveStorageScope('guest');
-    let projects = (await loadAllProjects()).map(normalizeProject);
-    let createdShell = false;
-    if (projects.length === 0) {
-      const starter = normalizeProject(createStarterFlipbookShellProject());
-      projects = [starter];
-      createdShell = true;
-    } else {
-      void sweepUnreferencedBlobs(projects).catch(() => {});
-    }
+    try {
+      const myBootRunId = ++_activeBootRunId;
+      scopeEpochGuard.advanceAuthScope('guest');
+      const bootTicket = scopeEpochGuard.issueTicket('nav');
+      let expectedNavEpoch = bootTicket.navEpoch;
+      void requestPersistentStorage().catch(() => false);
+      setActiveStorageScope('guest');
 
-    const first = projects[0];
-    const inkLayer =
-      first?.frames[0]?.layers.find((l) => l.role === 'ink') ?? first?.frames[0]?.layers[0];
-    timelapseRecorder.setProject(first?.id ?? null);
+      let initialMode: StudioMode = 'desk';
+      let authStatusParam: string | null = null;
+      let authErrorParam: string | null = null;
+      const initialHref = typeof window !== 'undefined' ? window.location.href : '';
+      const hasSharedLinkOnBoot =
+        typeof window !== 'undefined' &&
+        (window.location.search.includes('s=') ||
+          window.location.hash.startsWith('#inktrope-snap=') ||
+          window.location.hash.startsWith('#share='));
 
-    let initialMode: StudioMode = 'desk';
-    let authStatusParam: string | null = null;
-    let authErrorParam: string | null = null;
-    if (typeof window !== 'undefined' && window.location.search) {
-      try {
-        const sp = new URLSearchParams(window.location.search);
-        authStatusParam = sp.get('auth');
-        authErrorParam = sp.get('auth_error');
-        const modeParam = sp.get('mode');
-        if (
-          modeParam === 'draw' ||
-          modeParam === 'paper' ||
-          modeParam === 'puppet' ||
-          modeParam === 'film'
-        ) {
-          initialMode = modeParam;
+      if (typeof window !== 'undefined' && window.location.search) {
+        try {
+          const sp = new URLSearchParams(window.location.search);
+          authStatusParam = sp.get('auth');
+          authErrorParam = sp.get('auth_error');
+          const modeParam = sp.get('mode');
+          if (
+            modeParam === 'draw' ||
+            modeParam === 'paper' ||
+            modeParam === 'puppet' ||
+            modeParam === 'film'
+          ) {
+            initialMode = modeParam;
+          }
+          if (authStatusParam || authErrorParam || modeParam) {
+            sp.delete('auth');
+            sp.delete('auth_error');
+            sp.delete('mode');
+            const clean = sp.toString();
+            const nextUrl = `${window.location.pathname}${clean ? `?${clean}` : ''}${window.location.hash}`;
+            window.history.replaceState({}, '', nextUrl);
+          }
+        } catch {
+          // ignore URL parse error
         }
-        if (authStatusParam || authErrorParam || modeParam) {
-          sp.delete('auth');
-          sp.delete('auth_error');
-          sp.delete('mode');
-          const clean = sp.toString();
-          const nextUrl = `${window.location.pathname}${clean ? `?${clean}` : ''}${window.location.hash}`;
-          window.history.replaceState({}, '', nextUrl);
-        }
-      } catch {
-        // ignore URL parse error
       }
-    }
 
-    const bootStillCurrent = _navEpoch === bootEpoch;
-    set({
-      ready: true,
-      ...(bootStillCurrent ? { mode: initialMode } : {}),
-      projects,
-      activeProjectId: first?.id ?? null,
-      activeFrameIndex: 0,
-      activeLayerId: inkLayer?.id ?? null,
-    });
+      let projects: StudioProject[] = [];
+      try {
+        projects = (await loadAllProjectsForScope('guest')).map(normalizeProject);
+      } catch {
+        projects = [];
+      }
 
-    if (createdShell && initialMode !== 'desk') {
-      void get().ensureStarterProjectHydrated();
-    }
+      let createdShell = false;
+      if (projects.length === 0) {
+        const starter = normalizeProject(createStarterFlipbookShellProject());
+        projects = [starter];
+        createdShell = true;
+      } else {
+        void sweepUnreferencedBlobs(projects, {
+          scope: 'guest',
+          extraProtectedKeys: collectProtectedUndoBlobKeys(get().lastDeletedFrame),
+        }).catch(() => {});
+      }
 
-    // Hydrate shared project snapshot (?s=<id> or #inktrope-snap=...) when opened via share link
-    if (
-      typeof window !== 'undefined' &&
-      (window.location.search.includes('s=') || window.location.hash.startsWith('#inktrope-snap='))
-    ) {
-      void import('../engine/exportEngine')
-        .then(({ resolveSharedSnapshotFromLocation }) => resolveSharedSnapshotFromLocation())
-        .then((shared) => {
-          if (shared?.kind === 'project') {
-            get().importProject(shared.project);
-            get().notify(translate(get().locale, 'shareProjectLoadedToast'), 'ok');
-            try {
-              const u = new URL(window.location.href);
-              u.searchParams.delete('s');
-              if (u.hash.startsWith('#inktrope-snap=')) u.hash = '';
-              window.history.replaceState({}, '', `${u.pathname}${u.search}${u.hash}`.toString());
-            } catch {
-              // ignore URL cleanup error
+      _lastSyncedTabDigest = computeProjectsDigest(projects);
+      const first = projects[0];
+      const inkLayer =
+        first?.frames[0]?.layers.find((l) => l.role === 'ink') ?? first?.frames[0]?.layers[0];
+      timelapseRecorder.setProject(first?.id ?? null);
+
+      const bootStillCurrent = bootTicket.isCurrentNav();
+      const healthSnap = getStorageHealth('guest');
+
+      set({
+        ready: true,
+        ...(bootStillCurrent ? { mode: initialMode } : {}),
+        projects,
+        activeProjectId: first?.id ?? null,
+        activeFrameIndex: 0,
+        activeLayerId: inkLayer?.id ?? null,
+        storageHealth: healthSnap,
+      });
+
+      if (healthSnap.quarantinedCount > 0) {
+        get().notify(
+          translateFmt(get().locale, 'storageQuarantineNotice', {
+            count: healthSnap.quarantinedCount,
+          }),
+          'info'
+        );
+      }
+
+      if (createdShell && initialMode !== 'desk') {
+        void get().ensureStarterProjectHydrated();
+      }
+
+      if (bootStillCurrent && initialMode === 'puppet') {
+        const hasRig = (first?.meshRigs?.length ?? 0) > 0 || (first?.rigs?.length ?? 0) > 0;
+        if (!hasRig) void get().openSampleMeshPuppetDemo();
+      } else if (bootStillCurrent && initialMode === 'film') {
+        if (!first?.filmGraph) void get().openFilmDirectorDemo();
+      }
+
+      // Google OAuth Branch-C Link Prompt (`/?auth=link_prompt`)
+      if (authStatusParam === 'link_prompt') {
+        void fetchGoogleOAuthLinkStatus()
+          .then((promptState) => {
+            if (promptState.pending) {
+              set({
+                oauthLinkPrompt: promptState,
+                accountModalOpen: true,
+              });
+            }
+          })
+          .catch(() => {});
+      }
+
+      // Non-blocking first-party cloud session check (respecting Session Seal, `/?auth=ok` & `/?auth=link_prompt`)
+      const authSettlementPromise = fetchAuthMe({
+        isOAuthCallback: authStatusParam === 'ok',
+        preserveOAuthLinkChallenge: authStatusParam === 'link_prompt',
+      })
+        .then(async (res) => {
+          set({
+            googleAuthEnabled: res.googleEnabled,
+            cloudApiAvailable: res.apiAvailable,
+          });
+          if (authErrorParam) {
+            const loc = get().locale;
+            const msgMap: Record<string, string> = {
+              google_not_configured: translate(loc, 'storeGooglePendingErr'),
+              google_cancelled: translate(loc, 'storeGoogleCancelledErr'),
+              google_state_invalid: translate(loc, 'storeGoogleExpiredErr'),
+            };
+            get().notify(
+              msgMap[authErrorParam] || translate(loc, 'storeGoogleFailedErr'),
+              'error'
+            );
+          }
+          if (res.user) {
+            const authEpochBefore = scopeEpochGuard.getSnapshot().authEpoch;
+            await get().completeCloudSignIn(res.user, res.googleEnabled);
+            const authAdvances = scopeEpochGuard.getSnapshot().authEpoch - authEpochBefore;
+            if (authAdvances > 0) {
+              expectedNavEpoch += authAdvances;
+            }
+            if (authStatusParam === 'ok') {
+              get().notify(
+                translateFmt(get().locale, 'storeGoogleSignedInToast', {
+                  email: res.user.email,
+                }),
+                'ok'
+              );
             }
           }
         })
         .catch(() => {});
-    }
-    if (bootStillCurrent && initialMode === 'puppet') {
-      const hasRig = (first?.meshRigs?.length ?? 0) > 0 || (first?.rigs?.length ?? 0) > 0;
-      if (!hasRig) void get().openSampleMeshPuppetDemo();
-    } else if (bootStillCurrent && initialMode === 'film') {
-      if (!first?.filmGraph) void get().openFilmDirectorDemo();
-    }
 
-    // Non-blocking first-party cloud session check (zero delay for guests or offline devices)
+      // VETO-S1-03: Sequence `?s=` / `#inktrope-snap=` AFTER bounded (`<=2500ms`) auth settlement
+      // so shared blobs write into the settled scope and never clobber user interaction!
+      if (hasSharedLinkOnBoot) {
+        const postSettlementNavEpoch = () => scopeEpochGuard.getSnapshot().navEpoch;
+        void (async () => {
+          if (myBootRunId !== _activeBootRunId) return;
+          let settleTimer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            await Promise.race([
+              authSettlementPromise,
+              new Promise<void>((resolve) => {
+                settleTimer = setTimeout(resolve, 2_500);
+              }),
+            ]);
+          } finally {
+            if (settleTimer !== null) clearTimeout(settleTimer);
+          }
 
-    void fetchAuthMe().then(async (res) => {
+          if (myBootRunId !== _activeBootRunId) return;
+
+          try {
+            const { getBootSharedSnapshotOnce } = await import('../engine/portableVaultArchive');
+            const shared = await getBootSharedSnapshotOnce(initialHref);
+            if (myBootRunId !== _activeBootRunId) return;
+            if (shared?.kind === 'project') {
+              const userInteracted =
+                postSettlementNavEpoch() !== expectedNavEpoch ||
+                isCanvasDirtyOrDrawing().busy;
+
+              if (!userInteracted) {
+                get().importProject(shared.project);
+                get().notify(translate(get().locale, 'shareProjectLoadedToast'), 'ok');
+              } else {
+                // Insert into drawer without hijacking active canvas or mode!
+                const normShared = normalizeProject(shared.project);
+                const mergedList = [
+                  normShared,
+                  ...get().projects.filter((p) => p.id !== normShared.id),
+                ];
+                schedulePersist(mergedList);
+                set({ projects: mergedList });
+                get().notify(translate(get().locale, 'cloudBootSharedBackgroundToast'), 'info');
+              }
+
+              try {
+                const u = new URL(window.location.href);
+                u.searchParams.delete('s');
+                if (
+                  u.hash.startsWith('#inktrope-snap=') ||
+                  u.hash.startsWith('#share=')
+                ) {
+                  u.hash = '';
+                }
+                window.history.replaceState({}, '', `${u.pathname}${u.search}${u.hash}`);
+              } catch {
+                // ignore URL cleanup error
+              }
+            }
+          } catch {
+            get().notify(translate(get().locale, 'shareErrInvalidLink'), 'error');
+          }
+        })();
+      }
+    } catch {
+      // Ultimate lock-up safeguard (`/?mode=draw` & corrupt IDB / SecurityError): ALWAYS reach `ready: true`!
+      const fallbackStarter = normalizeProject(createStarterFlipbookShellProject());
+      const inkLayer =
+        fallbackStarter.frames[0]?.layers.find((l) => l.role === 'ink') ??
+        fallbackStarter.frames[0]?.layers[0] ??
+        null;
       set({
-        googleAuthEnabled: res.googleEnabled,
-        cloudApiAvailable: res.apiAvailable,
+        ready: true,
+        projects: [fallbackStarter],
+        activeProjectId: fallbackStarter.id,
+        activeFrameIndex: 0,
+        activeLayerId: inkLayer?.id ?? null,
+        storageHealth: getStorageHealth('guest'),
       });
-      if (authErrorParam) {
-        const loc = get().locale;
-        const msgMap: Record<string, string> = {
-          google_not_configured: translate(loc, 'storeGooglePendingErr'),
-          google_cancelled: translate(loc, 'storeGoogleCancelledErr'),
-          google_state_invalid: translate(loc, 'storeGoogleExpiredErr'),
-        };
-        get().notify(msgMap[authErrorParam] || translate(loc, 'storeGoogleFailedErr'), 'error');
-      }
-      if (res.user) {
-        await get().completeCloudSignIn(res.user, res.googleEnabled);
-        if (authStatusParam === 'ok') {
-          get().notify(
-            translateFmt(get().locale, 'storeGoogleSignedInToast', { email: res.user.email }),
-            'ok'
-          );
-        }
-      }
-    });
+    }
   },
 
   openAccountModal: () => set({ accountModalOpen: true }),
-  closeAccountModal: () => set({ accountModalOpen: false }),
+  closeAccountModal: () => set({ accountModalOpen: false, signOutGuardOpen: false }),
+  closeSignOutGuard: () => set({ signOutGuardOpen: false }),
 
-  completeCloudSignIn: async (user, googleEnabled) => {
-    ++_navEpoch;
-    await flushActiveCanvasNow();
-    if (cloudSyncTimer) {
-      clearTimeout(cloudSyncTimer);
-      cloudSyncTimer = null;
+  hasUnsyncedCloudChanges: () => {
+    const st = get();
+    const user = st.cloudUser;
+    if (!user) return false;
+
+    if (
+      persistTimer !== null ||
+      cloudSyncTimer !== null ||
+      inFlightCanvasFlush !== null ||
+      isCanvasDirtyOrDrawing().busy
+    ) {
+      return true;
     }
 
-    // Count non-starter guest projects currently on this device (before switching scope!)
-    const guestProjects = (await loadGuestProjectsOnly()).map(normalizeProject);
-    const importableGuest = guestProjects.filter((p) => !isStarterDemoProject(p));
+    const health = getStorageHealth(user.id);
+    if (health.mode === 'memory-fallback' || Boolean(health.unsavedRamMirrorActive)) {
+      return true;
+    }
 
-    // Switch IndexedDB namespace strictly to this user's isolated vault
-    setActiveStorageScope(user.id);
-    let scopedLocal = (await loadAllProjects()).map(normalizeProject);
+    if (
+      st.cloudSyncStatus === 'offline' ||
+      st.cloudSyncStatus === 'offline-pending' ||
+      st.cloudSyncStatus === 'auth-expired' ||
+      st.cloudSyncStatus === 'quota-exceeded' ||
+      st.cloudSyncStatus === 'error'
+    ) {
+      const nonStarter = st.projects.filter((p) => !isStarterDemoProject(p));
+      if (nonStarter.length > 0) return true;
+    }
 
-    set((s) => ({
-      cloudUser: user,
-      googleAuthEnabled: googleEnabled ?? s.googleAuthEnabled,
-      cloudApiAvailable: true,
-      cloudSyncStatus: 'syncing',
-      guestImportableCount: importableGuest.length,
-    }));
+    for (const proj of st.projects) {
+      if (isStarterDemoProject(proj)) continue;
+      if (isProjectDirtyLocally(user.id, proj.id)) return true;
+      if (!isProjectSyncedInCloudMemo(user.id, proj.id, proj.updatedAt)) return true;
+      const refs = collectAllReferencedBlobKeys([proj]);
+      for (const k of refs) {
+        if (isBlobDirtyForScope(user.id, k)) return true;
+      }
+    }
 
+    return false;
+  },
+
+  requestSafeSignOut: async () => {
+    const user = get().cloudUser;
+    if (!user) return 'signed-out';
+    await get().signOutAccount({ checkUnsynced: true });
+    return get().cloudUser ? 'guard-opened' : 'signed-out';
+  },
+
+  downloadEmergencyBackupZip: async () => {
     try {
-      const { mergedProjects, totalBlobBytes } = await syncUserVault(user.id, scopedLocal);
-      let finalProjects = mergedProjects.map(normalizeProject);
+      await flushActiveCanvasNow();
+      await flushScheduledPersistNow();
+      const st = get();
+      const scope = getActiveStorageScope();
+      if (st.projects.length === 0 && st.storageHealth.quarantinedCount === 0) {
+        return false;
+      }
+      const { exportEmergencyStudioBackupZip } = await import('../engine/portableVaultArchive');
+      await exportEmergencyStudioBackupZip({
+        scope,
+        projects: st.projects,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  dismissOAuthLinkPrompt: () => {
+    const hadPrompt = get().oauthLinkPrompt !== null;
+    set({ oauthLinkPrompt: null });
+    if (hadPrompt && !get().cloudUser) {
+      void dismissGoogleOAuthLinkChallenge();
+    }
+  },
+
+  submitOAuthLinkExistingPassword: async (password) => {
+    const res = await confirmGoogleOAuthLinkExisting(password);
+    set({ oauthLinkPrompt: null });
+    await get().completeCloudSignIn(res.user, res.googleEnabled);
+  },
+
+  submitOAuthClaimCleanVault: async () => {
+    const res = await claimCleanGoogleOAuthAccount();
+    set({ oauthLinkPrompt: null });
+    await get().completeCloudSignIn(res.user, res.googleEnabled);
+  },
+
+  completeCloudSignIn: async (user, googleEnabled) => {
+    try {
+      const prevScope = getActiveStorageScope();
+      await flushActiveCanvasNow();
+      await flushPendingPersistBeforeTransition();
+      cancelPendingPersistenceTimers();
+
+      // Count non-starter guest projects currently on this device BEFORE switching scope (`UZMAN-2` 16-frame fix!)
+      const guestProjects = (await loadGuestProjectsOnly()).map(normalizeProject);
+      const importableGuest = guestProjects.filter((p) => !isStarterDemoProject(p));
+
+      if (prevScope !== user.id) {
+        await scopeEpochGuard.runSessionPurgeHooks(prevScope, user.id);
+      }
+
+      // Seal scope & advance auth epoch so any in-flight guest tasks abort cleanly
+      scopeEpochGuard.advanceAuthScope(user.id);
+      const signInTicket = scopeEpochGuard.issueTicket('scope');
+      setActiveStorageScope(user.id);
+
+      let scopedLocal = (await loadAllProjectsForScope(user.id)).map(normalizeProject);
+
+      set((s) => ({
+        cloudUser: user,
+        googleAuthEnabled: googleEnabled ?? s.googleAuthEnabled,
+        cloudApiAvailable: true,
+        cloudSyncStatus: 'syncing',
+        cloudSyncErrorKey: null,
+        cloudSyncErrorMessage: null,
+        signOutGuardOpen: false,
+        oauthLinkPrompt: null,
+        guestImportableCount: importableGuest.length,
+        storageHealth: getStorageHealth(user.id),
+      }));
+
+      if (!_suppressNextAuthBroadcast && prevScope !== user.id) {
+        publishTabSyncMessage({
+          type: 'AUTH_SCOPE_CHANGED',
+          prevScope,
+          nextScope: user.id,
+          userId: user.id,
+          reason: prevScope === 'guest' ? 'login' : 'session_switched',
+        });
+      }
+
+      const syncRes = await syncUserVault(user.id, scopedLocal, {
+        signal: signInTicket.signal,
+        locale: get().locale,
+      });
+
+      if (!signInTicket.isCurrentScope()) return;
+
+      let finalProjects = syncRes.mergedProjects.map(normalizeProject);
       if (finalProjects.length === 0) {
-        const starter = normalizeProject(await createStarterFlipbookProject());
+        const starter = normalizeProject(createStarterFlipbookShellProject());
         finalProjects = [starter];
       }
-      await saveAllProjects(finalProjects);
 
+      await saveAllProjectsForScope(user.id, finalProjects, {
+        vaultGeneration: signInTicket.vaultGeneration,
+      });
+      if (!signInTicket.isCurrentScope()) return;
+
+      _lastSyncedTabDigest = computeProjectsDigest(finalProjects);
       const first = finalProjects[0];
       const inkLayer =
-        first?.frames[0]?.layers.find((l) => l.role === 'ink') ?? first?.frames[0]?.layers[0] ?? null;
+        first?.frames[0]?.layers.find((l) => l.role === 'ink') ??
+        first?.frames[0]?.layers[0] ??
+        null;
       timelapseRecorder.setProject(first?.id ?? null);
+
+      const errKey = syncRes.ok ? null : syncRes.errorKey ?? 'cloudErrServerGeneric';
+      const errMsg = errKey ? translate(get().locale, errKey) : null;
 
       set({
         projects: finalProjects,
         activeProjectId: first?.id ?? null,
         activeFrameIndex: 0,
         activeLayerId: inkLayer?.id ?? null,
-        cloudSyncStatus: 'synced',
-        cloudLastSyncedAt: Date.now(),
-        cloudBlobBytes: totalBlobBytes,
+        cloudSyncStatus: syncRes.status,
+        cloudSyncErrorKey: errKey,
+        cloudSyncErrorMessage: errMsg,
+        cloudLastSyncedAt: syncRes.ok ? Date.now() : get().cloudLastSyncedAt,
+        cloudBlobBytes: syncRes.totalBlobBytes,
+        storageHealth: getStorageHealth(user.id),
         isPlaying: false,
         playbackFrameIndex: null,
       });
-    } catch {
-      if (scopedLocal.length === 0) {
-        const starter = normalizeProject(await createStarterFlipbookProject());
-        scopedLocal = [starter];
-        await saveAllProjects(scopedLocal);
+
+      if (first?.starterPendingHydration && get().mode !== 'desk') {
+        void get().ensureStarterProjectHydrated();
       }
-      const first = scopedLocal[0];
-      const inkLayer =
-        first?.frames[0]?.layers.find((l) => l.role === 'ink') ?? first?.frames[0]?.layers[0] ?? null;
-      set({
-        projects: scopedLocal,
-        activeProjectId: first?.id ?? null,
-        activeFrameIndex: 0,
-        activeLayerId: inkLayer?.id ?? null,
-        cloudSyncStatus: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error',
-      });
+      if (syncRes.forkedOfflineCopies > 0) {
+        get().notify(translate(get().locale, 'cloudStatusConflictRecovered'), 'info');
+      }
+    } catch {
+      const curUser = get().cloudUser;
+      if (curUser && curUser.id === user.id) {
+        const loc = get().locale;
+        set({
+          cloudSyncStatus: 'offline-pending',
+          cloudSyncErrorKey: 'cloudErrNetworkOffline',
+          cloudSyncErrorMessage: translate(loc, 'cloudErrNetworkOffline'),
+        });
+      }
     }
   },
 
   syncCloudNow: async (silent = false) => {
-    const user = get().cloudUser;
-    if (!user) return;
-    await flushActiveCanvasNow();
-    set({ cloudSyncStatus: 'syncing' });
     try {
+      const user = get().cloudUser;
+      if (!user) return;
+      const ticket = scopeEpochGuard.issueTicket('scope');
+      if (ticket.activeScope !== user.id) return;
+
+      await flushActiveCanvasNow();
+      await flushPendingPersistBeforeTransition();
+      if (!ticket.isCurrentScope()) return;
+
+      set({
+        cloudSyncStatus: 'syncing',
+        cloudSyncErrorKey: null,
+        cloudSyncErrorMessage: null,
+      });
+
       const current = get().projects;
-      const { mergedProjects, changedLocally, totalBlobBytes } = await syncUserVault(user.id, current);
-      if (changedLocally) {
-        const normalized = mergedProjects.map(normalizeProject);
-        await saveAllProjects(normalized);
+      const syncRes = await syncUserVault(user.id, current, {
+        signal: ticket.signal,
+        locale: get().locale,
+      });
+
+      if (!ticket.isCurrentScope() || get().cloudUser?.id !== user.id) return;
+
+      if (!syncRes.ok) {
+        const loc = get().locale;
+        const errKey: TranslationKey = syncRes.errorKey ?? 'storeVaultSyncFailedToast';
+        const errMsg = translate(loc, errKey);
+        set({
+          cloudSyncStatus: syncRes.status,
+          cloudSyncErrorKey: errKey,
+          cloudSyncErrorMessage: errMsg,
+        });
+        if (!silent) {
+          get().notify(errMsg, 'error');
+        }
+        return;
+      }
+
+      if (syncRes.changedLocally) {
+        const normalized = syncRes.mergedProjects.map(normalizeProject);
+        await saveAllProjectsForScope(user.id, normalized, {
+          vaultGeneration: ticket.vaultGeneration,
+        });
+        if (!ticket.isCurrentScope()) return;
+        _lastSyncedTabDigest = computeProjectsDigest(normalized);
+        broadcastProjectsUpdatedIfChanged(user.id, normalized);
+
         const curActive = get().activeProjectId;
         const stillExists = normalized.find((p) => p.id === curActive) ?? normalized[0] ?? null;
         const inkLayer =
@@ -955,146 +1775,288 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           activeLayerId: get().activeLayerId ?? inkLayer?.id ?? null,
         });
       }
+
       set({
-        cloudSyncStatus: 'synced',
+        cloudSyncStatus: syncRes.status,
+        cloudSyncErrorKey: null,
+        cloudSyncErrorMessage: null,
         cloudLastSyncedAt: Date.now(),
-        cloudBlobBytes: totalBlobBytes,
+        cloudBlobBytes: syncRes.totalBlobBytes,
       });
       if (!silent) {
-        get().notify(translate(get().locale, 'storeVaultSyncedToast'), 'ok');
+        const msgKey: TranslationKey =
+          syncRes.forkedOfflineCopies > 0
+            ? 'cloudStatusConflictRecovered'
+            : 'storeVaultSyncedToast';
+        get().notify(translate(get().locale, msgKey), 'ok');
       }
     } catch {
+      const loc = get().locale;
+      const errMsg = translate(loc, 'cloudErrNetworkOffline');
       set({
-        cloudSyncStatus: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error',
+        cloudSyncStatus: 'offline-pending',
+        cloudSyncErrorKey: 'cloudErrNetworkOffline',
+        cloudSyncErrorMessage: errMsg,
       });
       if (!silent) {
-        get().notify(translate(get().locale, 'storeVaultSyncFailedToast'), 'error');
+        get().notify(errMsg, 'error');
       }
     }
   },
 
   importGuestProjectsToAccount: async () => {
-    const user = get().cloudUser;
-    if (!user) return 0;
-    const guestProjects = (await loadGuestProjectsOnly()).map(normalizeProject);
-    const importable = guestProjects.filter((p) => !isStarterDemoProject(p));
-    if (importable.length === 0) {
-      set({ guestImportableCount: 0 });
+    try {
+      const user = get().cloudUser;
+      if (!user) return 0;
+      const ticket = scopeEpochGuard.issueTicket('scope');
+      if (ticket.activeScope !== user.id) return 0;
+
+      const guestProjects = (await loadGuestProjectsOnly()).map(normalizeProject);
+      const importable = guestProjects.filter((p) => !isStarterDemoProject(p));
+      if (importable.length === 0) {
+        set({ guestImportableCount: 0 });
+        return 0;
+      }
+
+      const existingIds = new Set(get().projects.map((p) => p.id));
+      const toAdd: StudioProject[] = [];
+      const guestBlobKeys = collectAllReferencedBlobKeys(importable);
+
+      for (const key of guestBlobKeys) {
+        const blob = await loadGuestBlob(key);
+        if (blob) {
+          await saveBlobForExactScope(user.id, blob, key);
+        }
+      }
+      if (!ticket.isCurrentScope()) return 0;
+
+      const nowIso = new Date().toISOString();
+      for (const gp of importable) {
+        if (existingIds.has(gp.id)) continue;
+        toAdd.push({ ...gp, isUntouchedStarterDemo: false, updatedAt: nowIso });
+      }
+
+      if (toAdd.length > 0) {
+        for (const p of toAdd) markProjectDirtyInTab(p.id, user.id);
+        const next = [...toAdd, ...get().projects];
+        await saveAllProjectsForScope(user.id, next, {
+          vaultGeneration: ticket.vaultGeneration,
+        });
+        if (!ticket.isCurrentScope()) return 0;
+        set({ projects: next, guestImportableCount: 0 });
+        broadcastProjectsUpdatedIfChanged(user.id, next);
+        await get().syncCloudNow(true);
+      } else {
+        set({ guestImportableCount: 0 });
+      }
+
+      get().notify(
+        translateFmt(get().locale, 'storeGuestImportedToast', { count: toAdd.length }),
+        'ok'
+      );
+      return toAdd.length;
+    } catch {
       return 0;
     }
-
-    const existingIds = new Set(get().projects.map((p) => p.id));
-    const toAdd: StudioProject[] = [];
-    const guestBlobKeys = collectAllReferencedBlobKeys(importable);
-
-    // Copy every referenced binary blob from guest scope into the signed-in user's isolated scope
-    for (const key of guestBlobKeys) {
-      const blob = await loadGuestBlob(key);
-      if (blob) {
-        await saveBlob(blob, key);
-      }
-    }
-
-    const nowIso = new Date().toISOString();
-    for (const gp of importable) {
-      if (existingIds.has(gp.id)) continue;
-      toAdd.push({ ...gp, updatedAt: nowIso });
-    }
-
-    if (toAdd.length > 0) {
-      const next = [...toAdd, ...get().projects];
-      await saveAllProjects(next);
-      set({ projects: next, guestImportableCount: 0 });
-      await get().syncCloudNow(true);
-    } else {
-      set({ guestImportableCount: 0 });
-    }
-
-    get().notify(translateFmt(get().locale, 'storeGuestImportedToast', { count: toAdd.length }), 'ok');
-    return toAdd.length;
   },
 
-  signOutAccount: async () => {
-    const user = get().cloudUser;
-    if (!user) return;
-    ++_navEpoch;
-    await flushActiveCanvasNow();
-    if (cloudSyncTimer) {
-      clearTimeout(cloudSyncTimer);
-      cloudSyncTimer = null;
+  signOutAccount: async (opts) => {
+    try {
+      const user = get().cloudUser;
+      if (!user) {
+        set({ signOutGuardOpen: false });
+        return;
+      }
+      const forceDiscard = opts?.forceDiscard === true;
+
+      if (!forceDiscard) {
+        const flushRes = await flushActiveCanvasNow();
+        await flushPendingPersistBeforeTransition();
+        const tabAck = await requestOtherTabsFlush(250, user.id);
+
+        if (get().cloudUser?.id !== user.id) return;
+
+        const nonStarterProjects = get().projects.filter((p) => !isStarterDemoProject(p));
+        const localTombstones = await loadLocalTombstones(user.id);
+        const health = getStorageHealth(user.id);
+        const hasPotentialUnsyncedWork =
+          nonStarterProjects.length > 0 ||
+          localTombstones.length > 0 ||
+          health.mode === 'memory-fallback' ||
+          Boolean(health.unsavedRamMirrorActive) ||
+          !flushRes.ok ||
+          tabAck.anyHasUnsyncedCanvas;
+
+        if (hasPotentialUnsyncedWork) {
+          const pushRes = await pushLocalChangesToCloud(user.id, get().projects);
+          if (get().cloudUser?.id !== user.id) return;
+
+          if (!pushRes.ok || !flushRes.ok || tabAck.anyHasUnsyncedCanvas) {
+            const loc = get().locale;
+            const errKey: TranslationKey =
+              !flushRes.ok || tabAck.anyHasUnsyncedCanvas
+                ? 'cloudMultiTabDirtyWarning'
+                : pushRes.errorKey ?? 'cloudErrServerGeneric';
+            const errMsg = translate(loc, errKey);
+            set({
+              cloudSyncStatus: pushRes.ok ? 'offline-pending' : pushRes.status,
+              cloudSyncErrorKey: errKey,
+              cloudSyncErrorMessage: errMsg,
+              signOutGuardOpen: true,
+              accountModalOpen: true,
+            });
+            get().notify(translate(loc, 'cloudSignOutGuardTitle'), 'error');
+            return;
+          }
+        }
+      }
+
+      cancelPendingPersistenceTimers();
+      ++_exportReqToken;
+      scopeEpochGuard.advanceAuthScope('guest');
+
+      resetCloudSyncMemo(user.id);
+      _inExplicitAuthTransition = true;
+      try {
+        await clearSessionSecretsOnly({ nextScope: 'guest' });
+      } finally {
+        _inExplicitAuthTransition = false;
+      }
+      await logoutAccount();
+      await clearScopedStorage(user.id);
+      setActiveStorageScope('guest');
+
+      let guestProjects = (await loadAllProjectsForScope('guest')).map(normalizeProject);
+      if (guestProjects.length === 0) {
+        const starter = normalizeProject(createStarterFlipbookShellProject());
+        guestProjects = [starter];
+      }
+      _lastSyncedTabDigest = computeProjectsDigest(guestProjects);
+
+      const first = guestProjects[0];
+      const inkLayer =
+        first?.frames[0]?.layers.find((l) => l.role === 'ink') ??
+        first?.frames[0]?.layers[0] ??
+        null;
+      timelapseRecorder.setProject(null);
+      timelapseRecorder.setProject(first?.id ?? null);
+      triggerIdleWebGLTrimFor2DMode('desk');
+
+      set({
+        cloudUser: null,
+        googleAuthEnabled: getRememberedGoogleEnabled(),
+        cloudSyncStatus: 'guest',
+        cloudSyncErrorKey: null,
+        cloudSyncErrorMessage: null,
+        cloudLastSyncedAt: null,
+        cloudBlobBytes: 0,
+        guestImportableCount: 0,
+        signOutGuardOpen: false,
+        oauthLinkPrompt: null,
+        accountModalOpen: false,
+        exportOpen: false,
+        filmExportOpen: false,
+        puppetExportOpen: false,
+        exportPrewarming: false,
+        activeTourMode: null,
+        activeMasterRig: null,
+        lastDeletedFrame: null,
+        mode: 'desk',
+        projects: guestProjects,
+        activeProjectId: first?.id ?? null,
+        activeFrameIndex: 0,
+        activeLayerId: inkLayer?.id ?? null,
+        storageHealth: getStorageHealth('guest'),
+        isPlaying: false,
+        playbackFrameIndex: null,
+      });
+
+      if (!_suppressNextAuthBroadcast) {
+        publishTabSyncMessage({
+          type: 'AUTH_SCOPE_CHANGED',
+          prevScope: user.id,
+          nextScope: 'guest',
+          userId: null,
+          reason: 'logout',
+        });
+      }
+
+      get().notify(translate(get().locale, 'storeSignedOutToast'), 'info');
+    } catch {
+      // Never leak unhandled rejection
     }
-    // Best-effort final push before logout so zero edits are lost
-    await pushLocalChangesToCloud(user.id, get().projects).catch(() => {});
-    await logoutAccount();
-    resetCloudSyncMemo(user.id);
-    // Strict shared-device privacy: wipe signed-out account's local IndexedDB copy completely
-    await clearScopedStorage(user.id);
-    setActiveStorageScope('guest');
-
-    let guestProjects = (await loadAllProjects()).map(normalizeProject);
-    if (guestProjects.length === 0) {
-      const starter = normalizeProject(await createStarterFlipbookProject());
-      guestProjects = [starter];
-      await saveAllProjects(guestProjects);
-    }
-    const first = guestProjects[0];
-    const inkLayer =
-      first?.frames[0]?.layers.find((l) => l.role === 'ink') ?? first?.frames[0]?.layers[0] ?? null;
-    timelapseRecorder.setProject(first?.id ?? null);
-
-    set({
-      cloudUser: null,
-      cloudSyncStatus: 'guest',
-      cloudLastSyncedAt: null,
-      cloudBlobBytes: 0,
-      guestImportableCount: 0,
-      accountModalOpen: false,
-      mode: 'desk',
-      projects: guestProjects,
-      activeProjectId: first?.id ?? null,
-      activeFrameIndex: 0,
-      activeLayerId: inkLayer?.id ?? null,
-      isPlaying: false,
-      playbackFrameIndex: null,
-    });
-
-    get().notify(translate(get().locale, 'storeSignedOutToast'), 'info');
   },
 
   permanentlyDeleteAccount: async () => {
     const user = get().cloudUser;
     if (!user) return;
-    ++_navEpoch;
-    await deleteCloudAccount();
+
+    await deleteCloudAccount(user.id);
+
+    cancelPendingPersistenceTimers();
+    ++_exportReqToken;
+    scopeEpochGuard.advanceAuthScope('guest');
+
     resetCloudSyncMemo(user.id);
+    _inExplicitAuthTransition = true;
+    try {
+      await clearSessionSecretsOnly({ nextScope: 'guest' });
+    } finally {
+      _inExplicitAuthTransition = false;
+    }
     await clearScopedStorage(user.id);
     setActiveStorageScope('guest');
 
-    let guestProjects = (await loadAllProjects()).map(normalizeProject);
+    let guestProjects = (await loadAllProjectsForScope('guest')).map(normalizeProject);
     if (guestProjects.length === 0) {
-      const starter = normalizeProject(await createStarterFlipbookProject());
+      const starter = normalizeProject(createStarterFlipbookShellProject());
       guestProjects = [starter];
-      await saveAllProjects(guestProjects);
     }
+    _lastSyncedTabDigest = computeProjectsDigest(guestProjects);
+
     const first = guestProjects[0];
     const inkLayer =
-      first?.frames[0]?.layers.find((l) => l.role === 'ink') ?? first?.frames[0]?.layers[0] ?? null;
+      first?.frames[0]?.layers.find((l) => l.role === 'ink') ??
+      first?.frames[0]?.layers[0] ??
+      null;
+    timelapseRecorder.setProject(null);
     timelapseRecorder.setProject(first?.id ?? null);
+    triggerIdleWebGLTrimFor2DMode('desk');
 
     set({
       cloudUser: null,
       cloudSyncStatus: 'guest',
+      cloudSyncErrorKey: null,
+      cloudSyncErrorMessage: null,
       cloudLastSyncedAt: null,
       cloudBlobBytes: 0,
       guestImportableCount: 0,
+      signOutGuardOpen: false,
+      oauthLinkPrompt: null,
       accountModalOpen: false,
+      exportOpen: false,
+      filmExportOpen: false,
+      puppetExportOpen: false,
+      exportPrewarming: false,
+      activeTourMode: null,
+      activeMasterRig: null,
+      lastDeletedFrame: null,
       mode: 'desk',
       projects: guestProjects,
       activeProjectId: first?.id ?? null,
       activeFrameIndex: 0,
       activeLayerId: inkLayer?.id ?? null,
+      storageHealth: getStorageHealth('guest'),
       isPlaying: false,
       playbackFrameIndex: null,
+    });
+
+    publishTabSyncMessage({
+      type: 'AUTH_SCOPE_CHANGED',
+      prevScope: user.id,
+      nextScope: 'guest',
+      userId: null,
+      reason: 'account_deleted',
     });
 
     get().notify(translate(get().locale, 'storeDeletedAccountToast'), 'info');
@@ -1111,7 +2073,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   clearToast: () => set({ toast: null }),
 
   setTheme: (theme) => {
-    document.documentElement.setAttribute('data-theme', theme);
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-theme', theme);
+    }
     const { locale, soundEnabled, lightboxDim } = get();
     saveUiPrefs({ theme, locale, soundEnabled, lightboxDim });
     set({ theme });
@@ -1119,9 +2083,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setLocale: (locale) => {
     applyDocumentLocale(locale);
-    const { theme, soundEnabled, lightboxDim } = get();
+    const { theme, soundEnabled, lightboxDim, cloudSyncErrorKey } = get();
     saveUiPrefs({ theme, locale, soundEnabled, lightboxDim });
-    set({ locale });
+    set({
+      locale,
+      cloudSyncErrorMessage: cloudSyncErrorKey ? translate(locale, cloudSyncErrorKey) : null,
+    });
   },
 
   toggleSound: () => {
@@ -1145,7 +2112,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setRightRailTab: (tab) => set({ rightRailTab: tab }),
 
   setMode: (mode) => {
-    ++_navEpoch;
+    scopeEpochGuard.advanceNavigation();
     ++_exportReqToken;
     if (get().mode === 'draw' && mode !== 'draw') {
       void flushActiveCanvasNow();
@@ -1176,13 +2143,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
     }
   },
+
   setExportOpen: (open) => {
     const reqToken = ++_exportReqToken;
     if (!open) {
-      set({ exportOpen: false, exportPrewarming: false, isPlaying: false, playbackFrameIndex: null });
+      set({
+        exportOpen: false,
+        exportPrewarming: false,
+        isPlaying: false,
+        playbackFrameIndex: null,
+      });
       return;
     }
-    const reqEpoch = _navEpoch;
+    const reqEpoch = getNavigationEpoch();
     const active = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
     const drawBarrier = exportPrewarmBarriers.get('draw');
     const needsAsyncBarrier = Boolean(
@@ -1194,11 +2167,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       void Promise.all([
         flushActiveCanvasNow(),
         get().ensureStarterProjectHydrated(),
-        drawBarrier ? drawBarrier() : Promise.resolve(),
+        drawBarrier ? drawBarrier().catch(() => {}) : Promise.resolve(),
       ])
         .catch(() => {})
         .then(() => {
-          if (_exportReqToken === reqToken && _navEpoch === reqEpoch) {
+          if (_exportReqToken === reqToken && getNavigationEpoch() === reqEpoch) {
             set({ exportOpen: true, exportPrewarming: false });
           }
         });
@@ -1206,13 +2179,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     set({ exportOpen: true, exportPrewarming: false, isPlaying: false, playbackFrameIndex: null });
   },
+
   setFilmExportOpen: (open) => {
     const reqToken = ++_exportReqToken;
     if (!open) {
       set({ filmExportOpen: false, exportPrewarming: false });
       return;
     }
-    const reqEpoch = _navEpoch;
+    const reqEpoch = getNavigationEpoch();
     const active = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
     prewarmProjectBitmapsInBackground(active, 'film');
     const filmBarrier = exportPrewarmBarriers.get('film');
@@ -1221,7 +2195,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       void filmBarrier()
         .catch(() => {})
         .then(() => {
-          if (_exportReqToken === reqToken && _navEpoch === reqEpoch) {
+          if (_exportReqToken === reqToken && getNavigationEpoch() === reqEpoch) {
             set({ filmExportOpen: true, exportPrewarming: false });
           }
         });
@@ -1229,6 +2203,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     set({ filmExportOpen: true, exportPrewarming: false });
   },
+
   setPuppetExportOpen: (open) => {
     const reqToken = ++_exportReqToken;
     if (!open) {
@@ -1242,7 +2217,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       set({ puppetExportOpen: false, exportPrewarming: false });
       return;
     }
-    const reqEpoch = _navEpoch;
+    const reqEpoch = getNavigationEpoch();
     prewarmProjectBitmapsInBackground(active, 'puppet');
     const puppetBarrier = exportPrewarmBarriers.get('puppet');
     if (puppetBarrier) {
@@ -1250,7 +2225,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       void puppetBarrier()
         .catch(() => {})
         .then(() => {
-          if (_exportReqToken === reqToken && _navEpoch === reqEpoch) {
+          if (_exportReqToken === reqToken && getNavigationEpoch() === reqEpoch) {
             set({ puppetExportOpen: true, exportPrewarming: false });
           }
         });
@@ -1258,53 +2233,60 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     set({ puppetExportOpen: true, exportPrewarming: false });
   },
+
   clearPendingSamplePaper: () => set({ pendingSamplePaper: false }),
 
   startTour: async (targetMode) => {
-    const startEpoch = ++_navEpoch;
-    await flushActiveCanvasNow();
-    if (_navEpoch !== startEpoch) return;
-    const dest = targetMode ?? get().mode;
-    const prev = get();
-    saveTourProgress({ completed: prev.completedTours, guideSeen: true });
-    set({
-      activeTourMode: null,
-      overviewShowOpen: false,
-      guideSeen: true,
-      exportOpen: false,
-      filmExportOpen: false,
-      puppetExportOpen: false,
-      exportPrewarming: false,
-      zenMode: false,
-      isPlaying: false,
-      playbackFrameIndex: null,
-      toast: null,
-    });
+    try {
+      scopeEpochGuard.advanceNavigation();
+      const ticket = scopeEpochGuard.issueTicket('nav');
+      await flushActiveCanvasNow();
+      if (!ticket.isCurrentNav()) return;
 
-    if (dest === 'desk') {
-      if (get().mode !== 'desk') get().setMode('desk');
-    } else if (dest === 'puppet') {
-      await get().openSampleMeshPuppetDemo();
-      if (get().mode !== 'puppet') return;
-    } else if (dest === 'film') {
-      await get().openFilmDirectorDemo();
-      if (get().mode !== 'film') return;
-    } else if (dest === 'paper') {
-      const cur = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
-      if (cur) {
-        if (get().mode !== 'paper') get().openProject(cur.id, 'paper');
-      } else {
-        get().openSamplePaperDemo();
+      const dest = targetMode ?? get().mode;
+      const prev = get();
+      saveTourProgress({ completed: prev.completedTours, guideSeen: true });
+      set({
+        activeTourMode: null,
+        overviewShowOpen: false,
+        guideSeen: true,
+        exportOpen: false,
+        filmExportOpen: false,
+        puppetExportOpen: false,
+        exportPrewarming: false,
+        zenMode: false,
+        isPlaying: false,
+        playbackFrameIndex: null,
+        toast: null,
+      });
+
+      if (dest === 'desk') {
+        if (get().mode !== 'desk') get().setMode('desk');
+      } else if (dest === 'puppet') {
+        await get().openSampleMeshPuppetDemo();
+        if (get().mode !== 'puppet') return;
+      } else if (dest === 'film') {
+        await get().openFilmDirectorDemo();
+        if (get().mode !== 'film') return;
+      } else if (dest === 'paper') {
+        const cur = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+        if (cur) {
+          if (get().mode !== 'paper') get().openProject(cur.id, 'paper');
+        } else {
+          get().openSamplePaperDemo();
+        }
+      } else if (dest === 'draw') {
+        const cur = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+        if (cur) {
+          if (get().mode !== 'draw') get().openProject(cur.id, 'draw');
+        } else {
+          get().openOrCreateBlankProject('', '16:9', 12);
+        }
       }
-    } else if (dest === 'draw') {
-      const cur = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
-      if (cur) {
-        if (get().mode !== 'draw') get().openProject(cur.id, 'draw');
-      } else {
-        get().openOrCreateBlankProject('', '16:9', 12);
-      }
+      set({ activeTourMode: dest, zenMode: false, toast: null });
+    } catch {
+      // Never reject public store action (`ORG-VETO-03`)
     }
-    set({ activeTourMode: dest, zenMode: false, toast: null });
   },
 
   stopTour: () => set({ activeTourMode: null }),
@@ -1358,7 +2340,6 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     let nextAutoSwitched = cur.autoSwitchedLayer;
     let autoToast: string | null = null;
 
-    // Smart Tool -> Layer Routing (respects manual user selection while eliminating first-time traps!)
     if (patch.tool && patch.tool !== cur.brush.tool && cur.mode === 'draw' && cur.activeProjectId) {
       const proj = cur.projects.find((p) => p.id === cur.activeProjectId);
       const frame = proj?.frames[cur.activeFrameIndex];
@@ -1414,7 +2395,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const nextProjects = cur.projects.map((p) => {
         if (p.id !== cur.activeProjectId) return p;
         const prevRecent = p.recentColors ?? [];
-        const merged = [colorUp, ...prevRecent.filter((c) => c.toUpperCase() !== colorUp)].slice(0, 8);
+        const merged = [colorUp, ...prevRecent.filter((c) => c.toUpperCase() !== colorUp)].slice(
+          0,
+          8
+        );
         return { ...p, recentColors: merged };
       });
       schedulePersist(nextProjects);
@@ -1452,7 +2436,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setLoopRange: (range) => set({ loopRange: range }),
 
   createProject: (name, aspect, fps) => {
-    ++_navEpoch;
+    scopeEpochGuard.advanceNavigation();
     void flushActiveCanvasNow();
     const dim = ASPECT_DIMENSIONS[aspect];
     const now = new Date().toISOString();
@@ -1478,6 +2462,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       paperColor: '#F7F3E9',
       paperStyle: 'bristol',
       paperGrain: 0.32,
+      isUntouchedStarterDemo: false,
       frames: [firstFrame],
       scenes: [scene],
       activeSceneId: scId,
@@ -1503,6 +2488,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       updatedAt: now,
     };
 
+    markProjectDirtyInTab(project.id);
     const next = [project, ...get().projects];
     schedulePersist(next);
     timelapseRecorder.setProject(project.id);
@@ -1555,7 +2541,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     const p = get().projects.find((x) => x.id === id);
     if (!p) return;
-    ++_navEpoch;
+    scopeEpochGuard.advanceNavigation();
     triggerIdleWebGLTrimFor2DMode(targetMode);
     timelapseRecorder.setProject(p.id);
     const ink = p.frames[0]?.layers.find((l) => l.role === 'ink') ?? p.frames[0]?.layers[0] ?? null;
@@ -1572,10 +2558,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   importProject: (project) => {
-    ++_navEpoch;
+    scopeEpochGuard.advanceNavigation();
     triggerIdleWebGLTrimFor2DMode('draw');
     void flushActiveCanvasNow();
-    const norm = normalizeProject(project);
+    const norm = { ...normalizeProject(project), isUntouchedStarterDemo: false };
+    markProjectDirtyInTab(norm.id);
     const next = [norm, ...get().projects.filter((p) => p.id !== norm.id)];
     schedulePersist(next);
     timelapseRecorder.setProject(norm.id);
@@ -1594,41 +2581,104 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   deleteProject: async (id) => {
-    const remaining = get().projects.filter((p) => p.id !== id);
-    await saveAllProjects(remaining);
-    void sweepUnreferencedBlobs(remaining).catch(() => {});
-    const user = get().cloudUser;
-    if (user) {
-      void deleteCloudProject(user.id, id);
+    try {
+      // U5-01 Zombie Resurrection Fix: cancel any queued 180ms persistTimer & bump vaultGeneration FIRST!
+      if (persistTimer !== null) {
+        clearTimeout(persistTimer);
+        persistTimer = null;
+      }
+      pendingPersistTicket = null;
+      const nextVaultGen = scopeEpochGuard.bumpVaultGeneration();
+      const targetScope = getActiveStorageScope();
+      const deletedAt = new Date().toISOString();
+
+      let deletedActive = false;
+      let nextProjectsSnapshot: StudioProject[] = [];
+
+      set((s) => {
+        const remaining = s.projects.filter((p) => p.id !== id);
+        nextProjectsSnapshot = remaining;
+        deletedActive = s.activeProjectId === id;
+        const fallback = remaining[0] ?? null;
+        if (deletedActive) {
+          scopeEpochGuard.advanceNavigation();
+          timelapseRecorder.setProject(fallback?.id ?? null);
+        } else {
+          scopeEpochGuard.advanceScene();
+        }
+        const fallbackInk =
+          fallback?.frames[0]?.layers.find((l) => l.role === 'ink') ??
+          fallback?.frames[0]?.layers[0] ??
+          null;
+        return {
+          projects: remaining,
+          activeProjectId: deletedActive ? fallback?.id ?? null : s.activeProjectId,
+          activeFrameIndex: deletedActive ? 0 : s.activeFrameIndex,
+          activeLayerId: deletedActive ? fallbackInk?.id ?? null : s.activeLayerId,
+          lastDeletedFrame: s.lastDeletedFrame?.projectId === id ? null : s.lastDeletedFrame,
+          autoSwitchedLayer: null,
+          loopRange: null,
+          isPlaying: false,
+          playbackFrameIndex: null,
+          mode: deletedActive ? 'desk' : s.mode,
+        };
+      });
+
+      await recordLocalTombstone(targetScope, id, deletedAt);
+      const currentLiveFiltered = get().projects.filter((p) => p.id !== id);
+      await saveAllProjectsForScope(
+        targetScope,
+        currentLiveFiltered.length > 0 ? currentLiveFiltered : nextProjectsSnapshot,
+        {
+          replaceExact: true,
+          vaultGeneration: nextVaultGen,
+        }
+      );
+
+      _lastSyncedTabDigest = computeProjectsDigest(get().projects);
+      publishTabSyncMessage({
+        type: 'PROJECT_DELETED',
+        scope: targetScope,
+        projectId: id,
+        deletedAt,
+      });
+
+      void sweepUnreferencedBlobs(get().projects, {
+        scope: targetScope,
+        extraProtectedKeys: collectProtectedUndoBlobKeys(get().lastDeletedFrame),
+      }).catch(() => {});
+
+      const user = get().cloudUser;
+      if (user && user.id === targetScope) {
+        const delRes = await deleteCloudProject(user.id, id);
+        if (!delRes.ok && get().cloudUser?.id === user.id) {
+          const loc = get().locale;
+          const errKey = delRes.errorKey ?? 'cloudErrNetworkOffline';
+          set({
+            cloudSyncStatus: delRes.status,
+            cloudSyncErrorKey: errKey,
+            cloudSyncErrorMessage: translate(loc, errKey),
+          });
+        }
+      }
+    } catch {
+      // Never leak UnhandledRejection (`ORG-VETO-03`)
     }
-    const fallback = remaining[0] ?? null;
-    const deletedActive = get().activeProjectId === id;
-    if (deletedActive) {
-      ++_navEpoch;
-      timelapseRecorder.setProject(fallback?.id ?? null);
-    }
-    const fallbackInk =
-      fallback?.frames[0]?.layers.find((l) => l.role === 'ink') ??
-      fallback?.frames[0]?.layers[0] ??
-      null;
-    set({
-      projects: remaining,
-      activeProjectId: deletedActive ? fallback?.id ?? null : get().activeProjectId,
-      activeFrameIndex: deletedActive ? 0 : get().activeFrameIndex,
-      activeLayerId: deletedActive ? fallbackInk?.id ?? null : get().activeLayerId,
-      autoSwitchedLayer: null,
-      loopRange: null,
-      isPlaying: false,
-      playbackFrameIndex: null,
-      mode: deletedActive ? 'desk' : get().mode,
-    });
   },
 
   renameProject: (id, name) => {
     const trimmed = name.trim();
     if (!trimmed) return;
+    markProjectDirtyInTab(id);
     const next = get().projects.map((p) =>
-      p.id === id ? { ...p, name: trimmed, updatedAt: new Date().toISOString() } : p
+      p.id === id
+        ? {
+            ...p,
+            name: trimmed,
+            isUntouchedStarterDemo: false,
+            updatedAt: new Date().toISOString(),
+          }
+        : p
     );
     schedulePersist(next);
     set({ projects: next });
@@ -1637,8 +2687,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   updateProjectSettings: (patch) => {
     const pid = get().activeProjectId;
     if (!pid) return;
+    markProjectDirtyInTab(pid);
     const next = get().projects.map((p) =>
-      p.id === pid ? { ...p, ...patch, updatedAt: new Date().toISOString() } : p
+      p.id === pid
+        ? {
+            ...p,
+            ...patch,
+            isUntouchedStarterDemo: false,
+            updatedAt: new Date().toISOString(),
+          }
+        : p
     );
     schedulePersist(next);
     set({ projects: next });
@@ -1649,7 +2707,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (!target) {
       target = get().createProject(translate(get().locale, 'storeSamplePaperName'), '16:9', 12);
     }
-    ++_navEpoch;
+    scopeEpochGuard.advanceNavigation();
     triggerIdleWebGLTrimFor2DMode('paper');
     set({
       activeProjectId: target.id,
@@ -1660,378 +2718,583 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   openSampleMeshPuppetDemo: async () => {
-    let navEpoch = ++_navEpoch;
-    await flushActiveCanvasNow();
-    if (_navEpoch !== navEpoch) return;
+    try {
+      scopeEpochGuard.advanceNavigation();
+      let ticket = scopeEpochGuard.issueTicket('nav');
+      await flushActiveCanvasNow();
+      if (!ticket.isCurrentNav()) return;
 
-    let target = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
-    if (!target) {
-      const title = translate(get().locale, 'storeMyLivePuppetName');
-      target = get().createProject(title, '16:9', 12);
-      navEpoch = _navEpoch;
-    }
-    const hasAnyRig = (target.meshRigs?.length ?? 0) > 0;
-    if (!hasAnyRig) {
-      const { createSampleMeshWarpRig } = await import('../engine/starterPresets');
-      if (_navEpoch !== navEpoch) return;
-      const sampleRig = await createSampleMeshWarpRig();
-      if (_navEpoch !== navEpoch) return;
-
-      const latestTarget = get().projects.find((p) => p.id === target!.id);
-      if (!latestTarget) return;
-      const alreadyRigged = (latestTarget.meshRigs?.length ?? 0) > 0;
-      const nextProjects = alreadyRigged
-        ? get().projects
-        : get().projects.map((p) =>
-            p.id === target!.id
-              ? {
-                  ...p,
-                  meshRigs: [sampleRig, ...(p.meshRigs ?? [])],
-                  updatedAt: new Date().toISOString(),
-                }
-              : p
-          );
-      if (!alreadyRigged) {
-        schedulePersist(nextProjects);
+      let target = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+      if (!target) {
+        const title = translate(get().locale, 'storeMyLivePuppetName');
+        target = get().createProject(title, '16:9', 12);
+        ticket = scopeEpochGuard.issueTicket('nav');
       }
-      set({
-        projects: nextProjects,
-        activeProjectId: target.id,
-        mode: 'puppet',
-        isPlaying: false,
-      });
-      get().notify(translate(get().locale, 'storeLivePuppetReadyToast'));
-    } else if (_navEpoch === navEpoch) {
-      set({ activeProjectId: target.id, mode: 'puppet', isPlaying: false });
+      const hasAnyRig = (target.meshRigs?.length ?? 0) > 0;
+      if (!hasAnyRig) {
+        const { createSampleMeshWarpRig } = await import('../engine/starterPresets');
+        if (!ticket.isCurrentNav()) return;
+        const sampleRig = await createSampleMeshWarpRig();
+        if (!ticket.isCurrentNav()) return;
+
+        const latestTarget = get().projects.find((p) => p.id === target!.id);
+        if (!latestTarget) return;
+        const alreadyRigged = (latestTarget.meshRigs?.length ?? 0) > 0;
+        const nextProjects = alreadyRigged
+          ? get().projects
+          : get().projects.map((p) =>
+              p.id === target!.id
+                ? {
+                    ...p,
+                    isUntouchedStarterDemo: false,
+                    meshRigs: [sampleRig, ...(p.meshRigs ?? [])],
+                    updatedAt: new Date().toISOString(),
+                  }
+                : p
+            );
+        if (!alreadyRigged) {
+          schedulePersist(nextProjects);
+        }
+        set({
+          projects: nextProjects,
+          activeProjectId: target.id,
+          mode: 'puppet',
+          isPlaying: false,
+        });
+        get().notify(translate(get().locale, 'storeLivePuppetReadyToast'));
+      } else if (ticket.isCurrentNav()) {
+        set({ activeProjectId: target.id, mode: 'puppet', isPlaying: false });
+      }
+    } catch {
+      // Never reject public store action (`ORG-VETO-03`)
     }
   },
 
   openBounceExerciseTemplate: async () => {
-    const navEpoch = ++_navEpoch;
-    const locale = get().locale;
-    const title = translate(locale, 'storeBounceDrillName');
-    const existing = get().projects.find((p) => p.name === title);
-    if (existing) {
+    try {
+      scopeEpochGuard.advanceNavigation();
+      const ticket = scopeEpochGuard.issueTicket('nav');
+      const locale = get().locale;
+      const title = translate(locale, 'storeBounceDrillName');
+      const existing = get().projects.find((p) => p.name === title);
+      if (existing) {
+        triggerIdleWebGLTrimFor2DMode('draw');
+        const ink =
+          existing.frames[0]?.layers.find((l) => l.role === 'ink') ?? existing.frames[0]?.layers[0];
+        set((s) => ({
+          activeProjectId: existing.id,
+          activeFrameIndex: 0,
+          activeLayerId: ink?.id ?? null,
+          mode: 'draw',
+          isPlaying: false,
+          guides: { ...s.guides, enabled: true, underlay: 'bounce' },
+        }));
+        return;
+      }
+
+      const drill = {
+        ...normalizeProject(await createBounceExerciseProject(title)),
+        isUntouchedStarterDemo: false,
+      };
+      if (!ticket.isCurrentNav()) return;
       triggerIdleWebGLTrimFor2DMode('draw');
-      const ink =
-        existing.frames[0]?.layers.find((l) => l.role === 'ink') ?? existing.frames[0]?.layers[0];
+      markProjectDirtyInTab(drill.id, ticket.activeScope);
+      const next = [drill, ...get().projects];
+      schedulePersist(next);
+      const ink = drill.frames[0]?.layers.find((l) => l.role === 'ink') ?? drill.frames[0]?.layers[0];
       set((s) => ({
-        activeProjectId: existing.id,
+        projects: next,
+        activeProjectId: drill.id,
         activeFrameIndex: 0,
         activeLayerId: ink?.id ?? null,
+        loopRange: null,
         mode: 'draw',
         isPlaying: false,
         guides: { ...s.guides, enabled: true, underlay: 'bounce' },
       }));
-      return;
+      get().notify(translate(locale, 'storeBounceGuideToast'));
+    } catch {
+      // Never reject public store action (`ORG-VETO-03`)
     }
-
-    const drill = normalizeProject(await createBounceExerciseProject(title));
-    if (_navEpoch !== navEpoch) return;
-    triggerIdleWebGLTrimFor2DMode('draw');
-    const next = [drill, ...get().projects];
-    schedulePersist(next);
-    const ink = drill.frames[0]?.layers.find((l) => l.role === 'ink') ?? drill.frames[0]?.layers[0];
-    set((s) => ({
-      projects: next,
-      activeProjectId: drill.id,
-      activeFrameIndex: 0,
-      activeLayerId: ink?.id ?? null,
-      loopRange: null,
-      mode: 'draw',
-      isPlaying: false,
-      guides: { ...s.guides, enabled: true, underlay: 'bounce' },
-    }));
-    get().notify(translate(locale, 'storeBounceGuideToast'));
   },
 
   openFilmDirectorDemo: async () => {
-    let navEpoch = ++_navEpoch;
-    await flushActiveCanvasNow();
-    if (_navEpoch !== navEpoch) return;
+    try {
+      scopeEpochGuard.advanceNavigation();
+      let ticket = scopeEpochGuard.issueTicket('nav');
+      await flushActiveCanvasNow();
+      if (!ticket.isCurrentNav()) return;
 
-    let target = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
-    if (!target) {
-      const title = translate(get().locale, 'storeMyShortFilmName');
-      target = get().createProject(title, '16:9', 12);
-      navEpoch = _navEpoch;
-    }
-    if (!target.filmGraph) {
-      const { compileDirectorPromptToFilmGraph, DIRECTOR_PRESETS } = await import('../engine/film25dEngine');
-      if (_navEpoch !== navEpoch) return;
-      const graph = compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt);
-      const latestTarget = get().projects.find((p) => p.id === target!.id);
-      if (!latestTarget) return;
-      const nextProjects = latestTarget.filmGraph
-        ? get().projects
-        : get().projects.map((p) =>
-            p.id === target!.id ? { ...p, filmGraph: graph, updatedAt: new Date().toISOString() } : p
-          );
-      if (!latestTarget.filmGraph) {
-        schedulePersist(nextProjects);
+      let target = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+      if (!target) {
+        const title = translate(get().locale, 'storeMyShortFilmName');
+        target = get().createProject(title, '16:9', 12);
+        ticket = scopeEpochGuard.issueTicket('nav');
       }
-      set({ projects: nextProjects, activeProjectId: target.id, mode: 'film', isPlaying: false });
-    } else if (_navEpoch === navEpoch) {
-      set({ activeProjectId: target.id, mode: 'film', isPlaying: false });
+      if (!target.filmGraph) {
+        const { compileDirectorPromptToFilmGraph, DIRECTOR_PRESETS } = await import(
+          '../engine/film25dEngine'
+        );
+        if (!ticket.isCurrentNav()) return;
+        const graph = compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt);
+        const latestTarget = get().projects.find((p) => p.id === target!.id);
+        if (!latestTarget) return;
+        const nextProjects = latestTarget.filmGraph
+          ? get().projects
+          : get().projects.map((p) =>
+              p.id === target!.id
+                ? {
+                    ...p,
+                    isUntouchedStarterDemo: false,
+                    filmGraph: graph,
+                    updatedAt: new Date().toISOString(),
+                  }
+                : p
+            );
+        if (!latestTarget.filmGraph) {
+          schedulePersist(nextProjects);
+        }
+        set({ projects: nextProjects, activeProjectId: target.id, mode: 'film', isPlaying: false });
+      } else if (ticket.isCurrentNav()) {
+        set({ activeProjectId: target.id, mode: 'film', isPlaying: false });
+      }
+    } catch {
+      // Never reject public store action (`ORG-VETO-03`)
     }
   },
 
   updateFilmGraph: (filmGraph) => {
     const pid = get().activeProjectId;
     if (!pid) return;
+    markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((p) =>
-      p.id === pid ? { ...p, filmGraph, updatedAt: new Date().toISOString() } : p
+      p.id === pid
+        ? {
+            ...p,
+            isUntouchedStarterDemo: false,
+            filmGraph,
+            updatedAt: new Date().toISOString(),
+          }
+        : p
     );
     schedulePersist(nextProjects);
     set({ projects: nextProjects });
   },
 
   commitDeskSketchToProject: async (sketchCanvas, frameIndex) => {
-    let target = get().projects[0];
-    if (!target) {
-      target = get().createProject(translate(get().locale, 'storeFirstSketchName'), '16:9', 12);
-    }
-    const navEpoch = ++_navEpoch;
-    const safeIdx = Math.max(0, Math.min(target.frames.length - 1, frameIndex));
-    const frame = target.frames[safeIdx];
-    const inkLayer = frame.layers.find((l) => l.role === 'ink') ?? frame.layers[frame.layers.length - 1];
-    if (!inkLayer) return;
-
-    // Composite existing ink layer + new live desk sketch at native project resolution
-    const comp = document.createElement('canvas');
-    comp.width = target.width;
-    comp.height = target.height;
-    const ctx = comp.getContext('2d')!;
-    if (inkLayer.blobKey) {
-      const existingBmp = await getBlobBitmap(inkLayer.blobKey);
-      if (existingBmp) ctx.drawImage(existingBmp, 0, 0, target.width, target.height);
-    }
-    ctx.drawImage(sketchCanvas, 0, 0, target.width, target.height);
-
-    const newInkKey = await saveBlob(await canvasToPngBlob(comp));
-
-    // Re-render frame thumbnail including all visible layers + updated ink
-    const thumb = document.createElement('canvas');
-    thumb.width = 512;
-    thumb.height = Math.max(144, Math.round((target.height / target.width) * 512));
-    const tctx = thumb.getContext('2d')!;
-    tctx.fillStyle = target.paperColor || '#F7F3E9';
-    tctx.fillRect(0, 0, thumb.width, thumb.height);
-    for (const l of frame.layers) {
-      if (!l.visible) continue;
-      if (l.id === inkLayer.id) {
-        tctx.save();
-        tctx.globalAlpha = l.opacity;
-        tctx.drawImage(comp, 0, 0, thumb.width, thumb.height);
-        tctx.restore();
-      } else if (l.blobKey) {
-        const bmp = await getBlobBitmap(l.blobKey);
-        if (bmp) {
-          tctx.save();
-          tctx.globalAlpha = l.opacity;
-          tctx.drawImage(bmp, 0, 0, thumb.width, thumb.height);
-          tctx.restore();
-        }
+    try {
+      let target = get().projects[0];
+      if (!target) {
+        target = get().createProject(translate(get().locale, 'storeFirstSketchName'), '16:9', 12);
       }
-    }
-    const newThumbKey = await saveBlob(await canvasToWebpOrJpegBlob(thumb, 0.88));
+      scopeEpochGuard.advanceNavigation();
+      const ticket = scopeEpochGuard.issueTicket('nav');
+      const targetPid = target.id;
+      const targetNorm = normalizeProject(target);
+      const targetSid = targetNorm.activeSceneId;
+      const safeIdx = Math.max(0, Math.min(targetNorm.frames.length - 1, frameIndex));
+      const frame = targetNorm.frames[safeIdx];
+      const inkLayer =
+        frame?.layers.find((l) => l.role === 'ink') ?? frame?.layers[frame.layers.length - 1];
+      if (!frame || !inkLayer) return;
 
-    const nextProjects = get().projects.map((p) => {
-      if (p.id !== target!.id) return p;
-      return patchActiveScene(p, (sc) => ({
-        ...sc,
-        frames: sc.frames.map((f, idx) =>
-          idx !== safeIdx
-            ? f
-            : {
-                ...f,
-                thumbKey: newThumbKey,
-                layers: f.layers.map((l) =>
-                  l.id === inkLayer.id ? { ...l, blobKey: newInkKey } : l
-                ),
+      await withTransientBlobLease(
+        async (lease) => {
+          const comp = document.createElement('canvas');
+          comp.width = targetNorm.width;
+          comp.height = targetNorm.height;
+          const ctx = comp.getContext('2d')!;
+          if (inkLayer.blobKey) {
+            const existingBmp = await getBlobBitmap(inkLayer.blobKey);
+            if (!ticket.isCurrentNav()) {
+              comp.width = 0;
+              comp.height = 0;
+              throw new StaleScopeEpochError(
+                ticket.activeScope,
+                ticket.authEpoch,
+                scopeEpochGuard.getSnapshot().activeScope,
+                scopeEpochGuard.getSnapshot().authEpoch
+              );
+            }
+            if (existingBmp) ctx.drawImage(existingBmp, 0, 0, targetNorm.width, targetNorm.height);
+          }
+          ctx.drawImage(sketchCanvas, 0, 0, targetNorm.width, targetNorm.height);
+
+          const newInkKey = await lease.saveLeasedBlob(await canvasToPngBlob(comp));
+          if (!ticket.isCurrentNav()) {
+            comp.width = 0;
+            comp.height = 0;
+            throw new StaleScopeEpochError(
+              ticket.activeScope,
+              ticket.authEpoch,
+              scopeEpochGuard.getSnapshot().activeScope,
+              scopeEpochGuard.getSnapshot().authEpoch
+            );
+          }
+
+          const thumb = document.createElement('canvas');
+          thumb.width = 512;
+          thumb.height = Math.max(144, Math.round((targetNorm.height / targetNorm.width) * 512));
+          const tctx = thumb.getContext('2d')!;
+          tctx.fillStyle = targetNorm.paperColor || '#F7F3E9';
+          tctx.fillRect(0, 0, thumb.width, thumb.height);
+          for (const l of frame.layers) {
+            if (!l.visible) continue;
+            if (l.id === inkLayer.id) {
+              tctx.save();
+              tctx.globalAlpha = l.opacity;
+              tctx.drawImage(comp, 0, 0, thumb.width, thumb.height);
+              tctx.restore();
+            } else if (l.blobKey) {
+              const bmp = await getBlobBitmap(l.blobKey);
+              if (bmp) {
+                tctx.save();
+                tctx.globalAlpha = l.opacity;
+                tctx.drawImage(bmp, 0, 0, thumb.width, thumb.height);
+                tctx.restore();
               }
-        ),
-      }));
-    });
-    schedulePersist(nextProjects);
-    if (_navEpoch !== navEpoch) {
-      set({ projects: nextProjects });
-      return;
-    }
-    triggerIdleWebGLTrimFor2DMode('draw');
-    set({
-      projects: nextProjects,
-      activeProjectId: target.id,
-      activeFrameIndex: safeIdx,
-      activeLayerId: inkLayer.id,
-      mode: 'draw',
-      isPlaying: false,
-    });
-    const locale = get().locale;
-    get().notify(translateFmt(locale, 'storeInkedFrameToast', { num: safeIdx + 1 }));
-  },
+            }
+          }
+          comp.width = 0;
+          comp.height = 0;
 
-  commitDeskSketchToStudio: async (sketchCanvas, destination, title) => {
-    const locale = get().locale;
-    const defaultTitle = title?.trim() || translate(locale, 'storeMyLiveSketchName');
+          const newThumbKey = await lease.saveLeasedBlob(await canvasToWebpOrJpegBlob(thumb, 0.88));
+          thumb.width = 0;
+          thumb.height = 0;
 
-    // Crop sketch tightly around drawn pixels with generous margin for puppet/film actors
-    if (destination === 'draw') {
-      const proj = get().createProject(defaultTitle, '16:9', 12);
-      const navEpoch = ++_navEpoch;
-      const frame = proj.frames[0];
-      const inkLayer = frame.layers.find((l) => l.role === 'ink') ?? frame.layers[frame.layers.length - 1];
-      const comp = document.createElement('canvas');
-      comp.width = proj.width;
-      comp.height = proj.height;
-      comp.getContext('2d')!.drawImage(sketchCanvas, 0, 0, proj.width, proj.height);
-      const inkKey = await saveBlob(await canvasToPngBlob(comp));
+          // U5-06 Fix: If navigation or auth epoch changed, rollback leased blobs & abort ALL state mutation!
+          if (!ticket.isCurrentNav()) {
+            throw new StaleScopeEpochError(
+              ticket.activeScope,
+              ticket.authEpoch,
+              scopeEpochGuard.getSnapshot().activeScope,
+              scopeEpochGuard.getSnapshot().authEpoch
+            );
+          }
 
-      const thumb = document.createElement('canvas');
-      thumb.width = 512;
-      thumb.height = Math.max(144, Math.round((proj.height / proj.width) * 512));
-      const tctx = thumb.getContext('2d')!;
-      tctx.fillStyle = proj.paperColor;
-      tctx.fillRect(0, 0, thumb.width, thumb.height);
-      tctx.drawImage(comp, 0, 0, thumb.width, thumb.height);
-      const thumbKey = await saveBlob(await canvasToWebpOrJpegBlob(thumb, 0.88));
+          lease.commit();
+          markProjectDirtyInTab(targetPid, ticket.activeScope);
 
-      const nextProjects = get().projects.map((p) =>
-        p.id === proj.id
-          ? patchActiveScene(p, (sc) => ({
+          const nextProjects = get().projects.map((p) => {
+            if (p.id !== targetPid) return p;
+            return patchSceneById(p, targetSid, (sc) => ({
               ...sc,
               frames: sc.frames.map((f, idx) =>
-                idx !== 0
+                idx !== safeIdx
                   ? f
                   : {
                       ...f,
-                      thumbKey,
+                      thumbKey: newThumbKey,
                       layers: f.layers.map((l) =>
-                        l.id === inkLayer.id ? { ...l, blobKey: inkKey } : l
+                        l.id === inkLayer.id ? { ...l, blobKey: newInkKey } : l
                       ),
                     }
               ),
-            }))
-          : p
-      );
-      schedulePersist(nextProjects);
-      if (_navEpoch !== navEpoch) {
-        set({ projects: nextProjects });
-        return;
-      }
-      triggerIdleWebGLTrimFor2DMode('draw');
-      set({
-        projects: nextProjects,
-        activeProjectId: proj.id,
-        activeFrameIndex: 0,
-        activeLayerId: inkLayer.id,
-        mode: 'draw',
-        isPlaying: false,
-      });
-      get().notify(translate(locale, 'storeOpenedDrawToast'));
-      return;
-    }
-
-    let navEpoch = ++_navEpoch;
-    const { prepareCharacterCanvas } = await import('../engine/characterIntakeEngine');
-    const prepared = prepareCharacterCanvas(sketchCanvas, { maxDim: 768, stripPaper: false });
-    const cropped = prepared.canvas;
-    const anatomy = prepared.anatomy;
-    const blobKey = await saveBlob(await canvasToPngBlob(cropped));
-
-    let target = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
-    if (!target && _navEpoch === navEpoch) {
-      target = get().createProject(defaultTitle, '16:9', 12);
-      navEpoch = ++_navEpoch;
-    }
-    if (!target) return;
-
-    if (destination === 'puppet') {
-      const { createAnatomyMeshPins, generateMeshPresetFrames } = await import('../engine/meshWarpEngine');
-      const pins = createAnatomyMeshPins(anatomy, 'humanoid');
-      const totalFrames = 24;
-      const rig: MeshWarpRig = {
-        id: makeId('mrg'),
-        name: defaultTitle,
-        sourceBlobKey: blobKey,
-        sourceW: cropped.width,
-        sourceH: cropped.height,
-        pins,
-        frames: generateMeshPresetFrames(pins, totalFrames, 'dance'),
-        totalFrames,
-        lineBoil: 0.35,
-        mouthPos: {
-          x: Number(anatomy.mouthX.toFixed(3)),
-          y: Number(anatomy.mouthY.toFixed(3)),
-          scale: Number(anatomy.mouthScale.toFixed(2)),
+            }));
+          });
+          schedulePersist(nextProjects);
+          triggerIdleWebGLTrimFor2DMode('draw');
+          set({
+            projects: nextProjects,
+            activeProjectId: targetPid,
+            activeFrameIndex: safeIdx,
+            activeLayerId: inkLayer.id,
+            mode: 'draw',
+            isPlaying: false,
+          });
+          get().notify(
+            translateFmt(get().locale, 'storeInkedFrameToast', { num: safeIdx + 1 })
+          );
         },
-        autoBlink: true,
-      };
-      const nextProjects = get().projects.map((p) =>
-        p.id === target!.id
-          ? {
-              ...p,
-              meshRigs: [rig, ...(p.meshRigs ?? [])],
-              updatedAt: new Date().toISOString(),
-            }
-          : p
+        { scope: ticket.activeScope, rollbackOnError: true }
       );
-      schedulePersist(nextProjects);
-      if (_navEpoch !== navEpoch) {
-        set({ projects: nextProjects });
+    } catch {
+      // Cancelled epoch or storage failure cleanly rolled back (`0` UnhandledRejection)
+    }
+  },
+
+  commitDeskSketchToStudio: async (sketchCanvas, destination, title) => {
+    try {
+      const locale = get().locale;
+      const defaultTitle = title?.trim() || translate(locale, 'storeMyLiveSketchName');
+
+      scopeEpochGuard.advanceNavigation();
+      const ticket = scopeEpochGuard.issueTicket('nav');
+
+      if (destination === 'draw') {
+        const dim = ASPECT_DIMENSIONS['16:9'];
+        await withTransientBlobLease(
+          async (lease) => {
+            const comp = document.createElement('canvas');
+            comp.width = dim.w;
+            comp.height = dim.h;
+            comp.getContext('2d')!.drawImage(sketchCanvas, 0, 0, dim.w, dim.h);
+            const inkKey = await lease.saveLeasedBlob(await canvasToPngBlob(comp));
+
+            if (!ticket.isCurrentNav()) {
+              comp.width = 0;
+              comp.height = 0;
+              throw new StaleScopeEpochError(
+                ticket.activeScope,
+                ticket.authEpoch,
+                scopeEpochGuard.getSnapshot().activeScope,
+                scopeEpochGuard.getSnapshot().authEpoch
+              );
+            }
+
+            const thumb = document.createElement('canvas');
+            thumb.width = 512;
+            thumb.height = Math.max(144, Math.round((dim.h / dim.w) * 512));
+            const tctx = thumb.getContext('2d')!;
+            tctx.fillStyle = '#F7F3E9';
+            tctx.fillRect(0, 0, thumb.width, thumb.height);
+            tctx.drawImage(comp, 0, 0, thumb.width, thumb.height);
+            comp.width = 0;
+            comp.height = 0;
+            const thumbKey = await lease.saveLeasedBlob(await canvasToWebpOrJpegBlob(thumb, 0.88));
+            thumb.width = 0;
+            thumb.height = 0;
+
+            if (!ticket.isCurrentNav()) {
+              throw new StaleScopeEpochError(
+                ticket.activeScope,
+                ticket.authEpoch,
+                scopeEpochGuard.getSnapshot().activeScope,
+                scopeEpochGuard.getSnapshot().authEpoch
+              );
+            }
+
+            lease.commit();
+            const proj = get().createProject(defaultTitle, '16:9', 12);
+            const frame = proj.frames[0];
+            const inkLayer =
+              frame.layers.find((l) => l.role === 'ink') ?? frame.layers[frame.layers.length - 1];
+
+            const nextProjects = get().projects.map((p) =>
+              p.id === proj.id
+                ? patchActiveScene(p, (sc) => ({
+                    ...sc,
+                    frames: sc.frames.map((f, idx) =>
+                      idx !== 0
+                        ? f
+                        : {
+                            ...f,
+                            thumbKey,
+                            layers: f.layers.map((l) =>
+                              l.id === inkLayer.id ? { ...l, blobKey: inkKey } : l
+                            ),
+                          }
+                    ),
+                  }))
+                : p
+            );
+            schedulePersist(nextProjects);
+            triggerIdleWebGLTrimFor2DMode('draw');
+            set({
+              projects: nextProjects,
+              activeProjectId: proj.id,
+              activeFrameIndex: 0,
+              activeLayerId: inkLayer.id,
+              mode: 'draw',
+              isPlaying: false,
+            });
+            get().notify(translate(locale, 'storeOpenedDrawToast'));
+          },
+          { scope: ticket.activeScope, rollbackOnError: true }
+        );
         return;
       }
-      set({
-        projects: nextProjects,
-        activeProjectId: target.id,
-        mode: 'puppet',
-        isPlaying: false,
-      });
-      get().notify(translate(locale, 'storeOpenedPuppetToast'));
-      return;
-    }
 
-    // destination === 'film'
-    const { compileDirectorPromptToFilmGraph, DIRECTOR_PRESETS, extractStyleDNAFromPixels } =
-      await import('../engine/film25dEngine');
-    const cctx = cropped.getContext('2d')!;
-    const rgba = cctx.getImageData(0, 0, cropped.width, cropped.height).data;
-    const styleDna = extractStyleDNAFromPixels(rgba, cropped.width, cropped.height);
-    const baseGraph = compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt, {
-      id: makeId('act'),
-      name: defaultTitle,
-      sourceBlobKey: blobKey,
-      sourceW: cropped.width,
-      sourceH: cropped.height,
-      styleDna,
-      rigidHeadEndY: anatomy.headEndV,
-      secondaryPhysics: false,
-      decomposed: null,
-    });
-    const nextProjects = get().projects.map((p) =>
-      p.id === target!.id
-        ? { ...p, filmGraph: baseGraph, updatedAt: new Date().toISOString() }
-        : p
-    );
-    schedulePersist(nextProjects);
-    if (_navEpoch !== navEpoch) {
-      set({ projects: nextProjects });
-      return;
+      await withTransientBlobLease(
+        async (lease) => {
+          const { prepareCharacterCanvas } = await import('../engine/characterIntakeEngine');
+          if (!ticket.isCurrentNav()) {
+            throw new StaleScopeEpochError(
+              ticket.activeScope,
+              ticket.authEpoch,
+              scopeEpochGuard.getSnapshot().activeScope,
+              scopeEpochGuard.getSnapshot().authEpoch
+            );
+          }
+
+          const prepared = prepareCharacterCanvas(sketchCanvas, {
+            maxDim: 768,
+            stripPaper: false,
+          });
+          const cropped = prepared.canvas;
+          const anatomy = prepared.anatomy;
+          const blobKey = await lease.saveLeasedBlob(await canvasToPngBlob(cropped));
+
+          if (!ticket.isCurrentNav()) {
+            cropped.width = 0;
+            cropped.height = 0;
+            throw new StaleScopeEpochError(
+              ticket.activeScope,
+              ticket.authEpoch,
+              scopeEpochGuard.getSnapshot().activeScope,
+              scopeEpochGuard.getSnapshot().authEpoch
+            );
+          }
+
+          if (destination === 'puppet') {
+            const { createAnatomyMeshPins, generateMeshPresetFrames } = await import(
+              '../engine/meshWarpEngine'
+            );
+            if (!ticket.isCurrentNav()) {
+              cropped.width = 0;
+              cropped.height = 0;
+              throw new StaleScopeEpochError(
+                ticket.activeScope,
+                ticket.authEpoch,
+                scopeEpochGuard.getSnapshot().activeScope,
+                scopeEpochGuard.getSnapshot().authEpoch
+              );
+            }
+
+            const pins = createAnatomyMeshPins(anatomy, 'humanoid');
+            const totalFrames = 24;
+            const rig: MeshWarpRig = {
+              id: makeId('mrg'),
+              name: defaultTitle,
+              sourceBlobKey: blobKey,
+              sourceW: cropped.width,
+              sourceH: cropped.height,
+              pins,
+              frames: generateMeshPresetFrames(pins, totalFrames, 'dance'),
+              totalFrames,
+              lineBoil: 0.35,
+              mouthPos: {
+                x: Number(anatomy.mouthX.toFixed(3)),
+                y: Number(anatomy.mouthY.toFixed(3)),
+                scale: Number(anatomy.mouthScale.toFixed(2)),
+              },
+              autoBlink: true,
+            };
+            cropped.width = 0;
+            cropped.height = 0;
+
+            if (!ticket.isCurrentNav()) {
+              throw new StaleScopeEpochError(
+                ticket.activeScope,
+                ticket.authEpoch,
+                scopeEpochGuard.getSnapshot().activeScope,
+                scopeEpochGuard.getSnapshot().authEpoch
+              );
+            }
+
+            let target =
+              get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+            if (!target) {
+              target = get().createProject(defaultTitle, '16:9', 12);
+            }
+            lease.commit();
+            markProjectDirtyInTab(target.id, ticket.activeScope);
+
+            const nextProjects = get().projects.map((p) =>
+              p.id === target!.id
+                ? {
+                    ...p,
+                    isUntouchedStarterDemo: false,
+                    meshRigs: [rig, ...(p.meshRigs ?? [])],
+                    updatedAt: new Date().toISOString(),
+                  }
+                : p
+            );
+            schedulePersist(nextProjects);
+            set({
+              projects: nextProjects,
+              activeProjectId: target.id,
+              mode: 'puppet',
+              isPlaying: false,
+            });
+            get().notify(translate(locale, 'storeOpenedPuppetToast'));
+            return;
+          }
+
+          // destination === 'film'
+          const { compileDirectorPromptToFilmGraph, DIRECTOR_PRESETS, extractStyleDNAFromPixels } =
+            await import('../engine/film25dEngine');
+          if (!ticket.isCurrentNav()) {
+            cropped.width = 0;
+            cropped.height = 0;
+            throw new StaleScopeEpochError(
+              ticket.activeScope,
+              ticket.authEpoch,
+              scopeEpochGuard.getSnapshot().activeScope,
+              scopeEpochGuard.getSnapshot().authEpoch
+            );
+          }
+
+          const cctx = cropped.getContext('2d')!;
+          const rgba = cctx.getImageData(0, 0, cropped.width, cropped.height).data;
+          const styleDna = extractStyleDNAFromPixels(rgba, cropped.width, cropped.height);
+          const cw = cropped.width;
+          const ch = cropped.height;
+          cropped.width = 0;
+          cropped.height = 0;
+
+          const baseGraph = compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt, {
+            id: makeId('act'),
+            name: defaultTitle,
+            sourceBlobKey: blobKey,
+            sourceW: cw,
+            sourceH: ch,
+            styleDna,
+            rigidHeadEndY: anatomy.headEndV,
+            secondaryPhysics: false,
+            decomposed: null,
+          });
+
+          if (!ticket.isCurrentNav()) {
+            throw new StaleScopeEpochError(
+              ticket.activeScope,
+              ticket.authEpoch,
+              scopeEpochGuard.getSnapshot().activeScope,
+              scopeEpochGuard.getSnapshot().authEpoch
+            );
+          }
+
+          let target =
+            get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+          if (!target) {
+            target = get().createProject(defaultTitle, '16:9', 12);
+          }
+          lease.commit();
+          markProjectDirtyInTab(target.id, ticket.activeScope);
+
+          const nextProjects = get().projects.map((p) =>
+            p.id === target!.id
+              ? {
+                  ...p,
+                  isUntouchedStarterDemo: false,
+                  filmGraph: baseGraph,
+                  updatedAt: new Date().toISOString(),
+                }
+              : p
+          );
+          schedulePersist(nextProjects);
+          set({
+            projects: nextProjects,
+            activeProjectId: target.id,
+            mode: 'film',
+            isPlaying: false,
+          });
+          get().notify(translate(locale, 'storeOpenedFilmToast'));
+        },
+        { scope: ticket.activeScope, rollbackOnError: true }
+      );
+    } catch {
+      // Cancelled epoch or storage error rolled back cleanly (`0` UnhandledRejection)
     }
-    set({
-      projects: nextProjects,
-      activeProjectId: target.id,
-      mode: 'film',
-      isPlaying: false,
-    });
-    get().notify(translate(locale, 'storeOpenedFilmToast'));
   },
 
   addScene: (name) => {
+    scopeEpochGuard.advanceScene();
     void flushActiveCanvasNow();
     const pid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === pid);
-    if (!p) return;
+    if (!p || !pid) return;
+    markProjectDirtyInTab(pid);
     const norm = normalizeProject(p);
     const scList = norm.scenes ?? [];
     const newFrame = createBlankFrame();
@@ -2049,6 +3312,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       proj.id === pid
         ? {
             ...norm,
+            isUntouchedStarterDemo: false,
             scenes: [...scList, newSc],
             activeSceneId: newSc.id,
             frames: newSc.frames,
@@ -2073,6 +3337,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   selectScene: (sceneId) => {
+    scopeEpochGuard.advanceScene();
     void flushActiveCanvasNow();
     const pid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === pid);
@@ -2109,19 +3374,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   deleteScene: (sceneId) => {
+    scopeEpochGuard.advanceScene();
     void flushActiveCanvasNow();
     const pid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === pid);
-    if (!p) return;
+    if (!p || !pid) return;
     const norm = normalizeProject(p);
     const scList = norm.scenes ?? [];
     if (scList.length <= 1) return;
+    markProjectDirtyInTab(pid);
     const remaining = scList.filter((s) => s.id !== sceneId);
     const active = remaining.find((s) => s.id === norm.activeSceneId) ?? remaining[0];
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? {
             ...norm,
+            isUntouchedStarterDemo: false,
             scenes: remaining,
             activeSceneId: active.id,
             frames: active.frames,
@@ -2134,7 +3402,6 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         : proj
     );
     schedulePersist(nextProjects);
-    // Always re-bind activeLayerId to the remaining active scene's first frame so drawing never locks up!
     const nextInk =
       active.frames[0]?.layers.find((l) => l.role === 'ink') ?? active.frames[0]?.layers[0] ?? null;
     set({
@@ -2150,12 +3417,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   renameScene: (sceneId, name) => {
     const pid = get().activeProjectId;
-    if (!name.trim()) return;
+    if (!pid || !name.trim()) return;
+    markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) => {
       if (proj.id !== pid) return proj;
       const norm = normalizeProject(proj);
       return {
         ...norm,
+        isUntouchedStarterDemo: false,
         scenes: (norm.scenes ?? []).map((s) =>
           s.id === sceneId ? { ...s, name: name.trim() } : s
         ),
@@ -2168,6 +3437,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setSceneBackground: (blobKey) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? patchActiveScene(proj, (sc) => ({ ...sc, backgroundBlobKey: blobKey }))
@@ -2179,6 +3449,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setBackgroundParallax: (val) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const clamped = Math.max(0, Math.min(1, val));
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
@@ -2191,6 +3462,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   upsertCameraKeyframe: (kf) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? patchActiveScene(proj, (sc) => {
@@ -2209,6 +3481,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   clearCameraKeyframes: () => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? patchActiveScene(proj, (sc) => ({ ...sc, cameraKeyframes: [] }))
@@ -2220,6 +3493,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setFrameCameraShake: (frameIndex, strength) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? patchActiveScene(proj, (sc) => ({
@@ -2236,6 +3510,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setSceneAtmosphere: (atmosphere) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? patchActiveScene(proj, (sc) => ({ ...sc, atmosphere }))
@@ -2271,147 +3546,285 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   selectLayer: (layerId) => set({ activeLayerId: layerId, autoSwitchedLayer: null }),
 
   addFrameAfterCurrent: async (copyCurrent = false) => {
-    // Wait for any in-flight stroke persistence BEFORE cloning or switching so the last stroke is NEVER lost!
-    await flushActiveCanvasNow();
-    const { projects, activeProjectId, activeFrameIndex, activeLayerId } = get();
-    const p = projects.find((x) => x.id === activeProjectId);
-    if (!p) return;
+    try {
+      const ticket = scopeEpochGuard.issueTicket('scene');
+      const entryState = get();
+      const entryRawProj = entryState.projects.find((x) => x.id === entryState.activeProjectId);
+      if (!entryRawProj) return;
+      const entryNormProj = normalizeProject(entryRawProj);
+      const targetPid = entryNormProj.id;
+      const targetSid = entryNormProj.activeSceneId;
+      const capturedFrameIndex = entryState.activeFrameIndex;
+      const capturedLayerId = entryState.activeLayerId;
 
-    const prevFrame = p.frames[activeFrameIndex];
-    const prevRole = prevFrame?.layers.find((l) => l.id === activeLayerId)?.role ?? 'ink';
+      await flushActiveCanvasNow();
+      if (!ticket.isCurrentScope()) return;
 
-    let newFrame: CelFrame;
-    if (copyCurrent && prevFrame) {
-      const src = prevFrame;
-      const clonedLayers: CelLayer[] = [];
-      for (const l of src.layers) {
-        let newBlobKey: string | null = null;
-        if (l.blobKey) {
-          const b = await loadBlob(l.blobKey);
-          if (b) newBlobKey = await saveBlob(b);
-        }
-        clonedLayers.push({ ...l, id: makeId('lyr'), blobKey: newBlobKey });
-      }
-      let newThumbKey: string | null = null;
-      if (src.thumbKey) {
-        const tb = await loadBlob(src.thumbKey);
-        if (tb) newThumbKey = await saveBlob(tb);
-      }
-      newFrame = {
-        id: makeId('frm'),
-        hold: src.hold,
-        layers: clonedLayers,
-        thumbKey: newThumbKey,
-        note: src.note,
-        cameraShake: 0,
-      };
-    } else {
-      newFrame = createBlankFrame();
-    }
+      const postFlushRaw = get().projects.find((x) => x.id === targetPid);
+      if (!postFlushRaw) return;
+      const normProj = normalizeProject(postFlushRaw);
+      const targetSceneObj =
+        (normProj.scenes ?? []).find((sc) => sc.id === targetSid) ?? normProj.scenes?.[0];
+      const sceneFrames = targetSceneObj?.frames ?? normProj.frames;
+      const prevFrame = sceneFrames[Math.min(capturedFrameIndex, Math.max(0, sceneFrames.length - 1))];
+      const anchorFrameId = prevFrame?.id ?? null;
+      const prevRole = prevFrame?.layers.find((l) => l.id === capturedLayerId)?.role ?? 'ink';
 
-    const insertAt = Math.min(p.frames.length, activeFrameIndex + 1);
-    const nextProjects = get().projects.map((proj) =>
-      proj.id === p.id
-        ? patchActiveScene(proj, (sc) => {
-            const frames = [...sc.frames];
-            frames.splice(insertAt, 0, newFrame);
+      let newFrame: CelFrame;
+      if (copyCurrent && prevFrame) {
+        const src = prevFrame;
+        newFrame = await withTransientBlobLease(
+          async (lease) => {
+            const clonedLayers: CelLayer[] = [];
+            for (const l of src.layers) {
+              let newBlobKey: string | null = null;
+              if (l.blobKey) {
+                const b = await loadBlobForScope(ticket.activeScope, l.blobKey);
+                if (!ticket.isCurrentScope()) {
+                  throw new StaleScopeEpochError(
+                    ticket.activeScope,
+                    ticket.authEpoch,
+                    scopeEpochGuard.getSnapshot().activeScope,
+                    scopeEpochGuard.getSnapshot().authEpoch
+                  );
+                }
+                if (b) {
+                  newBlobKey = await lease.saveLeasedBlob(b);
+                }
+              }
+              clonedLayers.push({ ...l, id: makeId('lyr'), blobKey: newBlobKey });
+            }
+
+            let newThumbKey: string | null = null;
+            if (src.thumbKey) {
+              const tb = await loadBlobForScope(ticket.activeScope, src.thumbKey);
+              if (!ticket.isCurrentScope()) {
+                throw new StaleScopeEpochError(
+                  ticket.activeScope,
+                  ticket.authEpoch,
+                  scopeEpochGuard.getSnapshot().activeScope,
+                  scopeEpochGuard.getSnapshot().authEpoch
+                );
+              }
+              if (tb) {
+                newThumbKey = await lease.saveLeasedBlob(tb);
+              }
+            }
+
+            if (!ticket.isCurrentScope()) {
+              throw new StaleScopeEpochError(
+                ticket.activeScope,
+                ticket.authEpoch,
+                scopeEpochGuard.getSnapshot().activeScope,
+                scopeEpochGuard.getSnapshot().authEpoch
+              );
+            }
+
+            lease.commit();
             return {
-              ...sc,
-              frames,
-              cameraKeyframes: shiftCameraKeyframesOnInsert(sc.cameraKeyframes, insertAt),
+              id: makeId('frm'),
+              hold: src.hold,
+              layers: clonedLayers,
+              thumbKey: newThumbKey,
+              note: src.note,
+              cameraShake: 0,
             };
-          })
-        : proj
-    );
-    schedulePersist(nextProjects);
-    const matched =
-      newFrame.layers.find((l) => l.role === prevRole) ??
-      newFrame.layers.find((l) => l.role === 'ink') ??
-      newFrame.layers[0];
-    set({
-      projects: nextProjects,
-      activeFrameIndex: insertAt,
-      activeLayerId: matched.id,
-      autoSwitchedLayer: null,
-    });
+          },
+          { scope: ticket.activeScope, rollbackOnError: true }
+        );
+      } else {
+        newFrame = createBlankFrame();
+      }
+
+      if (!ticket.isCurrentScope()) return;
+
+      // U5-05 Scene Leak Fix: Always insert into the captured `(targetPid, targetSid)` scene,
+      // never into a different scene the user switched to mid-clone!
+      let resolvedInsertAt = Math.min(sceneFrames.length, capturedFrameIndex + 1);
+      markProjectDirtyInTab(targetPid, ticket.activeScope);
+
+      const nextProjects = get().projects.map((proj) => {
+        if (proj.id !== targetPid) return proj;
+        return patchSceneById(proj, targetSid, (sc) => {
+          const frames = [...sc.frames];
+          const anchorIdx = anchorFrameId
+            ? frames.findIndex((f) => f.id === anchorFrameId)
+            : -1;
+          const insIdx =
+            anchorIdx >= 0
+              ? anchorIdx + 1
+              : Math.min(frames.length, capturedFrameIndex + 1);
+          resolvedInsertAt = insIdx;
+          frames.splice(insIdx, 0, newFrame);
+          return {
+            ...sc,
+            frames,
+            cameraKeyframes: shiftCameraKeyframesOnInsert(sc.cameraKeyframes, insIdx),
+          };
+        });
+      });
+
+      schedulePersist(nextProjects);
+      const matched =
+        newFrame.layers.find((l) => l.role === prevRole) ??
+        newFrame.layers.find((l) => l.role === 'ink') ??
+        newFrame.layers[0];
+
+      const updatedProj = nextProjects.find((p) => p.id === targetPid);
+      const stillOnTargetScene =
+        ticket.isCurrentScene() &&
+        get().activeProjectId === targetPid &&
+        updatedProj?.activeSceneId === targetSid;
+
+      set({
+        projects: nextProjects,
+        ...(stillOnTargetScene
+          ? {
+              activeFrameIndex: resolvedInsertAt,
+              activeLayerId: matched.id,
+              autoSwitchedLayer: null,
+            }
+          : {}),
+      });
+    } catch (err) {
+      if (err instanceof StorageQuotaError) {
+        get().notify(translate(get().locale, 'storageQuotaExceededDesc'), 'error');
+      }
+    }
   },
 
   addImportedPaperFrames: async (items) => {
-    const pid = get().activeProjectId;
-    let targetProject = get().projects.find((x) => x.id === pid);
-    if (!targetProject) {
-      targetProject = get().createProject(translate(get().locale, 'storePaperAnimName'), '16:9', 12);
-    }
+    try {
+      if (!items || items.length === 0) return;
+      const pid = get().activeProjectId;
+      let targetProject = get().projects.find((x) => x.id === pid);
+      if (!targetProject) {
+        targetProject = get().createProject(
+          translate(get().locale, 'storePaperAnimName'),
+          '16:9',
+          12
+        );
+      }
 
-    const newFrames: CelFrame[] = [];
-    for (const item of items) {
-      const paperBlobKey = await saveBlob(item.blob);
-      const thumbKey = await saveBlob(item.thumbBlob);
-      const origKey = item.paperOriginalBlob ? await saveBlob(item.paperOriginalBlob) : null;
-      newFrames.push({
-        id: makeId('frm'),
-        hold: 1,
-        thumbKey,
-        paperOriginalBlobKey: origKey,
-        note: 'Kağıt taraması',
-        cameraShake: 0,
-        layers: [
-          {
-            id: makeId('lyr'),
-            name: 'Boya',
-            role: 'color',
-            visible: true,
-            locked: false,
-            opacity: 1,
-            blendMode: 'source-over',
-            blobKey: null,
-          },
-          {
-            id: makeId('lyr'),
-            name: 'Kağıt Mürekkebi',
-            role: 'ink',
-            visible: true,
-            locked: false,
-            opacity: 1,
-            blendMode: item.transparentBg ? 'source-over' : 'multiply',
-            blobKey: paperBlobKey,
-          },
-        ],
+      const ticket = scopeEpochGuard.issueTicket('nav');
+      const targetPid = targetProject.id;
+      const targetSid = normalizeProject(targetProject).activeSceneId;
+
+      const newFrames = await withTransientBlobLease(
+        async (lease) => {
+          const built: CelFrame[] = [];
+          for (const item of items) {
+            if (!ticket.isCurrentScope()) {
+              throw new StaleScopeEpochError(
+                ticket.activeScope,
+                ticket.authEpoch,
+                scopeEpochGuard.getSnapshot().activeScope,
+                scopeEpochGuard.getSnapshot().authEpoch
+              );
+            }
+            const paperBlobKey = await lease.saveLeasedBlob(item.blob);
+            const thumbKey = await lease.saveLeasedBlob(item.thumbBlob);
+            const origKey = item.paperOriginalBlob
+              ? await lease.saveLeasedBlob(item.paperOriginalBlob)
+              : null;
+
+            built.push({
+              id: makeId('frm'),
+              hold: 1,
+              thumbKey,
+              paperOriginalBlobKey: origKey,
+              note: 'Kağıt taraması',
+              cameraShake: 0,
+              layers: [
+                {
+                  id: makeId('lyr'),
+                  name: 'Boya',
+                  role: 'color',
+                  visible: true,
+                  locked: false,
+                  opacity: 1,
+                  blendMode: 'source-over',
+                  blobKey: null,
+                },
+                {
+                  id: makeId('lyr'),
+                  name: 'Kağıt Mürekkebi',
+                  role: 'ink',
+                  visible: true,
+                  locked: false,
+                  opacity: 1,
+                  blendMode: item.transparentBg ? 'source-over' : 'multiply',
+                  blobKey: paperBlobKey,
+                },
+              ],
+            });
+          }
+
+          if (!ticket.isCurrentScope()) {
+            throw new StaleScopeEpochError(
+              ticket.activeScope,
+              ticket.authEpoch,
+              scopeEpochGuard.getSnapshot().activeScope,
+              scopeEpochGuard.getSnapshot().authEpoch
+            );
+          }
+
+          lease.commit();
+          return built;
+        },
+        { scope: ticket.activeScope, rollbackOnError: true }
+      );
+
+      if (!ticket.isCurrentScope()) return;
+
+      // U5-04 Fix: Read LIVE `sc.frames` (never stale `targetProject.frames`!) and never hijack `activeProjectId` if user navigated away!
+      let jumpIndex = 0;
+      let targetFrame: CelFrame = newFrames[0];
+      markProjectDirtyInTab(targetPid, ticket.activeScope);
+
+      const nextProjects = get().projects.map((proj) => {
+        if (proj.id !== targetPid) return proj;
+        return patchSceneById(proj, targetSid, (sc) => {
+          const isSingleBlank =
+            sc.frames.length === 1 &&
+            sc.frames[0].layers.every((l) => !l.blobKey) &&
+            !sc.frames[0].note;
+          const mergedFrames = isSingleBlank ? newFrames : [...sc.frames, ...newFrames];
+          jumpIndex = isSingleBlank ? 0 : sc.frames.length;
+          targetFrame = mergedFrames[jumpIndex] ?? newFrames[0];
+          return { ...sc, frames: mergedFrames };
+        });
       });
+
+      schedulePersist(nextProjects);
+      const colorLayer =
+        targetFrame.layers.find((l) => l.role === 'color') ?? targetFrame.layers[0];
+      const shouldUpdateFocus =
+        ticket.isCurrentNav() && get().activeProjectId === targetPid;
+
+      set({
+        projects: nextProjects,
+        ...(shouldUpdateFocus
+          ? {
+              activeProjectId: targetPid,
+              activeFrameIndex: jumpIndex,
+              activeLayerId: colorLayer.id,
+            }
+          : {}),
+      });
+    } catch (err) {
+      if (err instanceof StorageQuotaError) {
+        get().notify(translate(get().locale, 'storageQuotaExceededDesc'), 'error');
+      }
     }
-
-    const isSingleBlank =
-      targetProject.frames.length === 1 &&
-      targetProject.frames[0].layers.every((l) => !l.blobKey);
-
-    const mergedFrames = isSingleBlank
-      ? newFrames
-      : [...targetProject.frames, ...newFrames];
-    const jumpIndex = isSingleBlank ? 0 : targetProject.frames.length;
-
-    const nextProjects = get().projects.map((proj) =>
-      proj.id === targetProject!.id
-        ? patchActiveScene(proj, (sc) => ({ ...sc, frames: mergedFrames }))
-        : proj
-    );
-    schedulePersist(nextProjects);
-
-    const targetFrame = mergedFrames[jumpIndex];
-    const colorLayer =
-      targetFrame.layers.find((l) => l.role === 'color') ?? targetFrame.layers[0];
-    set({
-      projects: nextProjects,
-      activeProjectId: targetProject.id,
-      activeFrameIndex: jumpIndex,
-      activeLayerId: colorLayer.id,
-    });
   },
 
   deleteFrame: (index) => {
     void flushActiveCanvasNow();
     const pid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === pid);
-    if (!p || p.frames.length <= 1 || index < 0 || index >= p.frames.length) return;
+    if (!p || !pid || p.frames.length <= 1 || index < 0 || index >= p.frames.length) return;
+    markProjectDirtyInTab(pid);
 
     const deletedFrame = p.frames[index];
     const prevFrame = p.frames[get().activeFrameIndex];
@@ -2456,14 +3869,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       return;
     }
     void flushActiveCanvasNow();
+    markProjectDirtyInTab(entry.projectId);
     const prevFrame = p.frames[get().activeFrameIndex];
     const prevRole = prevFrame?.layers.find((l) => l.id === get().activeLayerId)?.role ?? 'ink';
 
     let restoredIndex = 0;
     const nextProjects = get().projects.map((proj) => {
       if (proj.id !== entry.projectId) return proj;
-      return patchActiveScene(proj, (sc) => {
-        if (entry.sceneId && sc.id !== entry.sceneId) return sc;
+      return patchSceneById(proj, entry.sceneId, (sc) => {
         const insertAt = Math.max(0, Math.min(sc.frames.length, entry.index));
         restoredIndex = insertAt;
         const frames = [...sc.frames];
@@ -2499,6 +3912,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setFrameHold: (index, hold) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const clamped = Math.max(1, Math.min(24, Math.round(hold)));
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
@@ -2514,6 +3928,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   updateFrameNote: (index, note) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? patchActiveScene(proj, (sc) => ({
@@ -2530,10 +3945,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     void flushActiveCanvasNow();
     const pid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === pid);
-    if (!p || fromIndex === toIndex) return;
+    if (!p || !pid || fromIndex === toIndex) return;
     if (fromIndex < 0 || fromIndex >= p.frames.length || toIndex < 0 || toIndex >= p.frames.length) {
       return;
     }
+    markProjectDirtyInTab(pid);
 
     const prevFrame = p.frames[get().activeFrameIndex];
     const prevRole = prevFrame?.layers.find((l) => l.id === get().activeLayerId)?.role ?? 'ink';
@@ -2574,6 +3990,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     targetSceneId
   ) => {
     const pid = targetProjectId ?? get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const patchFrameList = (frames: CelFrame[]) =>
       frames.map((f) =>
         f.id !== frameId
@@ -2595,6 +4012,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const active = scenes.find((s) => s.id === norm.activeSceneId) ?? scenes[0];
       return {
         ...norm,
+        isUntouchedStarterDemo: false,
         scenes,
         frames: active.frames,
         updatedAt: new Date().toISOString(),
@@ -2606,6 +4024,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   addLayerToCurrentFrame: (name, role) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const fIdx = get().activeFrameIndex;
     const newLayer: CelLayer = {
       id: makeId('lyr'),
@@ -2633,6 +4052,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   updateLayerInCurrentFrame: (layerId, patch) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const fIdx = get().activeFrameIndex;
     let changedVisuals = false;
     let targetFrameId: string | null = null;
@@ -2663,46 +4083,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     schedulePersist(nextProjects);
     set({ projects: nextProjects });
 
-    if (changedVisuals && pid && targetFrameId && typeof document !== 'undefined') {
-      const fid = targetFrameId;
-      const sid = targetSceneId;
-      void (async () => {
-        const curProj = get().projects.find((p) => p.id === pid);
-        const curFrame = curProj?.frames.find((f) => f.id === fid);
-        if (!curProj || !curFrame) return;
-        const { renderFrameComposite } = await import('../engine/frameComposite');
-        const tw = 512;
-        const th = Math.max(180, Math.round((curProj.height / curProj.width) * tw));
-        const tc = await renderFrameComposite(curProj, curFrame, {
-          width: tw,
-          height: th,
-          hideRoughBlue: false,
-        });
-        const tb = await canvasToWebpOrJpegBlob(tc, 0.86).catch(() => null);
-        if (!tb) return;
-        const newThumbKey = await saveBlob(tb, curFrame.thumbKey ?? undefined);
-        const updated = get().projects.map((proj) => {
-          if (proj.id !== pid) return proj;
-          const norm = normalizeProject(proj);
-          const scenes = (norm.scenes ?? []).map((sc) =>
-            sid && sc.id !== sid
-              ? sc
-              : {
-                  ...sc,
-                  frames: sc.frames.map((f) => (f.id === fid ? { ...f, thumbKey: newThumbKey } : f)),
-                }
-          );
-          const active = scenes.find((s) => s.id === norm.activeSceneId) ?? scenes[0];
-          return { ...norm, scenes, frames: active.frames };
-        });
-        schedulePersist(updated);
-        set({ projects: updated });
-      })();
+    if (changedVisuals && pid && targetFrameId) {
+      scheduleFrameThumbRefresh(pid, targetSceneId, targetFrameId, false);
     }
   },
 
   moveLayerInCurrentFrame: (layerId, direction) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const fIdx = get().activeFrameIndex;
     let targetFrameId: string | null = null;
     let targetSceneId: string | undefined;
@@ -2728,42 +4116,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     schedulePersist(nextProjects);
     set({ projects: nextProjects });
 
-    if (pid && targetFrameId && typeof document !== 'undefined') {
-      const fid = targetFrameId;
-      const sid = targetSceneId;
-      void (async () => {
-        const curProj = get().projects.find((p) => p.id === pid);
-        const curFrame = curProj?.frames.find((f) => f.id === fid);
-        if (!curProj || !curFrame) return;
-        const { renderFrameComposite } = await import('../engine/frameComposite');
-        const tw = 512;
-        const th = Math.max(180, Math.round((curProj.height / curProj.width) * tw));
-        const tc = await renderFrameComposite(curProj, curFrame, { width: tw, height: th });
-        const tb = await canvasToWebpOrJpegBlob(tc, 0.86).catch(() => null);
-        if (!tb) return;
-        const newThumbKey = await saveBlob(tb, curFrame.thumbKey ?? undefined);
-        const updated = get().projects.map((proj) => {
-          if (proj.id !== pid) return proj;
-          const norm = normalizeProject(proj);
-          const scenes = (norm.scenes ?? []).map((sc) =>
-            sid && sc.id !== sid
-              ? sc
-              : {
-                  ...sc,
-                  frames: sc.frames.map((f) => (f.id === fid ? { ...f, thumbKey: newThumbKey } : f)),
-                }
-          );
-          const active = scenes.find((s) => s.id === norm.activeSceneId) ?? scenes[0];
-          return { ...norm, scenes, frames: active.frames };
-        });
-        schedulePersist(updated);
-        set({ projects: updated });
-      })();
+    if (pid && targetFrameId) {
+      scheduleFrameThumbRefresh(pid, targetSceneId, targetFrameId, false);
     }
   },
 
   deleteLayerInCurrentFrame: (layerId) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const fIdx = get().activeFrameIndex;
     let nextActive: string | null = get().activeLayerId;
     let targetFrameId: string | null = null;
@@ -2786,47 +4146,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     schedulePersist(nextProjects);
     set({ projects: nextProjects, activeLayerId: nextActive, autoSwitchedLayer: null });
 
-    if (pid && targetFrameId && typeof document !== 'undefined') {
-      const fid = targetFrameId;
-      const sid = targetSceneId;
-      void (async () => {
-        const curProj = get().projects.find((p) => p.id === pid);
-        const curFrame = curProj?.frames.find((f) => f.id === fid);
-        if (!curProj || !curFrame) return;
-        const { renderFrameComposite } = await import('../engine/frameComposite');
-        const tw = 512;
-        const th = Math.max(180, Math.round((curProj.height / curProj.width) * tw));
-        const tc = await renderFrameComposite(curProj, curFrame, { width: tw, height: th });
-        const tb = await canvasToWebpOrJpegBlob(tc, 0.86).catch(() => null);
-        if (!tb) return;
-        const newThumbKey = await saveBlob(tb, curFrame.thumbKey ?? undefined);
-        const updated = get().projects.map((proj) => {
-          if (proj.id !== pid) return proj;
-          const norm = normalizeProject(proj);
-          const scenes = (norm.scenes ?? []).map((sc) =>
-            sid && sc.id !== sid
-              ? sc
-              : {
-                  ...sc,
-                  frames: sc.frames.map((f) => (f.id === fid ? { ...f, thumbKey: newThumbKey } : f)),
-                }
-          );
-          const active = scenes.find((s) => s.id === norm.activeSceneId) ?? scenes[0];
-          return { ...norm, scenes, frames: active.frames };
-        });
-        schedulePersist(updated);
-        set({ projects: updated });
-      })();
+    if (pid && targetFrameId) {
+      scheduleFrameThumbRefresh(pid, targetSceneId, targetFrameId, false);
     }
   },
 
   upsertRig: (rig) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) => {
       if (proj.id !== pid) return proj;
       const exists = proj.rigs.some((r) => r.id === rig.id);
       const rigs = exists ? proj.rigs.map((r) => (r.id === rig.id ? rig : r)) : [...proj.rigs, rig];
-      return { ...proj, rigs, updatedAt: new Date().toISOString() };
+      return {
+        ...proj,
+        isUntouchedStarterDemo: false,
+        rigs,
+        updatedAt: new Date().toISOString(),
+      };
     });
     schedulePersist(nextProjects);
     set({ projects: nextProjects });
@@ -2834,10 +4171,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   deleteRig: (rigId) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? {
             ...proj,
+            isUntouchedStarterDemo: false,
             rigs: proj.rigs.filter((r) => r.id !== rigId),
             updatedAt: new Date().toISOString(),
           }
@@ -2849,12 +4188,18 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   upsertMeshRig: (rig) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) => {
       if (proj.id !== pid) return proj;
       const list = proj.meshRigs ?? [];
       const exists = list.some((r) => r.id === rig.id);
       const meshRigs = exists ? list.map((r) => (r.id === rig.id ? rig : r)) : [rig, ...list];
-      return { ...proj, meshRigs, updatedAt: new Date().toISOString() };
+      return {
+        ...proj,
+        isUntouchedStarterDemo: false,
+        meshRigs,
+        updatedAt: new Date().toISOString(),
+      };
     });
     schedulePersist(nextProjects);
     set({ projects: nextProjects });
@@ -2862,10 +4207,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   deleteMeshRig: (rigId) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? {
             ...proj,
+            isUntouchedStarterDemo: false,
             meshRigs: (proj.meshRigs ?? []).filter((r) => r.id !== rigId),
             updatedAt: new Date().toISOString(),
           }
@@ -2876,183 +4223,309 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   bakeCanvasesToFrames: async (canvases, replace) => {
-    const pid = get().activeProjectId;
-    const p = get().projects.find((x) => x.id === pid);
-    if (!p || canvases.length === 0) return;
+    try {
+      const pid = get().activeProjectId;
+      const rawProj = get().projects.find((x) => x.id === pid);
+      if (!rawProj || !pid || canvases.length === 0) return;
 
-    const newFrames: CelFrame[] = [];
-    for (let i = 0; i < canvases.length; i++) {
-      const c = canvases[i];
-      const pngBlob = await new Promise<Blob>((resolve, reject) =>
-        c.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG hatası'))), 'image/png')
+      const normProj = normalizeProject(rawProj);
+      const targetSid = normProj.activeSceneId;
+      const ticket = scopeEpochGuard.issueTicket('nav');
+
+      const newFrames = await withTransientBlobLease(
+        async (lease) => {
+          const built: CelFrame[] = [];
+          const tw = 512;
+          const th = Math.max(180, Math.round((normProj.height / normProj.width) * tw));
+          const tc = document.createElement('canvas');
+          tc.width = tw;
+          tc.height = th;
+          const tctx = tc.getContext('2d')!;
+
+          try {
+            for (let i = 0; i < canvases.length; i++) {
+              if (!ticket.isCurrentScope()) {
+                throw new StaleScopeEpochError(
+                  ticket.activeScope,
+                  ticket.authEpoch,
+                  scopeEpochGuard.getSnapshot().activeScope,
+                  scopeEpochGuard.getSnapshot().authEpoch
+                );
+              }
+
+              const c = canvases[i];
+              const pngBlob = await new Promise<Blob>((resolve, reject) =>
+                c.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encode failed'))), 'image/png')
+              );
+              if (!ticket.isCurrentScope()) {
+                throw new StaleScopeEpochError(
+                  ticket.activeScope,
+                  ticket.authEpoch,
+                  scopeEpochGuard.getSnapshot().activeScope,
+                  scopeEpochGuard.getSnapshot().authEpoch
+                );
+              }
+              const inkKey = await lease.saveLeasedBlob(pngBlob);
+
+              tctx.fillStyle = normProj.paperColor;
+              tctx.fillRect(0, 0, tw, th);
+              tctx.drawImage(c, 0, 0, tw, th);
+              const thumbKey = await lease.saveLeasedBlob(await canvasToWebpOrJpegBlob(tc, 0.86));
+
+              built.push({
+                id: makeId('frm'),
+                hold: 1,
+                thumbKey,
+                note: `Canlı Kukla #${i + 1}`,
+                cameraShake: 0,
+                layers: [
+                  {
+                    id: makeId('lyr'),
+                    name: 'Kukla Katmanı',
+                    role: 'paper',
+                    visible: true,
+                    locked: false,
+                    opacity: 1,
+                    blendMode: 'source-over',
+                    blobKey: inkKey,
+                  },
+                  {
+                    id: makeId('lyr'),
+                    name: 'Üst Çizim (Efekt)',
+                    role: 'ink',
+                    visible: true,
+                    locked: false,
+                    opacity: 1,
+                    blendMode: 'source-over',
+                    blobKey: null,
+                  },
+                ],
+              });
+            }
+          } finally {
+            tc.width = 0;
+            tc.height = 0;
+          }
+
+          if (!ticket.isCurrentScope()) {
+            throw new StaleScopeEpochError(
+              ticket.activeScope,
+              ticket.authEpoch,
+              scopeEpochGuard.getSnapshot().activeScope,
+              scopeEpochGuard.getSnapshot().authEpoch
+            );
+          }
+
+          lease.commit();
+          return built;
+        },
+        { scope: ticket.activeScope, rollbackOnError: true }
       );
-      const inkKey = await saveBlob(pngBlob);
 
-      const tw = 512;
-      const th = Math.max(180, Math.round((p.height / p.width) * tw));
-      const tc = document.createElement('canvas');
-      tc.width = tw;
-      tc.height = th;
-      const tctx = tc.getContext('2d')!;
-      tctx.fillStyle = p.paperColor;
-      tctx.fillRect(0, 0, tw, th);
-      tctx.drawImage(c, 0, 0, tw, th);
-      const thumbKey = await saveBlob(await canvasToWebpOrJpegBlob(tc, 0.86));
+      if (!ticket.isCurrentScope()) return;
 
-      newFrames.push({
-        id: makeId('frm'),
-        hold: 1,
-        thumbKey,
-        note: `Canlı Kukla #${i + 1}`,
-        cameraShake: 0,
-        layers: [
-          {
-            id: makeId('lyr'),
-            name: 'Kukla Katmanı',
-            role: 'paper',
-            visible: true,
-            locked: false,
-            opacity: 1,
-            blendMode: 'source-over',
-            blobKey: inkKey,
-          },
-          {
-            id: makeId('lyr'),
-            name: 'Üst Çizim (Efekt)',
-            role: 'ink',
-            visible: true,
-            locked: false,
-            opacity: 1,
-            blendMode: 'source-over',
-            blobKey: null,
-          },
-        ],
+      // U5-03 Fix: Merge against LIVE `sc.frames` (preserving concurrent note/frame edits!)
+      // and NEVER hijack `mode: 'draw'` if the user navigated away (`ticket.isCurrentNav() === false`)!
+      let jumpIndex = 0;
+      let targetFrame: CelFrame = newFrames[0];
+      markProjectDirtyInTab(pid, ticket.activeScope);
+
+      const nextProjects = get().projects.map((proj) => {
+        if (proj.id !== pid) return proj;
+        return patchSceneById(proj, targetSid, (sc) => {
+          const nextFrames = replace ? newFrames : [...sc.frames, ...newFrames];
+          jumpIndex = replace ? 0 : sc.frames.length;
+          targetFrame = nextFrames[jumpIndex] ?? newFrames[0];
+          return { ...sc, frames: nextFrames };
+        });
       });
+
+      schedulePersist(nextProjects);
+      const ink =
+        targetFrame.layers.find((l) => l.role === 'ink') ?? targetFrame.layers[0];
+
+      if (ticket.isCurrentNav()) {
+        triggerIdleWebGLTrimFor2DMode('draw');
+        set({
+          projects: nextProjects,
+          activeProjectId: pid,
+          activeFrameIndex: jumpIndex,
+          activeLayerId: ink.id,
+          mode: 'draw',
+        });
+      } else {
+        set({ projects: nextProjects });
+      }
+    } catch (err) {
+      if (err instanceof StorageQuotaError) {
+        get().notify(translate(get().locale, 'storageQuotaExceededDesc'), 'error');
+      }
     }
-
-    const nextFrames = replace ? newFrames : [...p.frames, ...newFrames];
-    const jumpIndex = replace ? 0 : p.frames.length;
-
-    const nextProjects = get().projects.map((proj) =>
-      proj.id === pid
-        ? patchActiveScene(proj, (sc) => ({ ...sc, frames: nextFrames }))
-        : proj
-    );
-    schedulePersist(nextProjects);
-    const ink =
-      nextFrames[jumpIndex].layers.find((l) => l.role === 'ink') ??
-      nextFrames[jumpIndex].layers[0];
-    set({
-      projects: nextProjects,
-      activeFrameIndex: jumpIndex,
-      activeLayerId: ink.id,
-      mode: 'draw',
-    });
   },
 
   bakeRenderedShotToFrames: async (count, renderFrame, options) => {
-    const pid = get().activeProjectId;
-    const p = get().projects.find((x) => x.id === pid);
-    if (!p || count <= 0) return 0;
+    try {
+      const pid = get().activeProjectId;
+      const rawProj = get().projects.find((x) => x.id === pid);
+      if (!rawProj || !pid || count <= 0) return 0;
 
-    const locale = get().locale;
-    const replace = options?.replace ?? false;
-    const notePrefix = options?.notePrefix ?? translate(locale, 'storeFilmShotNotePrefix');
-    const layerName = options?.layerName ?? translate(locale, 'filmLayerSceneName');
-    const topLayerName =
-      options?.topLayerName ?? translate(locale, 'filmLayerTopEffects');
+      const normProj = normalizeProject(rawProj);
+      const targetSid = normProj.activeSceneId;
+      const ticket = scopeEpochGuard.issueTicket('nav');
 
-    // Reuse 1 single main canvas + 1 thumbnail canvas (zero 132 MB RAM spike!)
-    const workCanvas = document.createElement('canvas');
-    workCanvas.width = p.width;
-    workCanvas.height = p.height;
-    const wctx = workCanvas.getContext('2d')!;
+      const locale = get().locale;
+      const replace = options?.replace ?? false;
+      const notePrefix = options?.notePrefix ?? translate(locale, 'storeFilmShotNotePrefix');
+      const layerName = options?.layerName ?? translate(locale, 'filmLayerSceneName');
+      const topLayerName =
+        options?.topLayerName ?? translate(locale, 'filmLayerTopEffects');
 
-    const tw = 384;
-    const th = Math.max(144, Math.round((p.height / p.width) * tw));
-    const thumbCanvas = document.createElement('canvas');
-    thumbCanvas.width = tw;
-    thumbCanvas.height = th;
-    const tctx = thumbCanvas.getContext('2d')!;
+      const newFrames = await withTransientBlobLease(
+        async (lease) => {
+          const workCanvas = document.createElement('canvas');
+          workCanvas.width = normProj.width;
+          workCanvas.height = normProj.height;
+          const wctx = workCanvas.getContext('2d')!;
 
-    const newFrames: CelFrame[] = [];
-    for (let i = 0; i < count; i++) {
-      wctx.clearRect(0, 0, p.width, p.height);
-      renderFrame(wctx, i, p.width, p.height);
+          const tw = 384;
+          const th = Math.max(144, Math.round((normProj.height / normProj.width) * tw));
+          const thumbCanvas = document.createElement('canvas');
+          thumbCanvas.width = tw;
+          thumbCanvas.height = th;
+          const tctx = thumbCanvas.getContext('2d')!;
 
-      // High-quality WebP (10x faster than lossless 1280x720 PNG for opaque film scenes!)
-      const frameBlob = await canvasToWebpOrJpegBlob(workCanvas, 0.92);
-      const frameKey = await saveBlob(frameBlob);
+          const built: CelFrame[] = [];
+          try {
+            for (let i = 0; i < count; i++) {
+              if (!ticket.isCurrentScope() || options?.signal?.aborted) {
+                throw new DOMException('Bake cancelled', 'AbortError');
+              }
 
-      tctx.fillStyle = p.paperColor;
-      tctx.fillRect(0, 0, tw, th);
-      tctx.drawImage(workCanvas, 0, 0, tw, th);
-      const thumbKey = await saveBlob(await canvasToWebpOrJpegBlob(thumbCanvas, 0.82));
+              wctx.clearRect(0, 0, normProj.width, normProj.height);
+              renderFrame(wctx, i, normProj.width, normProj.height);
 
-      newFrames.push({
-        id: makeId('frm'),
-        hold: 1,
-        thumbKey,
-        note: `${notePrefix} · #${i + 1}`,
-        cameraShake: 0,
-        layers: [
-          {
-            id: makeId('lyr'),
-            name: layerName,
-            role: 'paper',
-            visible: true,
-            locked: false,
-            opacity: 1,
-            blendMode: 'source-over',
-            blobKey: frameKey,
-          },
-          {
-            id: makeId('lyr'),
-            name: topLayerName,
-            role: 'ink',
-            visible: true,
-            locked: false,
-            opacity: 1,
-            blendMode: 'source-over',
-            blobKey: null,
-          },
-        ],
+              const frameBlob = await canvasToWebpOrJpegBlob(workCanvas, 0.92);
+              if (!ticket.isCurrentScope() || options?.signal?.aborted) {
+                throw new DOMException('Bake cancelled', 'AbortError');
+              }
+              const frameKey = await lease.saveLeasedBlob(frameBlob);
+
+              tctx.fillStyle = normProj.paperColor;
+              tctx.fillRect(0, 0, tw, th);
+              tctx.drawImage(workCanvas, 0, 0, tw, th);
+              const thumbKey = await lease.saveLeasedBlob(
+                await canvasToWebpOrJpegBlob(thumbCanvas, 0.82)
+              );
+
+              built.push({
+                id: makeId('frm'),
+                hold: 1,
+                thumbKey,
+                note: `${notePrefix} · #${i + 1}`,
+                cameraShake: 0,
+                layers: [
+                  {
+                    id: makeId('lyr'),
+                    name: layerName,
+                    role: 'paper',
+                    visible: true,
+                    locked: false,
+                    opacity: 1,
+                    blendMode: 'source-over',
+                    blobKey: frameKey,
+                  },
+                  {
+                    id: makeId('lyr'),
+                    name: topLayerName,
+                    role: 'ink',
+                    visible: true,
+                    locked: false,
+                    opacity: 1,
+                    blendMode: 'source-over',
+                    blobKey: null,
+                  },
+                ],
+              });
+
+              options?.onProgress?.(i + 1, count);
+              await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            }
+          } finally {
+            workCanvas.width = 0;
+            workCanvas.height = 0;
+            thumbCanvas.width = 0;
+            thumbCanvas.height = 0;
+          }
+
+          if (!ticket.isCurrentScope() || options?.signal?.aborted) {
+            throw new DOMException('Bake cancelled', 'AbortError');
+          }
+
+          lease.commit();
+          return built;
+        },
+        { scope: ticket.activeScope, rollbackOnError: true }
+      );
+
+      if (!ticket.isCurrentScope()) return 0;
+      const latestP = get().projects.find((x) => x.id === pid);
+      if (!latestP) return 0;
+
+      // U5-02 Fix: Merge against LIVE `sc.frames` and NEVER hijack `mode: 'draw'` if user navigated away!
+      let jumpIndex = 0;
+      let targetFrame: CelFrame = newFrames[0];
+      markProjectDirtyInTab(pid, ticket.activeScope);
+
+      const nextProjects = get().projects.map((proj) => {
+        if (proj.id !== pid) return proj;
+        return patchSceneById(proj, targetSid, (sc) => {
+          const nextFrames = replace ? newFrames : [...sc.frames, ...newFrames];
+          jumpIndex = replace ? 0 : sc.frames.length;
+          targetFrame = nextFrames[jumpIndex] ?? newFrames[0];
+          return { ...sc, frames: nextFrames };
+        });
       });
 
-      options?.onProgress?.(i + 1, count);
-      // Yield to browser UI thread every frame so progress stays smooth & never stalls!
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      schedulePersist(nextProjects);
+      const ink =
+        targetFrame.layers.find((l) => l.role === 'ink') ?? targetFrame.layers[0];
+
+      if (ticket.isCurrentNav()) {
+        triggerIdleWebGLTrimFor2DMode('draw');
+        set({
+          projects: nextProjects,
+          activeProjectId: pid,
+          activeFrameIndex: jumpIndex,
+          activeLayerId: ink.id,
+          filmExportOpen: false,
+          mode: 'draw',
+        });
+      } else {
+        set({
+          projects: nextProjects,
+          filmExportOpen: false,
+        });
+      }
+      return newFrames.length;
+    } catch (err) {
+      if (err instanceof StorageQuotaError) {
+        get().notify(translate(get().locale, 'storageQuotaExceededDesc'), 'error');
+      }
+      return 0;
     }
-
-    const latestP = get().projects.find((x) => x.id === pid);
-    if (!latestP) return 0;
-    const nextFrames = replace ? newFrames : [...latestP.frames, ...newFrames];
-    const jumpIndex = replace ? 0 : latestP.frames.length;
-
-    const nextProjects = get().projects.map((proj) =>
-      proj.id === pid
-        ? patchActiveScene(proj, (sc) => ({ ...sc, frames: nextFrames }))
-        : proj
-    );
-    schedulePersist(nextProjects);
-    const ink =
-      nextFrames[jumpIndex].layers.find((l) => l.role === 'ink') ??
-      nextFrames[jumpIndex].layers[0];
-    set({
-      projects: nextProjects,
-      activeFrameIndex: jumpIndex,
-      activeLayerId: ink.id,
-      filmExportOpen: false,
-      mode: 'draw',
-    });
-    return newFrames.length;
   },
 
   setAudioTrack: (audio) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
-        ? { ...proj, audio, updatedAt: new Date().toISOString() }
+        ? {
+            ...proj,
+            isUntouchedStarterDemo: false,
+            audio,
+            updatedAt: new Date().toISOString(),
+          }
         : proj
     );
     schedulePersist(nextProjects);
@@ -3061,9 +4534,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   updateAudioTrack: (patch) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid && proj.audio
-        ? { ...proj, audio: { ...proj.audio, ...patch }, updatedAt: new Date().toISOString() }
+        ? {
+            ...proj,
+            isUntouchedStarterDemo: false,
+            audio: { ...proj.audio, ...patch },
+            updatedAt: new Date().toISOString(),
+          }
         : proj
     );
     schedulePersist(nextProjects);
@@ -3072,10 +4551,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   addReference: (item) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? {
             ...proj,
+            isUntouchedStarterDemo: false,
             references: [...proj.references, item],
             updatedAt: new Date().toISOString(),
           }
@@ -3087,10 +4568,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   deleteReference: (id) => {
     const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
     const nextProjects = get().projects.map((proj) =>
       proj.id === pid
         ? {
             ...proj,
+            isUntouchedStarterDemo: false,
             references: proj.references.filter((r) => r.id !== id),
             updatedAt: new Date().toISOString(),
           }
@@ -3102,3 +4585,238 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 }));
 
 registerStudioLocaleHook(() => useStudioStore((s) => s.locale));
+
+// Keep Store `storageHealth` reactive to `db.ts` RAM-mirror / quota / quarantine events (`Tarjan SCC = 0` upward subscription)
+subscribeStorageHealth((snapshot) => {
+  const prev = useStudioStore.getState().storageHealth;
+  const resetDismissed =
+    prev.mode === 'idb' && snapshot.mode === 'memory-fallback'
+      ? { storageBannerDismissed: false }
+      : {};
+  useStudioStore.setState({
+    storageHealth: snapshot,
+    ...resetDismissed,
+  });
+});
+
+// Purge transient Store / GPU / runtime caches whenever `clearSessionSecretsOnly` or `clearAllLocalStudioData` fires
+scopeEpochGuard.registerSessionPurgeHook((prevScope, nextScope) => {
+  cancelPendingPersistenceTimers();
+  timelapseRecorder.setProject(null);
+
+  void import('../engine/webglSkinnedRenderer')
+    .then((m) => {
+      const mod = m as {
+        shrinkWebGLMasterBuffersFor2DMode?: () => void;
+        trimWebGLIdleBuffers?: (maxAgeFrames?: number) => void;
+      };
+      mod.shrinkWebGLMasterBuffersFor2DMode?.();
+      mod.trimWebGLIdleBuffers?.(0);
+    })
+    .catch(() => {});
+
+  void import('../engine/viewRigBlender')
+    .then((m) => m.disposeMasterRigRuntimeCache?.())
+    .catch(() => {});
+
+  void import('../engine/characterIntakeEngine')
+    .then((m) => m.disposeCharacterIntakeCaches?.())
+    .catch(() => {});
+
+  // If `clearAllLocalStudioData()` or direct guest wipe ran, seal logout unconditionally regardless of `curState.cloudUser` (`VETO-S2-10`)
+  if (nextScope === 'guest' && !_inExplicitAuthTransition) {
+    markSessionUnsealedOnLocalWipe();
+  }
+  const curState = useStudioStore.getState();
+  if (nextScope === 'guest' && !_inExplicitAuthTransition && curState.cloudUser) {
+    useStudioStore.setState({
+      cloudUser: null,
+      cloudSyncStatus: 'guest',
+      cloudSyncErrorKey: null,
+      cloudSyncErrorMessage: null,
+      signOutGuardOpen: false,
+      oauthLinkPrompt: null,
+      activeMasterRig: null,
+      lastDeletedFrame: null,
+    });
+    publishTabSyncMessage({
+      type: 'AUTH_SCOPE_CHANGED',
+      prevScope,
+      nextScope: 'guest',
+      userId: null,
+      reason: 'kvkk_cleared',
+    });
+  } else {
+    useStudioStore.setState({
+      activeMasterRig: null,
+      lastDeletedFrame: null,
+    });
+  }
+});
+
+// Register cross-tab flush responder (`REQUEST_TABS_FLUSH` -> `TAB_FLUSH_ACK`, `VETO-S1-07`)
+registerTabFlushResponder(async ({ scope }) => {
+  if (toUserVaultScope(scope) !== getActiveStorageScope()) {
+    return { flushed: true, hasUnsyncedCanvas: false, busyProjectId: null, busyFrameId: null };
+  }
+  const activity = isCanvasDirtyOrDrawing();
+  const flushRes = await flushActiveCanvasNow({ timeoutMs: 180 });
+  await flushPendingPersistBeforeTransition();
+  const health = getStorageHealth(scope);
+  return {
+    flushed: flushRes.ok,
+    hasUnsyncedCanvas: !flushRes.ok || Boolean(health.unsavedRamMirrorActive),
+    busyProjectId: activity.projectId,
+    busyFrameId: activity.frameId,
+  };
+});
+
+// Subscribe to cross-tab auth & project mutations (`VETO-S1-06`, `VETO-S1-07`, `VETO-S2-12`)
+subscribeTabSync((msg) => {
+  if (msg.type === 'AUTH_SCOPE_CHANGED') {
+    const curScope = getActiveStorageScope();
+    if (msg.nextScope === curScope) return;
+
+    void (async () => {
+      cancelPendingPersistenceTimers();
+      ++_exportReqToken;
+      scopeEpochGuard.advanceAuthScope(msg.nextScope);
+
+      if (msg.nextScope === 'guest') {
+        const memoScopeToClear =
+          msg.prevScope !== 'guest'
+            ? msg.prevScope
+            : curScope !== 'guest'
+              ? curScope
+              : undefined;
+        if (memoScopeToClear) {
+          resetCloudSyncMemo(memoScopeToClear);
+        }
+        _inExplicitAuthTransition = true;
+        try {
+          await clearSessionSecretsOnly({ nextScope: 'guest' });
+        } finally {
+          _inExplicitAuthTransition = false;
+        }
+        setActiveStorageScope('guest');
+
+        let guestProjects = (await loadAllProjectsForScope('guest')).map(normalizeProject);
+        if (guestProjects.length === 0) {
+          guestProjects = [normalizeProject(createStarterFlipbookShellProject())];
+        }
+        _lastSyncedTabDigest = computeProjectsDigest(guestProjects);
+        const first = guestProjects[0];
+        const inkLayer =
+          first?.frames[0]?.layers.find((l) => l.role === 'ink') ??
+          first?.frames[0]?.layers[0] ??
+          null;
+        timelapseRecorder.setProject(first?.id ?? null);
+        triggerIdleWebGLTrimFor2DMode('desk');
+
+        useStudioStore.setState({
+          cloudUser: null,
+          cloudSyncStatus: 'guest',
+          cloudSyncErrorKey: null,
+          cloudSyncErrorMessage: null,
+          cloudLastSyncedAt: null,
+          cloudBlobBytes: 0,
+          guestImportableCount: 0,
+          signOutGuardOpen: false,
+          oauthLinkPrompt: null,
+          accountModalOpen: false,
+          exportOpen: false,
+          filmExportOpen: false,
+          puppetExportOpen: false,
+          exportPrewarming: false,
+          activeTourMode: null,
+          activeMasterRig: null,
+          lastDeletedFrame: null,
+          mode: 'desk',
+          projects: guestProjects,
+          activeProjectId: first?.id ?? null,
+          activeFrameIndex: 0,
+          activeLayerId: inkLayer?.id ?? null,
+          storageHealth: getStorageHealth('guest'),
+          isPlaying: false,
+          playbackFrameIndex: null,
+        });
+
+        const loc = useStudioStore.getState().locale;
+        useStudioStore.getState().notify(translate(loc, 'cloudMultiTabSwitchedToast'), 'info');
+      } else {
+        // Sibling tab signed into an account -> adopt the authenticated session without rebroadcasting
+        await clearSessionSecretsOnly({ nextScope: msg.nextScope });
+        const me = await fetchAuthMe({ isOAuthCallback: true });
+        if (me.user && me.user.id === msg.nextScope) {
+          _suppressNextAuthBroadcast = true;
+          try {
+            await useStudioStore.getState().completeCloudSignIn(me.user, me.googleEnabled);
+          } finally {
+            _suppressNextAuthBroadcast = false;
+          }
+          const loc = useStudioStore.getState().locale;
+          useStudioStore.getState().notify(translate(loc, 'cloudMultiTabSwitchedToast'), 'info');
+        }
+      }
+    })().catch(() => {});
+    return;
+  }
+
+  if (msg.type === 'PROJECTS_UPDATED' || msg.type === 'PROJECT_DELETED') {
+    const curScope = getActiveStorageScope();
+    if (toUserVaultScope(msg.scope) !== curScope) return;
+    if (msg.type === 'PROJECTS_UPDATED' && msg.digest === _lastSyncedTabDigest) return;
+
+    void (async () => {
+      const diskProjects = await loadAllProjectsForScope(curScope);
+      if (getActiveStorageScope() !== curScope) return;
+
+      const filteredDisk =
+        msg.type === 'PROJECT_DELETED'
+          ? diskProjects.filter((p) => p.id !== msg.projectId)
+          : diskProjects;
+
+      const nextDigest = computeProjectsDigest(filteredDisk);
+      const curState = useStudioStore.getState();
+      if (nextDigest === computeProjectsDigest(curState.projects)) {
+        _lastSyncedTabDigest = nextDigest;
+        return;
+      }
+
+      _applyingExternalTabSync = true;
+      try {
+        const activity = isCanvasDirtyOrDrawing();
+        let merged = mergeIncomingTabProjectsSafely(curState.projects, filteredDisk, activity);
+        if (merged.length === 0) {
+          merged = [normalizeProject(createStarterFlipbookShellProject())];
+        }
+        _lastSyncedTabDigest = computeProjectsDigest(merged);
+
+        const activeExists = merged.find((p) => p.id === curState.activeProjectId);
+        const resolvedActive = activeExists ?? merged[0] ?? null;
+        const clampedFrameIdx = resolvedActive
+          ? Math.max(0, Math.min(resolvedActive.frames.length - 1, curState.activeFrameIndex))
+          : 0;
+        const activeFrame = resolvedActive?.frames[clampedFrameIdx];
+        const layerStillExists = activeFrame?.layers.some((l) => l.id === curState.activeLayerId);
+        const fallbackLayer =
+          activeFrame?.layers.find((l) => l.role === 'ink') ?? activeFrame?.layers[0] ?? null;
+
+        useStudioStore.setState({
+          projects: merged,
+          activeProjectId: resolvedActive?.id ?? null,
+          activeFrameIndex: activeExists ? clampedFrameIdx : 0,
+          activeLayerId:
+            activeExists && layerStillExists
+              ? curState.activeLayerId
+              : fallbackLayer?.id ?? null,
+          ...(msg.type === 'PROJECT_DELETED' && curState.activeProjectId === msg.projectId
+            ? { mode: 'desk' as StudioMode, isPlaying: false, playbackFrameIndex: null }
+            : {}),
+        });
+      } finally {
+        _applyingExternalTabSync = false;
+      }
+    })().catch(() => {});
+  }
+});
