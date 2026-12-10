@@ -1,5 +1,6 @@
 import type { FilmEmotionId, FilmProjectGraph, VisemeId } from './film';
 import type { CharacterMasterRig } from './masterRig';
+import type { UniversalCreatureClass } from '../engine/conformingMeshEngine';
 
 export type StudioTheme = 'night' | 'day';
 
@@ -264,6 +265,10 @@ export interface MeshWarpRig {
   autoBlink?: boolean;
   /** Optional expressive cartoon facial acting emotion */
   emotion?: FilmEmotionId;
+  /** Auto-detected or user-selected universal creature class */
+  creatureClass?: UniversalCreatureClass;
+  /** Non-blocking auto-rig readiness summary */
+  autoRigSummary?: { score: number; secondaryChainCount: number; rigidPropCount: number };
 }
 
 export interface AudioTrackData {

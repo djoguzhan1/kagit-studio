@@ -14,6 +14,7 @@
 
 import { computeDepthAndNormalRGBA } from './normalMapEngine';
 import {
+  evaluateCreaseVolumeBulge2D,
   evaluatePolarCoRPoint2D,
   getCanvasRevision,
   premultiplyRgbaBytes,
@@ -1220,6 +1221,17 @@ export function computeCreaseUntangleDeltaIfFolded(
     _untPosBuf[vi * 2 + 1] = oy;
   }
 
+  const maxBulgeApplied = evaluateCreaseVolumeBulge2D(
+    mesh.creaseJointData,
+    bones,
+    _untPosBuf,
+    vCount,
+    W,
+    H,
+    bIdx,
+    restUV
+  );
+
   const tris = mesh.triangles;
   let initialInv = 0;
   for (let i = 0; i + 2 < tris.length; i += 3) {
@@ -1235,141 +1247,143 @@ export function computeCreaseUntangleDeltaIfFolded(
       (_untPosBuf[b * 2 + 1] - _untPosBuf[a * 2 + 1]) * (_untPosBuf[c * 2] - _untPosBuf[a * 2]);
     if (rArea * dArea <= 1e-5) initialInv++;
   }
-  if (initialInv === 0) return null;
+  if (initialInv === 0 && maxBulgeApplied <= 1e-4) return null;
 
-  _untMask.fill(0, 0, vCount);
-  for (let i = 0; i + 2 < tris.length; i += 3) {
-    const a = tris[i];
-    const b = tris[i + 1];
-    const c = tris[i + 2];
-    const rArea =
-      (restUV[b * 2] - restUV[a * 2]) * (restUV[c * 2 + 1] - restUV[a * 2 + 1]) -
-      (restUV[b * 2 + 1] - restUV[a * 2 + 1]) * (restUV[c * 2] - restUV[a * 2]);
-    if (Math.abs(rArea) < 1e-9) continue;
-    const dArea =
-      (_untPosBuf[b * 2] - _untPosBuf[a * 2]) * (_untPosBuf[c * 2 + 1] - _untPosBuf[a * 2 + 1]) -
-      (_untPosBuf[b * 2 + 1] - _untPosBuf[a * 2 + 1]) * (_untPosBuf[c * 2] - _untPosBuf[a * 2]);
-    if (rArea * dArea <= 1e-5) {
-      _untMask[a] = 1;
-      _untMask[b] = 1;
-      _untMask[c] = 1;
-    }
-  }
-
-  const topo = getOrBuildUntangleTopo(mesh);
-
-  for (let lap = 0; lap < 2; lap++) {
-    for (let v = 0; v < vCount; v++) {
-      _untTmpX[v] = _untPosBuf[v * 2];
-      _untTmpY[v] = _untPosBuf[v * 2 + 1];
-    }
-    for (let v = 0; v < vCount; v++) {
-      if (!_untMask[v]) continue;
-      const start = topo.nbrOffsets[v];
-      const end = topo.nbrOffsets[v + 1];
-      const deg = end - start;
-      if (deg < 2) continue;
-      const alpha = bWt[v * 4] < 0.995 ? 0.32 : 0.14;
-      let sx = 0;
-      let sy = 0;
-      for (let k = start; k < end; k++) {
-        const nb = topo.nbrIndices[k];
-        sx += _untTmpX[nb];
-        sy += _untTmpY[nb];
-      }
-      _untPosBuf[v * 2] = _untTmpX[v] * (1 - alpha) + (sx / deg) * alpha;
-      _untPosBuf[v * 2 + 1] = _untTmpY[v] * (1 - alpha) + (sy / deg) * alpha;
-    }
-    syncTwins(topo, _untPosBuf, _untMask);
-  }
-
-  const areaScale = Math.max(1, W * H);
-  for (let iter = 0; iter < 48; iter++) {
-    let fixedInPass = 0;
+  if (initialInv > 0) {
+    _untMask.fill(0, 0, vCount);
     for (let i = 0; i + 2 < tris.length; i += 3) {
-      const i0 = tris[i];
-      const i1 = tris[i + 1];
-      const i2 = tris[i + 2];
+      const a = tris[i];
+      const b = tris[i + 1];
+      const c = tris[i + 2];
       const rArea =
-        (restUV[i1 * 2] - restUV[i0 * 2]) * (restUV[i2 * 2 + 1] - restUV[i0 * 2 + 1]) -
-        (restUV[i1 * 2 + 1] - restUV[i0 * 2 + 1]) * (restUV[i2 * 2] - restUV[i0 * 2]);
+        (restUV[b * 2] - restUV[a * 2]) * (restUV[c * 2 + 1] - restUV[a * 2 + 1]) -
+        (restUV[b * 2 + 1] - restUV[a * 2 + 1]) * (restUV[c * 2] - restUV[a * 2]);
       if (Math.abs(rArea) < 1e-9) continue;
-      const sgn = rArea > 0 ? 1 : -1;
-
-      const x0 = _untPosBuf[i0 * 2];
-      const y0 = _untPosBuf[i0 * 2 + 1];
-      const x1 = _untPosBuf[i1 * 2];
-      const y1 = _untPosBuf[i1 * 2 + 1];
-      const x2 = _untPosBuf[i2 * 2];
-      const y2 = _untPosBuf[i2 * 2 + 1];
-      const dArea = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-      const epsArea = Math.max(0.025, Math.abs(rArea) * areaScale * 0.035);
-      if (sgn * dArea >= epsArea * 0.25) continue;
-
-      fixedInPass++;
-      _untMask[i0] = 1;
-      _untMask[i1] = 1;
-      _untMask[i2] = 1;
-
-      const l01 = Math.hypot(x1 - x0, y1 - y0);
-      const l12 = Math.hypot(x2 - x1, y2 - y1);
-      const l20 = Math.hypot(x0 - x2, y0 - y2);
-
-      let a = i0;
-      let b = i1;
-      let c = i2;
-      let L = l01;
-      if (l12 >= l01 && l12 >= l20) {
-        a = i1;
-        b = i2;
-        c = i0;
-        L = l12;
-      } else if (l20 >= l01 && l20 >= l12) {
-        a = i2;
-        b = i0;
-        c = i1;
-        L = l20;
+      const dArea =
+        (_untPosBuf[b * 2] - _untPosBuf[a * 2]) * (_untPosBuf[c * 2 + 1] - _untPosBuf[a * 2 + 1]) -
+        (_untPosBuf[b * 2 + 1] - _untPosBuf[a * 2 + 1]) * (_untPosBuf[c * 2] - _untPosBuf[a * 2]);
+      if (rArea * dArea <= 1e-5) {
+        _untMask[a] = 1;
+        _untMask[b] = 1;
+        _untMask[c] = 1;
       }
-
-      if (L < 1e-4) {
-        const cx = (x0 + x1 + x2) / 3;
-        const cy = (y0 + y1 + y2) / 3;
-        const ruCx = (restUV[i0 * 2] + restUV[i1 * 2] + restUV[i2 * 2]) / 3;
-        const rvCy = (restUV[i0 * 2 + 1] + restUV[i1 * 2 + 1] + restUV[i2 * 2 + 1]) / 3;
-        _untPosBuf[i0 * 2] = cx + (restUV[i0 * 2] - ruCx) * W * 0.15;
-        _untPosBuf[i0 * 2 + 1] = cy + (restUV[i0 * 2 + 1] - rvCy) * H * 0.15;
-        _untPosBuf[i1 * 2] = cx + (restUV[i1 * 2] - ruCx) * W * 0.15;
-        _untPosBuf[i1 * 2 + 1] = cy + (restUV[i1 * 2 + 1] - rvCy) * H * 0.15;
-        _untPosBuf[i2 * 2] = cx + (restUV[i2 * 2] - ruCx) * W * 0.15;
-        _untPosBuf[i2 * 2 + 1] = cy + (restUV[i2 * 2 + 1] - rvCy) * H * 0.15;
-        continue;
-      }
-
-      const ex = _untPosBuf[b * 2] - _untPosBuf[a * 2];
-      const ey = _untPosBuf[b * 2 + 1] - _untPosBuf[a * 2 + 1];
-      const nx = (sgn * -ey) / L;
-      const ny = (sgn * ex) / L;
-      const curSignedArea = sgn * dArea;
-      const deltaH = ((epsArea - curSignedArea) / L) * 1.06;
-
-      const mA = bWt[a * 4] < 0.995 ? 1.0 : 0.35;
-      const mB = bWt[b * 4] < 0.995 ? 1.0 : 0.35;
-      const mC = bWt[c * 4] < 0.995 ? 1.0 : 0.35;
-      const mAB = 0.5 * (mA + mB);
-      const invSum = 1 / (mAB + mC);
-      const wBase = mAB * invSum;
-      const wApex = mC * invSum;
-
-      _untPosBuf[a * 2] -= wBase * deltaH * nx;
-      _untPosBuf[a * 2 + 1] -= wBase * deltaH * ny;
-      _untPosBuf[b * 2] -= wBase * deltaH * nx;
-      _untPosBuf[b * 2 + 1] -= wBase * deltaH * ny;
-      _untPosBuf[c * 2] += wApex * deltaH * nx;
-      _untPosBuf[c * 2 + 1] += wApex * deltaH * ny;
     }
 
-    if (fixedInPass === 0) break;
-    syncTwins(topo, _untPosBuf, _untMask);
+    const topo = getOrBuildUntangleTopo(mesh);
+
+    for (let lap = 0; lap < 2; lap++) {
+      for (let v = 0; v < vCount; v++) {
+        _untTmpX[v] = _untPosBuf[v * 2];
+        _untTmpY[v] = _untPosBuf[v * 2 + 1];
+      }
+      for (let v = 0; v < vCount; v++) {
+        if (!_untMask[v]) continue;
+        const start = topo.nbrOffsets[v];
+        const end = topo.nbrOffsets[v + 1];
+        const deg = end - start;
+        if (deg < 2) continue;
+        const alpha = bWt[v * 4] < 0.995 ? 0.32 : 0.14;
+        let sx = 0;
+        let sy = 0;
+        for (let k = start; k < end; k++) {
+          const nb = topo.nbrIndices[k];
+          sx += _untTmpX[nb];
+          sy += _untTmpY[nb];
+        }
+        _untPosBuf[v * 2] = _untTmpX[v] * (1 - alpha) + (sx / deg) * alpha;
+        _untPosBuf[v * 2 + 1] = _untTmpY[v] * (1 - alpha) + (sy / deg) * alpha;
+      }
+      syncTwins(topo, _untPosBuf, _untMask);
+    }
+
+    const areaScale = Math.max(1, W * H);
+    for (let iter = 0; iter < 48; iter++) {
+      let fixedInPass = 0;
+      for (let i = 0; i + 2 < tris.length; i += 3) {
+        const i0 = tris[i];
+        const i1 = tris[i + 1];
+        const i2 = tris[i + 2];
+        const rArea =
+          (restUV[i1 * 2] - restUV[i0 * 2]) * (restUV[i2 * 2 + 1] - restUV[i0 * 2 + 1]) -
+          (restUV[i1 * 2 + 1] - restUV[i0 * 2 + 1]) * (restUV[i2 * 2] - restUV[i0 * 2]);
+        if (Math.abs(rArea) < 1e-9) continue;
+        const sgn = rArea > 0 ? 1 : -1;
+
+        const x0 = _untPosBuf[i0 * 2];
+        const y0 = _untPosBuf[i0 * 2 + 1];
+        const x1 = _untPosBuf[i1 * 2];
+        const y1 = _untPosBuf[i1 * 2 + 1];
+        const x2 = _untPosBuf[i2 * 2];
+        const y2 = _untPosBuf[i2 * 2 + 1];
+        const dArea = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        const epsArea = Math.max(0.025, Math.abs(rArea) * areaScale * 0.035);
+        if (sgn * dArea >= epsArea * 0.25) continue;
+
+        fixedInPass++;
+        _untMask[i0] = 1;
+        _untMask[i1] = 1;
+        _untMask[i2] = 1;
+
+        const l01 = Math.hypot(x1 - x0, y1 - y0);
+        const l12 = Math.hypot(x2 - x1, y2 - y1);
+        const l20 = Math.hypot(x0 - x2, y0 - y2);
+
+        let a = i0;
+        let b = i1;
+        let c = i2;
+        let L = l01;
+        if (l12 >= l01 && l12 >= l20) {
+          a = i1;
+          b = i2;
+          c = i0;
+          L = l12;
+        } else if (l20 >= l01 && l20 >= l12) {
+          a = i2;
+          b = i0;
+          c = i1;
+          L = l20;
+        }
+
+        if (L < 1e-4) {
+          const cx = (x0 + x1 + x2) / 3;
+          const cy = (y0 + y1 + y2) / 3;
+          const ruCx = (restUV[i0 * 2] + restUV[i1 * 2] + restUV[i2 * 2]) / 3;
+          const rvCy = (restUV[i0 * 2 + 1] + restUV[i1 * 2 + 1] + restUV[i2 * 2 + 1]) / 3;
+          _untPosBuf[i0 * 2] = cx + (restUV[i0 * 2] - ruCx) * W * 0.15;
+          _untPosBuf[i0 * 2 + 1] = cy + (restUV[i0 * 2 + 1] - rvCy) * H * 0.15;
+          _untPosBuf[i1 * 2] = cx + (restUV[i1 * 2] - ruCx) * W * 0.15;
+          _untPosBuf[i1 * 2 + 1] = cy + (restUV[i1 * 2 + 1] - rvCy) * H * 0.15;
+          _untPosBuf[i2 * 2] = cx + (restUV[i2 * 2] - ruCx) * W * 0.15;
+          _untPosBuf[i2 * 2 + 1] = cy + (restUV[i2 * 2 + 1] - rvCy) * H * 0.15;
+          continue;
+        }
+
+        const ex = _untPosBuf[b * 2] - _untPosBuf[a * 2];
+        const ey = _untPosBuf[b * 2 + 1] - _untPosBuf[a * 2 + 1];
+        const nx = (sgn * -ey) / L;
+        const ny = (sgn * ex) / L;
+        const curSignedArea = sgn * dArea;
+        const deltaH = ((epsArea - curSignedArea) / L) * 1.06;
+
+        const mA = bWt[a * 4] < 0.995 ? 1.0 : 0.35;
+        const mB = bWt[b * 4] < 0.995 ? 1.0 : 0.35;
+        const mC = bWt[c * 4] < 0.995 ? 1.0 : 0.35;
+        const mAB = 0.5 * (mA + mB);
+        const invSum = 1 / (mAB + mC);
+        const wBase = mAB * invSum;
+        const wApex = mC * invSum;
+
+        _untPosBuf[a * 2] -= wBase * deltaH * nx;
+        _untPosBuf[a * 2 + 1] -= wBase * deltaH * ny;
+        _untPosBuf[b * 2] -= wBase * deltaH * nx;
+        _untPosBuf[b * 2 + 1] -= wBase * deltaH * ny;
+        _untPosBuf[c * 2] += wApex * deltaH * nx;
+        _untPosBuf[c * 2 + 1] += wApex * deltaH * ny;
+      }
+
+      if (fixedInPass === 0) break;
+      syncTwins(topo, _untPosBuf, _untMask);
+    }
   }
 
   for (let vi = 0; vi < vCount; vi++) {

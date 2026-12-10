@@ -173,6 +173,7 @@ const CHUNK_GROUPS: Record<string, readonly string[]> = {
     '/src/engine/sampleHeroAsset.ts',
   ],
   'mesh-topology-core': [
+    '/src/engine/autoRigSetupEngine.ts',
     '/src/engine/conformingMeshEngine.ts',
     '/src/engine/socketInpaint.ts',
     '/src/engine/dualQuatSkinning.ts',

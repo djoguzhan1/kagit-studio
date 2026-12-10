@@ -18,7 +18,8 @@ import { getVoiceEffectRate, rmsToMouthViseme, type MouthViseme } from './audioE
 import { drawCartoonMouth, type PrestonBlairViseme } from './cartoonMotionEngine';
 import { getOrBuildCachedRigPack } from './characterIntakeEngine';
 import { unwrapAngleNear } from './renderParitySpec';
-import type { LimbPartId } from './skeletonSkinEngine';
+import type { LimbPartId, RiggedCharacterPack } from './skeletonSkinEngine';
+import type { ConformingSkinnedMesh, UniversalCreatureClass } from './conformingMeshEngine';
 
 export const IDENTITY_TRANSFORM: PartTransform = {
   dx: 0,
@@ -881,6 +882,344 @@ export interface AutoSplitPuppetOptions {
 }
 
 /**
+ * Composites cropped `inpaintedSubPatches` (or packed `inpaintedMiniAtlas` cells) into a
+ * `(sw × sh)` RGBA socket backing buffer without reading the deprecated `inpaintedSocketOnlyRgba`.
+ */
+export function compositeSocketSubPatchesToRgba(
+  mesh: ConformingSkinnedMesh | null | undefined,
+  sw: number,
+  sh: number
+): Uint8ClampedArray | null {
+  if (!mesh || sw <= 0 || sh <= 0) return null;
+  const subPatches = mesh.inpaintedSubPatches;
+  if (subPatches && subPatches.length > 0) {
+    const out = new Uint8ClampedArray(sw * sh * 4);
+    const atlas = mesh.inpaintedMiniAtlas;
+    const atlasRgba = atlas?.atlasRgba;
+    const atlasW = atlas?.atlasW ?? 0;
+    const atlasH = atlas?.atlasH ?? 0;
+    let wroteAny = false;
+
+    for (let p = 0; p < subPatches.length; p++) {
+      const sp = subPatches[p];
+      if (!sp || sp.w <= 0 || sp.h <= 0) continue;
+      const hasDirect = sp.rgba && sp.rgba.length >= sp.w * sp.h * 4;
+      const hasAtlas =
+        !hasDirect &&
+        atlasRgba &&
+        atlasW > 0 &&
+        atlasH > 0 &&
+        sp.atlasX !== undefined &&
+        sp.atlasY !== undefined;
+      if (!hasDirect && !hasAtlas) continue;
+
+      for (let ly = 0; ly < sp.h; ly++) {
+        const dy = sp.y + ly;
+        if (dy < 0 || dy >= sh) continue;
+        const dstRow = dy * sw;
+        for (let lx = 0; lx < sp.w; lx++) {
+          const dx = sp.x + lx;
+          if (dx < 0 || dx >= sw) continue;
+          const so = hasDirect
+            ? (ly * sp.w + lx) * 4
+            : ((sp.atlasY! + ly) * atlasW + (sp.atlasX! + lx)) * 4;
+          const srcBuf = hasDirect ? sp.rgba : atlasRgba!;
+          const a = srcBuf[so + 3];
+          if (a === 0) continue;
+          const doff = (dstRow + dx) * 4;
+          if (a >= out[doff + 3]) {
+            out[doff] = srcBuf[so];
+            out[doff + 1] = srcBuf[so + 1];
+            out[doff + 2] = srcBuf[so + 2];
+            out[doff + 3] = a;
+            wroteAny = true;
+          }
+        }
+      }
+    }
+    return wroteAny ? out : null;
+  }
+
+  if (mesh.inpaintedSocketOnlyRgba && mesh.inpaintedSocketOnlyRgba.length === sw * sh * 4) {
+    return mesh.inpaintedSocketOnlyRgba;
+  }
+  return null;
+}
+
+interface CreaturePartGroupSpec {
+  key: string;
+  nameTr: string;
+  zIndex: number;
+  isRoot: boolean;
+  boneIndices: number[];
+  pivotBoneIdx: number;
+}
+
+function getCreaturePartSpecs(creatureClass: UniversalCreatureClass): CreaturePartGroupSpec[] {
+  if (creatureClass === 'quadruped') {
+    return [
+      { key: 'torso', nameTr: 'Gövde', zIndex: 3, isRoot: true, boneIndices: [0, 1, 2], pivotBoneIdx: 0 },
+      { key: 'tail', nameTr: 'Kuyruk', zIndex: 1, isRoot: false, boneIndices: [17, 18], pivotBoneIdx: 17 },
+      { key: 'leg_l', nameTr: 'Arka Sol', zIndex: 2, isRoot: false, boneIndices: [11, 12, 13], pivotBoneIdx: 11 },
+      { key: 'leg_r', nameTr: 'Arka Sağ', zIndex: 4, isRoot: false, boneIndices: [14, 15, 16], pivotBoneIdx: 14 },
+      { key: 'arm_l', nameTr: 'Ön Sol', zIndex: 2, isRoot: false, boneIndices: [5, 6, 7], pivotBoneIdx: 5 },
+      { key: 'arm_r', nameTr: 'Ön Sağ', zIndex: 5, isRoot: false, boneIndices: [8, 9, 10], pivotBoneIdx: 8 },
+      { key: 'head', nameTr: 'Baş', zIndex: 6, isRoot: false, boneIndices: [3, 4], pivotBoneIdx: 3 },
+    ];
+  }
+  if (creatureClass === 'avian_winged') {
+    return [
+      { key: 'torso', nameTr: 'Gövde', zIndex: 3, isRoot: true, boneIndices: [0, 1], pivotBoneIdx: 0 },
+      { key: 'tail', nameTr: 'Kuyruk', zIndex: 1, isRoot: false, boneIndices: [14, 15], pivotBoneIdx: 14 },
+      { key: 'leg_l', nameTr: 'Sol Ayak', zIndex: 2, isRoot: false, boneIndices: [10, 11], pivotBoneIdx: 10 },
+      { key: 'leg_r', nameTr: 'Sağ Ayak', zIndex: 2, isRoot: false, boneIndices: [12, 13], pivotBoneIdx: 12 },
+      { key: 'wing_l', nameTr: 'Sol Kanat', zIndex: 4, isRoot: false, boneIndices: [4, 5, 6], pivotBoneIdx: 4 },
+      { key: 'wing_r', nameTr: 'Sağ Kanat', zIndex: 6, isRoot: false, boneIndices: [7, 8, 9], pivotBoneIdx: 7 },
+      { key: 'head', nameTr: 'Baş', zIndex: 5, isRoot: false, boneIndices: [2, 3], pivotBoneIdx: 2 },
+    ];
+  }
+  if (creatureClass === 'biped_tailed') {
+    return [
+      { key: 'torso', nameTr: 'Gövde', zIndex: 3, isRoot: true, boneIndices: [0, 1, 11], pivotBoneIdx: 0 },
+      { key: 'tail', nameTr: 'Kuyruk', zIndex: 1, isRoot: false, boneIndices: [21, 22, 23], pivotBoneIdx: 21 },
+      { key: 'leg_l', nameTr: 'Sol Bacak', zIndex: 2, isRoot: false, boneIndices: [7, 8, 17, 18], pivotBoneIdx: 7 },
+      { key: 'leg_r', nameTr: 'Sağ Bacak', zIndex: 2, isRoot: false, boneIndices: [9, 10, 19, 20], pivotBoneIdx: 9 },
+      { key: 'arm_l', nameTr: 'Sol Kol', zIndex: 4, isRoot: false, boneIndices: [3, 4, 13, 14], pivotBoneIdx: 3 },
+      { key: 'arm_r', nameTr: 'Sağ Kol', zIndex: 6, isRoot: false, boneIndices: [5, 6, 15, 16], pivotBoneIdx: 5 },
+      { key: 'head', nameTr: 'Baş', zIndex: 5, isRoot: false, boneIndices: [2, 12], pivotBoneIdx: 2 },
+    ];
+  }
+  if (creatureClass === 'aquatic_fish') {
+    return [
+      { key: 'torso', nameTr: 'Gövde', zIndex: 3, isRoot: true, boneIndices: [1, 2, 6, 7, 8, 9], pivotBoneIdx: 1 },
+      { key: 'tail', nameTr: 'Kuyruk', zIndex: 2, isRoot: false, boneIndices: [3, 4, 5], pivotBoneIdx: 3 },
+      { key: 'head', nameTr: 'Baş', zIndex: 4, isRoot: false, boneIndices: [0, 10], pivotBoneIdx: 0 },
+    ];
+  }
+  if (creatureClass === 'serpentine_tentacle') {
+    return [
+      { key: 'torso', nameTr: 'Gövde', zIndex: 3, isRoot: true, boneIndices: [4, 5, 6, 7, 8, 9], pivotBoneIdx: 6 },
+      { key: 'tail', nameTr: 'Kuyruk', zIndex: 2, isRoot: false, boneIndices: [10, 11, 12, 13, 14, 15], pivotBoneIdx: 10 },
+      { key: 'head', nameTr: 'Baş', zIndex: 4, isRoot: false, boneIndices: [0, 1, 2, 3], pivotBoneIdx: 2 },
+    ];
+  }
+  // amorphous_vehicle
+  return [
+    { key: 'torso', nameTr: 'Gövde', zIndex: 3, isRoot: true, boneIndices: [0, 3], pivotBoneIdx: 0 },
+    { key: 'head', nameTr: 'Üst', zIndex: 5, isRoot: false, boneIndices: [1], pivotBoneIdx: 1 },
+    { key: 'arm_l', nameTr: 'Sol', zIndex: 4, isRoot: false, boneIndices: [2, 5, 7], pivotBoneIdx: 5 },
+    { key: 'arm_r', nameTr: 'Sağ', zIndex: 4, isRoot: false, boneIndices: [4, 6, 8], pivotBoneIdx: 6 },
+  ];
+}
+
+function distSqPointToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq <= 1e-10) {
+    const dx = px - ax;
+    const dy = py - ay;
+    return dx * dx + dy * dy;
+  }
+  let t = ((px - ax) * abx + (py - ay) * aby) / lenSq;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  const qx = ax + abx * t;
+  const qy = ay + aby * t;
+  const dx = px - qx;
+  const dy = py - qy;
+  return dx * dx + dy * dy;
+}
+
+async function autoSplitCreatureToPuppetParts(
+  pack: RiggedCharacterPack,
+  sw: number,
+  sh: number,
+  locale: StudioLocale,
+  lease: TransientBlobLeaseContext,
+  rootId: string,
+  signal?: AbortSignal
+): Promise<PuppetPart[] | null> {
+  const mesh = pack.skinnedMesh;
+  if (!mesh || mesh.bones.length < 6) return null;
+
+  const specs = getCreaturePartSpecs(pack.creatureClass);
+  const boneToGroup = new Int8Array(mesh.bones.length).fill(0);
+  for (let g = 0; g < specs.length; g++) {
+    for (const bi of specs[g].boneIndices) {
+      if (bi >= 0 && bi < boneToGroup.length) {
+        boneToGroup[bi] = g;
+      }
+    }
+  }
+
+  const fctx = pack.filledCanvas.getContext('2d', { willReadFrequently: true });
+  if (!fctx) return null;
+  const filledData = fctx.getImageData(0, 0, sw, sh).data;
+
+  // Map each opaque pixel to its closest bone (using mesh vertices for speed/accuracy when dense, plus bone segment fallback)
+  const bones = mesh.bones;
+  const totalPx = sw * sh;
+  const pxGroup = new Int8Array(totalPx).fill(-1);
+  const groupCounts = new Int32Array(specs.length);
+  const minX = new Int32Array(specs.length).fill(sw);
+  const maxX = new Int32Array(specs.length).fill(-1);
+  const minY = new Int32Array(specs.length).fill(sh);
+  const maxY = new Int32Array(specs.length).fill(-1);
+
+  for (let y = 0; y < sh; y++) {
+    const v = y / Math.max(1, sh - 1);
+    const row = y * sw;
+    for (let x = 0; x < sw; x++) {
+      const idx = row + x;
+      const a = filledData[idx * 4 + 3];
+      if (a < 20) continue;
+      const u = x / Math.max(1, sw - 1);
+      let bestBi = 0;
+      let bestD2 = Infinity;
+      for (let bi = 0; bi < bones.length; bi++) {
+        const bn = bones[bi];
+        const d2 = distSqPointToSegment(u, v, bn.start.x, bn.start.y, bn.end.x, bn.end.y);
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestBi = bi;
+        }
+      }
+      const grp = boneToGroup[bestBi];
+      pxGroup[idx] = grp;
+      groupCounts[grp]++;
+      if (x < minX[grp]) minX[grp] = x;
+      if (x > maxX[grp]) maxX[grp] = x;
+      if (y < minY[grp]) minY[grp] = y;
+      if (y > maxY[grp]) maxY[grp] = y;
+    }
+  }
+
+  const activeGroups = specs.filter((_, gi) => groupCounts[gi] >= 18).length;
+  if (activeGroups < 2) return null;
+
+  let socketCanvas: HTMLCanvasElement | null = null;
+  try {
+    const socketRgba = compositeSocketSubPatchesToRgba(mesh, sw, sh);
+    if (socketRgba && socketRgba.length === sw * sh * 4 && typeof ImageData !== 'undefined') {
+      socketCanvas = document.createElement('canvas');
+      socketCanvas.width = sw;
+      socketCanvas.height = sh;
+      socketCanvas
+        .getContext('2d')
+        ?.putImageData(new ImageData(new Uint8ClampedArray(socketRgba), sw, sh), 0, 0);
+    }
+
+    const rJoint = Math.max(6, Math.round(Math.min(sw, sh) * 0.048));
+    const parts: PuppetPart[] = [];
+
+    for (let gi = 0; gi < specs.length; gi++) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Auto-split aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      if (groupCounts[gi] < 18 || maxX[gi] < minX[gi]) continue;
+      const sp = specs[gi];
+      const pivBone = bones[Math.max(0, Math.min(bones.length - 1, sp.pivotBoneIdx))];
+      const pivX = pivBone.start.x * sw;
+      const pivY = pivBone.start.y * sh;
+      const pad = Math.max(6, rJoint);
+
+      const x0 = Math.max(0, Math.min(minX[gi] - 4, Math.floor(pivX - pad)));
+      const y0 = Math.max(0, Math.min(minY[gi] - 4, Math.floor(pivY - pad)));
+      const x1 = Math.min(sw, Math.max(maxX[gi] + 5, Math.ceil(pivX + pad)));
+      const y1 = Math.min(sh, Math.max(maxY[gi] + 5, Math.ceil(pivY + pad)));
+      const pw = Math.max(8, x1 - x0);
+      const ph = Math.max(8, y1 - y0);
+
+      const pc = document.createElement('canvas');
+      pc.width = pw;
+      pc.height = ph;
+      try {
+        const pctx = pc.getContext('2d');
+        if (pctx) {
+          if (typeof ImageData !== 'undefined') {
+            const imgData = pctx.createImageData(pw, ph);
+            const out = imgData.data;
+            for (let ly = 0; ly < ph; ly++) {
+              const sy = y0 + ly;
+              const sRow = sy * sw;
+              const dRow = ly * pw;
+              for (let lx = 0; lx < pw; lx++) {
+                const sx = x0 + lx;
+                const sIdx = sRow + sx;
+                const srcOff = sIdx * 4;
+                const srcA = filledData[srcOff + 3];
+                if (srcA < 16) continue;
+                let keep = pxGroup[sIdx] === gi ? 1 : 0;
+                if (keep === 0 && !sp.isRoot) {
+                  const d = Math.hypot(sx - pivX, sy - pivY);
+                  if (d < rJoint) {
+                    const t = 1 - d / rJoint;
+                    keep = t * t * (3 - 2 * t) * 0.9;
+                  }
+                }
+                if (keep > 0.02) {
+                  const doff = (dRow + lx) * 4;
+                  out[doff] = filledData[srcOff];
+                  out[doff + 1] = filledData[srcOff + 1];
+                  out[doff + 2] = filledData[srcOff + 2];
+                  out[doff + 3] = Math.round(srcA * keep);
+                }
+              }
+            }
+            pctx.putImageData(imgData, 0, 0);
+          } else {
+            pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
+          }
+
+          if (sp.isRoot && socketCanvas) {
+            pctx.save();
+            pctx.globalCompositeOperation = 'destination-over';
+            pctx.drawImage(socketCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
+            pctx.restore();
+          }
+        }
+
+        const blobKey = await lease.saveLeasedBlob(await canvasToPngBlob(pc));
+        parts.push({
+          id: sp.isRoot ? rootId : makeId('prt'),
+          name: localizePinOrPartLabel(sp.nameTr, locale),
+          parentId: sp.isRoot ? null : rootId,
+          blobKey,
+          x: x0,
+          y: y0,
+          w: pw,
+          h: ph,
+          pivotX: Math.max(0, Math.min(pw, Math.round(pivX - x0))),
+          pivotY: Math.max(0, Math.min(ph, Math.round(pivY - y0))),
+          zIndex: sp.zIndex,
+          mouthSlot: null,
+        });
+      } finally {
+        pc.width = 0;
+        pc.height = 0;
+      }
+    }
+
+    if (parts.length >= 2) {
+      if (!parts.some((p) => p.parentId === null)) {
+        parts[0].parentId = null;
+        for (let i = 1; i < parts.length; i++) parts[i].parentId = parts[0].id;
+      }
+      return parts;
+    }
+    return null;
+  } finally {
+    if (socketCanvas) {
+      socketCanvas.width = 0;
+      socketCanvas.height = 0;
+    }
+  }
+}
+
+/**
  * 1-Click Geodesic Auto-Splitter for Parçalı Kukla (Cutout Puppet Mode).
  * Wraps multi-limb blob writes in `withTransientBlobLease` (`rollbackOnError: true`)
  * so mid-loop quota/encode errors automatically roll back partial limb blobs (`VETO-S1-05`),
@@ -923,6 +1262,22 @@ export async function autoSplitCanvasToPuppetParts(
     const distinctLimbCount = (['head', 'arm_l', 'arm_r', 'leg_l', 'leg_r'] as LimbPartId[]).filter(
       (id) => (pack.parts[id]?.pixelCount ?? 0) >= 24
     ).length;
+
+    if (pack.creatureClass && pack.creatureClass !== 'humanoid') {
+      const creatureParts = await autoSplitCreatureToPuppetParts(
+        pack,
+        sw,
+        sh,
+        locale,
+        lease,
+        rootId,
+        opts?.signal
+      );
+      if (creatureParts && creatureParts.length >= 2) {
+        return creatureParts;
+      }
+    }
+
     if (!pack.useMultiPart && distinctLimbCount < 2) {
       const blobKey = await lease.saveLeasedBlob(await canvasToPngBlob(pack.filledCanvas));
       return [
@@ -945,8 +1300,8 @@ export async function autoSplitCanvasToPuppetParts(
 
     let socketCanvas: HTMLCanvasElement | null = null;
     try {
-      const socketRgba = pack.skinnedMesh?.inpaintedSocketOnlyRgba;
-      if (socketRgba && socketRgba.length === sw * sh * 4) {
+      const socketRgba = compositeSocketSubPatchesToRgba(pack.skinnedMesh, sw, sh);
+      if (socketRgba && socketRgba.length === sw * sh * 4 && typeof ImageData !== 'undefined') {
         socketCanvas = document.createElement('canvas');
         socketCanvas.width = sw;
         socketCanvas.height = sh;

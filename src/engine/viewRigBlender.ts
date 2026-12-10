@@ -66,6 +66,9 @@ export function normalizeYawDeg(deg: number): number {
 }
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) {
+    return v === Infinity ? hi : lo;
+  }
   return v < lo ? lo : v > hi ? hi : v;
 }
 
@@ -89,8 +92,8 @@ function canonicalAbsDegForAngle(angle: CharacterViewAngle): number {
 
 /**
  * Pure cylindrical 2.5D depth-relief UV projection for single-view yaw rotation:
- * Front-facing surface features (`zNorm > 0`: nose, chest, hat brim) translate forward with `sin(yaw)`
- * while lateral edges foreshorten smoothly (`>= 0.78`), avoiding flat cardboard horizontal scaling.
+ * Front-facing surface features (`zNorm > 0`: nose, upper chest, shoulders, hat brim) translate forward
+ * with `sin(yaw)` while lateral edges foreshorten smoothly (`>= 0.78`), avoiding flat cardboard scaling.
  */
 export function projectSingleView25DDepthUV(
   u: number,
@@ -104,9 +107,89 @@ export function projectSingleView25DDepthUV(
   const foreshorten = clamp(0.80 + 0.20 * Math.abs(Math.cos(psi)), 0.78, 1.0);
   const kYaw = 0.085;
   const z = clamp(depthNorm, -1, 1);
+  // Smooth upper-chest & shoulder band (v in ~0.26..0.60) extends 2.5D cylindrical depth alongside head
+  const chestBand = smoothstep(0.24, 0.36, v) * (1 - smoothstep(0.50, 0.66, v));
+  const chestReliefGain = 1 + 0.34 * chestBand;
+  const shoulderPerspective = (u - centerU) * Math.sin(psi) * (0.022 + 0.016 * chestBand);
   return {
-    u: centerU + (u - centerU) * foreshorten + kYaw * z * Math.sin(psi),
-    v: v + (u - centerU) * Math.sin(psi) * 0.022,
+    u: centerU + (u - centerU) * foreshorten + kYaw * z * Math.sin(psi) * chestReliefGain,
+    v: v + shoulderPerspective,
+  };
+}
+
+/**
+ * Computes upper-chest & shoulder 2.5D parallax couplings for single-view yaw rotation so
+ * clavicles and chest rotate/foreshorten naturally alongside the head.
+ */
+export function computeSingleViewChestShoulderParallax(yawDeg: number): {
+  chestCounterRad: number;
+  shoulderShrugL: number;
+  shoulderShrugR: number;
+  chestDepthShiftU: number;
+} {
+  const yaw = normalizeYawDeg(yawDeg);
+  const psi = (yaw * Math.PI) / 180;
+  const sinPsi = Math.sin(psi);
+  return {
+    chestCounterRad: clamp(sinPsi * 0.14, -0.14, 0.14),
+    shoulderShrugL: clamp(-sinPsi * 0.28, -0.3, 0.3),
+    shoulderShrugR: clamp(sinPsi * 0.28, -0.3, 0.3),
+    chestDepthShiftU: projectSingleView25DDepthUV(0.5, 0.42, 0.36, yaw, 0.5).u - 0.5,
+  };
+}
+
+export interface MultiViewLayerAlignment {
+  regDx: number;
+  regDy: number;
+  scaleX: number;
+  scaleY: number;
+  pivotU: number;
+  pivotV: number;
+}
+
+/**
+ * Computes sole-locked 5-line `ViewAnchors` span alignment (`headTopV`, `shoulderV`, `hipV`, `soleV`, `centerU`)
+ * so `front ↔ 3/4 ↔ side` crossfades align head, shoulders, torso, and feet cleanly with minimal ghosting.
+ */
+export function computeMultiViewLayerAlignment(
+  layerAnch: ViewAnchors,
+  targetCenterU: number,
+  targetSoleV: number,
+  targetSpanV: number,
+  targetTorsoSpanV: number,
+  mirrorX: boolean,
+  boundsW: number,
+  boundsH: number
+): MultiViewLayerAlignment {
+  const safeCenterU = Number.isFinite(targetCenterU) ? targetCenterU : 0.5;
+  const safeSoleV = Number.isFinite(targetSoleV) ? targetSoleV : 0.9;
+  const safeTargetSpanV =
+    Number.isFinite(targetSpanV) && targetSpanV > 0.05 ? targetSpanV : 0.72;
+  const safeTargetTorsoV =
+    Number.isFinite(targetTorsoSpanV) && targetTorsoSpanV > 0.02 ? targetTorsoSpanV : 0.25;
+  const safeW = Number.isFinite(boundsW) ? Math.max(0, boundsW) : 0;
+  const safeH = Number.isFinite(boundsH) ? Math.max(0, boundsH) : 0;
+
+  const anchCenterU = Number.isFinite(layerAnch.centerU) ? layerAnch.centerU : safeCenterU;
+  const anchHeadTopV = Number.isFinite(layerAnch.headTopV) ? layerAnch.headTopV : 0.12;
+  const anchShoulderV = Number.isFinite(layerAnch.shoulderV) ? layerAnch.shoulderV : 0.3;
+  const anchHipV = Number.isFinite(layerAnch.hipV) ? layerAnch.hipV : 0.58;
+  const anchSoleV = Number.isFinite(layerAnch.soleV) ? layerAnch.soleV : safeSoleV;
+
+  const layerCU = mirrorX ? 1 - anchCenterU : anchCenterU;
+  const layerSpanV = Math.max(0.18, anchSoleV - anchHeadTopV);
+  const layerTorsoV = Math.max(0.08, anchHipV - anchShoulderV);
+  const fullScaleY = safeTargetSpanV / layerSpanV;
+  const torsoScaleY = safeTargetTorsoV / layerTorsoV;
+  const scaleY = clamp(fullScaleY * 0.72 + torsoScaleY * 0.28, 0.84, 1.18);
+  const scaleX = clamp(1 + (scaleY - 1) * 0.35, 0.9, 1.12);
+  return {
+    regDx: clamp((safeCenterU - layerCU) * safeW, -safeW, safeW),
+    regDy: clamp((safeSoleV - anchSoleV) * safeH, -safeH, safeH),
+    scaleX,
+    scaleY,
+    pivotU: safeCenterU,
+    pivotV: safeSoleV,
   };
 }
 
@@ -1286,13 +1369,14 @@ function transformAnchorPoint(
   pivotX: number,
   pivotY: number,
   squashX: number,
-  skewY: number
+  skewY: number,
+  scaleY = 1
 ): Vec2 {
   const dx = pt.x - pivotX;
   const dy = pt.y - pivotY;
   return {
     x: pivotX + dx * squashX,
-    y: pivotY + dx * skewY + dy,
+    y: pivotY + dx * skewY + dy * scaleY,
   };
 }
 
@@ -1301,17 +1385,18 @@ function transformLiveAnchors(
   pivotX: number,
   pivotY: number,
   squashX: number,
-  skewY: number
+  skewY: number,
+  scaleY = 1
 ): CharacterLiveAnchors {
   return {
-    neckScreen: transformAnchorPoint(a.neckScreen, pivotX, pivotY, squashX, skewY),
-    mouthScreen: transformAnchorPoint(a.mouthScreen, pivotX, pivotY, squashX, skewY),
-    footLeftScreen: transformAnchorPoint(a.footLeftScreen, pivotX, pivotY, squashX, skewY),
-    footRightScreen: transformAnchorPoint(a.footRightScreen, pivotX, pivotY, squashX, skewY),
-    headTopScreen: transformAnchorPoint(a.headTopScreen, pivotX, pivotY, squashX, skewY),
-    handLeftScreen: transformAnchorPoint(a.handLeftScreen, pivotX, pivotY, squashX, skewY),
-    handRightScreen: transformAnchorPoint(a.handRightScreen, pivotX, pivotY, squashX, skewY),
-    pelvisScreen: transformAnchorPoint(a.pelvisScreen, pivotX, pivotY, squashX, skewY),
+    neckScreen: transformAnchorPoint(a.neckScreen, pivotX, pivotY, squashX, skewY, scaleY),
+    mouthScreen: transformAnchorPoint(a.mouthScreen, pivotX, pivotY, squashX, skewY, scaleY),
+    footLeftScreen: transformAnchorPoint(a.footLeftScreen, pivotX, pivotY, squashX, skewY, scaleY),
+    footRightScreen: transformAnchorPoint(a.footRightScreen, pivotX, pivotY, squashX, skewY, scaleY),
+    headTopScreen: transformAnchorPoint(a.headTopScreen, pivotX, pivotY, squashX, skewY, scaleY),
+    handLeftScreen: transformAnchorPoint(a.handLeftScreen, pivotX, pivotY, squashX, skewY, scaleY),
+    handRightScreen: transformAnchorPoint(a.handRightScreen, pivotX, pivotY, squashX, skewY, scaleY),
+    pelvisScreen: transformAnchorPoint(a.pelvisScreen, pivotX, pivotY, squashX, skewY, scaleY),
   };
 }
 
@@ -1369,6 +1454,8 @@ export function renderMasterRigCharacter(
 
   let targetCenterU: number | null = null;
   let targetSoleV: number | null = null;
+  let targetSpanV: number | null = null;
+  let targetTorsoSpanV: number | null = null;
   if (hasTwoLayers && blend.secondary && priAnchorsRef && secAnchorsRef) {
     const wPri = blend.primary.opacity;
     const wSec = blend.secondary.opacity;
@@ -1376,10 +1463,22 @@ export function renderMasterRigCharacter(
     const secCU = blend.secondary.mirrorX ? 1 - secAnchorsRef.centerU : secAnchorsRef.centerU;
     targetCenterU = wPri * priCU + wSec * secCU;
     targetSoleV = wPri * priAnchorsRef.soleV + wSec * secAnchorsRef.soleV;
+    const priSpan = Math.max(0.18, priAnchorsRef.soleV - priAnchorsRef.headTopV);
+    const secSpan = Math.max(0.18, secAnchorsRef.soleV - secAnchorsRef.headTopV);
+    targetSpanV = wPri * priSpan + wSec * secSpan;
+    const priTorso = Math.max(0.08, priAnchorsRef.hipV - priAnchorsRef.shoulderV);
+    const secTorso = Math.max(0.08, secAnchorsRef.hipV - secAnchorsRef.shoulderV);
+    targetTorsoSpanV = wPri * priTorso + wSec * secTorso;
   } else if (priAnchorsRef) {
     targetCenterU = blend.primary.mirrorX ? 1 - priAnchorsRef.centerU : priAnchorsRef.centerU;
     targetSoleV = priAnchorsRef.soleV;
+    targetSpanV = Math.max(0.18, priAnchorsRef.soleV - priAnchorsRef.headTopV);
+    targetTorsoSpanV = Math.max(0.08, priAnchorsRef.hipV - priAnchorsRef.shoulderV);
   }
+
+  const singleViewChestParallax = isSingleView25D
+    ? computeSingleViewChestShoulderParallax(blend.normalizedYawDeg)
+    : null;
 
   const drawSingleLayer = (
     targetCtx: CanvasRenderingContext2D,
@@ -1410,6 +1509,15 @@ export function renderMasterRigCharacter(
       facing,
       headTurnX: syntheticHeadTurn,
       viewYawRad: internalViewYawRad,
+      chestCounterRad: singleViewChestParallax
+        ? clamp(pose.chestCounterRad + singleViewChestParallax.chestCounterRad * facing, -0.35, 0.35)
+        : pose.chestCounterRad,
+      shoulderShrugL: singleViewChestParallax
+        ? (pose.shoulderShrugL ?? 0) + singleViewChestParallax.shoulderShrugL * facing
+        : pose.shoulderShrugL,
+      shoulderShrugR: singleViewChestParallax
+        ? (pose.shoulderShrugR ?? 0) + singleViewChestParallax.shoulderShrugR * facing
+        : pose.shoulderShrugR,
       mouthOpen: hideFrontFace ? 0 : pose.mouthOpen,
       viseme: hideFrontFace ? 'closed' : pose.viseme,
     };
@@ -1433,24 +1541,49 @@ export function renderMasterRigCharacter(
 
     let regDx = 0;
     let regDy = 0;
-    if (cache && targetCenterU !== null && targetSoleV !== null) {
+    let alignScaleX = 1;
+    let alignScaleY = 1;
+    let pivotU = 0.5;
+    let pivotV = 1.0;
+    if (
+      cache &&
+      targetCenterU !== null &&
+      targetSoleV !== null &&
+      targetSpanV !== null &&
+      targetTorsoSpanV !== null
+    ) {
       const layerAnch = cache.getViewAnchors(layer.angle);
       if (layerAnch) {
-        const layerCU = layer.mirrorX ? 1 - layerAnch.centerU : layerAnch.centerU;
-        regDx = (targetCenterU - layerCU) * bounds.w;
-        regDy = (targetSoleV - layerAnch.soleV) * bounds.h;
+        const align = computeMultiViewLayerAlignment(
+          layerAnch,
+          targetCenterU,
+          targetSoleV,
+          targetSpanV,
+          targetTorsoSpanV,
+          layer.mirrorX,
+          bounds.w,
+          bounds.h
+        );
+        regDx = align.regDx;
+        regDy = align.regDy;
+        alignScaleX = hasTwoLayers ? align.scaleX : 1;
+        alignScaleY = hasTwoLayers ? align.scaleY : 1;
+        pivotU = align.pivotU;
+        pivotV = align.pivotV;
       }
     }
 
-    const effectiveSquashX = isSingleView25D
+    const effectiveSquashX = (isSingleView25D
       ? clamp(0.86 + 0.14 * Math.abs(Math.cos(yawRad)), 0.86, 1.0)
-      : layer.squashX;
-    const depthReliefShiftPx = isSingleView25D
-      ? (projectSingleView25DDepthUV(0.5, 0.5, 0.32, blend.normalizedYawDeg).u - 0.5) * bounds.w
+      : layer.squashX) * alignScaleX;
+    const depthReliefShiftPx = isSingleView25D && singleViewChestParallax
+      ? ((projectSingleView25DDepthUV(0.5, 0.5, 0.32, blend.normalizedYawDeg).u - 0.5) * 0.65 +
+          singleViewChestParallax.chestDepthShiftU * 0.35) *
+        bounds.w
       : 0;
 
-    const worldPivotX = bounds.x + bounds.w * 0.5;
-    const worldPivotY = bounds.y + bounds.h;
+    const worldPivotX = bounds.x + bounds.w * pivotU;
+    const worldPivotY = bounds.y + bounds.h * pivotV;
     const localPivotX = worldPivotX - offsetX;
     const localPivotY = worldPivotY - offsetY;
     const layerBounds = {
@@ -1469,7 +1602,7 @@ export function renderMasterRigCharacter(
       targetCtx.globalAlpha *= layer.opacity;
     }
     targetCtx.translate(localPivotX, localPivotY);
-    targetCtx.transform(effectiveSquashX, layer.skewY, 0, 1, 0, 0);
+    targetCtx.transform(effectiveSquashX, layer.skewY, 0, alignScaleY, 0, 0);
     targetCtx.translate(-localPivotX, -localPivotY);
 
     const rawAnchors = renderMultiLayerRiggedCharacter(targetCtx, pack, layerPose, layerBounds, {
@@ -1549,7 +1682,7 @@ export function renderMasterRigCharacter(
       handRightScreen: { x: rawAnchors.handRightScreen.x + offsetX, y: rawAnchors.handRightScreen.y + offsetY },
       pelvisScreen: { x: rawAnchors.pelvisScreen.x + offsetX, y: rawAnchors.pelvisScreen.y + offsetY },
     };
-    return transformLiveAnchors(shiftedRaw, worldPivotX, worldPivotY, effectiveSquashX, layer.skewY);
+    return transformLiveAnchors(shiftedRaw, worldPivotX, worldPivotY, effectiveSquashX, layer.skewY, alignScaleY);
   };
 
   if (!hasTwoLayers || !blend.secondary) {

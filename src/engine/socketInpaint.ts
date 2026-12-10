@@ -10,6 +10,28 @@
 
 export type SocketBoneRole = 'pelvis' | 'chest' | 'neck';
 
+export interface SocketTopologyConfig {
+  orientation: 'vertical' | 'horizontal';
+  torsoRegionId: number;
+  headRegionId: number | null;
+  upperLimbRegions: number[];
+  lowerLimbRegions: number[];
+  pelvisBoneIdx: number;
+  chestBoneIdx: number;
+  neckBoneIdx: number | null;
+}
+
+const DEFAULT_HUMANOID_SOCKET_CONFIG: SocketTopologyConfig = {
+  orientation: 'vertical',
+  torsoRegionId: 1,
+  headRegionId: 0,
+  upperLimbRegions: [2, 3],
+  lowerLimbRegions: [4, 5],
+  pelvisBoneIdx: 0,
+  chestBoneIdx: 1,
+  neckBoneIdx: 12,
+};
+
 export interface SocketMiniAtlas {
   /** Packed RGBA8 strip texture with extruded 2px border + 2px transparent gutter (`4px` total) */
   atlasRgba: Uint8ClampedArray;
@@ -258,8 +280,10 @@ export function inpaintBehindLimbSocketsRGBA(
   topoOp: Uint8Array,
   topoW: number,
   topoH: number,
-  marginPx = 14
+  marginPx = 14,
+  socketConfig?: SocketTopologyConfig
 ): SocketInpaintResult {
+  const cfg = socketConfig ?? DEFAULT_HUMANOID_SOCKET_CONFIG;
   const N = srcW * srcH;
   const expectedTopoLen = topoW * topoH;
   if (
@@ -290,6 +314,19 @@ export function inpaintBehindLimbSocketsRGBA(
     }
   }
 
+  const getRegRole = (reg: number): number => {
+    if (reg < 0) return 0;
+    if (reg === cfg.torsoRegionId) return 1;
+    if (cfg.headRegionId !== null && reg === cfg.headRegionId) return 4;
+    for (let i = 0; i < cfg.upperLimbRegions.length; i++) {
+      if (cfg.upperLimbRegions[i] === reg) return 2;
+    }
+    for (let i = 0; i < cfg.lowerLimbRegions.length; i++) {
+      if (cfg.lowerLimbRegions[i] === reg) return 3;
+    }
+    return 0;
+  };
+
   // 1. Estimate average torso luminance from interior torso pixels to reject dark ink outlines when bright fill exists
   let torsoLumSum = 0;
   let torsoCnt = 0;
@@ -298,7 +335,7 @@ export function inpaintBehindLimbSocketsRGBA(
     const tRow = ty * effTopoW;
     for (let tx = 0; tx < effTopoW; tx++) {
       const idx = tRow + tx;
-      if (idx >= minTopoBufLen || !topoOp[idx] || topoRegion[idx] !== 1) continue;
+      if (idx >= minTopoBufLen || !topoOp[idx] || topoRegion[idx] !== cfg.torsoRegionId) continue;
       const sx = Math.min(srcW - 1, Math.floor(((tx + 0.5) * srcW) / effTopoW));
       const o = (sy * srcW + sx) * 4;
       if (srcRgba[o + 3] < 48) continue;
@@ -338,7 +375,7 @@ export function inpaintBehindLimbSocketsRGBA(
       const reg = topoRegion[ti];
       pxReg[i] = reg;
 
-      if (reg === 1) {
+      if (reg === cfg.torsoRegionId) {
         const r = srcRgba[o];
         const g = srcRgba[o + 1];
         const b = srcRgba[o + 2];
@@ -357,7 +394,7 @@ export function inpaintBehindLimbSocketsRGBA(
   // Fallback for pure black torso characters (e.g. Baron's black tuxedo coat)
   if (seedCount < 16) {
     for (let i = 0; i < N; i++) {
-      if (pxReg[i] !== 1) continue;
+      if (pxReg[i] !== cfg.torsoRegionId) continue;
       const o = i * 4;
       distPx[i] = 0;
       colR[i] = srcRgba[o];
@@ -372,8 +409,7 @@ export function inpaintBehindLimbSocketsRGBA(
   const neckMargin = Math.max(3, Math.min(8, Math.round(marginPx * 0.55)));
   const maxBand = Math.max(armMargin, legMargin, neckMargin) + 3;
 
-  const canPropagateInto = (reg: number): boolean =>
-    reg === 1 || reg === 2 || reg === 3 || reg === 4 || reg === 5 || reg === 0;
+  const canPropagateInto = (reg: number): boolean => getRegRole(reg) !== 0;
 
   // Pass A: Left-to-right & right-to-left horizontal scanline continuation (preserves 1px horizontal shirt stripes!)
   for (let y = 0; y < srcH; y++) {
@@ -437,22 +473,45 @@ export function inpaintBehindLimbSocketsRGBA(
   let legPixels = 0;
   let neckPixels = 0;
 
-  // Compute torso vertical span so arm sockets ONLY fill around the upper shoulder ball-joint
+  // Compute torso span (vertical + horizontal for quadruped front/rear search bands)
   let torsoTopY = srcH;
   let torsoBotY = 0;
+  let torsoLeftX = srcW;
+  let torsoRightX = 0;
+  let upperSumX = 0;
+  let upperCnt = 0;
   for (let y = 0; y < srcH; y++) {
     const row = y * srcW;
     for (let x = 0; x < srcW; x++) {
-      if (pxReg[row + x] === 1) {
+      const role = getRegRole(pxReg[row + x]);
+      if (role === 1) {
         if (y < torsoTopY) torsoTopY = y;
         if (y > torsoBotY) torsoBotY = y;
+        if (x < torsoLeftX) torsoLeftX = x;
+        if (x > torsoRightX) torsoRightX = x;
+      } else if (role === 2) {
+        upperSumX += x;
+        upperCnt++;
       }
     }
   }
   const torsoSpanY = Math.max(16, torsoBotY - torsoTopY);
+  const torsoSpanX = Math.max(16, torsoRightX - torsoLeftX);
+  const torsoMidX = (torsoLeftX + torsoRightX) * 0.5;
+  const frontIsRight = upperCnt > 0 ? upperSumX / upperCnt >= torsoMidX : true;
+
   const armShoulderFadeStart = torsoTopY + torsoSpanY * 0.28;
   const armShoulderMaxY = torsoTopY + torsoSpanY * 0.44;
   const legHipMaxY = torsoBotY + torsoSpanY * 0.28;
+
+  const horizFrontCutoffX = frontIsRight
+    ? torsoLeftX + torsoSpanX * 0.35
+    : torsoRightX - torsoSpanX * 0.35;
+  const horizRearCutoffX = frontIsRight
+    ? torsoRightX - torsoSpanX * 0.35
+    : torsoLeftX + torsoSpanX * 0.35;
+  const horizLegFadeStartY = torsoBotY - torsoSpanY * 0.12;
+  const horizLegMaxY = torsoBotY + Math.max(armMargin, legMargin) * 1.35;
 
   // Per-bone bounding boxes & compact sparse hit records (avoids allocating full srcW*srcH*4 RGBA!)
   const minX = [srcW, srcW, srcW];
@@ -467,17 +526,33 @@ export function inpaintBehindLimbSocketsRGBA(
     const row = y * srcW;
     for (let x = 0; x < srcW; x++) {
       const i = row + x;
-      const reg = pxReg[i];
-      if (reg !== 2 && reg !== 3 && reg !== 4 && reg !== 5 && reg !== 0) continue;
-      if ((reg === 2 || reg === 3) && y > armShoulderMaxY) continue;
-      if ((reg === 4 || reg === 5) && y > legHipMaxY) continue;
+      const role = getRegRole(pxReg[i]);
+      if (role !== 2 && role !== 3 && role !== 4) continue;
+      if (role === 4 && cfg.neckBoneIdx === null) continue;
+
+      if (cfg.orientation === 'horizontal') {
+        if (role === 2) {
+          if (frontIsRight ? x < horizFrontCutoffX : x > horizFrontCutoffX) continue;
+          if (y > horizLegMaxY) continue;
+        } else if (role === 3) {
+          if (frontIsRight ? x > horizRearCutoffX : x < horizRearCutoffX) continue;
+          if (y > horizLegMaxY) continue;
+        }
+      } else {
+        if (role === 2 && y > armShoulderMaxY) continue;
+        if (role === 3 && y > legHipMaxY) continue;
+      }
 
       const d = distPx[i];
-      const maxD = reg === 2 || reg === 3 ? armMargin : reg === 4 || reg === 5 ? legMargin : neckMargin;
+      const maxD = role === 2 ? armMargin : role === 3 ? legMargin : neckMargin;
       if (d > maxD) continue;
 
       let bandAtten = 1.0;
-      if ((reg === 2 || reg === 3) && y > armShoulderFadeStart) {
+      if (cfg.orientation === 'horizontal') {
+        if ((role === 2 || role === 3) && y > horizLegFadeStartY) {
+          bandAtten = smoothstep01(1 - (y - horizLegFadeStartY) / Math.max(4, horizLegMaxY - horizLegFadeStartY));
+        }
+      } else if (role === 2 && y > armShoulderFadeStart) {
         bandAtten = smoothstep01(1 - (y - armShoulderFadeStart) / Math.max(4, armShoulderMaxY - armShoulderFadeStart));
       }
       const tNorm = 1 - d / (maxD + 0.75);
@@ -507,10 +582,10 @@ export function inpaintBehindLimbSocketsRGBA(
 
       inpaintedPixels++;
       let bucket = 1;
-      if (reg === 2 || reg === 3) {
+      if (role === 2) {
         armPixels++;
         bucket = 1;
-      } else if (reg === 4 || reg === 5) {
+      } else if (role === 3) {
         legPixels++;
         bucket = 0;
       } else {
@@ -531,10 +606,12 @@ export function inpaintBehindLimbSocketsRGBA(
 
   const subPatches: SocketSubPatch[] = [];
   const roleDefs: Array<{ bucket: number; role: SocketBoneRole; boneIndex: number }> = [
-    { bucket: 0, role: 'pelvis', boneIndex: 0 },
-    { bucket: 1, role: 'chest', boneIndex: 1 },
-    { bucket: 2, role: 'neck', boneIndex: 12 },
+    { bucket: 0, role: 'pelvis', boneIndex: cfg.pelvisBoneIdx },
+    { bucket: 1, role: 'chest', boneIndex: cfg.chestBoneIdx },
   ];
+  if (cfg.neckBoneIdx !== null) {
+    roleDefs.push({ bucket: 2, role: 'neck', boneIndex: cfg.neckBoneIdx });
+  }
 
   const patchByBucket: Array<SocketSubPatch | null> = [null, null, null];
   for (const def of roleDefs) {

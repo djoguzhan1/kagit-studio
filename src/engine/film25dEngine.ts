@@ -27,12 +27,15 @@ import {
   sampleVoiceLipSync,
   textDialogueToViseme,
 } from './filmMocapLipSync';
-import { evaluateDeterministicVerletRibbon } from './verletPhysics';
+import { evaluateDeterministicVerletRibbon, type VerletCapsule } from './verletPhysics';
+import type { AutoSecondaryChainSpec } from './autoRigSetupEngine';
 import {
+  blendArticulatedPosesWithArc,
   drawCartoonMouth,
   drawCharacterFacialActing,
   easeOutCubic,
   evalNaturalFootRoll,
+  evaluateFacialMicroLife,
   evalWilliamsHipBounce,
   evalWilliamsLeg,
   organicBreathCurve,
@@ -1260,7 +1263,6 @@ export function evaluateCharacterPose25D(
   }
 
   squashY = Math.max(0.82, Math.min(1.18, squashY));
-  const squashX = 1 / squashY;
 
   let mouthOpen = 0;
   let viseme: VisemeId = 'closed';
@@ -1280,8 +1282,11 @@ export function evaluateCharacterPose25D(
     viseme = v.viseme;
   }
 
-  const blinkPhase = (qSec + 1.2) % 3.4;
-  const blink = blinkPhase < 0.14 ? Math.sin((blinkPhase / 0.14) * Math.PI) : 0;
+  const micro = evaluateFacialMicroLife(qSec, 17, mouthOpen);
+  const blink = micro.blink;
+  eyeLeadX = Math.max(-1, Math.min(1, eyeLeadX + micro.eyeDartX));
+  squashY = Math.max(0.82, Math.min(1.18, squashY - micro.jawDip * 0.08));
+  const effSquashX = 1 / squashY;
 
   return {
     groundX: mp.x,
@@ -1291,7 +1296,7 @@ export function evaluateCharacterPose25D(
     headYawRad,
     eyeLeadX,
     bodyLeanRad,
-    squashX,
+    squashX: effSquashX,
     squashY,
     verticalLiftNorm,
     leftArmSwing,
@@ -1681,6 +1686,182 @@ function drawSlimNeckCollarRing(
 }
 
 /**
+ * Evaluates and renders both stage scarf physics (`includeStageScarf`) and detected
+ * `pack.autoRigReport.secondaryChains` inside the Film actor buffer with `bodyCapsulesNorm` collision.
+ */
+export function evaluateAndRenderFilmSecondaryChains(
+  ctx: CanvasRenderingContext2D | null,
+  pack: RiggedCharacterPack,
+  padX: number,
+  padY: number,
+  drawW: number,
+  drawH: number,
+  soleBufX: number,
+  soleBufY: number,
+  neckPt: { x: number; y: number },
+  pose: CharacterPose25D,
+  shot: FilmShot,
+  world: FilmWorldConfig,
+  stageW: number,
+  stageH: number,
+  timeSec: number,
+  styleDna: StyleDNA,
+  includeStageScarf: boolean
+): Array<{ id: string; points: { x: number; y: number }[]; capsules: VerletCapsule[] }> {
+  const windForce = world.windStrength * 1.45 - pose.velocity * 1.15 * pose.facing;
+  const dur = Math.max(0.5, shot.durationSec);
+  const liftPx = pose.verticalLiftNorm * drawH;
+  const minDim = Math.max(16, Math.min(drawW, drawH));
+
+  const mapActorUV = (u: number, v: number): { x: number; y: number } => {
+    const rawX = padX + u * drawW;
+    const x = pose.facing < 0 ? 2 * soleBufX - rawX : rawX;
+    const y = padY + v * drawH - liftPx;
+    return { x, y };
+  };
+
+  const capsules: VerletCapsule[] = [];
+  const rawCaps = pack.autoRigReport?.bodyCapsulesNorm;
+  if (rawCaps && rawCaps.length > 0) {
+    for (let i = 0; i < rawCaps.length; i++) {
+      const cap = rawCaps[i];
+      const a = mapActorUV(cap.aUV.x, cap.aUV.y);
+      const b = mapActorUV(cap.bUV.x, cap.bUV.y);
+      capsules.push({
+        ax: a.x,
+        ay: a.y,
+        bx: b.x,
+        by: b.y,
+        radius: Math.max(3, cap.radiusNorm * minDim),
+      });
+    }
+  }
+
+  const out: Array<{ id: string; points: { x: number; y: number }[]; capsules: VerletCapsule[] }> = [];
+
+  if (includeStageScarf) {
+    const segLen = Math.max(5, drawW * 0.044);
+    const collarX = neckPt.x - pose.facing * drawW * 0.024;
+    const collarY = neckPt.y + drawH * 0.016;
+    const pts = evaluateDeterministicVerletRibbon({
+      anchorX: collarX,
+      anchorY: collarY,
+      windX: windForce,
+      timeSec,
+      floorY: soleBufY,
+      segmentLength: segLen,
+      nodeCount: 9,
+      capsules,
+      material: 'scarf',
+      anchorTrajectory: (tHistSec: number) => {
+        const histT = Math.max(0, Math.min(1, tHistSec / dur));
+        const mpHist = sampleMotionPath(shot.motionPath, histT);
+        const dxStage = (mpHist.x - pose.groundX) * stageW;
+        const dyStage = (mpHist.y - pose.groundY) * stageH;
+        const dLeanX = (mpHist.vx * 0.18 - Math.sin(pose.bodyLeanRad)) * drawW * 0.14;
+        return {
+          x: collarX + dxStage + dLeanX,
+          y: collarY + dyStage,
+        };
+      },
+    });
+    out.push({
+      id: 'stage_scarf',
+      points: pts.map((p) => ({ x: p.x, y: p.y })),
+      capsules,
+    });
+    if (ctx) {
+      drawConicalVerletFabricBehind(ctx, pts, drawW, styleDna, pose.facing);
+    }
+  }
+
+  const chains: AutoSecondaryChainSpec[] = pack.autoRigReport?.secondaryChains ?? [];
+  for (let i = 0; i < chains.length; i++) {
+    const chain = chains[i];
+    const anchor = mapActorUV(chain.anchorUV.x, chain.anchorUV.y);
+    const tip = mapActorUV(chain.tipUV.x, chain.tipUV.y);
+    const restDist = Math.hypot(tip.x - anchor.x, tip.y - anchor.y);
+    const segLen = Math.max(
+      4,
+      chain.segmentLengthNorm > 0
+        ? chain.segmentLengthNorm * drawH
+        : restDist / Math.max(2, chain.nodeCount - 1)
+    );
+    const pts = evaluateDeterministicVerletRibbon({
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+      windX: windForce,
+      timeSec,
+      floorY: soleBufY,
+      segmentLength: segLen,
+      nodeCount: chain.nodeCount,
+      capsules,
+      material: chain.material,
+      stiffness: chain.stiffness,
+      gravity: 0.44 * chain.gravityScale,
+      damping: Math.max(0.55, 1 - chain.damping),
+      anchorTrajectory: (tHistSec: number) => {
+        const histT = Math.max(0, Math.min(1, tHistSec / dur));
+        const mpHist = sampleMotionPath(shot.motionPath, histT);
+        const dxStage = (mpHist.x - pose.groundX) * stageW;
+        const dyStage = (mpHist.y - pose.groundY) * stageH;
+        return {
+          x: anchor.x + dxStage,
+          y: anchor.y + dyStage,
+        };
+      },
+    });
+
+    out.push({
+      id: chain.id,
+      points: pts.map((p) => ({ x: p.x, y: p.y })),
+      capsules,
+    });
+
+    if (ctx && pts.length >= 2) {
+      const n = pts.length;
+      const rootHW = Math.max(2, (chain.halfWidthNorm?.[0] ?? 0.018) * drawW);
+      const tipHW = Math.max(1.4, (chain.halfWidthNorm?.[1] ?? 0.01) * drawW);
+      const leftEdge: { x: number; y: number }[] = [];
+      const rightEdge: { x: number; y: number }[] = [];
+      for (let j = 0; j < n; j++) {
+        const prev = pts[Math.max(0, j - 1)];
+        const next = pts[Math.min(n - 1, j + 1)];
+        let tx = next.x - prev.x;
+        let ty = next.y - prev.y;
+        const len = Math.hypot(tx, ty) || 1;
+        tx /= len;
+        ty /= len;
+        const nx = -ty;
+        const ny = tx;
+        const hw = rootHW + (tipHW - rootHW) * (j / Math.max(1, n - 1));
+        leftEdge.push({ x: pts[j].x + nx * hw, y: pts[j].y + ny * hw });
+        rightEdge.push({ x: pts[j].x - nx * hw, y: pts[j].y - ny * hw });
+      }
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(leftEdge[0].x, leftEdge[0].y);
+      for (let j = 1; j < n; j++) ctx.lineTo(leftEdge[j].x, leftEdge[j].y);
+      for (let j = n - 1; j >= 0; j--) ctx.lineTo(rightEdge[j].x, rightEdge[j].y);
+      ctx.closePath();
+      ctx.fillStyle =
+        chain.material === 'cape' || chain.material === 'scarf' || chain.material === 'ribbon'
+          ? styleDna.accentColor || '#E54D2E'
+          : pack.faceFillColor || styleDna.palette[1] || '#D99B26';
+      ctx.fill();
+      ctx.strokeStyle = styleDna.inkColor || pack.inkColor || '#1C1917';
+      ctx.lineWidth = Math.max(1.5, styleDna.lineWeightPx * 0.55);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  return out;
+}
+
+/**
  * Deterministic ground-plane footstep interaction locked 100% to `evaluateCharacterPose25D`'s
  * distance-integrated stride phase (`pose.strideCycle`, `pose.footContact`, `pose.contactSide`) —
  * zero independent `timeSec * 1.15` clock drift!
@@ -1977,16 +2158,17 @@ function prepare25DActorPassData(
   const padX = Math.round((bufW - drawW) / 2);
   const padY = Math.round(drawH * (isHighJump ? 0.66 : 0.28));
 
+  const pack = getCachedFilmActorRigPack(sourceImg);
+  const { anatomy } = pack;
+  const detectedChains = pack.autoRigReport?.secondaryChains ?? [];
+
   const charBuf = getScratchCanvas(`actor-char-${slotIdx}`, bufW, bufH);
   const cctx = getFastOffscreen2D(charBuf)!;
 
-  // Only allocate/blit separate bodyBuf when secondary behind-body scarf physics is enabled!
-  const needSeparateBodyBuf = Boolean(actor.secondaryPhysics);
+  // Allocate/blit separate bodyBuf when stage scarf physics OR detected secondary chains are active!
+  const needSeparateBodyBuf = Boolean(actor.secondaryPhysics || detectedChains.length > 0);
   const bodyBuf = needSeparateBodyBuf ? getScratchCanvas('actor-body', bufW, bufH) : charBuf;
   const bctx = needSeparateBodyBuf ? getFastOffscreen2D(bodyBuf)! : cctx;
-
-  const pack = getCachedFilmActorRigPack(sourceImg);
-  const { anatomy } = pack;
   const isNightWorld =
     world.timeOfDay === 'night' ||
     (world.timeOfDay !== 'day' &&
@@ -2195,7 +2377,7 @@ function prepare25DActorPassData(
         ? -Math.min(85, Math.abs(shot.headAngleX) + 35)
         : Math.min(85, Math.abs(shot.headAngleX)));
 
-    const artPose: ArticulatedCartoonPose & {
+    const rawArtPose: ArticulatedCartoonPose & {
       viewYawRad?: number;
       gestureMode?: FilmGestureMode;
     } = {
@@ -2229,6 +2411,30 @@ function prepare25DActorPassData(
       viewYawRad: (effectiveYawDeg * Math.PI) / 180,
       gestureMode: steppedPose.gestureMode ?? 'none',
     };
+    const artPose: ArticulatedCartoonPose & {
+      viewYawRad?: number;
+      gestureMode?: FilmGestureMode;
+    } =
+      poseTimeSec > 0 && poseTimeSec < 0.18
+        ? {
+            ...blendArticulatedPosesWithArc(
+              {
+                ...rawArtPose,
+                hipLiftY: 0,
+                squashY: 1,
+                squashX: 1,
+                torsoLeanRad: 0,
+                leftArmAngle: 0,
+                rightArmAngle: 0,
+              },
+              rawArtPose,
+              poseTimeSec / 0.18,
+              { anticipation: 0.04, overshoot: 0.05 }
+            ),
+            viewYawRad: rawArtPose.viewYawRad,
+            gestureMode: rawArtPose.gestureMode,
+          }
+        : rawArtPose;
 
     const klausLight: KlausLightConfig | null = world.klausLighting
       ? {
@@ -2547,46 +2753,39 @@ function prepare25DActorPassData(
     }
   }
 
-  // Smooth 60 Hz continuous trajectory Verlet scarf behind character (0 staircase impulse spikes!)
+  // Smooth 60 Hz continuous trajectory Verlet scarf + detected auto-rig secondary chains with capsule collision
   if (needSeparateBodyBuf) {
-    const windForce = world.windStrength * 1.45 - pose.velocity * 1.15 * pose.facing;
-    const segLen = Math.max(5, drawW * 0.044);
-    const collarX = neckPt.x - pose.facing * drawW * 0.024;
-    const collarY = neckPt.y + drawH * 0.016;
-    const dur = Math.max(0.5, shot.durationSec);
-
-    const pts = evaluateDeterministicVerletRibbon({
-      anchorX: collarX,
-      anchorY: collarY,
-      windX: windForce,
-      timeSec,
-      floorY: soleBufY,
-      segmentLength: segLen,
-      nodeCount: 9,
-      anchorTrajectory: (tHistSec: number) => {
-        const histT = Math.max(0, Math.min(1, tHistSec / dur));
-        const mpHist = sampleMotionPath(shot.motionPath, histT);
-        const dxStage = (mpHist.x - pose.groundX) * stageW;
-        const dyStage = (mpHist.y - pose.groundY) * stageH;
-        const dLeanX = (mpHist.vx * 0.18 - Math.sin(pose.bodyLeanRad)) * drawW * 0.14;
-        return {
-          x: collarX + dxStage + dLeanX,
-          y: collarY + dyStage,
-        };
-      },
-    });
-
-    drawConicalVerletFabricBehind(cctx, pts, drawW, actor.styleDna, pose.facing);
-    cctx.drawImage(bodyBuf, 0, 0);
-    drawSlimNeckCollarRing(
+    evaluateAndRenderFilmSecondaryChains(
       cctx,
-      neckPt.x,
-      neckPt.y,
+      pack,
+      padX,
+      padY,
       drawW,
       drawH,
-      pose.facing < 0 ? -pose.bodyLeanRad : pose.bodyLeanRad,
-      actor.styleDna
+      soleBufX,
+      soleBufY,
+      neckPt,
+      pose,
+      shot,
+      world,
+      stageW,
+      stageH,
+      timeSec,
+      actor.styleDna,
+      Boolean(actor.secondaryPhysics)
     );
+    cctx.drawImage(bodyBuf, 0, 0);
+    if (actor.secondaryPhysics) {
+      drawSlimNeckCollarRing(
+        cctx,
+        neckPt.x,
+        neckPt.y,
+        drawW,
+        drawH,
+        pose.facing < 0 ? -pose.bodyLeanRad : pose.bodyLeanRad,
+        actor.styleDna
+      );
+    }
   }
 
   if (steppedPose.viseme !== 'closed' && steppedPose.mouthOpen > 0.08) {

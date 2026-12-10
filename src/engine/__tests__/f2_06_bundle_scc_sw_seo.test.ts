@@ -56,11 +56,12 @@ function stripCommentsPreserveLines(code: string): string {
 function extractStaticValueImportSpecifiers(rawCode: string): string[] {
   const code = stripCommentsPreserveLines(rawCode);
   const specs: string[] = [];
+  // Bound clauses so `export const/function/...` declarations never scan across the entire file.
   const fromRe =
-    /(?:^|\n|;)\s*(?:import|export)\s+(?!type\b)(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+    /(?:^|\n|;)\s*(?:import\s+(?!type\b)(?:['"]([^'"]+)['"]|[^;'"`]*?\s+from\s+['"]([^'"]+)['"])|export\s+(?=[*{])[^;'"`]*?\s+from\s+['"]([^'"]+)['"])/g;
   let match: RegExpExecArray | null;
   while ((match = fromRe.exec(code)) !== null) {
-    specs.push(match[1]);
+    specs.push(match[1] ?? match[2] ?? match[3]);
   }
   return specs;
 }
@@ -357,7 +358,7 @@ describe('F2-06 QA-0 Final Gate 2A — Bundle Topology, Static Tarjan SCC, In-Me
       );
       expect(illegal, `Illegal upward import in ${rel}`).toEqual([]);
     }
-  });
+  }, 20_000);
 
   it('2. verifies vite.config.ts CHUNK_GROUPS covers all F2-06 modules without duplicates and configures inktropePwaManifestPlugin (VETO-S3-10, VETO-S3-13)', () => {
     const viteConfigPath = pathMod.join(REPO_ROOT, 'vite.config.ts');

@@ -38,6 +38,7 @@ import {
   applyPinEditToFrames,
   archetypeToPinTemplate,
   createAnatomyMeshPins,
+  createMeshPinsFromAutoRigReport,
   createPinTemplate,
   generateMeshPresetFrames,
   getMeshStageLayout,
@@ -49,6 +50,7 @@ import {
 } from '../../engine/meshWarpEngine';
 import type { VoiceEffectId } from '../../engine/liveAudioStudio';
 import {
+  ensureCachedRigPackAsync,
   erasePaperPocketAtPointRGBA,
   getOrBuildCachedRigPack,
   prepareCharacterCanvas,
@@ -133,7 +135,9 @@ import {
   buildRiggedCharacterPackAsync,
   type RiggedCharacterPack,
 } from '../../engine/skeletonSkinEngine';
-import { cancelRigChannel } from '../../engine/rigWorkerClient';
+import { analyzeAutoRigAsync, cancelRigChannel } from '../../engine/rigWorkerClient';
+import type { UniversalCreatureClass } from '../../engine/conformingMeshEngine';
+import type { AutoRigReport } from '../../engine/autoRigSetupEngine';
 import { UNIVERSAL_CREATURE_CATALOG } from '../../engine/universalCreatureRig';
 import { lazyWithRetry } from '../../engine/lazyWithRetry';
 import { ModalErrorBoundary } from '../ui/ModalErrorBoundary';
@@ -144,6 +148,16 @@ const CharacterMasterModal = lazyWithRetry(
 );
 
 const MAX_UNDO = 25;
+
+const CREATURE_LABEL_KEYS: Record<UniversalCreatureClass, TranslationKey> = {
+  humanoid: 'v4CreatureHumanoid',
+  quadruped: 'v4CreatureQuadruped',
+  avian_winged: 'v4CreatureAvian',
+  aquatic_fish: 'v4CreatureAquatic',
+  serpentine_tentacle: 'v4CreatureSerpentine',
+  biped_tailed: 'v4CreatureBipedTailed',
+  amorphous_vehicle: 'v4CreatureAmorphous',
+};
 
 const _asyncRigPackMap = new WeakMap<HTMLCanvasElement, RiggedCharacterPack>();
 const _asyncRigPackInFlight = new WeakMap<HTMLCanvasElement, Promise<RiggedCharacterPack | null>>();
@@ -337,6 +351,8 @@ export default function MeshWarpStage() {
   const bitmapLeaseBagRef = useRef<KeyedBitmapLeaseBag | null>(null);
   const persistentCanvasByKeyRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const prevSourceBlobKeyRef = useRef<string | null>(null);
+  const pendingAutoRigIdRef = useRef<string | null>(null);
+  const pendingAutoRigAbortRef = useRef<AbortController | null>(null);
 
   // Managed microphone recording state (`acquireManagedUserMedia` + `pickSupportedMediaRecorderMime`)
   const micLeaseRef = useRef<ManagedMediaLease | null>(null);
@@ -373,6 +389,8 @@ export default function MeshWarpStage() {
   const [masterModalOpen, setMasterModalOpen] = useState(false);
   const [modalInitialRig, setModalInitialRig] = useState<CharacterMasterRig | null>(null);
   const [puppetAngleDeg, setPuppetAngleDeg] = useState(0);
+  const [autoSetupPending, setAutoSetupPending] = useState(false);
+  const [liveAutoRigReport, setLiveAutoRigReport] = useState<AutoRigReport | null>(null);
   const puppetMasterCacheRef = useRef<MasterRigRuntimeCache | null>(null);
   const hydratedMasterSigRef = useRef<string>('');
   const prevProjectIdRef = useRef<string | null>(null);
@@ -453,7 +471,13 @@ export default function MeshWarpStage() {
     bag.retainOnlyKeys(key ? [key] : []);
 
     if (prevSourceBlobKeyRef.current && prevSourceBlobKeyRef.current !== key) {
-      cancelRigChannel('mesh-warp-stage-front');
+      if (pendingAutoRigIdRef.current !== activeRigRef.current?.id) {
+        pendingAutoRigAbortRef.current?.abort();
+        pendingAutoRigAbortRef.current = null;
+        pendingAutoRigIdRef.current = null;
+        cancelRigChannel('mesh-warp-stage-front');
+        cancelRigChannel('mesh-warp-stage-auto-rig');
+      }
     }
     prevSourceBlobKeyRef.current = key;
 
@@ -887,6 +911,13 @@ export default function MeshWarpStage() {
     ]
   );
 
+  const redrawStageRef = useRef(redrawStage);
+  redrawStageRef.current = redrawStage;
+  const playingRef = useRef(playing);
+  playingRef.current = playing;
+  const liveRecordingRef = useRef(liveRecording);
+  liveRecordingRef.current = liveRecording;
+
   const handleOpenPuppetMasterModal = useCallback(async () => {
     if (!activeRig) return;
     soundEngine.click(1.12);
@@ -914,29 +945,85 @@ export default function MeshWarpStage() {
   }, [activeRig, activeMasterRig, getBitmapBag, getOrCreateScopedSourceCanvas]);
 
   useEffect(() => {
-    if (!activeRig?.sourceBlobKey || !isMultiAngleMaster) return;
+    const rigId = activeRig?.id ?? null;
+    const blobKey = activeRig?.sourceBlobKey ?? null;
+    if (!rigId || !blobKey) {
+      setLiveAutoRigReport(null);
+      setAutoSetupPending(false);
+      return;
+    }
+    let cancelled = false;
+    const isAutoRigInFlightForThisRig = pendingAutoRigIdRef.current === rigId;
+    if (!isAutoRigInFlightForThisRig) {
+      setAutoSetupPending(!activeRigRef.current?.autoRigSummary);
+    }
+    void (async () => {
+      const bmp = await getBitmapBag().acquireKey(blobKey);
+      if (!bmp || cancelled) {
+        if (!cancelled && activeRigRef.current?.id === rigId && pendingAutoRigIdRef.current !== rigId) {
+          setAutoSetupPending(false);
+        }
+        return;
+      }
+      // Warm base pack WITHOUT forcing creatureClass so `_rigPackCache` hits cleanly on renderMeshWarpFrame
+      const warmedPack = await ensureCachedRigPackAsync(bmp, {
+        channelKey: 'mesh-warp-stage-front',
+      }).catch(() => null);
+      if (cancelled || !mountedRef.current || activeRigRef.current?.id !== rigId) return;
+      if (pendingAutoRigIdRef.current !== rigId) {
+        setAutoSetupPending(false);
+      }
+      const report = warmedPack?.autoRigReport ?? null;
+      if (report) {
+        setLiveAutoRigReport(report);
+        const curRig = activeRigRef.current;
+        if (curRig && curRig.id === rigId && (!curRig.autoRigSummary || !curRig.creatureClass)) {
+          upsertMeshRig({
+            ...curRig,
+            creatureClass: curRig.creatureClass ?? warmedPack?.creatureClass ?? report.quality.detectedCreatureClass,
+            autoRigSummary: {
+              score: report.quality.overallScore,
+              secondaryChainCount: report.quality.secondaryChainCount,
+              rigidPropCount: report.quality.rigidPropCount,
+            },
+          });
+        }
+      }
+      if (warmedPack && !playingRef.current && !liveRecordingRef.current) {
+        void redrawStageRef.current(rigFrameRef.current);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (pendingAutoRigIdRef.current !== activeRigRef.current?.id) {
+        cancelRigChannel('mesh-warp-stage-front');
+      }
+    };
+  }, [
+    activeRig?.id,
+    activeRig?.sourceBlobKey,
+    getBitmapBag,
+    upsertMeshRig,
+  ]);
+
+  useEffect(() => {
+    const rigId = activeRig?.id ?? null;
+    const blobKey = activeRig?.sourceBlobKey ?? null;
+    if (!isMultiAngleMaster || !rigId || !blobKey) return;
     let cancelled = false;
     void (async () => {
-      const bmp = await getBitmapBag().acquireKey(activeRig.sourceBlobKey);
-      if (!bmp || cancelled) return;
-      const srcC = getOrCreateScopedSourceCanvas(activeRig.sourceBlobKey, bmp);
-      const warmed = await prewarmSourceRigPackAsync(srcC);
-      if (warmed && !cancelled && !playing && !liveRecording) {
-        void redrawStage(rigFrameRef.current);
+      const bmp = await getBitmapBag().acquireKey(blobKey);
+      if (!bmp || cancelled || !mountedRef.current || activeRigRef.current?.id !== rigId) return;
+      const srcC = getOrCreateScopedSourceCanvas(blobKey, bmp);
+      await prewarmSourceRigPackAsync(srcC);
+      if (!cancelled && mountedRef.current && !playingRef.current && !liveRecordingRef.current) {
+        void redrawStageRef.current(rigFrameRef.current);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [
-    activeRig?.sourceBlobKey,
-    isMultiAngleMaster,
-    playing,
-    liveRecording,
-    redrawStage,
-    getBitmapBag,
-    getOrCreateScopedSourceCanvas,
-  ]);
+  }, [activeRig?.id, activeRig?.sourceBlobKey, isMultiAngleMaster, getBitmapBag, getOrCreateScopedSourceCanvas]);
 
   useEffect(() => {
     if (!playing && !liveRecording) {
@@ -1034,7 +1121,11 @@ export default function MeshWarpStage() {
     return () => {
       mountedRef.current = false;
       if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
+      pendingAutoRigAbortRef.current?.abort();
+      pendingAutoRigAbortRef.current = null;
+      pendingAutoRigIdRef.current = null;
       cancelRigChannel('mesh-warp-stage-front');
+      cancelRigChannel('mesh-warp-stage-auto-rig');
       intakeAbortRef.current?.abort();
       audioIntakeAbortRef.current?.abort();
       exportAbortRef.current = true;
@@ -1123,13 +1214,118 @@ export default function MeshWarpStage() {
 
         if (opts?.signal?.aborted) return;
 
+        const newRigId = newRig.id;
+        const pCtx = prepared.canvas.getContext('2d', { willReadFrequently: true });
+        const snapRgba = pCtx
+          ? new Uint8ClampedArray(pCtx.getImageData(0, 0, prepared.width, prepared.height).data)
+          : null;
+        const snapW = prepared.width;
+        const snapH = prepared.height;
+        const snapAnatomy = prepared.anatomy;
+
+        // Cancel any previous rig's auto-rig worker work BEFORE registering this rig's epoch
+        pendingAutoRigAbortRef.current?.abort();
+        const autoCtrl = new AbortController();
+        if (opts?.signal) {
+          if (opts.signal.aborted) {
+            autoCtrl.abort();
+          } else {
+            opts.signal.addEventListener('abort', () => autoCtrl.abort(), { once: true });
+          }
+        }
+        pendingAutoRigAbortRef.current = autoCtrl;
+        pendingAutoRigIdRef.current = newRigId;
+        cancelRigChannel('mesh-warp-stage-front');
+        cancelRigChannel('mesh-warp-stage-auto-rig');
+
         upsertMeshRig(newRig);
         setActiveRigId(newRig.id);
         setSelectedPinId(pins[1]?.id ?? pins[0]?.id ?? null);
         setActivePreset('breathe');
         setRigFrame(0);
         setPlaying(true);
+        setLiveAutoRigReport(null);
+        setAutoSetupPending(true);
         soundEngine.clapperSnap();
+
+        // Non-blocking worker prewarm + AutoRigReport enrichment (0 main-thread stall on upload!)
+        void (async () => {
+          try {
+            const bmp = await getBitmapBag().acquireKey(newRig.sourceBlobKey);
+            if (!mountedRef.current || autoCtrl.signal.aborted) return;
+            let pack: RiggedCharacterPack | null = null;
+            if (bmp) {
+              pack = await ensureCachedRigPackAsync(bmp, {
+                channelKey: 'mesh-warp-stage-front',
+                signal: autoCtrl.signal,
+              }).catch(() => null);
+            }
+            if (!mountedRef.current || autoCtrl.signal.aborted) return;
+
+            const report =
+              pack?.autoRigReport ??
+              (snapRgba
+                ? await analyzeAutoRigAsync(snapRgba, snapW, snapH, {
+                    anatomy: snapAnatomy,
+                    channelKey: 'mesh-warp-stage-auto-rig',
+                    signal: autoCtrl.signal,
+                  }).catch(() => null)
+                : null);
+
+            if (!mountedRef.current || autoCtrl.signal.aborted) return;
+            if (pendingAutoRigIdRef.current === newRigId) {
+              pendingAutoRigIdRef.current = null;
+            }
+            const isStillActiveRig = activeRigRef.current?.id === newRigId;
+            if (isStillActiveRig) {
+              setAutoSetupPending(false);
+            }
+            if (!report && !pack) return;
+            if (report && isStillActiveRig) {
+              setLiveAutoRigReport(report);
+            }
+
+            const st = useStudioStore.getState();
+            const proj = st.projects.find((p) => p.id === st.activeProjectId);
+            const currentRig = proj?.meshRigs?.find((r) => r.id === newRigId);
+            if (!currentRig) return;
+
+            const detectedClass: UniversalCreatureClass =
+              report?.quality.detectedCreatureClass ?? pack?.creatureClass ?? 'humanoid';
+            const nextPins = report
+              ? createMeshPinsFromAutoRigReport(report, pack?.anatomy ?? snapAnatomy)
+              : currentRig.pins;
+            const nextFrames = generateMeshPresetFrames(
+              nextPins,
+              currentRig.totalFrames,
+              'breathe',
+              detectedClass
+            );
+            upsertMeshRig({
+              ...currentRig,
+              creatureClass: detectedClass,
+              pins: nextPins,
+              frames: nextFrames,
+              autoRigSummary: report
+                ? {
+                    score: report.quality.overallScore,
+                    secondaryChainCount: report.quality.secondaryChainCount,
+                    rigidPropCount: report.quality.rigidPropCount,
+                  }
+                : currentRig.autoRigSummary,
+            });
+            if (activeRigRef.current?.id === newRigId) {
+              setSelectedPinId(nextPins[1]?.id ?? nextPins[0]?.id ?? null);
+            }
+          } catch {
+            if (pendingAutoRigIdRef.current === newRigId) {
+              pendingAutoRigIdRef.current = null;
+            }
+            if (mountedRef.current && activeRigRef.current?.id === newRigId) {
+              setAutoSetupPending(false);
+            }
+          }
+        })();
         const cleanedNotes: string[] = [];
         if (opts?.isolatedPrimary || prepared.isolatedPrimary) {
           cleanedNotes.push(t('puppetCleanCorners'));
@@ -1154,7 +1350,7 @@ export default function MeshWarpStage() {
         }
       }
     },
-    [locale, notify, t, tf, upsertMeshRig]
+    [getBitmapBag, locale, notify, t, tf, upsertMeshRig]
   );
 
   const importImageFile = useCallback(
@@ -1218,16 +1414,20 @@ export default function MeshWarpStage() {
       notify(t('puppetBlankFrameInfo'), 'info');
       return;
     }
+    intakeAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    intakeAbortRef.current = ctrl;
     let c: HTMLCanvasElement | null = null;
     try {
       c = await renderFrameComposite(project, frame, {
         transparentBg: true,
         hideRoughBlue: true,
       });
+      if (ctrl.signal.aborted) return;
       await createRigFromCanvas(
         c,
         tf('puppetMyDrawingName', { num: activeFrameIndex + 1 }),
-        { stripPaper: false }
+        { stripPaper: false, signal: ctrl.signal }
       );
     } catch (err) {
       if (!isMediaIntakeAbortError(err)) {
@@ -1341,7 +1541,7 @@ export default function MeshWarpStage() {
       ? createAnatomyMeshPins(getOrBuildCachedRigPack(bmp).anatomy, tpl)
       : createPinTemplate(tpl);
     const presetToKeep = activePreset ?? 'breathe';
-    const frames = generateMeshPresetFrames(pins, activeRig.totalFrames, presetToKeep);
+    const frames = generateMeshPresetFrames(pins, activeRig.totalFrames, presetToKeep, activeRig.creatureClass);
     commitRig({ ...activeRig, pins, frames });
     setSelectedPinId(pins[0]?.id ?? null);
     soundEngine.click(1.06);
@@ -1349,7 +1549,7 @@ export default function MeshWarpStage() {
 
   const applyPreset = (preset: MeshPresetId) => {
     if (!activeRig) return;
-    const frames = generateMeshPresetFrames(activeRig.pins, activeRig.totalFrames, preset);
+    const frames = generateMeshPresetFrames(activeRig.pins, activeRig.totalFrames, preset, activeRig.creatureClass);
     commitRig({ ...activeRig, frames });
     setActivePreset(preset);
     setPlaying(true);
@@ -1377,7 +1577,7 @@ export default function MeshWarpStage() {
   const handleChangeLoopLength = (newTotal: number) => {
     if (!activeRig || newTotal === activeRig.totalFrames) return;
     const nextFrames = activePreset
-      ? generateMeshPresetFrames(activeRig.pins, newTotal, activePreset)
+      ? generateMeshPresetFrames(activeRig.pins, newTotal, activePreset, activeRig.creatureClass)
       : Array.from({ length: newTotal }, (_, i) => {
           const srcIdx = Math.min(
             activeRig.frames.length - 1,
@@ -2444,8 +2644,41 @@ export default function MeshWarpStage() {
                   </span>
                 )}
                 {toolMode === 'erase-pocket' && (
-                  <span className="px-2 py-0.5 rounded-full bg-ink-emerald/20 border border-ink-emerald font-mono text-[11px] font-bold text-ink-emerald">
+                  <span className="px-2 py-0.5 rounded-full bg-ink-emerald/20 border border-ink-emerald font-mono text-xs font-bold text-ink-emerald">
                     {t('puppetErasePocketHint')}
+                  </span>
+                )}
+                {autoSetupPending && !activeRig.autoRigSummary && (
+                  <span className="px-2.5 py-0.5 rounded-full console-well border border-ink-brass/40 text-xs font-semibold text-ink-brass">
+                    {t('rigAutoSetupPreparing')}
+                  </span>
+                )}
+                {activeRig.autoRigSummary && (
+                  <span
+                    title={tf('rigAutoSetupDetails', {
+                      creature: t(CREATURE_LABEL_KEYS[activeRig.creatureClass ?? 'humanoid']),
+                      chains: activeRig.autoRigSummary.secondaryChainCount,
+                      props: activeRig.autoRigSummary.rigidPropCount,
+                    })}
+                    className="px-2.5 py-0.5 rounded-full bg-emerald-950/75 border border-emerald-400/45 text-xs font-bold text-emerald-200 inline-flex items-center gap-1.5"
+                  >
+                    <span>{tf('rigAutoSetupReadyBadge', { score: activeRig.autoRigSummary.score })}</span>
+                    <span className="text-emerald-300/90">
+                      · {t(CREATURE_LABEL_KEYS[activeRig.creatureClass ?? 'humanoid'])}
+                    </span>
+                  </span>
+                )}
+                {liveAutoRigReport && liveAutoRigReport.quality.warnings.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-950/75 border border-amber-400/45 text-xs font-semibold text-amber-200">
+                    {t(
+                      liveAutoRigReport.quality.warnings[0] === 'low_contrast'
+                        ? 'rigAutoWarnContrast'
+                        : liveAutoRigReport.quality.warnings[0] === 'merged_limbs'
+                          ? 'rigAutoWarnMerged'
+                          : liveAutoRigReport.quality.warnings[0] === 'clipped_extremity'
+                            ? 'rigAutoWarnClipped'
+                            : 'rigAutoWarnTiny'
+                    )}
                   </span>
                 )}
               </div>

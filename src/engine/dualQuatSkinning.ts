@@ -11,6 +11,7 @@ import {
 } from './conformingMeshEngine';
 import type { Vec2 } from './skeletonSkinEngine';
 import {
+  evaluateCreaseVolumeBulge2D,
   evaluatePolarCoRPoint2D,
   unwrapAngleNear,
   type GpuBoneTransform2D,
@@ -621,7 +622,33 @@ function setLiveBoneSlot(
 }
 
 /**
- * Singularity-proof, zero-allocation analytic 2-bone IK solver.
+ * C1 smooth asymptotic soft-IK reach curve over `d_soft = 0.90*(l1+l2)` to `d_max = 0.996*(l1+l2)`
+ * using `tanh`, eliminating knee/elbow extension angular velocity pops (`d alpha / d d -> inf`).
+ */
+export function computeSoftIKReach(
+  rawDist: number,
+  l1: number,
+  l2: number,
+  minDistOverride?: number
+): number {
+  const safeL1 = Math.max(1e-5, Number.isFinite(l1) ? l1 : 0);
+  const safeL2 = Math.max(1e-5, Number.isFinite(l2) ? l2 : 0);
+  const sumLen = safeL1 + safeL2;
+  const dMax = sumLen * 0.996;
+  const minDist =
+    minDistOverride !== undefined && Number.isFinite(minDistOverride)
+      ? Math.min(dMax, Math.max(0, minDistOverride))
+      : Math.min(dMax, Math.abs(safeL1 - safeL2) + Math.min(0.002, sumLen * 0.01));
+  if (!Number.isFinite(rawDist) || rawDist <= 1e-6) return minDist;
+  if (rawDist <= minDist) return minDist;
+  const dSoft = Math.max(minDist, sumLen * 0.90);
+  if (rawDist <= dSoft) return rawDist;
+  const span = Math.max(1e-6, dMax - dSoft);
+  return dSoft + span * Math.tanh((rawDist - dSoft) / span);
+}
+
+/**
+ * Singularity-proof, zero-allocation analytic 2-bone IK solver with C1 smooth asymptotic soft-IK.
  * Handles l1=0, l2=0, non-finite inputs, and coincident root==target with 0 NaNs.
  */
 function solveSafeTwoBoneIK(
@@ -656,9 +683,9 @@ function solveSafeTwoBoneIK(
   const dy = Number.isFinite(targetY) ? targetY - safeRootY : 0;
   const rawDist = Math.hypot(dx, dy);
 
-  const maxDist = (l1 + l2) * 0.994;
-  const minDist = Math.min(maxDist, Math.abs(l1 - l2) + Math.min(0.002, (l1 + l2) * 0.01));
-  const d = rawDist > 1e-6 ? Math.max(minDist, Math.min(maxDist, rawDist)) : minDist;
+  const dMax = (l1 + l2) * 0.996;
+  const minDist = Math.min(dMax, Math.abs(l1 - l2) + Math.min(0.002, (l1 + l2) * 0.01));
+  const d = computeSoftIKReach(rawDist, l1, l2, minDist);
   const baseAngle = rawDist > 1e-6 ? Math.atan2(dy, dx) : safeFallback;
 
   const denom = 2 * l1 * d;
@@ -1277,14 +1304,40 @@ export function evaluateConformingSkinnedMesh(
 
   const groundY = by + anatomy.groundV * H;
   const legRestH = Math.max(20, (anatomy.groundV - anatomy.hipV) * H);
-  const pelvisRestX = bx + (bones[0]?.start.x ?? anatomy.centerX) * W;
-  const pelvisX = pelvisRestX + (Number.isFinite(pose.hipShiftX) ? pose.hipShiftX : 0) * W;
+  const centerU = bones[0]?.start.x ?? anatomy.centerX;
+  const pelvisRestX = bx + centerU * W;
+
+  // CoM-over-Stance Balance & Asymmetric Rigid Prop Counterweight
+  const lLift = Number.isFinite(pose.leftFootLift) ? Math.max(0, pose.leftFootLift) : 0;
+  const rLift = Number.isFinite(pose.rightFootLift) ? Math.max(0, pose.rightFootLift) : 0;
+  const wStanceL = Math.max(0, Math.min(1, 1 - lLift / 0.25));
+  const wStanceR = Math.max(0, Math.min(1, 1 - rLift / 0.25));
+  const wStanceSum = wStanceL + wStanceR;
+  let stanceBalanceShiftPx = 0;
+  if (wStanceSum > 1e-4 && Math.abs(wStanceL - wStanceR) > 1e-4) {
+    const footLX = mesh.footLeft?.ankle.x ?? anatomy.footLeftX;
+    const footRX = mesh.footRight?.ankle.x ?? anatomy.footRightX;
+    const supportU = (footLX * wStanceL + footRX * wStanceR) / wStanceSum;
+    stanceBalanceShiftPx = (supportU - centerU) * W * 0.28 * Math.abs(wStanceL - wStanceR);
+  }
+  const hasAsymmetricProp = mesh.leftHasRigidProp !== mesh.rightHasRigidProp;
+  const propCounterLean = hasAsymmetricProp ? (mesh.leftHasRigidProp ? 0.045 : -0.045) : 0;
+  const propCounterShiftPx = hasAsymmetricProp ? (mesh.leftHasRigidProp ? 0.008 : -0.008) * W : 0;
+
+  const pelvisX =
+    pelvisRestX +
+    (Number.isFinite(pose.hipShiftX) ? pose.hipShiftX : 0) * W +
+    stanceBalanceShiftPx +
+    propCounterShiftPx;
   const pelvisY =
     groundY -
     legRestH * (1 - (1 - sqY) * 0.28) -
     (Number.isFinite(pose.hipLiftY) ? pose.hipLiftY : 0) * H;
 
-  const torsoAng = Math.max(-0.30, Math.min(0.30, facingLeft ? -pose.torsoLeanRad : pose.torsoLeanRad));
+  const torsoAng = Math.max(
+    -0.30,
+    Math.min(0.30, (facingLeft ? -pose.torsoLeanRad : pose.torsoLeanRad) + propCounterLean)
+  );
   const chestCounter = Math.max(-0.18, Math.min(0.18, facingLeft ? -pose.chestCounterRad : pose.chestCounterRad));
   const headTiltLocal = Math.max(-0.36, Math.min(0.36, facingLeft ? -pose.headTiltRad : pose.headTiltRad));
   const headTurnLocal = Math.max(-1, Math.min(1, facingLeft ? -pose.headTurnX : pose.headTurnX));
@@ -1801,18 +1854,29 @@ export function evaluateConformingSkinnedMesh(
       if (outY > maxY) maxY = outY;
     }
 
-    if (
-      untangleInvertedMeshTrianglesZeroGC(
-        mesh,
-        vCount,
-        restUV,
-        bW,
-        mesh.triangles,
-        positions,
-        W,
-        H
-      )
-    ) {
+    const maxBulgeApplied = evaluateCreaseVolumeBulge2D(
+      mesh.creaseJointData,
+      gpuBones,
+      positions,
+      vCount,
+      W,
+      H,
+      bIdx,
+      restUV
+    );
+
+    const didUntangle = untangleInvertedMeshTrianglesZeroGC(
+      mesh,
+      vCount,
+      restUV,
+      bW,
+      mesh.triangles,
+      positions,
+      W,
+      H
+    );
+
+    if (maxBulgeApplied > 1e-4 || didUntangle) {
       minX = Infinity;
       minY = Infinity;
       maxX = -Infinity;

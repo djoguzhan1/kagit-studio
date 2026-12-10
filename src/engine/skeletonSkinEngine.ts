@@ -1,3 +1,8 @@
+import {
+  analyzeAutoRigRGBA,
+  refineHumanoidAnatomyWithAutoRig,
+  type AutoRigReport,
+} from './autoRigSetupEngine';
 import type { DrawingAnatomy } from './cartoonMotionEngine';
 import {
   buildConformingSkinnedMeshRGBA,
@@ -9,6 +14,7 @@ import {
 import {
   buildUniversalCreatureMeshRGBA,
   classifyUniversalCreatureRGBA,
+  getCreatureRestEyeAnchors,
 } from './universalCreatureRig';
 import {
   buildCreatureMeshAsync,
@@ -114,6 +120,10 @@ export interface RiggedCharacterPack {
   skinnedMesh: ConformingSkinnedMesh | null;
   /** Air-split WebGL2 silhouette conforming mesh */
   silhouetteMesh: ConformingSkinnedMesh | null;
+  /** Optional zero-click auto-rig analysis report (creature confidence, secondary chains, props, quality) */
+  autoRigReport?: AutoRigReport;
+  /** Optional normalized eye anchors (populated for both humanoids and universal creatures) */
+  eyeAnchors?: { left: Vec2; right: Vec2 };
   /** Optional artist-uploaded custom mouth sprites (closed, A, E, O) resolved for live lip-sync */
   customMouthBitmaps?: Partial<Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>>;
   /** Releases materialized internal/lazy `<canvas>` buffers (`width = 0; height = 0`) without touching `sourceCanvas` or triggering unmaterialized getters */
@@ -161,6 +171,7 @@ export interface PreparedRigPackBaseRGBA {
   faceFillColor: string;
   inkColor: string;
   hasDrawnMouth: boolean;
+  autoRigReport?: AutoRigReport;
 }
 
 const CROPPED_UV_MARGIN = 0.04;
@@ -1301,6 +1312,15 @@ export function prepareRigPackBaseRGBA(
   const anatomy: DrawingAnatomy = { ...initialAnatomy };
 
   const { rgba: filledRgba } = fillClosedContoursRGBA(srcRgba, sw, sh, anatomy.headEndV);
+  let autoRigReport = analyzeAutoRigRGBA(filledRgba, sw, sh, { anatomy });
+  if (autoRigReport.quality.detectedCreatureClass === 'humanoid') {
+    const refined = refineHumanoidAnatomyWithAutoRig(filledRgba, sw, sh, anatomy, autoRigReport);
+    Object.assign(anatomy, refined);
+    autoRigReport = analyzeAutoRigRGBA(filledRgba, sw, sh, {
+      anatomy,
+      creatureClass: autoRigReport.quality.detectedCreatureClass,
+    });
+  }
   const nightFilledRgba = new Uint8ClampedArray(0);
   const eyes = detectFaceEyesFromPixels(srcRgba, sw, sh, anatomy);
 
@@ -1644,7 +1664,10 @@ export function prepareRigPackBaseRGBA(
     anatomy.handRightX - anatomy.handLeftX > 0.56;
 
   let archetype: CharacterArchetype = 'floater';
-  if (aspectWH > 1.22 && anatomy.bipedal) {
+  const detectedClass = autoRigReport.quality.detectedCreatureClass;
+  if (detectedClass !== 'humanoid' && !hasDressHumanoidSilhouette) {
+    archetype = detectedClass === 'quadruped' ? 'quadruped' : 'floater';
+  } else if (aspectWH > 1.22 && anatomy.bipedal) {
     archetype = 'quadruped';
   } else if ((hasRealLegs || hasDressHumanoidSilhouette) && aspectWH <= 1.22) {
     archetype = 'humanoid';
@@ -1714,6 +1737,7 @@ export function prepareRigPackBaseRGBA(
     faceFillColor,
     inkColor,
     hasDrawnMouth,
+    autoRigReport,
   };
 }
 
@@ -1722,6 +1746,10 @@ export function resolveCreatureClassFromBaseRGBA(
   explicit?: UniversalCreatureClass
 ): UniversalCreatureClass {
   if (explicit) return explicit;
+  const autoReportClass = base.autoRigReport?.quality.detectedCreatureClass;
+  if (autoReportClass && autoReportClass !== 'humanoid') {
+    return autoReportClass;
+  }
   if (base.archetype === 'humanoid') return 'humanoid';
   const auto = classifyUniversalCreatureRGBA(base.filledRgba, base.sw, base.sh, base.anatomy);
   if (auto.creatureClass !== 'humanoid') return auto.creatureClass;
@@ -1853,6 +1881,7 @@ export function hydrateRigPackFromWorkerData(
   }
 
   let lazyNightFilledCanvas: HTMLCanvasElement | null = null;
+  const creatureRestEyes = !isHumanoid ? getCreatureRestEyeAnchors(skinnedMesh) : undefined;
   const packObj = {
     filledCanvas,
     sourceCanvas,
@@ -1867,6 +1896,8 @@ export function hydrateRigPackFromWorkerData(
     hasDrawnMouth: base.hasDrawnMouth,
     skinnedMesh,
     silhouetteMesh,
+    autoRigReport: base.autoRigReport,
+    eyeAnchors: creatureRestEyes ?? { left: { ...base.eyes.left }, right: { ...base.eyes.right } },
     disposeLazyCanvases() {
       for (let i = 0; i < partDisposers.length; i++) {
         partDisposers[i]();

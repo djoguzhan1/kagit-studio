@@ -850,22 +850,67 @@ export function classifyLiveAnalyserViseme(
   return { energy: Math.min(1, rms * 1.2), viseme };
 }
 
-/** Samples a saved VoiceLipSyncTrack at an exact shot timestamp */
+export interface SampledVoiceLipSync {
+  mouthOpen: number;
+  viseme: VisemeId;
+  /** Co-articulated asymmetric attack (22ms) / release (55ms) envelope weight (0..1) */
+  mouthOpenWeight: number;
+  /** Subtle jaw/cheek squash coupled to co-articulated lip envelope (0..0.14) */
+  jawSquash: number;
+}
+
+const LIP_ATTACK_TAU_SEC = 0.022;
+const LIP_RELEASE_TAU_SEC = 0.055;
+
+/** Samples a saved VoiceLipSyncTrack at an exact shot timestamp with co-articulated 22ms/55ms attack-release smoothing */
 export function sampleVoiceLipSync(
   track: VoiceLipSyncTrack,
   localSec: number
-): { mouthOpen: number; viseme: VisemeId } {
-  if (!track.frames.length || localSec < 0 || localSec > track.durationSec + 0.08) {
-    return { mouthOpen: 0, viseme: 'closed' };
+): SampledVoiceLipSync {
+  if (!track.frames.length || !Number.isFinite(localSec) || localSec < 0 || localSec > track.durationSec + 0.08) {
+    return { mouthOpen: 0, viseme: 'closed', mouthOpenWeight: 0, jawSquash: 0 };
   }
-  const idx = Math.max(
-    0,
-    Math.min(track.frames.length - 1, Math.floor(localSec * track.sampleRateHz))
-  );
-  const fr = track.frames[idx];
+  const rate = Math.max(1, Number.isFinite(track.sampleRateHz) ? track.sampleRateHz : 24);
+  const frames = track.frames;
+  const maxIdx = frames.length - 1;
+  const rawPos = localSec * rate;
+  const idx = Math.max(0, Math.min(maxIdx, Math.floor(rawPos)));
+  const fr = frames[idx];
+
+  const dtFrame = 1 / rate;
+  const alphaAtk = 1 - Math.exp(-dtFrame / LIP_ATTACK_TAU_SEC);
+  const alphaRel = 1 - Math.exp(-dtFrame / LIP_RELEASE_TAU_SEC);
+  const targetAt = (k: number): number => {
+    const f = frames[k];
+    if (!f || f.viseme === 'closed') return 0;
+    const e = Number.isFinite(f.energy) ? f.energy : 0;
+    return Math.max(0.18, Math.min(1, e));
+  };
+
+  // Causal asymmetric AR envelope over a bounded 12-frame lookback window (0.5s >> 55ms release)
+  const startK = Math.max(0, idx - 12);
+  let envPrev = 0;
+  for (let k = startK; k < idx; k++) {
+    const tgt = targetAt(k);
+    const alpha = tgt > envPrev ? alphaAtk : alphaRel;
+    envPrev += alpha * (tgt - envPrev);
+  }
+
+  const curTarget = targetAt(idx);
+  const subDt = Math.max(0, Math.min(dtFrame, localSec - idx * dtFrame));
+  const subTau = curTarget > envPrev ? LIP_ATTACK_TAU_SEC : LIP_RELEASE_TAU_SEC;
+  const subAlpha = 1 - Math.exp(-subDt / subTau);
+  const envCur = Math.max(0, Math.min(1, envPrev + subAlpha * (curTarget - envPrev)));
+
+  // Strictly preserve exact 'closed' viseme & closed mouthOpen on forced bilabial M/B/P closures
+  const isClosed = fr.viseme === 'closed';
+  const mouthOpen = isClosed ? 0 : Math.max(Math.min(0.12, curTarget), Math.min(1, envCur));
+
   return {
-    mouthOpen: fr.viseme === 'closed' ? 0 : Math.max(0.18, Math.min(1, fr.energy)),
+    mouthOpen,
     viseme: fr.viseme,
+    mouthOpenWeight: envCur,
+    jawSquash: envCur * 0.14,
   };
 }
 

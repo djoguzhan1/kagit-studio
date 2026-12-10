@@ -1,5 +1,6 @@
 import type { DrawingAnatomy } from './cartoonMotionEngine';
 import type { Vec2 } from './skeletonSkinEngine';
+import { RENDER_PARITY_SPEC } from './renderParitySpec';
 import { inpaintBehindLimbSocketsRGBA, type SocketMiniAtlas, type SocketSubPatch } from './socketInpaint';
 export type { SocketMiniAtlas, SocketSubPatch };
 
@@ -224,6 +225,10 @@ export interface ConformingSkinnedMesh {
   sharedJointSeamEdges: number;
   /** Real measured count of surviving triangles spanning pure transparent air (guaranteed 0!) */
   airWebbingTriangles: number;
+  /** Per-vertex crease volume bulge parameters [jointAngleWeight, bulgeAxisX, bulgeAxisY, maxBulgeNorm] */
+  creaseJointData?: Float32Array;
+  /** Per-vertex anisotropic ARAP rigidity scalar (0.25..4.0) */
+  vertexStiffness?: Float32Array;
 }
 
 /** Fast O(log N) Binary Min-Heap for high-resolution Dijkstra (15x faster than linear scan!) */
@@ -2825,6 +2830,18 @@ export function buildConformingSkinnedMeshRGBA(
 
     const isInJointSeamZone = (u: number, v: number, rA: number, rB: number): boolean => {
       if (rA === rB) return true;
+      const gx = Math.max(0, Math.min(aw - 1, Math.round(u * (aw - 1))));
+      const gy = Math.max(0, Math.min(ah - 1, Math.round(v * (ah - 1))));
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = gy + dy;
+        if (ny < 0 || ny >= ah) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = gx + dx;
+          if (nx >= 0 && nx < aw && slitTouch[ny * aw + nx]) {
+            return false;
+          }
+        }
+      }
       if (allowedCrossPair(rA, rB, v)) return true;
       const lo = Math.min(rA, rB);
       const hi = Math.max(rA, rB);
@@ -3130,6 +3147,236 @@ export function buildConformingSkinnedMeshRGBA(
     link(t.c, t.a);
   }
 
+  // Pass D.5: Seam-Safe Silhouette Boundary Snapping toward sub-pixel alpha=128 iso-contour (<= 0.42 * cellSize)
+  {
+    const uvKeyStr = new Array<string>(vertexCount);
+    const uvKeyCount = new Map<string, number>();
+    const uvKeyId = new Int32Array(vertexCount);
+    const uvBucketId = new Map<string, number>();
+    let nextUvId = 1;
+    for (let vi = 0; vi < vertexCount; vi++) {
+      const k = `${Math.round(restUV[vi * 2] * 1e5)}_${Math.round(restUV[vi * 2 + 1] * 1e5)}`;
+      uvKeyStr[vi] = k;
+      uvKeyCount.set(k, (uvKeyCount.get(k) ?? 0) + 1);
+      let bid = uvBucketId.get(k);
+      if (!bid) {
+        bid = nextUvId++;
+        uvBucketId.set(k, bid);
+      }
+      uvKeyId[vi] = bid;
+    }
+
+    const edgeCountMap = new Map<number, number>();
+    const strideEdge = nextUvId + 1;
+    const eCode = (ia: number, ib: number): number => {
+      const ka = uvKeyId[ia];
+      const kb = uvKeyId[ib];
+      return ka < kb ? ka * strideEdge + kb : kb * strideEdge + ka;
+    };
+    const vertTris: number[][] = Array.from({ length: vertexCount }, () => []);
+    for (let ti = 0; ti < keptTris.length; ti++) {
+      const t = keptTris[ti];
+      vertTris[t.a].push(ti);
+      vertTris[t.b].push(ti);
+      vertTris[t.c].push(ti);
+      const e0 = eCode(t.b, t.c);
+      const e1 = eCode(t.c, t.a);
+      const e2 = eCode(t.a, t.b);
+      edgeCountMap.set(e0, (edgeCountMap.get(e0) ?? 0) + 1);
+      edgeCountMap.set(e1, (edgeCountMap.get(e1) ?? 0) + 1);
+      edgeCountMap.set(e2, (edgeCountMap.get(e2) ?? 0) + 1);
+    }
+
+    const isOuterBoundaryVert = new Uint8Array(vertexCount);
+    for (let ti = 0; ti < keptTris.length; ti++) {
+      const t = keptTris[ti];
+      if ((edgeCountMap.get(eCode(t.b, t.c)) ?? 0) === 1) {
+        isOuterBoundaryVert[t.b] = 1;
+        isOuterBoundaryVert[t.c] = 1;
+      }
+      if ((edgeCountMap.get(eCode(t.c, t.a)) ?? 0) === 1) {
+        isOuterBoundaryVert[t.c] = 1;
+        isOuterBoundaryVert[t.a] = 1;
+      }
+      if ((edgeCountMap.get(eCode(t.a, t.b)) ?? 0) === 1) {
+        isOuterBoundaryVert[t.a] = 1;
+        isOuterBoundaryVert[t.b] = 1;
+      }
+    }
+
+    const cellU = 1 / Math.max(1, meshCols);
+    const cellV = 1 / Math.max(1, meshRows);
+    const gradDu = 0.75 / Math.max(1, srcW);
+    const gradDv = 0.75 / Math.max(1, srcH);
+    const dirAngles = 8;
+
+    for (let vi = 0; vi < vertexCount; vi++) {
+      if (!isOuterBoundaryVert[vi]) continue;
+      // Mandatory Seam-Twin Guard: skip any vertex sharing a quantized restUV (*1e5) twin or multi-region seam
+      const oldKey = uvKeyStr[vi];
+      if ((uvKeyCount.get(oldKey) ?? 0) > 1) continue;
+      if (compactedVotes[vi].filter((c) => c > 0).length > 1) continue;
+      if (vertTris[vi].length === 0) continue;
+
+      const u = restUV[vi * 2];
+      const v = restUV[vi * 2 + 1];
+
+      // Guard against moving interior slit vertices
+      const sgx = Math.max(0, Math.min(aw - 1, Math.round(u * (aw - 1))));
+      const sgy = Math.max(0, Math.min(ah - 1, Math.round(v * (ah - 1))));
+      let nearSlit = false;
+      for (let dy = -1; dy <= 1 && !nearSlit; dy++) {
+        const ny = sgy + dy;
+        if (ny < 0 || ny >= ah) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = sgx + dx;
+          if (nx >= 0 && nx < aw && slitTouch[ny * aw + nx]) {
+            nearSlit = true;
+            break;
+          }
+        }
+      }
+      if (nearSlit) continue;
+
+      const a0 = sampleBilinearAlpha(rgba, srcW, srcH, u, v);
+      if (a0 >= 120 && a0 <= 136) continue;
+
+      const aXp = sampleBilinearAlpha(rgba, srcW, srcH, Math.min(1, u + gradDu), v);
+      const aXm = sampleBilinearAlpha(rgba, srcW, srcH, Math.max(0, u - gradDu), v);
+      const aYp = sampleBilinearAlpha(rgba, srcW, srcH, u, Math.min(1, v + gradDv));
+      const aYm = sampleBilinearAlpha(rgba, srcW, srcH, u, Math.max(0, v - gradDv));
+      const gx = (aXp - aXm) / (2 * gradDu);
+      const gy = (aYp - aYm) / (2 * gradDv);
+      const gCellMag = Math.hypot(gx * cellU, gy * cellV);
+
+      let dirNormU = 0;
+      let dirNormV = 0;
+      let targetT = 0;
+
+      if (gCellMag > 4.0) {
+        const sgnDir = a0 < 128 ? 1 : -1;
+        dirNormU = (sgnDir * gx * cellU) / gCellMag;
+        dirNormV = (sgnDir * gy * cellV) / gCellMag;
+        let lo = 0;
+        let hi = 0.42;
+        const testEnd = sampleBilinearAlpha(
+          rgba,
+          srcW,
+          srcH,
+          Math.max(0, Math.min(1, u + dirNormU * hi * cellU)),
+          Math.max(0, Math.min(1, v + dirNormV * hi * cellV))
+        );
+        if ((a0 < 128 && testEnd >= 128) || (a0 > 128 && testEnd <= 128)) {
+          for (let bs = 0; bs < 6; bs++) {
+            const mid = 0.5 * (lo + hi);
+            const am = sampleBilinearAlpha(
+              rgba,
+              srcW,
+              srcH,
+              Math.max(0, Math.min(1, u + dirNormU * mid * cellU)),
+              Math.max(0, Math.min(1, v + dirNormV * mid * cellV))
+            );
+            if ((a0 < 128 && am < 128) || (a0 > 128 && am > 128)) lo = mid;
+            else hi = mid;
+          }
+          targetT = 0.5 * (lo + hi);
+        } else {
+          targetT = 0.28;
+        }
+      } else {
+        // Sharp step boundary probe along 8 radial directions
+        const targetSign = a0 < 128 ? 1 : -1;
+        let bestDist = Infinity;
+        for (let dIdx = 0; dIdx < dirAngles; dIdx++) {
+          const ang = (dIdx * Math.PI * 2) / dirAngles;
+          const duDir = Math.cos(ang);
+          const dvDir = Math.sin(ang);
+          const aProbe = sampleBilinearAlpha(
+            rgba,
+            srcW,
+            srcH,
+            Math.max(0, Math.min(1, u + duDir * 0.38 * cellU)),
+            Math.max(0, Math.min(1, v + dvDir * 0.38 * cellV))
+          );
+          const hit = targetSign > 0 ? aProbe >= 128 : aProbe <= 128;
+          if (hit) {
+            let lo = 0;
+            let hi = 0.38;
+            for (let bs = 0; bs < 5; bs++) {
+              const mid = 0.5 * (lo + hi);
+              const am = sampleBilinearAlpha(
+                rgba,
+                srcW,
+                srcH,
+                Math.max(0, Math.min(1, u + duDir * mid * cellU)),
+                Math.max(0, Math.min(1, v + dvDir * mid * cellV))
+              );
+              if (targetSign > 0 ? am < 128 : am > 128) lo = mid;
+              else hi = mid;
+            }
+            const tHit = 0.5 * (lo + hi);
+            if (tHit < bestDist) {
+              bestDist = tHit;
+              dirNormU = duDir;
+              dirNormV = dvDir;
+              targetT = tHit;
+            }
+          }
+        }
+      }
+
+      if (targetT <= 1e-4 || targetT > 0.42) continue;
+
+      const incTris = vertTris[vi];
+      for (const damp of [1.0, 0.5, 0.25]) {
+        const tUse = targetT * damp;
+        const candU = Math.max(0, Math.min(1, u + dirNormU * tUse * cellU));
+        const candV = Math.max(0, Math.min(1, v + dirNormV * tUse * cellV));
+        if (Math.hypot((candU - u) / cellU, (candV - v) / cellV) > 0.4201) continue;
+
+        const newKey = `${Math.round(candU * 1e5)}_${Math.round(candV * 1e5)}`;
+        if (newKey !== oldKey && (uvKeyCount.get(newKey) ?? 0) > 0) continue;
+
+        let valid = true;
+        for (let k = 0; k < incTris.length; k++) {
+          const tri = keptTris[incTris[k]];
+          const ua = restUV[tri.a * 2], va = restUV[tri.a * 2 + 1];
+          const ub = restUV[tri.b * 2], vb = restUV[tri.b * 2 + 1];
+          const uc = restUV[tri.c * 2], vc = restUV[tri.c * 2 + 1];
+          const oldArea = (ub - ua) * (vc - va) - (uc - ua) * (vb - va);
+
+          const nua = tri.a === vi ? candU : ua;
+          const nva = tri.a === vi ? candV : va;
+          const nub = tri.b === vi ? candU : ub;
+          const nvb = tri.b === vi ? candV : vb;
+          const nuc = tri.c === vi ? candU : uc;
+          const nvc = tri.c === vi ? candV : vc;
+          const newArea = (nub - nua) * (nvc - nva) - (nuc - nua) * (nvb - nva);
+
+          if (oldArea * newArea <= 0 || Math.abs(newArea) < Math.abs(oldArea) * 0.25) {
+            valid = false;
+            break;
+          }
+          if (!hasOpaqueCentroidRgba(rgba, srcW, srcH, nua, nva, nub, nvb, nuc, nvc, 4)) {
+            valid = false;
+            break;
+          }
+        }
+
+        if (valid) {
+          restUV[vi * 2] = candU;
+          restUV[vi * 2 + 1] = candV;
+          if (newKey !== oldKey) {
+            uvKeyCount.set(oldKey, Math.max(0, (uvKeyCount.get(oldKey) ?? 1) - 1));
+            uvKeyCount.set(newKey, (uvKeyCount.get(newKey) ?? 0) + 1);
+            uvKeyStr[vi] = newKey;
+          }
+          break;
+        }
+      }
+    }
+  }
+
   // Real runtime verification of `airWebbingTriangles` across all surviving triangles (no fake constant!)
   let airWebbingTriangles = 0;
   for (let i = 0; i < keptTris.length; i++) {
@@ -3219,6 +3466,9 @@ export function buildConformingSkinnedMeshRGBA(
   let W = new Float32Array(vertexCount * SKIN_BONE_COUNT);
   let WNext = new Float32Array(vertexCount * SKIN_BONE_COUNT);
   const pinned = new Uint8Array(vertexCount);
+  const nearJointFlag = new Uint8Array(vertexCount);
+  const vertAxisX = new Float32Array(vertexCount);
+  const vertAxisY = new Float32Array(vertexCount);
 
   for (let vi = 0; vi < vertexCount; vi++) {
     const u = restUV[vi * 2];
@@ -3305,6 +3555,19 @@ export function buildConformingSkinnedMeshRGBA(
     }
 
     W[off + bestBone] = 1;
+    const bSpec = bones[bestBone];
+    if (bSpec) {
+      const bax = (bSpec.end.x - bSpec.start.x) * aspect;
+      const bay = bSpec.end.y - bSpec.start.y;
+      const bLen = Math.hypot(bax, bay);
+      if (bLen > 1e-5) {
+        vertAxisX[vi] = bax / bLen;
+        vertAxisY[vi] = bay / bLen;
+      } else {
+        vertAxisX[vi] = 0;
+        vertAxisY[vi] = 1;
+      }
+    }
 
     if (
       reg === 1 &&
@@ -3335,27 +3598,99 @@ export function buildConformingSkinnedMeshRGBA(
         }
       }
     }
-    if (!nearJoint) {
+    if (nearJoint) {
+      nearJointFlag[vi] = 1;
+    } else {
       pinned[vi] = 1;
     }
   }
 
+  // Cotangent geometric edge factors in intrinsic aspect-corrected UV space
+  const edgeCotMap = new Map<number, number>();
+  const addTriCotEdge = (i0: number, i1: number, opp: number) => {
+    const ux = (restUV[i0 * 2] - restUV[opp * 2]) * aspect;
+    const uy = restUV[i0 * 2 + 1] - restUV[opp * 2 + 1];
+    const vx = (restUV[i1 * 2] - restUV[opp * 2]) * aspect;
+    const vy = restUV[i1 * 2 + 1] - restUV[opp * 2 + 1];
+    const cross = Math.abs(ux * vy - uy * vx);
+    const cot = cross > 1e-8 ? Math.max(0.15, Math.min(4.0, (ux * vx + uy * vy) / cross)) : 0.5;
+    const key = i0 < i1 ? i0 * vertexCount + i1 : i1 * vertexCount + i0;
+    edgeCotMap.set(key, (edgeCotMap.get(key) ?? 0) + 0.5 * cot);
+  };
+  for (let ti = 0; ti < keptTris.length; ti++) {
+    const t = keptTris[ti];
+    addTriCotEdge(t.a, t.b, t.c);
+    addTriCotEdge(t.b, t.c, t.a);
+    addTriCotEdge(t.c, t.a, t.b);
+  }
+
+  // Barrier-guarded cotangent / anisotropic Laplacian diffusion
   const adjLists: number[][] = adjSets.map((s) => Array.from(s));
   const adjEdgeW: Float32Array[] = adjLists.map((nbs, vi) => {
-    const u0 = restUV[vi * 2] * aspect;
-    const v0 = restUV[vi * 2 + 1];
+    const u0Raw = restUV[vi * 2];
+    const v0Raw = restUV[vi * 2 + 1];
+    const u0 = u0Raw * aspect;
+    const v0 = v0Raw;
+    const ax = vertAxisX[vi];
+    const ay = vertAxisY[vi];
+    const regI = vertexRegion[vi];
     const ws = new Float32Array(nbs.length);
-    let wSum = 0;
+    let refSum = 0;
+    let effSum = 0;
     for (let k = 0; k < nbs.length; k++) {
       const nb = nbs[k];
-      const d = Math.max(0.008, Math.hypot(restUV[nb * 2] * aspect - u0, restUV[nb * 2 + 1] - v0));
-      const w = 1 / d;
-      ws[k] = w;
-      wSum += w;
+      const u1Raw = restUV[nb * 2];
+      const v1Raw = restUV[nb * 2 + 1];
+      const dx = u1Raw * aspect - u0;
+      const dy = v1Raw - v0;
+      const len = Math.max(0.008, Math.hypot(dx, dy));
+      const cosAlign = Math.abs((dx * ax + dy * ay) / len);
+      const alignmentFactor = 0.72 + 0.56 * cosAlign;
+      const eKey = vi < nb ? vi * vertexCount + nb : nb * vertexCount + vi;
+      const cotFactor = Math.max(0.35, Math.min(2.2, edgeCotMap.get(eKey) ?? 1.0));
+      const cBase = (1 / len) * alignmentFactor * cotFactor;
+
+      // Mandatory Barrier Guard: sample all topology cells along edge (including midpoints & slit walls)
+      let hitsBarrier = false;
+      const bSteps = Math.max(
+        4,
+        Math.ceil(Math.hypot((u1Raw - u0Raw) * aw, (v1Raw - v0Raw) * ah) * 2)
+      );
+      for (let st = 1; st < bSteps; st++) {
+        const t = st / bSteps;
+        const su = u0Raw + (u1Raw - u0Raw) * t;
+        const sv = v0Raw + (v1Raw - v0Raw) * t;
+        const gx = Math.max(0, Math.min(aw - 1, Math.round(su * (aw - 1))));
+        const gy = Math.max(0, Math.min(ah - 1, Math.round(sv * (ah - 1))));
+        const tIdx = gy * aw + gx;
+        if (topoInkBarrier[tIdx] > 0 || slitTouch[tIdx] > 0) {
+          hitsBarrier = true;
+          break;
+        }
+      }
+      const regJ = vertexRegion[nb];
+      const midV = 0.5 * (v0Raw + v1Raw);
+      if (!hitsBarrier && regI !== regJ && !allowedCrossPair(regI, regJ, midV)) {
+        hitsBarrier = true;
+      }
+
+      let c = cBase;
+      if (hitsBarrier) {
+        c = cBase * 0.02;
+      } else if (nearJointFlag[vi] && nearJointFlag[nb]) {
+        c = cBase * 1.35;
+      }
+
+      ws[k] = c;
+      refSum += cBase;
+      effSum += c;
     }
-    if (wSum > 1e-6) {
-      const inv = 0.82 / wSum;
-      for (let k = 0; k < nbs.length; k++) ws[k] *= inv;
+    const denom = Math.max(effSum, refSum * 0.5);
+    if (denom > 1e-6) {
+      const inv = 0.82 / denom;
+      for (let k = 0; k < nbs.length; k++) {
+        ws[k] = Math.min(0.82, ws[k] * inv);
+      }
     }
     return ws;
   });
@@ -3374,8 +3709,11 @@ export function buildConformingSkinnedMeshRGBA(
         continue;
       }
       const ws = adjEdgeW[vi];
+      let wsSum = 0;
+      for (let k = 0; k < deg; k++) wsSum += ws[k];
+      const selfW = Math.max(0, 1 - wsSum);
       for (let b = 0; b < SKIN_BONE_COUNT; b++) {
-        let sum = W[off + b] * 0.18;
+        let sum = W[off + b] * selfW;
         for (let k = 0; k < deg; k++) {
           sum += W[nbs[k] * SKIN_BONE_COUNT + b] * ws[k];
         }
@@ -3617,6 +3955,49 @@ export function buildConformingSkinnedMeshRGBA(
     }
   }
 
+  // Joint-Crease & Socket Cavity AO (0.90..1.00) baked directly into vertexShade for 1:1 GPU/CPU parity
+  const socketCreases = [
+    { x: armL.shoulder.x, y: armL.shoulder.y + 0.012, rad: 0.058 },
+    { x: armR.shoulder.x, y: armR.shoulder.y + 0.012, rad: 0.058 },
+    { x: legL.hip.x, y: legL.hip.y + 0.01, rad: 0.056 },
+    { x: legR.hip.x, y: legR.hip.y + 0.01, rad: 0.056 },
+    { x: anatomy.centerX, y: anatomy.hipV + 0.018, rad: 0.052 },
+    { x: neckEndPt.x, y: neckEndPt.y, rad: 0.044 },
+  ];
+  const limbCreases = [
+    { x: armL.elbow.x, y: armL.elbow.y, rad: 0.044 },
+    { x: armR.elbow.x, y: armR.elbow.y, rad: 0.044 },
+    { x: legL.knee.x, y: legL.knee.y, rad: 0.048 },
+    { x: legR.knee.x, y: legR.knee.y, rad: 0.048 },
+  ];
+  const cavityAO = new Float32Array(vertexCount);
+  for (let vi = 0; vi < vertexCount; vi++) {
+    const u = restUV[vi * 2];
+    const v = restUV[vi * 2 + 1];
+    let maxS = 0;
+    for (let k = 0; k < socketCreases.length; k++) {
+      const sc = socketCreases[k];
+      const d = Math.hypot((u - sc.x) * aspect, v - sc.y);
+      if (d < sc.rad) {
+        const t = 1 - d / sc.rad;
+        const s = t * t * (3 - 2 * t);
+        if (s > maxS) maxS = s;
+      }
+    }
+    let maxJ = 0;
+    for (let k = 0; k < limbCreases.length; k++) {
+      const lc = limbCreases[k];
+      const d = Math.hypot((u - lc.x) * aspect, v - lc.y);
+      if (d < lc.rad) {
+        const t = 1 - d / lc.rad;
+        const s = t * t * (3 - 2 * t);
+        if (s > maxJ) maxJ = s;
+      }
+    }
+    const ao = (1.0 - 0.09 * maxS) * (1.0 - 0.04 * maxJ);
+    cavityAO[vi] = Math.max(0.90, Math.min(1.0, ao));
+  }
+
   const buildSmoothShade = (mirrored: boolean): Float32Array => {
     let sh = new Float32Array(vertexCount);
     let shNext = new Float32Array(vertexCount);
@@ -3644,10 +4025,117 @@ export function buildConformingSkinnedMeshRGBA(
       sh = shNext;
       shNext = tmp;
     }
+    for (let vi = 0; vi < vertexCount; vi++) {
+      sh[vi] = Math.max(
+        RENDER_PARITY_SPEC.SHADE_MIN,
+        Math.min(RENDER_PARITY_SPEC.SHADE_MAX, sh[vi] * cavityAO[vi])
+      );
+    }
     return sh;
   };
   const shade = buildSmoothShade(false);
   const shadeMirrored = buildSmoothShade(true);
+
+  // Per-vertex crease volume bulge parameters & joint-adaptive ARAP stiffness
+  const creaseJointData = new Float32Array(vertexCount * 4);
+  const vertexStiffness = new Float32Array(vertexCount);
+
+  const unitAxisAspect = (a: Vec2, b: Vec2, c: Vec2): { x: number; y: number } => {
+    const dx = ((b.x - a.x) + (c.x - b.x)) * aspect;
+    const dy = (b.y - a.y) + (c.y - b.y);
+    const len = Math.hypot(dx, dy);
+    return len > 1e-5 ? { x: dx / len, y: dy / len } : { x: 0, y: 1 };
+  };
+  const bulgeJoints = [
+    { center: armL.elbow, axis: unitAxisAspect(armL.shoulder, armL.elbow, armL.wrist), rad: 0.068, maxBulge: 0.016, reg: 2, boneA: 3, boneB: 4 },
+    { center: armR.elbow, axis: unitAxisAspect(armR.shoulder, armR.elbow, armR.wrist), rad: 0.068, maxBulge: 0.016, reg: 3, boneA: 5, boneB: 6 },
+    { center: legL.knee, axis: unitAxisAspect(legL.hip, legL.knee, legL.ankle), rad: 0.075, maxBulge: 0.018, reg: 4, boneA: 7, boneB: 8 },
+    { center: legR.knee, axis: unitAxisAspect(legR.hip, legR.knee, legR.ankle), rad: 0.075, maxBulge: 0.018, reg: 5, boneA: 9, boneB: 10 },
+    { center: armL.shoulder, axis: unitAxisAspect(bones[13].start, armL.shoulder, armL.elbow), rad: 0.056, maxBulge: 0.014, reg: 2, boneA: 13, boneB: 3 },
+    { center: armR.shoulder, axis: unitAxisAspect(bones[15].start, armR.shoulder, armR.elbow), rad: 0.056, maxBulge: 0.014, reg: 3, boneA: 15, boneB: 5 },
+    { center: legL.hip, axis: unitAxisAspect(bones[0].start, legL.hip, legL.knee), rad: 0.058, maxBulge: 0.014, reg: 4, boneA: 0, boneB: 7 },
+    { center: legR.hip, axis: unitAxisAspect(bones[0].start, legR.hip, legR.knee), rad: 0.058, maxBulge: 0.014, reg: 5, boneA: 0, boneB: 9 },
+  ];
+
+  for (let vi = 0; vi < vertexCount; vi++) {
+    const u = restUV[vi * 2];
+    const v = restUV[vi * 2 + 1];
+    const reg = vertexRegion[vi];
+    const votes = compactedVotes[vi];
+    const isSeamVertex = votes.filter((c) => c > 0).length > 1;
+    const isRigidSkull = reg === 0 && !isSeamVertex && v <= neckEndPt.y - 0.045;
+    const isRigidProp =
+      compactedPropTag[vi] === 1 ||
+      compactedPropTag[vi] === 2 ||
+      (armL.hasRigidProp && reg === 2 && v >= armL.hand.y + 0.01) ||
+      (armR.hasRigidProp && reg === 3 && v >= armR.hand.y + 0.01);
+    const inNeckCollar =
+      (reg === 0 || (reg === 1 && Math.abs(u - neckEndPt.x) <= torsoHalfU * 0.72)) &&
+      Math.abs(v - neckEndPt.y) < 0.045;
+
+    let bestCreaseW = 0;
+    let bestBx = 0;
+    let bestBy = 0;
+    let bestMaxB = 0;
+    if (!isRigidSkull && !isRigidProp) {
+      const o4 = vi * 4;
+      const b0 = boneIndices[o4];
+      const b1 = boneIndices[o4 + 1];
+      for (let j = 0; j < bulgeJoints.length; j++) {
+        const bj = bulgeJoints[j];
+        const matchesRegion =
+          reg === bj.reg ||
+          ((bj.boneA === 13 || bj.boneA === 15 || bj.boneA === 0) &&
+            (b0 === bj.boneA || b0 === bj.boneB || b1 === bj.boneA || b1 === bj.boneB));
+        if (!matchesRegion) continue;
+        const rx = (u - bj.center.x) * aspect;
+        const ry = v - bj.center.y;
+        const d = Math.hypot(rx, ry);
+        if (d >= bj.rad) continue;
+        const t = 1 - d / bj.rad;
+        const w = t * t * (3 - 2 * t);
+        if (w > bestCreaseW) {
+          let px = -bj.axis.y;
+          let py = bj.axis.x;
+          if (rx * px + ry * py < 0) {
+            px = -px;
+            py = -py;
+          }
+          const rLen = Math.hypot(rx, ry);
+          const radX = rLen > 1e-5 ? rx / rLen : px;
+          const radY = rLen > 1e-5 ? ry / rLen : py;
+          let bx = px * 0.72 + radX * 0.28;
+          let by = py * 0.72 + radY * 0.28;
+          const bLen = Math.hypot(bx, by);
+          if (bLen > 1e-5) {
+            bx /= bLen;
+            by /= bLen;
+          } else {
+            bx = px;
+            by = py;
+          }
+          bestCreaseW = w;
+          bestBx = bx;
+          bestBy = by;
+          bestMaxB = bj.maxBulge;
+        }
+      }
+    }
+    creaseJointData[vi * 4 + 0] = bestCreaseW;
+    creaseJointData[vi * 4 + 1] = bestBx;
+    creaseJointData[vi * 4 + 2] = bestBy;
+    creaseJointData[vi * 4 + 3] = bestMaxB;
+
+    let stiff = 1.0;
+    if (isRigidSkull || isRigidProp) {
+      stiff = 3.0;
+    } else if (inNeckCollar || nearJointFlag[vi] || bestCreaseW > 0.15) {
+      stiff = 0.45;
+    } else if (reg === 1 && pinned[vi]) {
+      stiff = 1.8;
+    }
+    vertexStiffness[vi] = Math.max(0.25, Math.min(4.0, stiff));
+  }
 
   // Socket-Backing Inpainting -> stores ONLY compact 4px-guttered `miniAtlas` + `subPatches` (`inpaintedSocketOnlyRgba: undefined` -> -4 MB RAM!)
   const inpainted = inpaintBehindLimbSocketsRGBA(rgba, srcW, srcH, region, op, aw, ah, 14);
@@ -3684,6 +4172,8 @@ export function buildConformingSkinnedMeshRGBA(
     meshRows,
     sharedJointSeamEdges,
     airWebbingTriangles,
+    creaseJointData,
+    vertexStiffness,
   };
 }
 

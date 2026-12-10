@@ -18,8 +18,10 @@ import {
   prepareCharacterCanvas,
   stripPaperBackgroundBfsRGBA,
 } from './characterIntakeEngine';
-import type { CharacterArchetype } from './skeletonSkinEngine';
-import type { ConformingSkinnedMesh } from './conformingMeshEngine';
+import type { CharacterArchetype, RiggedCharacterPack } from './skeletonSkinEngine';
+import type { ConformingSkinnedMesh, UniversalCreatureClass } from './conformingMeshEngine';
+import type { AutoRigReport, AutoSecondaryChainSpec } from './autoRigSetupEngine';
+import { evaluateDeterministicVerletRibbon, type VerletCapsule } from './verletPhysics';
 import { solveGeodesicArapMesh } from './arapSolver';
 import { sanitizeMeshFrameOffsets, sanitizePinOffset } from './pinLayoutUtils';
 import { renderConformingMeshAuto } from './webglSkinnedRenderer';
@@ -376,6 +378,59 @@ export function createAnatomyMeshPins(
 }
 
 /**
+ * Builds creature-accurate interactive control pins directly from `AutoRigReport.recommendedPinSpecs`
+ * (including `tail`, wing, fin, and spine `custom` pins).
+ */
+export function createMeshPinsFromAutoRigReport(
+  report: AutoRigReport,
+  anatomy?: DrawingAnatomy
+): MeshPin[] {
+  const specs = report?.recommendedPinSpecs;
+  if (!specs || specs.length === 0) {
+    const cls = report?.quality?.detectedCreatureClass;
+    const tpl: PinTemplateId =
+      cls === 'quadruped' || cls === 'biped_tailed' || cls === 'avian_winged'
+        ? 'creature'
+        : cls === 'aquatic_fish' || cls === 'serpentine_tentacle' || cls === 'amorphous_vehicle'
+          ? 'simple'
+          : 'humanoid';
+    return createAnatomyMeshPins(
+      anatomy ?? {
+        centerX: 0.5,
+        headEndV: 0.36,
+        headCenterX: 0.5,
+        headCenterY: 0.22,
+        mouthX: 0.5,
+        mouthY: 0.28,
+        mouthScale: 1,
+        neckX: 0.5,
+        neckY: 0.37,
+        hipV: 0.65,
+        shoulderLeftX: 0.34,
+        shoulderRightX: 0.66,
+        shoulderY: 0.41,
+        handLeftX: 0.18,
+        handLeftY: 0.48,
+        handRightX: 0.82,
+        handRightY: 0.48,
+        footLeftX: 0.38,
+        footRightX: 0.62,
+        groundV: 0.94,
+        bipedal: true,
+      },
+      tpl
+    );
+  }
+  return specs.map((sp) => ({
+    id: makeId('pin'),
+    label: sp.labelTr || sp.labelEn,
+    role: sp.role,
+    x: Number(Math.max(0.02, Math.min(0.98, sp.x)).toFixed(3)),
+    y: Number(Math.max(0.02, Math.min(0.98, sp.y)).toFixed(3)),
+  }));
+}
+
+/**
  * Applies a manual pin drag either to the single active frame or smoothly propagated across all frames
  * (delta-preserving so preset motion keeps playing around the user's new pose!).
  */
@@ -648,6 +703,128 @@ function drawCartoonMouthViseme(
 }
 
 /**
+ * Evaluates and renders detected `pack.autoRigReport.secondaryChains` (hair, cape, scarf, tail, ear, ribbon)
+ * deterministically via `evaluateDeterministicVerletRibbon` with `bodyCapsulesNorm` collision.
+ * Returns solved ribbon node lists for diagnostics/testing.
+ */
+export function renderSecondaryChainsForPack(
+  ctx: CanvasRenderingContext2D | null,
+  pack: RiggedCharacterPack,
+  mapUV: (u: number, v: number) => Vec2,
+  drawW: number,
+  drawH: number,
+  floorY: number,
+  timeSec: number,
+  windX = 0.22,
+  anchorTrajectoryAt?: (chain: AutoSecondaryChainSpec, tHistSec: number) => Vec2
+): Array<{ chain: AutoSecondaryChainSpec; points: { x: number; y: number }[]; capsules: VerletCapsule[] }> {
+  const report = pack.autoRigReport;
+  if (!report || !report.secondaryChains || report.secondaryChains.length === 0) return [];
+
+  const minDim = Math.max(16, Math.min(drawW, drawH));
+  const capsules: VerletCapsule[] = [];
+  if (report.bodyCapsulesNorm && report.bodyCapsulesNorm.length > 0) {
+    for (let i = 0; i < report.bodyCapsulesNorm.length; i++) {
+      const cap = report.bodyCapsulesNorm[i];
+      const a = mapUV(cap.aUV.x, cap.aUV.y);
+      const b = mapUV(cap.bUV.x, cap.bUV.y);
+      capsules.push({
+        ax: a.x,
+        ay: a.y,
+        bx: b.x,
+        by: b.y,
+        radius: Math.max(3, cap.radiusNorm * minDim),
+      });
+    }
+  }
+
+  const results: Array<{ chain: AutoSecondaryChainSpec; points: { x: number; y: number }[]; capsules: VerletCapsule[] }> = [];
+
+  for (let cIdx = 0; cIdx < report.secondaryChains.length; cIdx++) {
+    const chain = report.secondaryChains[cIdx];
+    const anchor = mapUV(chain.anchorUV.x, chain.anchorUV.y);
+    const tipRest = mapUV(chain.tipUV.x, chain.tipUV.y);
+    const restDist = Math.hypot(tipRest.x - anchor.x, tipRest.y - anchor.y);
+    const segLen = Math.max(
+      3,
+      chain.segmentLengthNorm > 0
+        ? chain.segmentLengthNorm * drawH
+        : restDist / Math.max(2, chain.nodeCount - 1)
+    );
+    const dirBias = tipRest.x >= anchor.x ? 1 : -1;
+    const pts = evaluateDeterministicVerletRibbon({
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+      windX: windX + dirBias * 0.16,
+      timeSec,
+      floorY,
+      segmentLength: segLen,
+      nodeCount: chain.nodeCount,
+      capsules,
+      material: chain.material,
+      stiffness: chain.stiffness,
+      gravity: 0.44 * chain.gravityScale,
+      damping: Math.max(0.55, 1 - chain.damping),
+      anchorTrajectory: anchorTrajectoryAt
+        ? (tHist) => anchorTrajectoryAt(chain, tHist)
+        : undefined,
+    });
+
+    const copiedPts = pts.map((p) => ({ x: p.x, y: p.y }));
+    results.push({ chain, points: copiedPts, capsules });
+
+    if (ctx && copiedPts.length >= 2) {
+      const n = copiedPts.length;
+      const rootHW = Math.max(2, (chain.halfWidthNorm?.[0] ?? 0.018) * drawW);
+      const tipHW = Math.max(1.2, (chain.halfWidthNorm?.[1] ?? 0.01) * drawW);
+      const leftPts: Vec2[] = [];
+      const rightPts: Vec2[] = [];
+
+      for (let i = 0; i < n; i++) {
+        const prev = copiedPts[Math.max(0, i - 1)];
+        const next = copiedPts[Math.min(n - 1, i + 1)];
+        let tx = next.x - prev.x;
+        let ty = next.y - prev.y;
+        const tLen = Math.hypot(tx, ty) || 1;
+        tx /= tLen;
+        ty /= tLen;
+        const nx = -ty;
+        const ny = tx;
+        const frac = i / Math.max(1, n - 1);
+        const hw = rootHW + (tipHW - rootHW) * frac;
+        leftPts.push({ x: copiedPts[i].x + nx * hw, y: copiedPts[i].y + ny * hw });
+        rightPts.push({ x: copiedPts[i].x - nx * hw, y: copiedPts[i].y - ny * hw });
+      }
+
+      const fillCol =
+        chain.material === 'scarf' || chain.material === 'ribbon'
+          ? 'rgba(229, 77, 46, 0.72)'
+          : chain.material === 'cape'
+            ? 'rgba(184, 51, 27, 0.68)'
+            : pack.faceFillColor || 'rgba(217, 155, 38, 0.58)';
+
+      ctx.save();
+      ctx.globalAlpha = 0.86;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(leftPts[0].x, leftPts[0].y);
+      for (let i = 1; i < n; i++) ctx.lineTo(leftPts[i].x, leftPts[i].y);
+      for (let i = n - 1; i >= 0; i--) ctx.lineTo(rightPts[i].x, rightPts[i].y);
+      ctx.closePath();
+      ctx.fillStyle = fillCol;
+      ctx.fill();
+      ctx.strokeStyle = pack.inkColor || '#1C1917';
+      ctx.lineWidth = Math.max(1.2, drawW * 0.0055);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  return results;
+}
+
+/**
  * Computes grounded 16:9 stage layout with 74% vertical occupancy and 0.91*canvasH sole alignment
  * (>= 17% net top headroom -> 0 px hat/ear/horn clipping at jump/bounce apex!).
  */
@@ -880,6 +1057,9 @@ export async function renderMeshWarpFrame(
   };
   let liveHeadRot = 0;
   const solvedPinPositions = new Map<string, Vec2>();
+  const stageTimeSec = safeIdx / Math.max(8, options?.fps ?? 12);
+  const stageFloorY = layout.drawY + anatomy.groundV * layout.drawH;
+  const stageWindX = 0.24 + Math.sin(stageTimeSec * 1.9) * 0.16 + sinYaw * 0.35;
 
   if (useStudioIK && rootPin && headPin && handLPin && handRPin && footLPin && footRPin) {
     const rootOff = effectiveOffsets[rootPin.id] ?? { dx: 0, dy: 0 };
@@ -1041,6 +1221,22 @@ export async function renderMeshWarpFrame(
     const sh = Math.sin(liveHeadRot);
     liveMouthX = anchors.mouthScreen.x + customMouthDx * ch - customMouthDy * sh;
     liveMouthY = anchors.mouthScreen.y + customMouthDx * sh + customMouthDy * ch;
+
+    if (pack.autoRigReport?.secondaryChains && pack.autoRigReport.secondaryChains.length > 0) {
+      const mapIkUV = (u: number, v: number): Vec2 => {
+        if (skel && skel.restUV && skel.triangles && skel.triangles.length >= 3) {
+          const pos = (skel as unknown as { __lastPos?: Float32Array }).__lastPos;
+          if (pos && pos.length >= skel.vertexCount * 2) {
+            return evalBarycentricMeshAnchor(bindBarycentricMeshAnchor(skel, u, v), pos, actorDrawW, layout.drawH);
+          }
+        }
+        return {
+          x: actorDrawX + (u + rootOff.dx) * actorDrawW,
+          y: layout.drawY + (v + rootOff.dy) * layout.drawH,
+        };
+      };
+      renderSecondaryChainsForPack(ctx, pack, mapIkUV, actorDrawW, layout.drawH, stageFloorY, stageTimeSec, stageWindX);
+    }
   } else if (pack.silhouetteMesh) {
     // Cached Global Cholesky Geodesic ARAP Pin Solver + Barycentric Face Anchors (`0.000 px` slip!)
     const silMesh = pack.silhouetteMesh;
@@ -1145,6 +1341,10 @@ export async function renderMeshWarpFrame(
     for (const pin of rig.pins) {
       solvedPinPositions.set(pin.id, evalHeadUV(pin.x, pin.y));
     }
+
+    if (pack.autoRigReport?.secondaryChains && pack.autoRigReport.secondaryChains.length > 0) {
+      renderSecondaryChainsForPack(ctx, pack, evalHeadUV, layout.drawW, layout.drawH, stageFloorY, stageTimeSec, stageWindX);
+    }
   } else {
     // Fallback Closed-Contour Gouache Elastic Grid with exact cell-triangle barycentrics
     const texSource: CanvasImageSource = pack.filledCanvas;
@@ -1245,6 +1445,10 @@ export async function renderMeshWarpFrame(
       const gMouth = evalGridUV(rig.mouthPos.x, rig.mouthPos.y);
       liveMouthX = gMouth.x;
       liveMouthY = gMouth.y;
+    }
+
+    if (pack.autoRigReport?.secondaryChains && pack.autoRigReport.secondaryChains.length > 0) {
+      renderSecondaryChainsForPack(ctx, pack, evalGridUV, layout.drawW, layout.drawH, stageFloorY, stageTimeSec, stageWindX);
     }
   }
 
@@ -1418,15 +1622,20 @@ export async function renderMeshWarpFrame(
 
 /**
  * 1-Click Studio-Quality Motion Presets (Disney 12 Principles + Richard Williams Curves).
- * Features anticipation, volume preservation, passing-pose foot arcs, outer-elbow wave corridor & overlapping follow-through!
+ * Features anticipation, volume preservation, passing-pose foot arcs, outer-elbow wave corridor,
+ * creature-class kinematics (quadruped/avian/aquatic/serpentine/biped_tailed/amorphous),
+ * and overlapping follow-through for `tail` & `custom` secondary pins!
  */
 export function generateMeshPresetFrames(
   pins: MeshPin[],
   totalFrames: number,
-  preset: MeshPresetId
+  preset: MeshPresetId,
+  creatureClass?: UniversalCreatureClass
 ): MeshFrameOffsets[] {
   const N = Math.max(8, totalFrames);
   const out: MeshFrameOffsets[] = [];
+  const cls: UniversalCreatureClass = creatureClass ?? 'humanoid';
+  const customPins = pins.filter((p) => p.role === 'custom');
 
   for (let f = 0; f < N; f++) {
     const u = f / N;
@@ -1436,160 +1645,642 @@ export function generateMeshPresetFrames(
     for (const p of pins) {
       let dx = 0;
       let dy = 0;
+      const customIdx = p.role === 'custom' ? Math.max(0, customPins.indexOf(p)) : 0;
+      const customLag = 0.75 + customIdx * 0.55;
 
-      if (preset === 'breathe') {
-        const b = organicBreathCurve(u) - 0.5;
-        const bLag = organicBreathCurve((u - 0.14 + 1) % 1) - 0.5;
-        const bHead = organicBreathCurve((u - 0.18 + 1) % 1) - 0.5;
+      if (cls === 'quadruped') {
+        const ant = u < 0.16 ? easeOutCubic(u / 0.16) : 0;
+        if (preset === 'breathe') {
+          const b = organicBreathCurve(u) - 0.5;
+          const bLag = organicBreathCurve((u - 0.16 + 1) % 1) - 0.5;
+          if (p.role === 'root') dy = -0.018 * b;
+          else if (p.role === 'head') {
+            dy = -0.022 * bLag;
+            dx = 0.006 * Math.sin(phase);
+          } else if (p.role === 'tail') {
+            dx = 0.028 * Math.sin(phase - 0.8);
+            dy = -0.024 * Math.cos(phase - 0.8);
+          } else if (p.role === 'custom') {
+            dx = 0.014 * Math.sin(phase - customLag);
+            dy = -0.016 * bLag;
+          }
+        } else if (preset === 'bounce') {
+          let lift = 0;
+          let squash = 0;
+          if (u < 0.2) {
+            const k = easeOutCubic(u / 0.2);
+            squash = k * 0.9;
+            lift = k * 0.045;
+          } else if (u < 0.72) {
+            const k = (u - 0.2) / 0.52;
+            lift = -4 * k * (1 - k) * 0.135;
+          } else {
+            const k = (u - 0.72) / 0.28;
+            const damp = Math.exp(-k * 4.2) * Math.sin(k * Math.PI * 2.0);
+            squash = Math.max(0, damp);
+            lift = damp * 0.048;
+          }
+          if (p.role === 'root') dy = lift;
+          else if (p.role === 'head') {
+            dy = lift - 0.018 * Math.sin(phase);
+            dx = 0.012 * Math.sin(phase);
+          } else if (p.role === 'hand-l' || p.role === 'hand-r') {
+            const side = p.role === 'hand-l' ? -1 : 1;
+            dx = side * squash * 0.024;
+            dy = lift * 0.78 - (u >= 0.2 && u < 0.72 ? 0.025 : 0);
+          } else if (p.role === 'foot-l' || p.role === 'foot-r') {
+            const side = p.role === 'foot-l' ? -1 : 1;
+            dx = side * squash * 0.024;
+            dy = lift * 0.72;
+          } else if (p.role === 'tail') {
+            dx = -0.04 * Math.sin(phase - 0.7);
+            dy = lift * 0.65 - 0.032 * Math.cos(phase - 0.7);
+          } else if (p.role === 'custom') {
+            dx = 0.022 * Math.sin(phase - customLag);
+            dy = lift * 0.85;
+          }
+        } else if (preset === 'walk') {
+          // 4-beat diagonal trot: front-L + back-R share phase u; front-R + back-L share u+0.5
+          const diagA = evalWilliamsLeg(u);
+          const diagB = evalWilliamsLeg((u + 0.5) % 1);
+          const { hipY } = evalWilliamsHipBounce(u);
+          const { hipY: headLagHip } = evalWilliamsHipBounce((u - 0.18 + 1) % 1);
+          const bob = -hipY * 0.028;
+          if (p.role === 'root') {
+            dx = Math.sin(phase) * 0.014;
+            dy = bob;
+          } else if (p.role === 'head') {
+            dx = 0.018 * Math.cos(phase - 0.45);
+            dy = -headLagHip * 0.032;
+          } else if (p.role === 'hand-l') {
+            dx = diagA.stride * 0.068;
+            dy = -diagA.lift * 0.046;
+          } else if (p.role === 'foot-r') {
+            dx = diagA.stride * 0.064;
+            dy = -diagA.lift * 0.044;
+          } else if (p.role === 'hand-r') {
+            dx = diagB.stride * 0.068;
+            dy = -diagB.lift * 0.046;
+          } else if (p.role === 'foot-l') {
+            dx = diagB.stride * 0.064;
+            dy = -diagB.lift * 0.044;
+          } else if (p.role === 'tail') {
+            dx = -0.042 * Math.sin(phase - 0.85);
+            dy = bob - 0.024 * Math.cos(phase - 0.85);
+          } else if (p.role === 'custom') {
+            dx = 0.022 * Math.sin(phase - customLag);
+            dy = bob;
+          }
+        } else if (preset === 'wave') {
+          const wave = Math.sin(phase * 2);
+          if (p.role === 'root') {
+            dx = -0.025;
+            dy = -0.012 * Math.sin(phase);
+          } else if (p.role === 'head') {
+            dx = 0.024 * Math.sin(phase - 0.3);
+            dy = -0.028;
+          } else if (p.role === 'hand-r') {
+            dx = 0.095 + wave * 0.042;
+            dy = -0.145 + Math.cos(phase * 2 - 0.5) * 0.03;
+          } else if (p.role === 'hand-l') {
+            dx = -0.015;
+            dy = 0.01;
+          } else if (p.role === 'tail') {
+            dx = -0.05 * Math.sin(phase * 2 - 0.6);
+            dy = -0.032;
+          } else if (p.role === 'custom') {
+            dx = 0.02 * Math.sin(phase - customLag);
+            dy = -0.015;
+          }
+        } else if (preset === 'dance') {
+          const sway = Math.sin(phase);
+          const tapA = Math.max(0, Math.sin(phase * 2));
+          const tapB = Math.max(0, -Math.sin(phase * 2));
+          if (p.role === 'root') {
+            dx = sway * 0.038;
+            dy = Math.abs(Math.sin(phase * 2)) * 0.026 - 0.01;
+          } else if (p.role === 'head') {
+            dx = sway * 0.026;
+            dy = Math.sin(phase * 2 - 0.5) * 0.024;
+          } else if (p.role === 'hand-l') {
+            dy = -tapA * 0.055;
+            dx = -tapA * 0.022;
+          } else if (p.role === 'hand-r') {
+            dy = -tapB * 0.055;
+            dx = tapB * 0.022;
+          } else if (p.role === 'tail') {
+            dx = -sway * 0.068;
+            dy = -0.032 * Math.abs(sway);
+          } else if (p.role === 'custom') {
+            dx = -sway * 0.032;
+            dy = Math.sin(phase - customLag) * 0.018;
+          }
+        } else if (preset === 'stretch') {
+          const arch = Math.sin(u * Math.PI) * (1 - ant * 0.2);
+          if (p.role === 'root') dy = 0.042 * arch;
+          else if (p.role === 'head') {
+            dx = 0.045 * arch;
+            dy = -0.035 * arch;
+          } else if (p.role === 'hand-l' || p.role === 'hand-r') {
+            dx = 0.058 * arch;
+            dy = 0.014 * arch;
+          } else if (p.role === 'tail') {
+            dx = -0.045 * arch;
+            dy = -0.052 * arch;
+          } else if (p.role === 'custom') {
+            dx = 0.015 * arch;
+            dy = -0.024 * arch;
+          }
+        }
+      } else if (cls === 'avian_winged') {
+        const flap = Math.sin(phase);
+        const flapLag = Math.sin(phase - 0.45);
+        if (preset === 'breathe') {
+          const b = organicBreathCurve(u) - 0.5;
+          if (p.role === 'root') dy = -0.016 * b;
+          else if (p.role === 'head') dy = -0.024 * (organicBreathCurve((u - 0.15 + 1) % 1) - 0.5);
+          else if (p.role === 'hand-l') {
+            dx = -0.022 * b;
+            dy = -0.028 * b;
+          } else if (p.role === 'hand-r') {
+            dx = 0.022 * b;
+            dy = -0.028 * b;
+          } else if (p.role === 'tail') {
+            dy = 0.022 * b;
+            dx = 0.016 * Math.sin(phase);
+          } else if (p.role === 'custom') {
+            dy = -0.015 * b;
+          }
+        } else if (preset === 'bounce' || preset === 'walk') {
+          const amp = preset === 'bounce' ? 1.18 : 0.92;
+          const lift = -flap * 0.048 * amp;
+          if (p.role === 'root') dy = lift;
+          else if (p.role === 'head') {
+            dy = lift * 0.85 - 0.012 * flapLag;
+            dx = 0.012 * Math.cos(phase);
+          } else if (p.role === 'hand-l') {
+            dx = -0.042 * Math.cos(phase);
+            dy = flapLag * 0.145 * amp;
+          } else if (p.role === 'hand-r') {
+            dx = 0.042 * Math.cos(phase);
+            dy = flapLag * 0.145 * amp;
+          } else if (p.role === 'foot-l' || p.role === 'foot-r') {
+            dy = Math.min(0.02, lift * 0.65 - 0.025 * Math.max(0, flap));
+          } else if (p.role === 'tail') {
+            dy = -flapLag * 0.042;
+            dx = 0.024 * Math.sin(phase - 0.8);
+          } else if (p.role === 'custom') {
+            dy = lift * 0.7;
+          }
+        } else if (preset === 'wave') {
+          const w = Math.sin(phase * 2);
+          if (p.role === 'root') dy = -0.02 * Math.sin(phase);
+          else if (p.role === 'head') dx = 0.022 * Math.sin(phase - 0.35);
+          else if (p.role === 'hand-l') {
+            dx = -0.085 - w * 0.035;
+            dy = -0.145 + Math.cos(phase * 2) * 0.048;
+          } else if (p.role === 'hand-r') {
+            dx = 0.085 + w * 0.035;
+            dy = -0.145 + Math.cos(phase * 2) * 0.048;
+          } else if (p.role === 'tail') {
+            dx = 0.032 * Math.sin(phase - 0.7);
+          } else if (p.role === 'custom') {
+            dx = 0.022 * Math.sin(phase - customLag);
+            dy = -0.024 * Math.cos(phase - customLag);
+          }
+        } else if (preset === 'dance') {
+          const sway = Math.sin(phase);
+          if (p.role === 'root') {
+            dx = sway * 0.032;
+            dy = -Math.abs(Math.cos(phase)) * 0.025;
+          } else if (p.role === 'head') {
+            dx = -sway * 0.022;
+            dy = Math.sin(phase * 2) * 0.022;
+          } else if (p.role === 'hand-l') {
+            dy = -0.06 + Math.sin(phase - 0.4) * 0.095;
+            dx = -0.032 * Math.cos(phase);
+          } else if (p.role === 'hand-r') {
+            dy = -0.06 - Math.sin(phase - 0.4) * 0.095;
+            dx = 0.032 * Math.cos(phase);
+          } else if (p.role === 'tail') {
+            dx = -sway * 0.048;
+            dy = Math.cos(phase * 2) * 0.022;
+          } else if (p.role === 'custom') {
+            dx = -sway * 0.032;
+            dy = Math.sin(phase * 2 - customLag) * 0.022;
+          }
+        } else if (preset === 'stretch') {
+          const el = Math.sin(u * Math.PI * 2) * Math.exp(-u * 1.4);
+          if (p.role === 'head') dy = -0.065 * el;
+          else if (p.role === 'hand-l') {
+            dx = -0.095 * el;
+            dy = -0.065 * el;
+          } else if (p.role === 'hand-r') {
+            dx = 0.095 * el;
+            dy = -0.065 * el;
+          } else if (p.role === 'tail') {
+            dy = 0.05 * el;
+          } else if (p.role === 'custom') {
+            dx = 0.024 * el;
+            dy = -0.038 * el;
+          }
+        }
+      } else if (cls === 'aquatic_fish') {
+        const swimAmp = preset === 'breathe' ? 0.45 : preset === 'bounce' ? 1.15 : 1.0;
+        const speedMul = preset === 'dance' || preset === 'wave' ? 2 : 1;
+        const ph = phase * speedMul;
         if (p.role === 'head') {
-          dy = -0.026 * bHead;
-          dx = 0.008 * Math.sin(phase);
+          dy = 0.022 * swimAmp * Math.sin(ph);
+          dx = 0.012 * swimAmp * Math.cos(ph);
         } else if (p.role === 'root') {
-          dy = -0.015 * b;
+          dy = -0.026 * swimAmp * Math.sin(ph - 0.75) + (preset === 'bounce' ? -Math.abs(Math.sin(phase)) * 0.065 : 0);
+          dx = 0.01 * swimAmp * Math.sin(ph);
         } else if (p.role === 'hand-l') {
-          dx = -0.018 * b;
-          dy = -0.016 * bLag;
+          dy = 0.038 * swimAmp * Math.sin(ph - 1.1);
+          dx = -0.028 * swimAmp * Math.cos(ph - 1.1);
         } else if (p.role === 'hand-r') {
-          dx = 0.018 * b;
-          dy = -0.016 * bLag;
+          dy = -0.034 * swimAmp * Math.sin(ph - 1.1);
+          dx = -0.022 * swimAmp * Math.cos(ph - 1.1);
         } else if (p.role === 'tail') {
-          dx = 0.032 * Math.sin(phase - 0.75);
-          dy = -0.02 * bLag;
+          dy = 0.072 * swimAmp * Math.sin(ph - 2.05);
+          dx = -0.032 * swimAmp * Math.abs(Math.sin(ph - 2.05));
+        } else if (p.role === 'custom') {
+          dy = 0.044 * swimAmp * Math.sin(ph - customLag);
+          dx = 0.014 * swimAmp * Math.cos(ph - customLag);
         }
-      } else if (preset === 'bounce') {
-        let lift = 0;
-        let squash = 0;
-        let stretch = 0;
-        let armDy = 0;
-        let headLag = 0;
-
-        if (u < 0.2) {
-          const k = easeOutCubic(u / 0.2);
-          squash = k * 0.9;
-          lift = k * 0.048;
-          armDy = k * 0.045;
-        } else if (u < 0.72) {
-          const k = (u - 0.2) / 0.52;
-          const arc = 4 * k * (1 - k);
-          // Calibrated jump apex so hats/horns retain >= 2 px top margin with 17% stage headroom
-          lift = -arc * 0.148;
-          stretch = Math.abs(k - 0.5) * 1.25;
-          armDy = -arc * 0.065 - 0.022;
-          headLag = k < 0.5 ? 0.016 : -0.012;
+      } else if (cls === 'serpentine_tentacle') {
+        const freq = preset === 'dance' || preset === 'wave' ? 2 : 1;
+        const amp = preset === 'breathe' ? 0.52 : preset === 'stretch' ? 1.25 : 1.0;
+        const ph = phase * freq;
+        const orderLag =
+          p.role === 'head' ? 0 : p.role === 'root' ? 1.0 : p.role === 'custom' ? 2.0 + customIdx * 0.8 : 3.2;
+        const roleGain = p.role === 'head' ? 0.55 : p.role === 'root' ? 0.82 : p.role === 'custom' ? 1.05 : 1.32;
+        dy = 0.054 * amp * roleGain * Math.sin(ph - orderLag);
+        dx = 0.028 * amp * roleGain * Math.cos(ph - orderLag * 0.85);
+        if (preset === 'bounce') {
+          dy -= Math.abs(Math.sin(phase)) * 0.058 * (p.role === 'head' ? 1.2 : 0.8);
+        }
+      } else if (cls === 'biped_tailed') {
+        if (preset === 'breathe') {
+          const b = organicBreathCurve(u) - 0.5;
+          const bLag = organicBreathCurve((u - 0.16 + 1) % 1) - 0.5;
+          if (p.role === 'head') dy = -0.026 * bLag;
+          else if (p.role === 'root') dy = -0.016 * b;
+          else if (p.role === 'tail') {
+            dx = 0.036 * Math.sin(phase - 0.75);
+            dy = -0.024 * bLag;
+          } else if (p.role === 'custom') {
+            dx = 0.018 * Math.sin(phase - customLag);
+            dy = -0.016 * bLag;
+          }
+        } else if (preset === 'bounce') {
+          let lift = 0;
+          let squash = 0;
+          if (u < 0.2) {
+            const k = easeOutCubic(u / 0.2);
+            squash = k * 0.9;
+            lift = k * 0.048;
+          } else if (u < 0.72) {
+            const k = (u - 0.2) / 0.52;
+            lift = -4 * k * (1 - k) * 0.14;
+          } else {
+            const k = (u - 0.72) / 0.28;
+            const damp = Math.exp(-k * 4.2) * Math.sin(k * Math.PI * 2.0);
+            squash = Math.max(0, damp);
+            lift = damp * 0.05;
+          }
+          if (p.role === 'root') dy = lift;
+          else if (p.role === 'head') dy = lift - 0.015 * Math.sin(phase);
+          else if (p.role === 'hand-l') {
+            dx = -squash * 0.036;
+            dy = lift + 0.02 * Math.sin(phase - 0.4);
+          } else if (p.role === 'hand-r') {
+            dx = squash * 0.036;
+            dy = lift + 0.02 * Math.sin(phase - 0.4);
+          } else if (p.role === 'foot-l' || p.role === 'foot-r') {
+            dy = Math.min(0, lift * 0.6);
+          } else if (p.role === 'tail') {
+            dx = -0.042 * Math.sin(phase - 0.8);
+            dy = lift * 0.6 - 0.038 * Math.cos(phase - 0.8);
+          } else if (p.role === 'custom') {
+            dy = lift * 0.8;
+          }
+        } else if (preset === 'walk') {
+          const leftLeg = evalWilliamsLeg(u);
+          const rightLeg = evalWilliamsLeg((u + 0.5) % 1);
+          const { hipY } = evalWilliamsHipBounce(u);
+          const bob = -hipY * 0.034;
+          const armPhase = Math.cos(((u - 0.12 + 1) % 1) * Math.PI * 2);
+          if (p.role === 'root') {
+            dx = Math.sin(phase) * 0.022;
+            dy = bob;
+          } else if (p.role === 'head') {
+            dx = Math.sin(phase) * 0.018 + 0.014 * Math.cos(phase - 0.45);
+            dy = bob * 1.12;
+          } else if (p.role === 'foot-l') {
+            dx = leftLeg.stride * 0.072;
+            dy = -leftLeg.lift * 0.052;
+          } else if (p.role === 'foot-r') {
+            dx = rightLeg.stride * 0.072;
+            dy = -rightLeg.lift * 0.052;
+          } else if (p.role === 'hand-l') {
+            dx = -armPhase * 0.045;
+            dy = bob - Math.abs(armPhase) * 0.018;
+          } else if (p.role === 'hand-r') {
+            dx = armPhase * 0.045;
+            dy = bob - Math.abs(armPhase) * 0.018;
+          } else if (p.role === 'tail') {
+            dx = -Math.sin(phase - 0.75) * 0.068;
+            dy = bob - Math.cos(phase - 0.75) * 0.032;
+          } else if (p.role === 'custom') {
+            dx = -Math.sin(phase - customLag) * 0.03;
+            dy = bob;
+          }
+        } else if (preset === 'wave') {
+          const w = Math.sin(phase * 2);
+          if (p.role === 'root') dx = -0.016 + Math.sin(phase) * 0.016;
+          else if (p.role === 'head') dx = 0.022 * Math.sin(phase - 0.3);
+          else if (p.role === 'hand-r') {
+            dx = 0.14 + w * 0.036;
+            dy = -0.15 + Math.cos(phase * 2 - 0.5) * 0.03;
+          } else if (p.role === 'hand-l') {
+            dx = -0.12 - w * 0.028;
+            dy = -0.12;
+          } else if (p.role === 'tail') {
+            dx = -0.052 * Math.sin(phase - 0.65);
+            dy = -0.022 * Math.cos(phase - 0.65);
+          } else if (p.role === 'custom') {
+            dx = -0.026 * Math.sin(phase - customLag);
+            dy = -0.02 * Math.cos(phase - customLag);
+          }
+        } else if (preset === 'dance') {
+          const sway = Math.sin(phase);
+          const dip = Math.pow(Math.abs(sway), 1.3);
+          if (p.role === 'root') {
+            dx = sway * 0.042;
+            dy = dip * 0.03 - 0.01;
+          } else if (p.role === 'head') {
+            dx = sway * 0.024;
+            dy = dip * 0.032 - 0.012;
+          } else if (p.role === 'hand-l') {
+            dx = -0.03 + Math.sin(phase - 0.6) * 0.04;
+            dy = -0.045 + Math.sin(phase * 2) * 0.04;
+          } else if (p.role === 'hand-r') {
+            dx = 0.03 + Math.sin(phase - 0.6) * 0.04;
+            dy = -0.045 - Math.sin(phase * 2) * 0.04;
+          } else if (p.role === 'tail') {
+            dx = -sway * 0.072;
+            dy = -0.03 * Math.cos(phase - 0.7);
+          } else if (p.role === 'foot-l') {
+            dy = -Math.pow(Math.max(0, sway), 1.6) * 0.038;
+          } else if (p.role === 'foot-r') {
+            dy = -Math.pow(Math.max(0, -sway), 1.6) * 0.038;
+          } else if (p.role === 'custom') {
+            dx = -sway * 0.038;
+            dy = Math.sin(phase * 2 - customLag) * 0.022;
+          }
+        } else if (preset === 'stretch') {
+          const elastic = Math.sin(u * Math.PI * 3.0) * Math.exp(-u * 2.1);
+          if (p.role === 'head') dy = -0.095 * elastic;
+          else if (p.role === 'root') dy = -0.038 * elastic;
+          else if (p.role === 'tail') {
+            dx = -0.055 * elastic;
+            dy = -0.045 * elastic;
+          } else if (p.role === 'custom') {
+            dx = -0.028 * elastic;
+            dy = -0.038 * elastic;
+          }
+        }
+      } else if (cls === 'amorphous_vehicle') {
+        const hover = Math.sin(phase);
+        const squash = Math.cos(phase * 2);
+        if (preset === 'breathe') {
+          const b = organicBreathCurve(u) - 0.5;
+          if (p.role === 'head') dy = -0.032 * b;
+          else if (p.role === 'root') dy = -0.018 * b;
+          else if (p.role === 'foot-l' || p.role === 'hand-l') dx = -0.022 * b;
+          else if (p.role === 'foot-r' || p.role === 'hand-r') dx = 0.022 * b;
+          else if (p.role === 'custom') dy = -0.02 * b;
+        } else if (preset === 'bounce' || preset === 'walk') {
+          const arc = Math.abs(hover);
+          if (p.role === 'root') {
+            dy = -arc * 0.095 + 0.024;
+            dx = preset === 'walk' ? Math.sin(phase) * 0.032 : 0;
+          } else if (p.role === 'head') {
+            dy = -arc * 0.115 + 0.018;
+            dx = Math.sin(phase - 0.4) * 0.024;
+          } else if (p.role === 'foot-l' || p.role === 'hand-l') {
+            dx = -squash * 0.034;
+            dy = -arc * 0.065;
+          } else if (p.role === 'foot-r' || p.role === 'hand-r') {
+            dx = squash * 0.034;
+            dy = -arc * 0.065;
+          } else {
+            dy = -arc * 0.085;
+          }
         } else {
-          const k = (u - 0.72) / 0.28;
-          const damp = Math.exp(-k * 4.2) * Math.sin(k * Math.PI * 2.0);
-          squash = Math.max(0, damp);
-          lift = damp * 0.052;
-          headLag = Math.sin(Math.min(1, k * 1.35) * Math.PI) * 0.024;
-          armDy = damp * 0.038;
+          const el = preset === 'stretch' ? Math.sin(u * Math.PI * 3.0) * Math.exp(-u * 2.1) : Math.sin(phase);
+          if (p.role === 'head') {
+            dx = 0.032 * el;
+            dy = -0.075 * el;
+          } else if (p.role === 'root') {
+            dx = 0.02 * el;
+            dy = -0.032 * el;
+          } else if (p.role === 'foot-l' || p.role === 'hand-l') {
+            dx = -0.042 * el;
+            dy = 0.018 * el;
+          } else if (p.role === 'foot-r' || p.role === 'hand-r') {
+            dx = 0.042 * el;
+            dy = 0.018 * el;
+          } else if (p.role === 'custom' || p.role === 'tail') {
+            dx = 0.036 * Math.sin(phase - customLag);
+            dy = -0.032 * el;
+          }
         }
+      } else {
+        // Canonical humanoid (with secondary tail & custom pin support across all 6 presets)
+        if (preset === 'breathe') {
+          const b = organicBreathCurve(u) - 0.5;
+          const bLag = organicBreathCurve((u - 0.14 + 1) % 1) - 0.5;
+          const bHead = organicBreathCurve((u - 0.18 + 1) % 1) - 0.5;
+          if (p.role === 'head') {
+            dy = -0.026 * bHead;
+            dx = 0.008 * Math.sin(phase);
+          } else if (p.role === 'root') {
+            dy = -0.015 * b;
+          } else if (p.role === 'hand-l') {
+            dx = -0.018 * b;
+            dy = -0.016 * bLag;
+          } else if (p.role === 'hand-r') {
+            dx = 0.018 * b;
+            dy = -0.016 * bLag;
+          } else if (p.role === 'tail') {
+            dx = 0.032 * Math.sin(phase - 0.75);
+            dy = -0.02 * bLag;
+          } else if (p.role === 'custom') {
+            dx = 0.016 * Math.sin(phase - customLag);
+            dy = -0.018 * bLag;
+          }
+        } else if (preset === 'bounce') {
+          let lift = 0;
+          let squash = 0;
+          let stretch = 0;
+          let armDy = 0;
+          let headLag = 0;
 
-        if (p.role === 'head') {
-          dy = lift - stretch * 0.018 + headLag;
-        } else if (p.role === 'root') {
-          dy = lift;
-        } else if (p.role === 'hand-l') {
-          dx = -squash * 0.052 + stretch * 0.018;
-          dy = lift + armDy;
-        } else if (p.role === 'hand-r') {
-          dx = squash * 0.052 - stretch * 0.018;
-          dy = lift + armDy;
-        } else if (p.role === 'foot-l') {
-          dx = -squash * 0.036;
-          dy = Math.min(0, lift * 0.62);
-        } else if (p.role === 'foot-r') {
-          dx = squash * 0.036;
-          dy = Math.min(0, lift * 0.62);
-        } else {
-          dy = lift;
-        }
-      } else if (preset === 'walk') {
-        const leftLeg = evalWilliamsLeg(u);
-        const rightLeg = evalWilliamsLeg((u + 0.5) % 1);
-        const { hipY } = evalWilliamsHipBounce(u);
-        const { hipY: delayedHipY } = evalWilliamsHipBounce((u - 0.16 + 1) % 1);
-        const armPhase = Math.cos(((u - 0.12 + 1) % 1) * Math.PI * 2);
+          if (u < 0.2) {
+            const k = easeOutCubic(u / 0.2);
+            squash = k * 0.9;
+            lift = k * 0.048;
+            armDy = k * 0.045;
+          } else if (u < 0.72) {
+            const k = (u - 0.2) / 0.52;
+            const arc = 4 * k * (1 - k);
+            // Calibrated jump apex so hats/horns retain >= 2 px top margin with 17% stage headroom
+            lift = -arc * 0.148;
+            stretch = Math.abs(k - 0.5) * 1.25;
+            armDy = -arc * 0.065 - 0.022;
+            headLag = k < 0.5 ? 0.016 : -0.012;
+          } else {
+            const k = (u - 0.72) / 0.28;
+            const damp = Math.exp(-k * 4.2) * Math.sin(k * Math.PI * 2.0);
+            squash = Math.max(0, damp);
+            lift = damp * 0.052;
+            headLag = Math.sin(Math.min(1, k * 1.35) * Math.PI) * 0.024;
+            armDy = damp * 0.038;
+          }
 
-        const bob = -hipY * 0.034;
-        const headBob = -delayedHipY * 0.038;
-        const lateralShift = Math.sin(phase) * 0.02;
+          if (p.role === 'head') {
+            dy = lift - stretch * 0.018 + headLag;
+          } else if (p.role === 'root') {
+            dy = lift;
+          } else if (p.role === 'hand-l') {
+            dx = -squash * 0.052 + stretch * 0.018;
+            dy = lift + armDy;
+          } else if (p.role === 'hand-r') {
+            dx = squash * 0.052 - stretch * 0.018;
+            dy = lift + armDy;
+          } else if (p.role === 'foot-l') {
+            dx = -squash * 0.036;
+            dy = Math.min(0, lift * 0.62);
+          } else if (p.role === 'foot-r') {
+            dx = squash * 0.036;
+            dy = Math.min(0, lift * 0.62);
+          } else if (p.role === 'tail') {
+            dx = -0.032 * Math.sin(phase - 0.7);
+            dy = lift * 0.8 + headLag * 0.7;
+          } else {
+            dx = 0.014 * Math.sin(phase - customLag);
+            dy = lift + headLag * 0.5;
+          }
+        } else if (preset === 'walk') {
+          const leftLeg = evalWilliamsLeg(u);
+          const rightLeg = evalWilliamsLeg((u + 0.5) % 1);
+          const { hipY } = evalWilliamsHipBounce(u);
+          const { hipY: delayedHipY } = evalWilliamsHipBounce((u - 0.16 + 1) % 1);
+          const armPhase = Math.cos(((u - 0.12 + 1) % 1) * Math.PI * 2);
 
-        if (p.role === 'root') {
-          dy = bob;
-          dx = lateralShift;
-        } else if (p.role === 'head') {
-          dy = headBob;
-          dx = lateralShift * 0.65 + Math.cos(phase - 0.4) * 0.012;
-        } else if (p.role === 'foot-l') {
-          dx = leftLeg.stride * 0.072;
-          dy = -leftLeg.lift * 0.052;
-        } else if (p.role === 'foot-r') {
-          dx = rightLeg.stride * 0.072;
-          dy = -rightLeg.lift * 0.052;
-        } else if (p.role === 'hand-l') {
-          dx = -armPhase * 0.068;
-          dy = bob - Math.abs(armPhase) * 0.022;
-        } else if (p.role === 'hand-r') {
-          dx = armPhase * 0.068;
-          dy = bob - Math.abs(armPhase) * 0.022;
-        } else if (p.role === 'tail') {
-          dx = -Math.sin(phase - 0.6) * 0.055;
-          dy = headBob;
-        }
-      } else if (preset === 'wave') {
-        // Outer-lateral wave corridor (dx <= -0.15 on hand-l, dx >= +0.14 on hand-r) so arm never crosses over face!
-        const shift = Math.sin(phase) * 0.022;
-        const waveX = Math.sin(phase * 2);
-        const waveY = Math.cos(phase * 2 - 0.55);
-        if (p.role === 'root') {
-          dx = -0.018 + shift * 0.5;
-          dy = -Math.abs(Math.sin(phase)) * 0.012;
-        } else if (p.role === 'hand-l') {
-          dx = -0.195 + waveX * 0.042;
-          dy = -0.22 + waveY * 0.035;
-        } else if (p.role === 'hand-r') {
-          dx = 0.185 + waveX * 0.042;
-          dy = -0.195 + waveY * 0.032;
-        } else if (p.role === 'head') {
-          dx = 0.02 * Math.sin(phase - 0.35);
-          dy = -0.014 * Math.cos(phase - 0.35);
-        }
-      } else if (preset === 'dance') {
-        const sway = Math.sin(phase);
-        const armLag = Math.sin(phase - 0.72);
-        const headLag = Math.sin(phase - 1.0);
-        const kneeDip = Math.pow(Math.abs(Math.sin(phase)), 1.35);
+          const bob = -hipY * 0.034;
+          const headBob = -delayedHipY * 0.038;
+          const lateralShift = Math.sin(phase) * 0.02;
 
-        if (p.role === 'root') {
-          dx = sway * 0.048;
-          dy = kneeDip * 0.032 - 0.01;
-        } else if (p.role === 'head') {
-          // Coherent neck/head counter-sway prevents extreme opposite collar shear
-          dx = sway * 0.022 - headLag * 0.024;
-          dy = kneeDip * 0.034 - 0.012;
-        } else if (p.role === 'hand-l') {
-          dx = -0.045 + armLag * 0.052;
-          dy = -0.072 + Math.sin(phase * 2 - 0.6) * 0.058;
-        } else if (p.role === 'hand-r') {
-          dx = 0.045 + armLag * 0.052;
-          dy = -0.072 - Math.sin(phase * 2 - 0.6) * 0.058;
-        } else if (p.role === 'foot-l') {
-          dy = -Math.pow(Math.max(0, sway), 1.6) * 0.042;
-        } else if (p.role === 'foot-r') {
-          dy = -Math.pow(Math.max(0, -sway), 1.6) * 0.042;
-        }
-      } else if (preset === 'stretch') {
-        const elastic = Math.sin(u * Math.PI * 3.0) * Math.exp(-u * 2.1);
-        if (p.role === 'head') dy = -0.11 * elastic;
-        else if (p.role === 'hand-l') {
-          dx = 0.052 * elastic;
-          dy = -0.044 * elastic;
-        } else if (p.role === 'hand-r') {
-          dx = -0.052 * elastic;
-          dy = -0.044 * elastic;
-        } else if (p.role === 'root') {
-          dy = -0.04 * elastic;
+          if (p.role === 'root') {
+            dy = bob;
+            dx = lateralShift;
+          } else if (p.role === 'head') {
+            dy = headBob;
+            dx = lateralShift * 0.65 + Math.cos(phase - 0.4) * 0.012;
+          } else if (p.role === 'foot-l') {
+            dx = leftLeg.stride * 0.072;
+            dy = -leftLeg.lift * 0.052;
+          } else if (p.role === 'foot-r') {
+            dx = rightLeg.stride * 0.072;
+            dy = -rightLeg.lift * 0.052;
+          } else if (p.role === 'hand-l') {
+            dx = -armPhase * 0.068;
+            dy = bob - Math.abs(armPhase) * 0.022;
+          } else if (p.role === 'hand-r') {
+            dx = armPhase * 0.068;
+            dy = bob - Math.abs(armPhase) * 0.022;
+          } else if (p.role === 'tail') {
+            dx = -Math.sin(phase - 0.6) * 0.055;
+            dy = headBob;
+          } else if (p.role === 'custom') {
+            dx = -Math.sin(phase - customLag) * 0.028;
+            dy = headBob * 0.85;
+          }
+        } else if (preset === 'wave') {
+          // Outer-lateral wave corridor (dx <= -0.15 on hand-l, dx >= +0.14 on hand-r) so arm never crosses over face!
+          const shift = Math.sin(phase) * 0.022;
+          const waveX = Math.sin(phase * 2);
+          const waveY = Math.cos(phase * 2 - 0.55);
+          if (p.role === 'root') {
+            dx = -0.018 + shift * 0.5;
+            dy = -Math.abs(Math.sin(phase)) * 0.012;
+          } else if (p.role === 'hand-l') {
+            dx = -0.195 + waveX * 0.042;
+            dy = -0.22 + waveY * 0.035;
+          } else if (p.role === 'hand-r') {
+            dx = 0.185 + waveX * 0.042;
+            dy = -0.195 + waveY * 0.032;
+          } else if (p.role === 'head') {
+            dx = 0.02 * Math.sin(phase - 0.35);
+            dy = -0.014 * Math.cos(phase - 0.35);
+          } else if (p.role === 'tail') {
+            dx = -0.038 * Math.sin(phase - 0.65);
+            dy = -0.012 * Math.cos(phase - 0.65);
+          } else if (p.role === 'custom') {
+            dx = 0.018 * Math.sin(phase - customLag);
+            dy = -0.012 * Math.cos(phase - customLag);
+          }
+        } else if (preset === 'dance') {
+          const sway = Math.sin(phase);
+          const armLag = Math.sin(phase - 0.72);
+          const headLag = Math.sin(phase - 1.0);
+          const kneeDip = Math.pow(Math.abs(Math.sin(phase)), 1.35);
+
+          if (p.role === 'root') {
+            dx = sway * 0.048;
+            dy = kneeDip * 0.032 - 0.01;
+          } else if (p.role === 'head') {
+            // Coherent neck/head counter-sway prevents extreme opposite collar shear
+            dx = sway * 0.022 - headLag * 0.024;
+            dy = kneeDip * 0.034 - 0.012;
+          } else if (p.role === 'hand-l') {
+            dx = -0.045 + armLag * 0.052;
+            dy = -0.072 + Math.sin(phase * 2 - 0.6) * 0.058;
+          } else if (p.role === 'hand-r') {
+            dx = 0.045 + armLag * 0.052;
+            dy = -0.072 - Math.sin(phase * 2 - 0.6) * 0.058;
+          } else if (p.role === 'foot-l') {
+            dy = -Math.pow(Math.max(0, sway), 1.6) * 0.042;
+          } else if (p.role === 'foot-r') {
+            dy = -Math.pow(Math.max(0, -sway), 1.6) * 0.042;
+          } else if (p.role === 'tail') {
+            dx = -sway * 0.055;
+            dy = kneeDip * 0.024;
+          } else if (p.role === 'custom') {
+            dx = sway * 0.026 * Math.cos(customLag);
+            dy = kneeDip * 0.028;
+          }
+        } else if (preset === 'stretch') {
+          const elastic = Math.sin(u * Math.PI * 3.0) * Math.exp(-u * 2.1);
+          if (p.role === 'head') dy = -0.11 * elastic;
+          else if (p.role === 'hand-l') {
+            dx = 0.052 * elastic;
+            dy = -0.044 * elastic;
+          } else if (p.role === 'hand-r') {
+            dx = -0.052 * elastic;
+            dy = -0.044 * elastic;
+          } else if (p.role === 'root') {
+            dy = -0.04 * elastic;
+          } else if (p.role === 'tail') {
+            dx = -0.048 * elastic;
+            dy = -0.028 * elastic;
+          } else if (p.role === 'custom') {
+            dx = 0.022 * elastic;
+            dy = -0.035 * elastic;
+          }
         }
       }
 

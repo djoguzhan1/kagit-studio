@@ -1,5 +1,9 @@
 import type { DrawingAnatomy, RiggedIKOverrides } from './cartoonMotionEngine';
 import {
+  computeAlphaEdtAndSkeleton,
+  type AlphaMedialAxisField,
+} from './autoRigSetupEngine';
+import {
   buildConformingSkinnedMeshRGBA,
   normalizeCanonicalJointOverrides,
   type ConformingMeshBuildOptions,
@@ -14,6 +18,7 @@ import {
   type GpuBoneTransform2D,
 } from './renderParitySpec';
 import type { Vec2 } from './skeletonSkinEngine';
+import { inpaintBehindLimbSocketsRGBA, type SocketTopologyConfig } from './socketInpaint';
 
 /**
  * INKTROPE V4 Universal 7-Class Creature Rig & Biomechanics Engine
@@ -230,9 +235,22 @@ export interface EvaluatedUniversalCreatureResult {
   /** Alias matching humanoid EvaluatedSkinnedPose contract */
   screenBbox: { minX: number; minY: number; maxX: number; maxY: number };
   headAnchor: Vec2;
+  /** World-space eye anchors transformed by head bone (enables creature facial acting!) */
+  eyeAnchors?: { left: Vec2; right: Vec2 };
   /** Diagnostics proving 0 inversions & finite geometry */
   invertedTriangles: number;
   maxBoneAngleDeg: number;
+}
+
+const _creatureEyeRestAnchors = new WeakMap<
+  ConformingSkinnedMesh,
+  { left: Vec2; right: Vec2 }
+>();
+
+export function getCreatureRestEyeAnchors(
+  mesh: ConformingSkinnedMesh | null | undefined
+): { left: Vec2; right: Vec2 } | undefined {
+  return mesh ? _creatureEyeRestAnchors.get(mesh) : undefined;
 }
 
 // ============================================================================
@@ -322,7 +340,7 @@ export function classifyUniversalCreatureRGBA(
   if (aspect > 1.18 && wingBand.maxSpan > 0.84 && botBand.avgSpan < 0.45 && wingBand.maxSpan > botBand.avgSpan * 1.95) {
     return { creatureClass: 'avian_winged', confidence: 0.86 };
   }
-  if (aspect > 1.38 && botBand.avgRuns <= 1.35 && botBand.avgSpan < 0.68 && fillRatio >= 0.36 && fillRatio <= 0.74) {
+  if (aspect > 1.38 && botBand.avgRuns <= 1.35 && botBand.avgSpan < 0.68 && fillRatio >= 0.36 && fillRatio <= 0.78) {
     return { creatureClass: 'aquatic_fish', confidence: 0.78 };
   }
   if (aspect >= 1.15 && botBand.avgRuns >= 1.7) {
@@ -402,7 +420,8 @@ function measureCreatureNormBounds(op: Uint8Array, aw: number, ah: number): Crea
 function buildCreatureSkeletonBones(
   creatureClass: Exclude<UniversalCreatureClass, 'humanoid'>,
   b: CreatureBoundsNorm,
-  overrides?: Partial<Record<string, Vec2>>
+  overrides?: Partial<Record<string, Vec2>>,
+  field?: AlphaMedialAxisField
 ): { bones: RestBoneSpec[]; headBoneIdx: number; tailBoneIndices: number[] } {
   const uSpan = Math.max(0.15, b.maxU - b.minU);
   const vSpan = Math.max(0.15, b.maxV - b.minV);
@@ -410,40 +429,148 @@ function buildCreatureSkeletonBones(
   const uAt = (t: number) => (dir > 0 ? b.minU + t * uSpan : b.maxU - t * uSpan);
   const vAt = (t: number) => b.minV + t * vSpan;
   const ov = normalizeCanonicalJointOverrides(overrides);
-  const pt = (key: string, fx: number, fy: number): Vec2 => {
+  const canSnapRidge = Boolean(
+    field && field.opaqueCount >= 48 && b.maxU - b.minU >= 0.14 && b.maxV - b.minV >= 0.14
+  );
+
+  const snapRidge = (
+    fx: number,
+    fy: number,
+    radNorm = 0.08,
+    blend = 0.65,
+    scanFullSliceAxis?: 'x' | 'y'
+  ): Vec2 => {
+    const cx = Math.max(0.02, Math.min(0.98, fx));
+    const cy = Math.max(0.02, Math.min(0.98, fy));
+    if (!canSnapRidge || !field) return { x: cx, y: cy };
+
+    const { gw, gh, mask, dist, ridge, minX, maxX, minY, maxY } = field;
+    const gx0 = Math.max(0, Math.min(gw - 1, Math.round(cx * (gw - 1))));
+    const gy0 = Math.max(0, Math.min(gh - 1, Math.round(cy * (gh - 1))));
+    const origD = mask[gy0 * gw + gx0] ? dist[gy0 * gw + gx0] : 0;
+
+    if (scanFullSliceAxis === 'y') {
+      let bestY = gy0;
+      let bestScore = -Infinity;
+      for (let y = minY; y <= maxY; y++) {
+        const idx = y * gw + gx0;
+        if (!mask[idx]) continue;
+        const d = dist[idx];
+        const sc = d * (ridge[idx] ? 1.3 : 1.0) - 0.12 * Math.abs(y - gy0);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestY = y;
+        }
+      }
+      if (bestScore > -Infinity && (origD < 1.0 || Math.abs(bestY - gy0) >= 3)) {
+        const ry = bestY / Math.max(1, gh - 1);
+        return { x: cx, y: Math.max(0.02, Math.min(0.98, cy * (1 - blend) + ry * blend)) };
+      }
+      return { x: cx, y: cy };
+    } else if (scanFullSliceAxis === 'x') {
+      let bestX = gx0;
+      let bestScore = -Infinity;
+      for (let x = minX; x <= maxX; x++) {
+        const idx = gy0 * gw + x;
+        if (!mask[idx]) continue;
+        const d = dist[idx];
+        const sc = d * (ridge[idx] ? 1.3 : 1.0) - 0.12 * Math.abs(x - gx0);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestX = x;
+        }
+      }
+      if (bestScore > -Infinity && (origD < 1.0 || Math.abs(bestX - gx0) >= 3)) {
+        const rx = bestX / Math.max(1, gw - 1);
+        return { x: Math.max(0.02, Math.min(0.98, cx * (1 - blend) + rx * blend)), y: cy };
+      }
+      return { x: cx, y: cy };
+    }
+
+    // If template point is already comfortably inside a solid region, only snap to an actual medial ridge
+    // pixel of comparable width (never climb uphill toward the center of a solid uniform box!).
+    const rad = Math.max(3, Math.round(radNorm * Math.max(gw, gh)));
+    const xStart = Math.max(minX, gx0 - rad);
+    const xEnd = Math.min(maxX, gx0 + rad);
+    const yStart = Math.max(minY, gy0 - rad);
+    const yEnd = Math.min(maxY, gy0 + rad);
+    let bestX = gx0;
+    let bestY = gy0;
+    let bestD = origD;
+    let bestIsRidge = false;
+    let bestScore = -Infinity;
+
+    for (let y = yStart; y <= yEnd; y++) {
+      const row = y * gw;
+      for (let x = xStart; x <= xEnd; x++) {
+        const idx = row + x;
+        if (!mask[idx]) continue;
+        const d = dist[idx];
+        if (d < 0.8) continue;
+        const isR = ridge[idx] === 1;
+        if (origD >= 1.5 && !isR) continue;
+        const sc = d * (isR ? 1.35 : 1.0) - 0.55 * Math.hypot(x - gx0, y - gy0);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestD = d;
+          bestX = x;
+          bestY = y;
+          bestIsRidge = isR;
+        }
+      }
+    }
+
+    if (
+      bestScore > -Infinity &&
+      (origD < 0.85 || (bestIsRidge && bestD > origD * 1.12 && bestD <= origD * 1.85))
+    ) {
+      const rx = bestX / Math.max(1, gw - 1);
+      const ry = bestY / Math.max(1, gh - 1);
+      return {
+        x: Math.max(0.02, Math.min(0.98, cx * (1 - blend) + rx * blend)),
+        y: Math.max(0.02, Math.min(0.98, cy * (1 - blend) + ry * blend)),
+      };
+    }
+    return { x: cx, y: cy };
+  };
+
+  const pt = (key: string, fx: number, fy: number, snapRad = 0.075, snapBlend = 0.6): Vec2 => {
     const p = ov[key];
-    return p ? { x: Math.max(0.02, Math.min(0.98, p.x)), y: Math.max(0.02, Math.min(0.98, p.y)) } : { x: fx, y: fy };
+    if (p) {
+      return { x: Math.max(0.02, Math.min(0.98, p.x)), y: Math.max(0.02, Math.min(0.98, p.y)) };
+    }
+    return snapRidge(fx, fy, snapRad, snapBlend);
   };
 
   if (creatureClass === 'quadruped') {
-    const pelvis = pt('pelvis', uAt(0.28), vAt(0.46));
-    const spineMid = pt('spine', uAt(0.49), vAt(0.44));
-    const chest = pt('chest', uAt(0.70), vAt(0.43));
-    const neckEnd = pt('neck', uAt(0.81), vAt(0.30));
-    const headEnd = pt('head', uAt(0.93), vAt(0.24));
+    const pelvis = pt('pelvis', uAt(0.28), vAt(0.46), 0.08, 0.55);
+    const spineMid = pt('spine', uAt(0.49), vAt(0.44), 0.08, 0.55);
+    const chest = pt('chest', uAt(0.70), vAt(0.43), 0.08, 0.55);
+    const neckEnd = pt('neck', uAt(0.81), vAt(0.30), 0.09, 0.55);
+    const headEnd = pt('head', uAt(0.93), vAt(0.24), 0.09, 0.55);
 
-    const flHip = pt('fl_hip', uAt(0.66), vAt(0.54));
-    const flKnee = pt('fl_knee', uAt(0.67), vAt(0.75));
-    const flAnkle = pt('fl_ankle', uAt(0.68), vAt(0.92));
-    const flPaw = pt('fl_paw', uAt(0.73), vAt(0.96));
+    const flHip = pt('fl_hip', uAt(0.66), vAt(0.54), 0.06, 0.45);
+    const flKnee = pt('fl_knee', uAt(0.67), vAt(0.75), 0.06, 0.45);
+    const flAnkle = pt('fl_ankle', uAt(0.68), vAt(0.92), 0.06, 0.45);
+    const flPaw = pt('fl_paw', uAt(0.73), vAt(0.96), 0.05, 0.35);
 
-    const frHip = pt('fr_hip', uAt(0.76), vAt(0.54));
-    const frKnee = pt('fr_knee', uAt(0.77), vAt(0.75));
-    const frAnkle = pt('fr_ankle', uAt(0.78), vAt(0.92));
-    const frPaw = pt('fr_paw', uAt(0.83), vAt(0.96));
+    const frHip = pt('fr_hip', uAt(0.76), vAt(0.54), 0.06, 0.45);
+    const frKnee = pt('fr_knee', uAt(0.77), vAt(0.75), 0.06, 0.45);
+    const frAnkle = pt('fr_ankle', uAt(0.78), vAt(0.92), 0.06, 0.45);
+    const frPaw = pt('fr_paw', uAt(0.83), vAt(0.96), 0.05, 0.35);
 
-    const blHip = pt('bl_hip', uAt(0.24), vAt(0.55));
-    const blKnee = pt('bl_knee', uAt(0.22), vAt(0.75));
-    const blAnkle = pt('bl_ankle', uAt(0.24), vAt(0.92));
-    const blPaw = pt('bl_paw', uAt(0.29), vAt(0.96));
+    const blHip = pt('bl_hip', uAt(0.24), vAt(0.55), 0.06, 0.45);
+    const blKnee = pt('bl_knee', uAt(0.22), vAt(0.75), 0.06, 0.45);
+    const blAnkle = pt('bl_ankle', uAt(0.24), vAt(0.92), 0.06, 0.45);
+    const blPaw = pt('bl_paw', uAt(0.29), vAt(0.96), 0.05, 0.35);
 
-    const brHip = pt('br_hip', uAt(0.34), vAt(0.55));
-    const brKnee = pt('br_knee', uAt(0.32), vAt(0.75));
-    const brAnkle = pt('br_ankle', uAt(0.34), vAt(0.92));
-    const brPaw = pt('br_paw', uAt(0.39), vAt(0.96));
+    const brHip = pt('br_hip', uAt(0.34), vAt(0.55), 0.06, 0.45);
+    const brKnee = pt('br_knee', uAt(0.32), vAt(0.75), 0.06, 0.45);
+    const brAnkle = pt('br_ankle', uAt(0.34), vAt(0.92), 0.06, 0.45);
+    const brPaw = pt('br_paw', uAt(0.39), vAt(0.96), 0.05, 0.35);
 
-    const tailMid = pt('tail_mid', uAt(0.14), vAt(0.38));
-    const tailTip = pt('tail_tip', uAt(0.05), vAt(0.28));
+    const tailMid = pt('tail_mid', uAt(0.14), vAt(0.38), 0.11, 0.65);
+    const tailTip = pt('tail_tip', uAt(0.05), vAt(0.28), 0.12, 0.65);
 
     return {
       headBoneIdx: 4,
@@ -473,18 +600,18 @@ function buildCreatureSkeletonBones(
   }
 
   if (creatureClass === 'avian_winged') {
-    const body = pt('pelvis', b.cx, vAt(0.56));
-    const chest = pt('chest', b.cx, vAt(0.40));
-    const neck = pt('neck', b.cx, vAt(0.28));
-    const head = pt('head', b.cx, vAt(0.14));
+    const body = pt('pelvis', b.cx, vAt(0.56), 0.08, 0.5);
+    const chest = pt('chest', b.cx, vAt(0.40), 0.08, 0.5);
+    const neck = pt('neck', b.cx, vAt(0.28), 0.08, 0.5);
+    const head = pt('head', b.cx, vAt(0.14), 0.08, 0.5);
 
-    const wlRoot = pt('wing_l_root', b.cx - uSpan * 0.12, vAt(0.40));
-    const wlMid = pt('wing_l_mid', b.cx - uSpan * 0.30, vAt(0.32));
-    const wlTip = pt('wing_l_tip', b.cx - uSpan * 0.47, vAt(0.26));
+    const wlRoot = pt('wing_l_root', b.cx - uSpan * 0.12, vAt(0.40), 0.08, 0.55);
+    const wlMid = pt('wing_l_mid', b.cx - uSpan * 0.30, vAt(0.32), 0.12, 0.65);
+    const wlTip = pt('wing_l_tip', b.cx - uSpan * 0.47, vAt(0.26), 0.14, 0.65);
 
-    const wrRoot = pt('wing_r_root', b.cx + uSpan * 0.12, vAt(0.40));
-    const wrMid = pt('wing_r_mid', b.cx + uSpan * 0.30, vAt(0.32));
-    const wrTip = pt('wing_r_tip', b.cx + uSpan * 0.47, vAt(0.26));
+    const wrRoot = pt('wing_r_root', b.cx + uSpan * 0.12, vAt(0.40), 0.08, 0.55);
+    const wrMid = pt('wing_r_mid', b.cx + uSpan * 0.30, vAt(0.32), 0.12, 0.65);
+    const wrTip = pt('wing_r_tip', b.cx + uSpan * 0.47, vAt(0.26), 0.14, 0.65);
 
     return {
       headBoneIdx: 3,
@@ -512,16 +639,23 @@ function buildCreatureSkeletonBones(
 
   if (creatureClass === 'aquatic_fish') {
     const cy = b.cy;
+    const pHead = snapRidge(uAt(0.92), cy, 0.08, 0.55);
+    const pNeck = snapRidge(uAt(0.74), cy, 0.08, 0.55);
+    const pMid1 = snapRidge(uAt(0.58), cy, 0.08, 0.55);
+    const pMid2 = snapRidge(uAt(0.42), cy, 0.08, 0.55);
+    const pTail1 = snapRidge(uAt(0.26), cy, 0.08, 0.55);
+    const pTail2 = snapRidge(uAt(0.14), cy, 0.08, 0.55);
+    const pTailTip = snapRidge(uAt(0.04), cy, 0.08, 0.55);
     return {
       headBoneIdx: 0,
       tailBoneIndices: [3, 4, 5],
       bones: [
-        makeBone(0, -1, uAt(0.74), cy, uAt(0.92), cy),
-        makeBone(1, 0, uAt(0.74), cy, uAt(0.58), cy),
-        makeBone(2, 1, uAt(0.58), cy, uAt(0.42), cy),
-        makeBone(3, 2, uAt(0.42), cy, uAt(0.26), cy),
-        makeBone(4, 3, uAt(0.26), cy, uAt(0.14), cy),
-        makeBone(5, 4, uAt(0.14), cy, uAt(0.04), cy),
+        makeBone(0, -1, pNeck.x, pNeck.y, pHead.x, pHead.y),
+        makeBone(1, 0, pNeck.x, pNeck.y, pMid1.x, pMid1.y),
+        makeBone(2, 1, pMid1.x, pMid1.y, pMid2.x, pMid2.y),
+        makeBone(3, 2, pMid2.x, pMid2.y, pTail1.x, pTail1.y),
+        makeBone(4, 3, pTail1.x, pTail1.y, pTail2.x, pTail2.y),
+        makeBone(5, 4, pTail2.x, pTail2.y, pTailTip.x, pTailTip.y),
         makeBone(6, 1, uAt(0.64), vAt(0.60), uAt(0.56), vAt(0.80)),
         makeBone(7, 1, uAt(0.64), vAt(0.42), uAt(0.56), vAt(0.24)),
         makeBone(8, 2, uAt(0.50), vAt(0.32), uAt(0.40), vAt(0.14)),
@@ -535,14 +669,17 @@ function buildCreatureSkeletonBones(
     const bones: RestBoneSpec[] = [];
     const segs = 16;
     const isHorizontal = uSpan >= vSpan;
-    for (let i = 0; i < segs; i++) {
-      const t0 = i / segs;
-      const t1 = (i + 1) / segs;
+    const nodes: Vec2[] = [];
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
       if (isHorizontal) {
-        bones.push(makeBone(i, i === 0 ? -1 : i - 1, uAt(1 - t0), b.cy, uAt(1 - t1), b.cy));
+        nodes.push(snapRidge(uAt(1 - t), b.cy, 0.14, 0.78, 'y'));
       } else {
-        bones.push(makeBone(i, i === 0 ? -1 : i - 1, b.cx, vAt(t0), b.cx, vAt(t1)));
+        nodes.push(snapRidge(b.cx, vAt(t), 0.14, 0.78, 'x'));
       }
+    }
+    for (let i = 0; i < segs; i++) {
+      bones.push(makeBone(i, i === 0 ? -1 : i - 1, nodes[i].x, nodes[i].y, nodes[i + 1].x, nodes[i + 1].y));
     }
     return { headBoneIdx: 0, tailBoneIndices: [10, 11, 12, 13, 14, 15], bones };
   }
@@ -551,16 +688,17 @@ function buildCreatureSkeletonBones(
     const hipY = vAt(0.58);
     const chestY = vAt(0.34);
     const neckY = vAt(0.22);
-    const headEnd = pt('head', uAt(0.70), vAt(0.10));
-    const cx = uAt(0.52);
-    const tail1 = pt('tail_1', uAt(0.34), vAt(0.62));
-    const tail2 = pt('tail_2', uAt(0.18), vAt(0.60));
-    const tail3 = pt('tail_3', uAt(0.05), vAt(0.56));
+    const headEnd = pt('head', uAt(0.70), vAt(0.10), 0.09, 0.6);
+    const cxPt = snapRidge(uAt(0.52), hipY, 0.07, 0.45);
+    const cx = cxPt.x;
+    const tail1 = pt('tail_1', uAt(0.34), vAt(0.62), 0.10, 0.65);
+    const tail2 = pt('tail_2', uAt(0.18), vAt(0.60), 0.12, 0.65);
+    const tail3 = pt('tail_3', uAt(0.05), vAt(0.56), 0.12, 0.65);
     return {
       headBoneIdx: 2,
       tailBoneIndices: [21, 22, 23],
       bones: [
-        makeBone(0, -1, cx, hipY, cx, vAt(0.49)),
+        makeBone(0, -1, cx, cxPt.y, cx, vAt(0.49)),
         makeBone(1, 11, cx, vAt(0.42), uAt(0.56), chestY),
         makeBone(2, 12, uAt(0.60), neckY, headEnd.x, headEnd.y),
         makeBone(3, 13, uAt(0.60), vAt(0.38), uAt(0.70), vAt(0.44)),
@@ -581,19 +719,22 @@ function buildCreatureSkeletonBones(
         makeBone(18, 17, cx - uSpan * 0.02, vAt(0.96), cx + uSpan * 0.02, vAt(0.96)),
         makeBone(19, 10, cx + uSpan * 0.08, vAt(0.92), cx + uSpan * 0.14, vAt(0.96)),
         makeBone(20, 19, cx + uSpan * 0.14, vAt(0.96), cx + uSpan * 0.18, vAt(0.96)),
-        makeBone(21, 0, cx, hipY, tail1.x, tail1.y),
+        makeBone(21, 0, cx, cxPt.y, tail1.x, tail1.y),
         makeBone(22, 21, tail1.x, tail1.y, tail2.x, tail2.y),
         makeBone(23, 22, tail2.x, tail2.y, tail3.x, tail3.y),
       ],
     };
   }
 
+  const coreBot = pt('pelvis', b.cx, vAt(0.58), 0.07, 0.45);
+  const coreMid = pt('chest', b.cx, vAt(0.40), 0.07, 0.45);
+  const crown = pt('head', b.cx, vAt(0.14), 0.07, 0.45);
   return {
     headBoneIdx: 1,
     tailBoneIndices: [2, 3, 4],
     bones: [
-      makeBone(0, -1, b.cx, vAt(0.58), b.cx, vAt(0.40)),
-      makeBone(1, 0, b.cx, vAt(0.40), b.cx, vAt(0.14)),
+      makeBone(0, -1, coreBot.x, coreBot.y, coreMid.x, coreMid.y),
+      makeBone(1, 0, coreMid.x, coreMid.y, crown.x, crown.y),
       makeBone(2, 0, b.cx - uSpan * 0.28, vAt(0.66), b.cx - uSpan * 0.34, vAt(0.90)),
       makeBone(3, 0, b.cx, vAt(0.68), b.cx, vAt(0.92)),
       makeBone(4, 0, b.cx + uSpan * 0.28, vAt(0.66), b.cx + uSpan * 0.34, vAt(0.90)),
@@ -768,7 +909,13 @@ export function buildUniversalCreatureMeshRGBA(
     }
   }
 
-  const { bones } = buildCreatureSkeletonBones(creatureClass, boundsNorm, options?.jointOverrides);
+  const field = computeAlphaEdtAndSkeleton(rgba, srcW, srcH, 160);
+  const { bones, headBoneIdx } = buildCreatureSkeletonBones(
+    creatureClass,
+    boundsNorm,
+    options?.jointOverrides,
+    field
+  );
   const boneCount = bones.length;
 
   const aspect = srcW / Math.max(1, srcH);
@@ -777,6 +924,7 @@ export function buildUniversalCreatureMeshRGBA(
   const totalCells = meshCols * meshRows;
   const cellActive = new Uint8Array(totalCells);
   const cellPrimaryBone = new Int16Array(totalCells).fill(0);
+  const cellOpaqueIdx = new Int32Array(totalCells).fill(-1);
 
   for (let cy = 0; cy < meshRows; cy++) {
     const v0 = cy / meshRows;
@@ -788,19 +936,29 @@ export function buildUniversalCreatureMeshRGBA(
       const u1 = (cx + 1) / meshCols;
       const tx0 = Math.floor(u0 * aw);
       const tx1 = Math.max(tx0 + 1, Math.ceil(u1 * aw));
-      let hasOp = false;
-      for (let ty = ty0; ty < ty1 && !hasOp; ty++) {
-        const tRow = Math.min(ah - 1, ty) * aw;
+      const midTx = (tx0 + tx1) * 0.5;
+      const midTy = (ty0 + ty1) * 0.5;
+      let bestOpIdx = -1;
+      let bestOpD2 = Infinity;
+      for (let ty = ty0; ty < ty1; ty++) {
+        const clampedTy = Math.min(ah - 1, ty);
+        const tRow = clampedTy * aw;
         for (let tx = tx0; tx < tx1; tx++) {
-          if (op[tRow + Math.min(aw - 1, tx)]) {
-            hasOp = true;
-            break;
+          const clampedTx = Math.min(aw - 1, tx);
+          const pIdx = tRow + clampedTx;
+          if (op[pIdx]) {
+            const d2 = (clampedTx - midTx) * (clampedTx - midTx) + (clampedTy - midTy) * (clampedTy - midTy);
+            if (d2 < bestOpD2) {
+              bestOpD2 = d2;
+              bestOpIdx = pIdx;
+            }
           }
         }
       }
-      if (!hasOp) continue;
+      if (bestOpIdx < 0) continue;
       const cIdx = cy * meshCols + cx;
       cellActive[cIdx] = 1;
+      cellOpaqueIdx[cIdx] = bestOpIdx;
       const cu = (u0 + u1) * 0.5;
       const cv = (v0 + v1) * 0.5;
       let bestB = 0;
@@ -883,16 +1041,18 @@ export function buildUniversalCreatureMeshRGBA(
 
   const rootToVert = new Int32Array(totalCells * 4).fill(-1);
   const restUVList: number[] = [];
+  const vertSeedCellList: number[] = [];
   const triList: number[] = [];
   let vertexCount = 0;
 
-  const getOrAddVert = (cornerIdx: number, u: number, v: number): number => {
+  const getOrAddVert = (cornerIdx: number, u: number, v: number, cellIdx: number): number => {
     const r = ufFind(cornerIdx);
     let vid = rootToVert[r];
     if (vid < 0) {
       vid = vertexCount++;
       rootToVert[r] = vid;
       restUVList.push(u, v);
+      vertSeedCellList.push(cellIdx);
     }
     return vid;
   };
@@ -905,10 +1065,10 @@ export function buildUniversalCreatureMeshRGBA(
       if (!cellActive[c]) continue;
       const u0 = cx / meshCols;
       const u1 = (cx + 1) / meshCols;
-      const vTL = getOrAddVert(c * 4 + 0, u0, v0);
-      const vTR = getOrAddVert(c * 4 + 1, u1, v0);
-      const vBL = getOrAddVert(c * 4 + 2, u0, v1);
-      const vBR = getOrAddVert(c * 4 + 3, u1, v1);
+      const vTL = getOrAddVert(c * 4 + 0, u0, v0, c);
+      const vTR = getOrAddVert(c * 4 + 1, u1, v0, c);
+      const vBL = getOrAddVert(c * 4 + 2, u0, v1, c);
+      const vBR = getOrAddVert(c * 4 + 3, u1, v1, c);
       if (((cx + cy) & 1) === 0) {
         triList.push(vTL, vTR, vBR, vTL, vBR, vBL);
       } else {
@@ -933,18 +1093,206 @@ export function buildUniversalCreatureMeshRGBA(
     addEdge(triangles[i + 2], triangles[i]);
   }
 
+  // Geodesic-aware barrier diffusion across opaque pixels (never jumps air gaps or slits!)
+  const MAX_GEO_COST = 900;
+  const GEO_INF = 65535;
+  const geoDist = new Uint16Array(boneCount * N).fill(GEO_INF);
+  const bucketHead = new Int32Array(MAX_GEO_COST);
+  const nodeNext = new Int32Array(N);
+  const nodePrev = new Int32Array(N);
+  const nodeBucket = new Int32Array(N);
+
+  const insertDial = (idx: number, cost: number) => {
+    const oldB = nodeBucket[idx];
+    if (oldB >= 0) {
+      const p = nodePrev[idx];
+      const n = nodeNext[idx];
+      if (p >= 0) nodeNext[p] = n;
+      else bucketHead[oldB] = n;
+      if (n >= 0) nodePrev[n] = p;
+    }
+    const oldHead = bucketHead[cost];
+    nodePrev[idx] = -1;
+    nodeNext[idx] = oldHead;
+    if (oldHead >= 0) nodePrev[oldHead] = idx;
+    bucketHead[cost] = idx;
+    nodeBucket[idx] = cost;
+  };
+
+  for (let bi = 0; bi < boneCount; bi++) {
+    const bn = bones[bi];
+    const gBase = bi * N;
+    bucketHead.fill(-1);
+    nodeNext.fill(-1);
+    nodePrev.fill(-1);
+    nodeBucket.fill(-1);
+
+    const sx = bn.start.x * (aw - 1);
+    const sy = bn.start.y * (ah - 1);
+    const ex = bn.end.x * (aw - 1);
+    const ey = bn.end.y * (ah - 1);
+    const segSteps = Math.max(4, Math.ceil(Math.hypot(ex - sx, ey - sy) * 1.5));
+    let seeded = 0;
+
+    for (let s = 0; s <= segSteps; s++) {
+      const f = s / segSteps;
+      const gx = Math.max(0, Math.min(aw - 1, Math.round(sx + (ex - sx) * f)));
+      const gy = Math.max(0, Math.min(ah - 1, Math.round(sy + (ey - sy) * f)));
+      let seedPt = -1;
+      const direct = gy * aw + gx;
+      if (op[direct]) {
+        seedPt = direct;
+      } else {
+        let bestD2 = Infinity;
+        for (let dy = -3; dy <= 3; dy++) {
+          const yy = gy + dy;
+          if (yy < 0 || yy >= ah) continue;
+          for (let dx = -3; dx <= 3; dx++) {
+            const xx = gx + dx;
+            if (xx < 0 || xx >= aw) continue;
+            const p = yy * aw + xx;
+            if (!op[p]) continue;
+            const d2 = dx * dx + dy * dy;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              seedPt = p;
+            }
+          }
+        }
+      }
+      if (seedPt >= 0 && geoDist[gBase + seedPt] > 0) {
+        geoDist[gBase + seedPt] = 0;
+        insertDial(seedPt, 0);
+        seeded++;
+      }
+    }
+
+    if (seeded === 0) {
+      const mx = (sx + ex) * 0.5;
+      const my = (sy + ey) * 0.5;
+      let bestP = -1;
+      let bestD2 = Infinity;
+      for (let i = 0; i < N; i++) {
+        if (!op[i]) continue;
+        const px = i % aw;
+        const py = (i - px) / aw;
+        const d2 = (px - mx) * (px - mx) + (py - my) * (py - my);
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestP = i;
+        }
+      }
+      if (bestP >= 0) {
+        geoDist[gBase + bestP] = 0;
+        insertDial(bestP, 0);
+      }
+    }
+
+    for (let c = 0; c < MAX_GEO_COST; c++) {
+      while (bucketHead[c] !== -1) {
+        const cur = bucketHead[c];
+        const nxt = nodeNext[cur];
+        bucketHead[c] = nxt;
+        if (nxt >= 0) nodePrev[nxt] = -1;
+        nodePrev[cur] = -1;
+        nodeNext[cur] = -1;
+        nodeBucket[cur] = -1;
+        if (geoDist[gBase + cur] < c) continue;
+
+        const cx = cur % aw;
+        const cy = (cur - cx) / aw;
+
+        const tryStep = (nx: number, ny: number, stepCost: number) => {
+          const ni = ny * aw + nx;
+          const nd = c + stepCost;
+          if (nd < MAX_GEO_COST && nd < geoDist[gBase + ni]) {
+            geoDist[gBase + ni] = nd;
+            insertDial(ni, nd);
+          }
+        };
+
+        const rOk = cx + 1 < aw && canStep(cx, cy, cx + 1, cy);
+        const lOk = cx > 0 && canStep(cx, cy, cx - 1, cy);
+        const dOk = cy + 1 < ah && canStep(cx, cy, cx, cy + 1);
+        const uOk = cy > 0 && canStep(cx, cy, cx, cy - 1);
+
+        if (rOk) tryStep(cx + 1, cy, 2);
+        if (lOk) tryStep(cx - 1, cy, 2);
+        if (dOk) tryStep(cx, cy + 1, 2);
+        if (uOk) tryStep(cx, cy - 1, 2);
+
+        // Diagonal steps strictly require BOTH adjacent cardinals clear (never leaks across 1px slits!)
+        if (rOk && dOk && canStep(cx + 1, cy, cx + 1, cy + 1) && canStep(cx, cy + 1, cx + 1, cy + 1)) {
+          tryStep(cx + 1, cy + 1, 3);
+        }
+        if (lOk && dOk && canStep(cx - 1, cy, cx - 1, cy + 1) && canStep(cx, cy + 1, cx - 1, cy + 1)) {
+          tryStep(cx - 1, cy + 1, 3);
+        }
+        if (rOk && uOk && canStep(cx + 1, cy, cx + 1, cy - 1) && canStep(cx, cy - 1, cx + 1, cy - 1)) {
+          tryStep(cx + 1, cy - 1, 3);
+        }
+        if (lOk && uOk && canStep(cx - 1, cy, cx - 1, cy - 1) && canStep(cx, cy - 1, cx - 1, cy - 1)) {
+          tryStep(cx - 1, cy - 1, 3);
+        }
+      }
+    }
+  }
+
   let fullW = new Float32Array(vertexCount * boneCount);
   let nextW = new Float32Array(vertexCount * boneCount);
   const sigma2 = 0.0115;
+  const maxGridDim = Math.max(aw, ah);
 
   for (let v = 0; v < vertexCount; v++) {
     const u = restUV[v * 2];
     const vv = restUV[v * 2 + 1];
+    const seedCell = vertSeedCellList[v];
+    const fallbackPxIdx = seedCell >= 0 ? cellOpaqueIdx[seedCell] : -1;
+    const vgx = Math.max(0, Math.min(aw - 1, Math.round(u * (aw - 1))));
+    const vgy = Math.max(0, Math.min(ah - 1, Math.round(vv * (ah - 1))));
+    const directIdx = vgy * aw + vgx;
+    // Prefer exact vertex grid pixel when opaque & in the same connected component; else fallback to seed cell's opaque pixel
+    let pxIdx = fallbackPxIdx;
+    if (op[directIdx]) {
+      if (fallbackPxIdx < 0) {
+        pxIdx = directIdx;
+      } else {
+        // Same component check: share reachability to bone 0 or check adjacency
+        const fReach0 = geoDist[fallbackPxIdx] < GEO_INF;
+        const dReach0 = geoDist[directIdx] < GEO_INF;
+        if (fReach0 === dReach0) pxIdx = directIdx;
+      }
+    }
+
+    let hasReachableBone = false;
+    if (pxIdx >= 0) {
+      for (let bi = 0; bi < boneCount; bi++) {
+        if (geoDist[bi * N + pxIdx] < GEO_INF) {
+          hasReachableBone = true;
+          break;
+        }
+      }
+    }
+
     let sum = 0;
     const base = v * boneCount;
     for (let bi = 0; bi < boneCount; bi++) {
       const bn = bones[bi];
-      const d2 = pointToSegDistSq(u, vv, bn.start.x, bn.start.y, bn.end.x, bn.end.y);
+      const eucD2 = pointToSegDistSq(u, vv, bn.start.x, bn.start.y, bn.end.x, bn.end.y);
+      let d2 = eucD2;
+      if (hasReachableBone && pxIdx >= 0) {
+        const gCost = geoDist[bi * N + pxIdx];
+        if (gCost >= GEO_INF) {
+          fullW[base + bi] = 0;
+          continue;
+        }
+        const gNorm = (gCost * 0.5) / maxGridDim;
+        const eucD = Math.sqrt(eucD2);
+        // Use exact isotropic L2 when geodesic path is unobstructed; use geodesic detour when blocked by barrier/gap
+        if (gNorm > eucD * 1.2 + 1.5 / maxGridDim) {
+          d2 = gNorm * gNorm;
+        }
+      }
       const w = Math.exp(-d2 / sigma2) + 1e-6 / (d2 + 1e-4);
       fullW[base + bi] = w;
       sum += w;
@@ -1076,7 +1424,164 @@ export function buildUniversalCreatureMeshRGBA(
     vertexRegion[v] = topI[0] === 0 ? 1 : Math.min(5, (topI[0] % 5) + 1);
   }
 
-  return {
+  // Creature-aware socket inpainting for quadruped, avian_winged, and biped_tailed
+  let inpaintedSubPatches: ConformingSkinnedMesh['inpaintedSubPatches'];
+  let inpaintedMiniAtlas: ConformingSkinnedMesh['inpaintedMiniAtlas'];
+  let inpaintedDims: ConformingSkinnedMesh['inpaintedDims'];
+  let inpaintedPixels = 0;
+
+  if (
+    creatureClass === 'quadruped' ||
+    creatureClass === 'avian_winged' ||
+    creatureClass === 'biped_tailed'
+  ) {
+    const topoRegion = new Int8Array(N).fill(-1);
+    for (let i = 0; i < N; i++) {
+      if (!op[i]) continue;
+      let bestBi = 0;
+      let bestG = GEO_INF;
+      for (let bi = 0; bi < boneCount; bi++) {
+        const g = geoDist[bi * N + i];
+        if (g < bestG) {
+          bestG = g;
+          bestBi = bi;
+        }
+      }
+      if (bestG >= GEO_INF) {
+        const px = i % aw;
+        const py = (i - px) / aw;
+        const pu = px / Math.max(1, aw - 1);
+        const pv = py / Math.max(1, ah - 1);
+        let bestD2 = Infinity;
+        for (let bi = 0; bi < boneCount; bi++) {
+          const d2 = pointToSegDistSq(pu, pv, bones[bi].start.x, bones[bi].start.y, bones[bi].end.x, bones[bi].end.y);
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestBi = bi;
+          }
+        }
+      }
+
+      if (creatureClass === 'quadruped') {
+        if (bestBi <= 4) topoRegion[i] = 1; // spine / chest / head-neck (no neck socket)
+        else if (bestBi <= 10) topoRegion[i] = 2; // front legs
+        else topoRegion[i] = 4; // back legs & tail
+      } else if (creatureClass === 'avian_winged') {
+        if (bestBi <= 1) topoRegion[i] = 1; // torso
+        else if (bestBi <= 3) topoRegion[i] = 0; // head/neck
+        else if (bestBi <= 6) topoRegion[i] = 2; // left wing
+        else if (bestBi <= 9) topoRegion[i] = 3; // right wing
+        else topoRegion[i] = 4; // legs & tail
+      } else {
+        // biped_tailed
+        if (bestBi === 0 || bestBi === 1 || bestBi === 11 || bestBi === 12) topoRegion[i] = 1; // torso
+        else if (bestBi === 2) topoRegion[i] = 0; // head
+        else if (bestBi === 3 || bestBi === 4 || bestBi === 13 || bestBi === 14) topoRegion[i] = 2; // arm_l
+        else if (bestBi === 5 || bestBi === 6 || bestBi === 15 || bestBi === 16) topoRegion[i] = 3; // arm_r
+        else topoRegion[i] = 4; // legs & tail
+      }
+    }
+
+    const socketConfig: SocketTopologyConfig =
+      creatureClass === 'quadruped'
+        ? {
+            orientation: 'horizontal',
+            torsoRegionId: 1,
+            headRegionId: null,
+            upperLimbRegions: [2],
+            lowerLimbRegions: [4],
+            pelvisBoneIdx: 0,
+            chestBoneIdx: 2,
+            neckBoneIdx: null,
+          }
+        : {
+            orientation: 'vertical',
+            torsoRegionId: 1,
+            headRegionId: 0,
+            upperLimbRegions: [2, 3],
+            lowerLimbRegions: [4],
+            pelvisBoneIdx: 0,
+            chestBoneIdx: 1,
+            neckBoneIdx: 2,
+          };
+
+    const inpainted = inpaintBehindLimbSocketsRGBA(
+      rgba,
+      srcW,
+      srcH,
+      topoRegion,
+      op,
+      aw,
+      ah,
+      12,
+      socketConfig
+    );
+    if (inpainted.subPatches.length > 0) {
+      inpaintedSubPatches = inpainted.subPatches;
+    }
+    inpaintedMiniAtlas = inpainted.miniAtlas;
+    if (inpainted.inpaintedPixels > 0) {
+      inpaintedDims = { w: srcW, h: srcH };
+      inpaintedPixels = inpainted.inpaintedPixels;
+    }
+  }
+
+  // Extract rest-space eye anchors around head bone for creature facial acting
+  const hBone = bones[headBoneIdx] ?? bones[0];
+  const hx = hBone ? hBone.start.x * 0.45 + hBone.end.x * 0.55 : boundsNorm.cx;
+  const hy = hBone ? hBone.start.y * 0.45 + hBone.end.y * 0.55 : boundsNorm.minV + 0.16;
+  const hDx = hBone ? hBone.end.x - hBone.start.x : 0;
+  const hDy = hBone ? hBone.end.y - hBone.start.y : -0.14;
+  const hLen = Math.max(0.05, Math.hypot(hDx, hDy));
+  const isHorizHead = Math.abs(hDx) >= Math.abs(hDy);
+  const eyeSep = Math.max(0.025, Math.min(0.055, hLen * 0.38));
+  const restEyes: { left: Vec2; right: Vec2 } = isHorizHead
+    ? {
+        left: { x: Math.max(0.02, Math.min(0.98, hx - eyeSep * 0.55)), y: Math.max(0.02, Math.min(0.98, hy - eyeSep * 0.45)) },
+        right: { x: Math.max(0.02, Math.min(0.98, hx + eyeSep * 0.55)), y: Math.max(0.02, Math.min(0.98, hy - eyeSep * 0.45)) },
+      }
+    : {
+        left: { x: Math.max(0.02, Math.min(0.98, hx - eyeSep)), y: Math.max(0.02, Math.min(0.98, hy - 0.01)) },
+        right: { x: Math.max(0.02, Math.min(0.98, hx + eyeSep)), y: Math.max(0.02, Math.min(0.98, hy - 0.01)) },
+      };
+
+  // Scan around head center for actual dark drawn eye dots if present
+  {
+    const scanRadU = Math.max(0.05, Math.min(0.11, hLen * 0.85));
+    const x0 = Math.max(1, Math.floor((hx - scanRadU) * srcW));
+    const x1 = Math.min(srcW - 2, Math.ceil((hx + scanRadU) * srcW));
+    const y0 = Math.max(1, Math.floor((hy - scanRadU) * srcH));
+    const y1 = Math.min(srcH - 2, Math.ceil((hy + scanRadU) * srcH));
+    const cxPx = hx * srcW;
+    let lSx = 0, lSy = 0, lCnt = 0;
+    let rSx = 0, rSy = 0, rCnt = 0;
+    for (let y = y0; y <= y1; y++) {
+      const row = y * srcW;
+      for (let x = x0; x <= x1; x++) {
+        const o = (row + x) * 4;
+        if (rgba[o + 3] < 160) continue;
+        const lum = 0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2];
+        if (lum < 75) {
+          if (x < cxPx - 1) { lSx += x; lSy += y; lCnt++; }
+          else if (x > cxPx + 1) { rSx += x; rSy += y; rCnt++; }
+        }
+      }
+    }
+    const maxEyePx = Math.max(4, (x1 - x0) * (y1 - y0) * 0.22);
+    if (lCnt >= 2 && rCnt >= 2 && lCnt < maxEyePx && rCnt < maxEyePx) {
+      const lx = lSx / lCnt / srcW;
+      const ly = lSy / lCnt / srcH;
+      const rx = rSx / rCnt / srcW;
+      const ry = rSy / rCnt / srcH;
+      if (rx - lx >= 0.02 && Math.abs(ly - ry) < 0.05) {
+        const avgY = (ly + ry) * 0.5;
+        restEyes.left = { x: lx, y: avgY };
+        restEyes.right = { x: rx, y: avgY };
+      }
+    }
+  }
+
+  const builtMesh: ConformingSkinnedMesh = {
     vertexCount,
     restUV,
     boneIndices,
@@ -1095,12 +1600,19 @@ export function buildUniversalCreatureMeshRGBA(
     inkWatershedCuts,
     topologyResolution: { w: aw, h: ah },
     creatureClass,
+    inpaintedSocketOnlyRgba: undefined,
+    inpaintedSubPatches,
+    inpaintedMiniAtlas,
+    inpaintedDims,
+    inpaintedPixels,
     disconnectedLimbIslands: 0,
     meshCols,
     meshRows,
     sharedJointSeamEdges: Math.max(1, sharedJointSeamEdges),
     airWebbingTriangles: 0,
   };
+  _creatureEyeRestAnchors.set(builtMesh, restEyes);
+  return builtMesh;
 }
 
 // ============================================================================
@@ -1116,6 +1628,7 @@ const _worldPivotXScratch = new Float32Array(32);
 const _worldPivotYScratch = new Float32Array(32);
 const _worldRotScratch = new Float32Array(32);
 const _creatureCorScratch = { x: 0, y: 0, j00: 1, j01: 0, j10: 0, j11: 1 };
+const _evalResolvedScratch = new Uint8Array(32);
 
 let _ucMask = new Uint8Array(2048);
 let _ucTmpX = new Float32Array(2048);
@@ -1251,6 +1764,7 @@ interface CreaturePoolSlot {
   positionsViews: Map<number, Float32Array>;
   bbox: { minX: number; minY: number; maxX: number; maxY: number };
   headAnchor: Vec2;
+  eyeAnchors: { left: Vec2; right: Vec2 };
   result: EvaluatedUniversalCreatureResult;
 }
 
@@ -1272,6 +1786,7 @@ function createCreaturePoolSlot(): CreaturePoolSlot {
   }
   const bbox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
   const headAnchor = { x: 0, y: 0 };
+  const eyeAnchors = { left: { x: 0, y: 0 }, right: { x: 0, y: 0 } };
   const slot: CreaturePoolSlot = {
     gpuBonesFull,
     gpuBonesSlices: new Map<number, GpuBoneTransform2D[]>([[CREATURE_MAX_BONES, gpuBonesFull]]),
@@ -1279,12 +1794,14 @@ function createCreaturePoolSlot(): CreaturePoolSlot {
     positionsViews: new Map(),
     bbox,
     headAnchor,
+    eyeAnchors,
     result: {
       positions: _emptyCreaturePos,
       gpuBones: gpuBonesFull,
       bbox,
       screenBbox: bbox,
       headAnchor,
+      eyeAnchors,
       invertedTriangles: 0,
       maxBoneAngleDeg: 0,
     },
@@ -1657,7 +2174,8 @@ export function evaluateUniversalCreatureMesh(
   let maxBoneAngleDeg = 0;
 
   // Resolve topological parent evaluation even if parent index > child index (e.g. biped_tailed 1->11, 2->12!)
-  const resolved = new Uint8Array(boneCount);
+  _evalResolvedScratch.fill(0, 0, boneCount);
+  const resolved = _evalResolvedScratch;
   const evalFkBone = (i: number, depth: number): void => {
     if (resolved[i]) return;
     resolved[i] = 1;
@@ -1891,6 +2409,20 @@ export function evaluateUniversalCreatureMesh(
   slot.headAnchor.x = hb ? bx + (hb.m00 * hlx + hb.m01 * hly + hb.tx) : bx + bw * 0.5;
   slot.headAnchor.y = hb ? by + (hb.m10 * hlx + hb.m11 * hly + hb.ty) : by + bh * 0.25;
 
+  const restEyes = _creatureEyeRestAnchors.get(mesh);
+  const elU = restEyes ? restEyes.left.x : headRest ? (headRest.start.x + headRest.end.x) * 0.5 - 0.035 : 0.465;
+  const elV = restEyes ? restEyes.left.y : headRest ? (headRest.start.y + headRest.end.y) * 0.5 - 0.01 : 0.24;
+  const erU = restEyes ? restEyes.right.x : headRest ? (headRest.start.x + headRest.end.x) * 0.5 + 0.035 : 0.535;
+  const erV = restEyes ? restEyes.right.y : headRest ? (headRest.start.y + headRest.end.y) * 0.5 - 0.01 : 0.24;
+  const elx = elU * bw;
+  const ely = elV * bh;
+  const erx = erU * bw;
+  const ery = erV * bh;
+  slot.eyeAnchors.left.x = hb ? bx + (hb.m00 * elx + hb.m01 * ely + hb.tx) : bx + elx;
+  slot.eyeAnchors.left.y = hb ? by + (hb.m10 * elx + hb.m11 * ely + hb.ty) : by + ely;
+  slot.eyeAnchors.right.x = hb ? bx + (hb.m00 * erx + hb.m01 * ery + hb.tx) : bx + erx;
+  slot.eyeAnchors.right.y = hb ? by + (hb.m10 * erx + hb.m11 * ery + hb.ty) : by + ery;
+
   slot.bbox.minX = minX;
   slot.bbox.minY = minY;
   slot.bbox.maxX = maxX;
@@ -1899,6 +2431,7 @@ export function evaluateUniversalCreatureMesh(
   const res = slot.result;
   res.positions = positions;
   res.gpuBones = gpuBones;
+  res.eyeAnchors = slot.eyeAnchors;
   res.invertedTriangles = invertedTriangles;
   res.maxBoneAngleDeg = maxBoneAngleDeg;
   return res;

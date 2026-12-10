@@ -132,6 +132,7 @@ interface CachedMeshArapBundle {
   vertexCount: number;
   triangleLen: number;
   restUvChecksum: number;
+  stiffnessChecksum: number;
   metricGraphs: Map<number, MetricGraphVariant>;
   /** Strict 12-entry LRU cache of PrecomputedArapSystem instances */
   systems: Map<string, PrecomputedArapSystem>;
@@ -198,12 +199,17 @@ function computeRestUvChecksum(restUV: Float32Array): number {
 
 function getOrCreateMeshBundle(mesh: ConformingSkinnedMesh): CachedMeshArapBundle {
   const checksum = computeRestUvChecksum(mesh.restUV);
+  const stiffChecksum =
+    mesh.vertexStiffness && mesh.vertexStiffness.length >= mesh.vertexCount
+      ? computeRestUvChecksum(mesh.vertexStiffness)
+      : 0;
   const existing = arapMeshCache.get(mesh);
   if (
     existing &&
     existing.vertexCount === mesh.vertexCount &&
     existing.triangleLen === mesh.triangles.length &&
-    existing.restUvChecksum === checksum
+    existing.restUvChecksum === checksum &&
+    existing.stiffnessChecksum === stiffChecksum
   ) {
     return existing;
   }
@@ -212,6 +218,7 @@ function getOrCreateMeshBundle(mesh: ConformingSkinnedMesh): CachedMeshArapBundl
     vertexCount: mesh.vertexCount,
     triangleLen: mesh.triangles.length,
     restUvChecksum: checksum,
+    stiffnessChecksum: stiffChecksum,
     metricGraphs: new Map(),
     systems: new Map(),
     emptyOutCursor: 0,
@@ -288,6 +295,15 @@ function getOrBuildMetricGraph(
     return Math.max(0.08, Math.min(8.0, dot / cross));
   };
 
+  const vStiff =
+    mesh.vertexStiffness && mesh.vertexStiffness.length >= vCount ? mesh.vertexStiffness : null;
+  const edgeStiff = (i: number, j: number): number => {
+    if (!vStiff) return 1.0;
+    const si = Math.max(0.25, Math.min(4.0, Number.isFinite(vStiff[i]) ? vStiff[i] : 1.0));
+    const sj = Math.max(0.25, Math.min(4.0, Number.isFinite(vStiff[j]) ? vStiff[j] : 1.0));
+    return 0.5 * (si + sj);
+  };
+
   for (let t = 0; t + 2 < tris.length; t += 3) {
     const a = tris[t];
     const b = tris[t + 1];
@@ -303,9 +319,9 @@ function getOrBuildMetricGraph(
     const cotA = 0.5 * cotAtCorner(bx, by, cx, cy, ax, ay);
     const cotB = 0.5 * cotAtCorner(cx, cy, ax, ay, bx, by);
 
-    addSymmetricWeight(a, b, cotC + 0.04);
-    addSymmetricWeight(b, c, cotA + 0.04);
-    addSymmetricWeight(c, a, cotB + 0.04);
+    addSymmetricWeight(a, b, (cotC + 0.04) * edgeStiff(a, b));
+    addSymmetricWeight(b, c, (cotA + 0.04) * edgeStiff(b, c));
+    addSymmetricWeight(c, a, (cotB + 0.04) * edgeStiff(c, a));
   }
 
   const adj: number[][] = new Array(vCount);

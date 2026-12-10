@@ -29,6 +29,7 @@ import type {
   DecomposedCharacterRig25D,
   DecomposedPart25D,
   FilmActor,
+  FilmEmotionId,
   FilmProjectGraph,
   FilmShot,
   FilmWorldConfig,
@@ -47,6 +48,7 @@ import {
 } from '../types/masterRig';
 import { hasForbiddenMarkupSignature, sniffCanonicalMediaMime } from './canonicalMediaMime';
 import { translate } from '../i18n/translations';
+import type { UniversalCreatureClass } from './conformingMeshEngine';
 
 export const DEFAULT_STUDIO_PALETTE: readonly string[] = [
   '#1C1917',
@@ -76,6 +78,23 @@ const VALID_BLEND_MODES = new Set<LayerBlendMode>(['source-over', 'multiply']);
 const VALID_EASINGS = new Set<EasingType>(['linear', 'easeInOut', 'elastic', 'bounce', 'step']);
 const VALID_MOUTH_KEYS: readonly CustomMouthKey[] = ['closed', 'A', 'E', 'O', 'U', 'smile'];
 const VALID_EYE_KEYS: readonly CustomEyeKey[] = ['neutral', 'happy', 'surprised', 'angry'];
+const VALID_CREATURE_CLASSES = new Set<UniversalCreatureClass>([
+  'humanoid',
+  'quadruped',
+  'avian_winged',
+  'aquatic_fish',
+  'serpentine_tentacle',
+  'biped_tailed',
+  'amorphous_vehicle',
+]);
+const VALID_MESH_EMOTIONS = new Set<FilmEmotionId>([
+  'neutral',
+  'tired',
+  'surprised',
+  'happy',
+  'determined',
+  'angry',
+]);
 
 export interface SanitizeRasterDataUrlOptions {
   maxBytes?: number;
@@ -719,9 +738,11 @@ function sanitizeMeshRig(raw: unknown): MeshWarpRig | null {
       for (const [pk, pv] of Object.entries(rf as Record<string, unknown>)) {
         if (FORBIDDEN_PROTO_KEYS.has(pk) || !pv || typeof pv !== 'object') continue;
         const o = pv as Record<string, unknown>;
+        const rawDx = Number(o.dx);
+        const rawDy = Number(o.dy);
         offsets[pk.slice(0, 80)] = {
-          dx: Number(o.dx) || 0,
-          dy: Number(o.dy) || 0,
+          dx: Number.isFinite(rawDx) ? Math.max(-2, Math.min(2, rawDx)) : 0,
+          dy: Number.isFinite(rawDy) ? Math.max(-2, Math.min(2, rawDy)) : 0,
         };
       }
       frames.push(offsets);
@@ -750,7 +771,37 @@ function sanitizeMeshRig(raw: unknown): MeshWarpRig | null {
         ? { mouthPos: null }
         : {}),
     ...(typeof mr.autoBlink === 'boolean' ? { autoBlink: mr.autoBlink } : {}),
-    ...(typeof mr.emotion === 'string' ? { emotion: mr.emotion as MeshWarpRig['emotion'] } : {}),
+    ...(typeof mr.emotion === 'string'
+      ? {
+          emotion: VALID_MESH_EMOTIONS.has(mr.emotion as FilmEmotionId)
+            ? (mr.emotion as FilmEmotionId)
+            : 'neutral',
+        }
+      : {}),
+    ...(typeof mr.creatureClass === 'string' && VALID_CREATURE_CLASSES.has(mr.creatureClass as UniversalCreatureClass)
+      ? { creatureClass: mr.creatureClass as UniversalCreatureClass }
+      : {}),
+    ...(mr.autoRigSummary && typeof mr.autoRigSummary === 'object' && !Array.isArray(mr.autoRigSummary)
+      ? {
+          autoRigSummary: {
+            score: Math.max(
+              0,
+              Math.min(100, Math.round(Number((mr.autoRigSummary as Record<string, unknown>).score) || 0))
+            ),
+            secondaryChainCount: Math.max(
+              0,
+              Math.min(
+                64,
+                Math.round(Number((mr.autoRigSummary as Record<string, unknown>).secondaryChainCount) || 0)
+              )
+            ),
+            rigidPropCount: Math.max(
+              0,
+              Math.min(16, Math.round(Number((mr.autoRigSummary as Record<string, unknown>).rigidPropCount) || 0))
+            ),
+          },
+        }
+      : {}),
   };
 }
 

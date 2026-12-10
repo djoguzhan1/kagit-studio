@@ -1,3 +1,4 @@
+import { analyzeAutoRigRGBA, type AutoRigReport } from './autoRigSetupEngine';
 import type { DrawingAnatomy } from './cartoonMotionEngine';
 import {
   buildConformingSkinnedMeshRGBA,
@@ -33,7 +34,8 @@ export interface RigWorkerRequest {
     | 'build-humanoid-mesh'
     | 'build-creature-mesh'
     | 'build-silhouette-mesh'
-    | 'compute-normals';
+    | 'compute-normals'
+    | 'analyze-auto-rig';
   width: number;
   height: number;
   rgbaBuffer: ArrayBuffer;
@@ -54,6 +56,7 @@ export interface RigWorkerResponse {
   ok: boolean;
   mesh?: ConformingSkinnedMesh | null;
   fullPack?: RigWorkerFullPackPayload;
+  autoRigReport?: AutoRigReport;
   normalBuffer?: ArrayBuffer;
   depthBuffer?: ArrayBuffer;
   elapsedMs: number;
@@ -87,7 +90,7 @@ function sanitizeBuiltMesh(mesh: ConformingSkinnedMesh | null | undefined): Conf
   return mesh;
 }
 
-function collectMeshTransferables(mesh: ConformingSkinnedMesh | null, into: Set<Transferable>): void {
+export function collectMeshTransferables(mesh: ConformingSkinnedMesh | null, into: Set<Transferable>): void {
   if (!mesh) return;
   addNonEmptyBuffer(mesh.restUV, into);
   addNonEmptyBuffer(mesh.boneIndices, into);
@@ -99,6 +102,13 @@ function collectMeshTransferables(mesh: ConformingSkinnedMesh | null, into: Set<
   addNonEmptyBuffer(mesh.triangleLayer, into);
   addNonEmptyBuffer(mesh.trianglesMirrored, into);
   addNonEmptyBuffer(mesh.corUV, into);
+
+  const meshExt = mesh as ConformingSkinnedMesh & {
+    creaseJointData?: Float32Array;
+    vertexStiffness?: Float32Array;
+  };
+  addNonEmptyBuffer(meshExt.creaseJointData, into);
+  addNonEmptyBuffer(meshExt.vertexStiffness, into);
 
   if (mesh.inpaintedMiniAtlas) {
     addNonEmptyBuffer(mesh.inpaintedMiniAtlas.atlasRgba, into);
@@ -313,6 +323,18 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
           elapsedMs: performance.now() - t0,
         };
         postWorkerResponseSafe(workerSelf, resp, [depthBuf, normalBuf], req.rgbaBuffer);
+      } else if (req.kind === 'analyze-auto-rig') {
+        const autoRigReport = analyzeAutoRigRGBA(rgba, width, height, {
+          anatomy: req.anatomy,
+          creatureClass: req.creatureClass,
+        });
+        const resp: RigWorkerResponse = {
+          id: req.id,
+          ok: true,
+          autoRigReport,
+          elapsedMs: performance.now() - t0,
+        };
+        postWorkerResponseSafe(workerSelf, resp);
       } else {
         postWorkerResponseSafe(workerSelf, {
           id: req.id,

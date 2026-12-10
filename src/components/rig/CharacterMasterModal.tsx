@@ -41,7 +41,8 @@ import {
   MasterRigRuntimeCache,
   renderMasterRigCharacter,
 } from '../../engine/viewRigBlender';
-import { cancelRigChannel } from '../../engine/rigWorkerClient';
+import { analyzeAutoRigAsync, cancelRigChannel } from '../../engine/rigWorkerClient';
+import type { AutoRigReport } from '../../engine/autoRigSetupEngine';
 import {
   analyzeDrawingAnatomyFromPixels,
   defaultDrawingAnatomy,
@@ -83,7 +84,7 @@ import {
   setSavedByokGeminiKey,
 } from '../../engine/aiStudioClient';
 import { soundEngine } from '../../engine/soundEngine';
-import { localizePinOrPartLabel, useT, type TranslationKey } from '../../i18n/translations';
+import { localizePinOrPartLabel, useT, useTFmt, type TranslationKey } from '../../i18n/translations';
 import { useStudioStore } from '../../store/useStudioStore';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
 import { useModalA11y } from '../../hooks/useModalA11y';
@@ -660,12 +661,14 @@ export default function CharacterMasterModal({
   onSave,
 }: CharacterMasterModalProps) {
   const t = useT();
+  const tf = useTFmt();
   const locale = useStudioStore((st) => st.locale);
   const [draft, setDraft] = useState<CharacterMasterRig>(initialRig);
   const [activeTab, setActiveTab] = useState<'angles' | 'joints' | 'face'>('angles');
   const [previewAngleDeg, setPreviewAngleDeg] = useState<number>(0);
   const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'amber' | 'info' } | null>(null);
   const [savingRig, setSavingRig] = useState(false);
+  const [autoRigReport, setAutoRigReport] = useState<AutoRigReport | null>(null);
 
   // Managed Preview ObjectURLs & Session Draft Blob Tracking (DBT-QA3-02: 0 orphan blobs on Escape/cancel)
   const [slotPreviewUrls, setSlotPreviewUrls] = useState<Record<string, string>>({});
@@ -850,6 +853,7 @@ export default function CharacterMasterModal({
       setAiDrawerAngle(null);
       setPendingAiApproval(null);
       setNotice(null);
+      setAutoRigReport(null);
       setPreviewAngleDeg(0);
       setLivePinOverride(null);
       livePinOverrideRef.current = null;
@@ -932,6 +936,20 @@ export default function CharacterMasterModal({
           setDetectedJoints(computeAnatomyJointDefaults(anatomy, null));
         }
 
+        // Fast non-blocking worker AutoRigReport preview
+        void analyzeAutoRigAsync(rgba, canvas.width, canvas.height, {
+          anatomy,
+          creatureClass: snapDraft.creatureClass,
+          channelKey: 'master-modal-auto-rig',
+          signal: abortCtrl.signal,
+        })
+          .then((rep) => {
+            if (!cancelled && isModalOpenRef.current && rep) {
+              setAutoRigReport(rep);
+            }
+          })
+          .catch(() => {});
+
         const pack = await buildRiggedCharacterPackAsync(canvas, anatomy, {
           creatureClass: snapDraft.creatureClass,
           meshOptions: {
@@ -948,6 +966,9 @@ export default function CharacterMasterModal({
           return;
         }
         frontPackRef.current = pack;
+        if (pack.autoRigReport) {
+          setAutoRigReport(pack.autoRigReport);
+        }
         rigCacheRef.current?.prewarmAngle('front', pack, frontUrl);
         setDetectedJoints(computeAnatomyJointDefaults(pack.anatomy, pack));
       })
@@ -959,6 +980,7 @@ export default function CharacterMasterModal({
       cancelled = true;
       abortCtrl.abort();
       cancelRigChannel('master-modal-front');
+      cancelRigChannel('master-modal-auto-rig');
     };
   }, [open, frontRigBuildSig]);
 
@@ -975,6 +997,7 @@ export default function CharacterMasterModal({
       traceHistoryRef.current = [];
       revokeAllSlotPreviewUrls();
       cancelRigChannel('master-modal-front');
+      cancelRigChannel('master-modal-auto-rig');
       for (const ang of VIEW_ANGLE_ORDER) {
         cancelRigChannel(`master-cache:${rigIdToClean}:${ang}`);
         cancelRigChannel(`master-prewarm:${rigIdToClean}:${ang}`);
@@ -1982,6 +2005,15 @@ export default function CharacterMasterModal({
               >
                 {viewCount >= 3 ? `${t('v4Ready360')} (${viewCount}/4)` : `${viewCount}/4`}
               </span>
+              {autoRigReport ? (
+                <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/40 text-xs font-bold text-emerald-200 shrink-0">
+                  {tf('rigAutoSetupReadyBadge', { score: autoRigReport.quality.overallScore })}
+                </span>
+              ) : (
+                <span className="px-2.5 py-0.5 rounded-full bg-white/5 border border-desk-border text-xs font-semibold text-desk-muted shrink-0">
+                  {t('rigAutoSetupPreparing')}
+                </span>
+              )}
             </div>
             <button
               type="button"
@@ -2071,6 +2103,33 @@ export default function CharacterMasterModal({
                     );
                   })}
                 </div>
+                {autoRigReport && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-desk-muted">
+                    <span>
+                      {tf('rigAutoSetupDetails', {
+                        creature: t(
+                          CREATURE_OPTIONS.find((o) => o.id === autoRigReport.quality.detectedCreatureClass)?.key ??
+                            'v4CreatureHumanoid'
+                        ),
+                        chains: autoRigReport.quality.secondaryChainCount,
+                        props: autoRigReport.quality.rigidPropCount,
+                      })}
+                    </span>
+                    {autoRigReport.quality.warnings.length > 0 && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/35 text-xs font-semibold text-amber-200">
+                        {t(
+                          autoRigReport.quality.warnings[0] === 'low_contrast'
+                            ? 'rigAutoWarnContrast'
+                            : autoRigReport.quality.warnings[0] === 'merged_limbs'
+                              ? 'rigAutoWarnMerged'
+                              : autoRigReport.quality.warnings[0] === 'clipped_extremity'
+                                ? 'rigAutoWarnClipped'
+                                : 'rigAutoWarnTiny'
+                        )}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>

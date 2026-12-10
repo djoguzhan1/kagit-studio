@@ -1,4 +1,5 @@
 import { scopeEpochGuard } from './scopeEpochGuard';
+import type { AutoRigReport } from './autoRigSetupEngine';
 import type { DrawingAnatomy } from './cartoonMotionEngine';
 import type {
   ConformingMeshBuildOptions,
@@ -771,4 +772,54 @@ export async function computeDepthAndNormalAsync(
   }
   const { computeDepthAndNormalRGBA } = await import('./normalMapEngine');
   return computeDepthAndNormalRGBA(snapshotRgba, width, height);
+}
+
+export async function analyzeAutoRigAsync(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  opts?: {
+    anatomy?: DrawingAnatomy;
+    creatureClass?: UniversalCreatureClass;
+    channelKey?: string;
+    signal?: AbortSignal;
+  }
+): Promise<AutoRigReport | null> {
+  if (opts?.signal?.aborted) throw makeAbortError();
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  const expectedLen = Math.floor(width) * Math.floor(height) * 4;
+  if (rgba.length < expectedLen) return null;
+  const snapshotRgba = rgba.slice(0, expectedLen);
+
+  const worker = getOrSpawnRigWorker();
+  if (worker) {
+    try {
+      const res = await enqueueWorkerRequest(
+        (id) => {
+          const xferCopy = snapshotRgba.slice();
+          const req: RigWorkerRequest = {
+            id,
+            kind: 'analyze-auto-rig',
+            width,
+            height,
+            rgbaBuffer: xferCopy.buffer,
+            anatomy: opts?.anatomy,
+            creatureClass: opts?.creatureClass,
+          };
+          return { req, transfer: [xferCopy.buffer] };
+        },
+        { channelKey: opts?.channelKey, signal: opts?.signal }
+      );
+      if (res.ok && res.autoRigReport) return res.autoRigReport;
+    } catch (err) {
+      if (isAbortOrTimeoutError(err)) throw err;
+    }
+  }
+  const { analyzeAutoRigRGBA } = await import('./autoRigSetupEngine');
+  return analyzeAutoRigRGBA(snapshotRgba, width, height, {
+    anatomy: opts?.anatomy,
+    creatureClass: opts?.creatureClass,
+  });
 }

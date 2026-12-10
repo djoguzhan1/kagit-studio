@@ -166,6 +166,180 @@ export function easeOutBack(t: number, overshoot = 1.45): number {
   return 1 + c3 * Math.pow(x - 1, 3) + overshoot * Math.pow(x - 1, 2);
 }
 
+export interface FacialMicroLifeState {
+  /** 0 = open eyes, 1 = closed blink */
+  blink: number;
+  /** Subtle saccadic horizontal eye gaze dart (-0.08..+0.08) */
+  eyeDartX: number;
+  /** Subtle saccadic vertical eye gaze shift (-0.04..+0.04) */
+  eyeDartY: number;
+  /** Audio-coupled jaw squash dip (0..0.16) */
+  jawDip: number;
+  /** Audio-coupled cheek compression/puff (0..0.12) */
+  cheekSquash: number;
+}
+
+function hashMicro01(index: number, seed: number): number {
+  let h = (Math.imul(index | 0, 374761393) + Math.imul(seed | 0, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h / 4294967296;
+}
+
+/**
+ * Deterministic organic facial micro-life:
+ * - Irregular hashed blink intervals (2.8s..4.9s) with 18% rapid double-blink bursts
+ * - Subtle saccadic eye darts (±0.08)
+ * - Audio-coupled cheek/jaw dip
+ */
+export function evaluateFacialMicroLife(
+  timeSec: number,
+  seed = 17,
+  audioAmp = 0
+): FacialMicroLifeState {
+  const t = Number.isFinite(timeSec) && timeSec > 0 ? timeSec : 0;
+  const baseSeed = Number.isFinite(seed) ? Math.floor(seed) | 0 : 17;
+  const epoch = Math.floor(t / 600);
+  const localT = t - epoch * 600;
+  const epochSeed = (baseSeed ^ Math.imul(epoch, 7919)) | 0;
+
+  let blink = 0;
+  let acc = 0;
+  for (let c = 0; c < 256; c++) {
+    const dur = 2.8 + hashMicro01(c * 2, epochSeed) * 2.1;
+    if (acc + dur > localT) {
+      const inCycle = localT - acc;
+      const blinkOffset = 0.25 + hashMicro01(c * 3 + 1, epochSeed) * 0.35;
+      const blinkDur = 0.13;
+      const b1 =
+        inCycle >= blinkOffset && inCycle <= blinkOffset + blinkDur
+          ? Math.sin(((inCycle - blinkOffset) / blinkDur) * Math.PI)
+          : 0;
+      const isDouble = hashMicro01(c * 7 + 2, epochSeed) < 0.18;
+      const b2Offset = blinkOffset + blinkDur + 0.1;
+      const b2Dur = 0.11;
+      const b2 =
+        isDouble && inCycle >= b2Offset && inCycle <= b2Offset + b2Dur
+          ? Math.sin(((inCycle - b2Offset) / b2Dur) * Math.PI)
+          : 0;
+      blink = Math.max(b1, b2);
+      break;
+    }
+    acc += dur;
+  }
+
+  // Subtle saccadic eye darts (±0.08 horizontal, ±0.04 vertical) with crisp 65ms transitions
+  const saccadeSlotDur = 0.65;
+  const saccadeGlobal = t / saccadeSlotDur;
+  const k = Math.floor(saccadeGlobal);
+  const frac = saccadeGlobal - k;
+  const dartU = clamp01(frac / 0.1);
+  const dartEase = dartU * dartU * (3 - 2 * dartU);
+  const prevX = (hashMicro01((k - 1) * 5 + 11, baseSeed) * 2 - 1) * 0.08;
+  const nextX = (hashMicro01(k * 5 + 11, baseSeed) * 2 - 1) * 0.08;
+  const prevY = (hashMicro01((k - 1) * 5 + 13, baseSeed) * 2 - 1) * 0.04;
+  const nextY = (hashMicro01(k * 5 + 13, baseSeed) * 2 - 1) * 0.04;
+  const eyeDartX = prevX + (nextX - prevX) * dartEase;
+  const eyeDartY = prevY + (nextY - prevY) * dartEase;
+
+  const amp = clamp01(Number.isFinite(audioAmp) ? audioAmp : 0);
+  const jawDip = amp * 0.16;
+  const cheekSquash = amp * 0.12;
+
+  return { blink, eyeDartX, eyeDartY, jawDip, cheekSquash };
+}
+
+/**
+ * Stateless-safe C1 Action Transition Anticipation/Overshoot Blender.
+ * Blends two `ArticulatedCartoonPose` snapshots with smooth quintic easing, subtle anticipation
+ * wind-up, follow-through overshoot, parabolic lift arc, and volume-preserving squash/stretch.
+ */
+export function blendArticulatedPosesWithArc(
+  fromPose: ArticulatedCartoonPose,
+  toPose: ArticulatedCartoonPose,
+  t01: number,
+  opts?: { anticipation?: number; overshoot?: number }
+): ArticulatedCartoonPose {
+  const x = clamp01(Number.isFinite(t01) ? t01 : 1);
+  if (x <= 0) return { ...fromPose };
+  if (x >= 1) return { ...toPose };
+
+  const ant = Math.max(0, Math.min(0.25, opts?.anticipation ?? 0.08));
+  const ovr = Math.max(0, Math.min(0.22, opts?.overshoot ?? 0.06));
+
+  // Quintic C2-smooth base curve s(x) + C1-continuous sin^2 anticipation/overshoot bells
+  const s = x * x * x * (x * (x * 6 - 15) + 10);
+  const bAnt = x < 0.35 ? Math.sin((x / 0.35) * Math.PI) ** 2 : 0;
+  const bOvr = x > 0.6 ? Math.sin(((x - 0.6) / 0.4) * Math.PI) ** 2 : 0;
+  const w = s - ant * bAnt + ovr * bOvr;
+
+  // Overlapping lag curve for head & wrist follow-through
+  const xLag = clamp01((x - 0.06) / 0.94);
+  const sLag = xLag * xLag * xLag * (xLag * (xLag * 6 - 15) + 10);
+  const wLag = sLag - ant * 0.5 * bAnt + ovr * 1.15 * bOvr;
+
+  const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+  const lerpOpt = (a: number | undefined, b: number | undefined, t: number): number | undefined => {
+    if (a === undefined && b === undefined) return undefined;
+    return lerp(a ?? 0, b ?? 0, t);
+  };
+
+  const poseDelta = Math.min(
+    1,
+    Math.hypot(
+      toPose.hipShiftX - fromPose.hipShiftX,
+      toPose.leftArmAngle - fromPose.leftArmAngle,
+      toPose.rightArmAngle - fromPose.rightArmAngle,
+      toPose.torsoLeanRad - fromPose.torsoLeanRad
+    )
+  );
+  const midArc = Math.sin(Math.PI * x) ** 2;
+  const arcLift = midArc * 0.018 * poseDelta - bAnt * 0.014 * poseDelta;
+
+  const rawSquashY =
+    lerp(fromPose.squashY, toPose.squashY, w) -
+    bAnt * 0.03 * poseDelta +
+    bOvr * 0.016 * poseDelta;
+  const squashY = Math.max(0.75, Math.min(1.25, rawSquashY));
+  const squashX = 1 / squashY;
+
+  return {
+    hipShiftX: lerp(fromPose.hipShiftX, toPose.hipShiftX, w),
+    hipLiftY: lerp(fromPose.hipLiftY, toPose.hipLiftY, w) + arcLift,
+    squashY,
+    squashX,
+    torsoLeanRad: lerp(fromPose.torsoLeanRad, toPose.torsoLeanRad, w),
+    chestCounterRad: lerp(fromPose.chestCounterRad, toPose.chestCounterRad, w),
+    headTiltRad: lerp(fromPose.headTiltRad, toPose.headTiltRad, wLag),
+    headLagY: lerp(fromPose.headLagY, toPose.headLagY, wLag),
+    headTurnX: lerp(fromPose.headTurnX, toPose.headTurnX, w),
+    leftArmAngle: lerp(fromPose.leftArmAngle, toPose.leftArmAngle, w),
+    rightArmAngle: lerp(fromPose.rightArmAngle, toPose.rightArmAngle, w),
+    leftArmLag: lerp(fromPose.leftArmLag, toPose.leftArmLag, wLag),
+    rightArmLag: lerp(fromPose.rightArmLag, toPose.rightArmLag, wLag),
+    leftLegStride: lerp(fromPose.leftLegStride, toPose.leftLegStride, s),
+    rightLegStride: lerp(fromPose.rightLegStride, toPose.rightLegStride, s),
+    leftFootLift: Math.max(0, lerp(fromPose.leftFootLift, toPose.leftFootLift, s) + midArc * 0.06 * poseDelta),
+    rightFootLift: Math.max(0, lerp(fromPose.rightFootLift, toPose.rightFootLift, s) + midArc * 0.06 * poseDelta),
+    leftFootRoll: lerpOpt(fromPose.leftFootRoll, toPose.leftFootRoll, s),
+    rightFootRoll: lerpOpt(fromPose.rightFootRoll, toPose.rightFootRoll, s),
+    leftWristLag: lerpOpt(fromPose.leftWristLag, toPose.leftWristLag, wLag),
+    rightWristLag: lerpOpt(fromPose.rightWristLag, toPose.rightWristLag, wLag),
+    shoulderShrugL: lerpOpt(fromPose.shoulderShrugL, toPose.shoulderShrugL, w),
+    shoulderShrugR: lerpOpt(fromPose.shoulderShrugR, toPose.shoulderShrugR, w),
+    kneePoleDir: x < 0.5 ? fromPose.kneePoleDir : toPose.kneePoleDir,
+    footContact: x < 0.5 ? fromPose.footContact : toPose.footContact,
+    contactSide: x < 0.5 ? fromPose.contactSide : toPose.contactSide,
+    mouthOpen: clamp01(lerp(fromPose.mouthOpen, toPose.mouthOpen, s)),
+    viseme: x < 0.5 ? fromPose.viseme : toPose.viseme,
+    blink: clamp01(lerp(fromPose.blink, toPose.blink, s)),
+    facing: x < 0.5 ? fromPose.facing : toPose.facing,
+    viewYawRad: lerpOpt(fromPose.viewYawRad, toPose.viewYawRad, s),
+    gestureMode: x < 0.5 ? fromPose.gestureMode : toPose.gestureMode,
+    timeSec: lerpOpt(fromPose.timeSec, toPose.timeSec, x),
+  };
+}
+
 /** Authentic asymmetric cartoon breathing curve: 40% smooth inhale, 10% hold, 50% relaxed exhale */
 export function organicBreathCurve(phase01: number): number {
   const p = ((phase01 % 1) + 1) % 1;
@@ -534,9 +708,8 @@ export function evaluateCartoonDancePose(
   const qSec = Math.floor(tSec * cadenceFps) / cadenceFps;
   const prevQSec = Math.max(0, qSec - 1 / cadenceFps);
 
-  // Natural blinking every ~3.4s
-  const blinkMod = (qSec + 0.9) % 3.4;
-  const blink = blinkMod < 0.12 ? Math.sin((blinkMod / 0.12) * Math.PI) : 0;
+  // Natural organic blinking with irregular 2.8s..4.9s rhythm + 18% double-blink bursts
+  const blink = evaluateFacialMicroLife(qSec, 11).blink;
 
   // Interactive Click-to-Leap: Anticipation Crouch -> Parabolic Gravity Arc -> 1-Frame Impact Hit-Stop Squash -> Elastic Settle!
   if (leap && leap.active) {
@@ -980,8 +1153,7 @@ export function evaluateCartoonRainWalkPose(
   );
   const hipShiftX = Math.sin(cycle * Math.PI * 2) * (mood === 'cool' ? 0.042 : mood === 'natural' ? 0.022 : 0.03);
 
-  const blinkMod = (qSec + 1.4) % 3.8;
-  const blink = st > 0.25 ? 0 : blinkMod < 0.12 ? Math.sin((blinkMod / 0.12) * Math.PI) : 0;
+  const blink = st > 0.25 ? 0 : evaluateFacialMicroLife(qSec, 23).blink;
 
   return {
     hipShiftX,
@@ -1050,8 +1222,7 @@ export function evaluateCartoonTalkPose(
   const nod = emphasis * 0.095 * Math.sin(qSec * 8.5 + 0.4);
   const squashY = 1 + breath * 0.025 + emphasis * 0.055;
 
-  const blinkMod = (qSec + 0.5) % 3.1;
-  const blink = blinkMod < 0.11 ? Math.sin((blinkMod / 0.11) * Math.PI) : 0;
+  const blink = evaluateFacialMicroLife(qSec, 37, amp).blink;
 
   return {
     hipShiftX: Math.sin(qSec * 1.35) * 0.024,
@@ -1842,7 +2013,7 @@ export function drawCharacterFacialActing(
   const rightPt = headMap(eyes.right.x, eyes.right.y);
 
   // 1. Subtle 3-Frame Eye-Lead Catchlight / Gaze Glint inside detected eyes when not blinking
-  if (eyes.found && blink < 0.35 && Math.abs(eyeLeadX) > 0.08) {
+  if (eyes.found && blink < 0.35 && Math.abs(eyeLeadX) > 0.03) {
     const shift = Math.max(-1, Math.min(1, eyeLeadX)) * rPx * 0.42;
     for (const pt of [leftPt, rightPt]) {
       ctx.save();
@@ -2322,6 +2493,96 @@ export function renderMultiLayerRiggedCharacter(
       if (!cDrawn) {
         renderConformingMeshAuto(ctx, pack.filledCanvas, cMesh, ev.positions, renderOpts);
       }
+
+      // Wire 6-emotion facial acting, organic blinking & saccadic catchlight onto Universal Creatures
+      if (!opts?.isReflection && W >= 28 && H >= 28 && ev.eyeAnchors && ev.headAnchor) {
+        const el = ev.eyeAnchors.left;
+        const er = ev.eyeAnchors.right;
+        const ha = ev.headAnchor;
+        if (
+          Number.isFinite(el.x) &&
+          Number.isFinite(el.y) &&
+          Number.isFinite(er.x) &&
+          Number.isFinite(er.y) &&
+          Number.isFinite(ha.x) &&
+          Number.isFinite(ha.y)
+        ) {
+          const headIdx = Math.min(
+            Math.max(0, cMesh.bones.length - 1),
+            cls === 'quadruped' ? 4 : cls === 'avian_winged' ? 3 : cls === 'biped_tailed' ? 2 : 0
+          );
+          const headBone = cMesh.bones[headIdx];
+          const headBoneLen = headBone
+            ? Math.hypot(headBone.end.x - headBone.start.x, headBone.end.y - headBone.start.y)
+            : 0;
+          const eyeSepPx = Math.hypot(er.x - el.x, er.y - el.y);
+          const hasExplicitFace =
+            cls === 'quadruped' ||
+            cls === 'avian_winged' ||
+            cls === 'biped_tailed' ||
+            cls === 'amorphous_vehicle' ||
+            pack.eyes.found;
+          const isTinyWarning =
+            pack.autoRigReport?.quality.warnings.includes('tiny_silhouette') && (W < 40 || H < 40);
+          if (hasExplicitFace && !isTinyWarning && headBoneLen >= 0.03 && eyeSepPx >= 4.5) {
+            const headRot = ev.gpuBones[headIdx]?.rotRad ?? pose.headTiltRad;
+            const micro = evaluateFacialMicroLife(phaseSec, 19, pose.mouthOpen);
+            const effEyeLead =
+              (facingLeft ? -rawEyeLead : rawEyeLead) + (facingLeft ? -micro.eyeDartX : micro.eyeDartX);
+            const effBlink = pose.blink;
+            const eyeMidX = (el.x + er.x) * 0.5;
+            const eyeMidY = (el.y + er.y) * 0.5;
+            const eyeVecX = er.x - el.x;
+            const eyeVecY = er.y - el.y;
+            const downX = (-eyeVecY / eyeSepPx) * eyeSepPx * 0.55;
+            const downY = (eyeVecX / eyeSepPx) * eyeSepPx * 0.55;
+            const mouthTargetX = eyeMidX + downX;
+            const mouthTargetY = eyeMidY + Math.max(Math.abs(downY), eyeSepPx * 0.45);
+            const creatureFacialPack: RiggedCharacterPack = {
+              ...pack,
+              eyes: {
+                found: true,
+                left: { x: 0, y: 0 },
+                right: { x: 1, y: 0 },
+                radius: Math.max(0.014, Math.min(0.042, (eyeSepPx * 0.28) / Math.max(1, W))),
+              },
+              anatomy: {
+                ...anatomy,
+                mouthX: 0.5,
+                mouthY: 1,
+              },
+            };
+            ctx.save();
+            if (facingLeft) {
+              ctx.translate(pelvisX, 0);
+              ctx.scale(-1, 1);
+              ctx.translate(-pelvisX, 0);
+            }
+            drawCharacterFacialActing(ctx, creatureFacialPack, {
+              blink: effBlink,
+              emotion,
+              eyeLeadX: effEyeLead,
+              headMap: (u, v) => {
+                if (v >= 0.9) {
+                  const mx = eyeMidX + (mouthTargetX - eyeMidX) * 0.65 + (ha.x - eyeMidX) * 0.25;
+                  const my = eyeMidY + (mouthTargetY - eyeMidY) * 0.65 + (ha.y - eyeMidY) * 0.2;
+                  return { x: mx, y: my };
+                }
+                return {
+                  x: el.x + (er.x - el.x) * u,
+                  y: el.y + (er.y - el.y) * u,
+                };
+              },
+              actorW: W,
+              headRot,
+              mouthOpen: pose.mouthOpen,
+              suppressCheekBlush: opts?.suppressCheekBlush,
+            });
+            ctx.restore();
+          }
+        }
+      }
+
       const headPt = toWorld(ev.headAnchor);
       const groundY = bounds.y + anatomy.groundV * H;
       return {
