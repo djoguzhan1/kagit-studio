@@ -1191,28 +1191,103 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (!pending) return;
       if (starterHydrationPromise) return await starterHydrationPromise;
       const ticket = scopeEpochGuard.issueTicket('scope');
+      const shellLayerIds = new Set<string>();
+      for (const f of pending.frames) {
+        for (const l of f.layers) {
+          shellLayerIds.add(l.id);
+        }
+      }
       starterHydrationPromise = (async () => {
         try {
           const hydrated = normalizeProject(await hydrateStarterFlipbookProject(pending));
           if (!ticket.isCurrentScope()) return;
-          let updated = false;
-          const curProjects = get().projects.map((p) => {
-            if (p.id !== pending.id || !p.starterPendingHydration) return p;
-            updated = true;
-            return hydrated;
-          });
-          if (!updated) return;
-          await saveAllProjectsForScope(ticket.activeScope, curProjects, {
+
+          const mergeIntoPending = (
+            projects: StudioProject[]
+          ): {
+            nextProjects: StudioProject[];
+            updated: boolean;
+            framesReplaced: boolean;
+            mergedProject: StudioProject | null;
+          } => {
+            let updated = false;
+            let framesReplaced = false;
+            let mergedProject: StudioProject | null = null;
+            const nextProjects = projects.map((p) => {
+              if (p.id !== pending.id || !p.starterPendingHydration) return p;
+              updated = true;
+              for (const f of p.frames) {
+                for (const l of f.layers) {
+                  shellLayerIds.add(l.id);
+                }
+              }
+              const hasUserFrames = p.frames.some((f) =>
+                f.layers.some((l) => Boolean(l.blobKey))
+              );
+              if (hasUserFrames) {
+                mergedProject = {
+                  ...p,
+                  starterPendingHydration: false,
+                };
+                return mergedProject;
+              }
+              framesReplaced = true;
+              const hydratedPrimaryScenes = (hydrated.scenes ?? []).map((sc, idx) =>
+                idx === 0
+                  ? {
+                      ...sc,
+                      backgroundBlobKey: p.backgroundBlobKey ?? sc.backgroundBlobKey ?? null,
+                      backgroundParallax: p.backgroundParallax ?? sc.backgroundParallax ?? 0.35,
+                      cameraKeyframes: p.cameraKeyframes ?? sc.cameraKeyframes ?? [],
+                      atmosphere: p.atmosphere ?? sc.atmosphere ?? 'none',
+                    }
+                  : sc
+              );
+              const extraScenes = (p.scenes ?? []).slice(1);
+              const mergedScenes =
+                hydratedPrimaryScenes.length > 0
+                  ? [...hydratedPrimaryScenes, ...extraScenes]
+                  : p.scenes;
+              mergedProject = {
+                ...p,
+                frames: hydrated.frames,
+                scenes: mergedScenes,
+                activeSceneId: hydrated.activeSceneId ?? p.activeSceneId,
+                starterPendingHydration: false,
+                updatedAt: p.isUntouchedStarterDemo === false ? p.updatedAt : hydrated.updatedAt,
+              };
+              return mergedProject;
+            });
+            return { nextProjects, updated, framesReplaced, mergedProject };
+          };
+
+          const preSave = mergeIntoPending(get().projects);
+          if (!preSave.updated) return;
+          await saveAllProjectsForScope(ticket.activeScope, preSave.nextProjects, {
             vaultGeneration: ticket.vaultGeneration,
           });
           if (!ticket.isCurrentScope()) return;
-          const isCurrent = get().activeProjectId === pending.id;
-          const inkLyr =
-            hydrated.frames[0]?.layers.find((l) => l.role === 'ink') ??
-            hydrated.frames[0]?.layers[0];
-          set({
-            projects: curProjects,
-            ...(isCurrent ? { activeLayerId: inkLyr?.id ?? null } : {}),
+
+          set((s) => {
+            const latest = mergeIntoPending(s.projects);
+            if (!latest.updated || !latest.mergedProject) return s;
+            const isCurrent = s.activeProjectId === pending.id;
+            if (!isCurrent) {
+              return { projects: latest.nextProjects };
+            }
+            const curLayerId = s.activeLayerId;
+            const shouldUpdateLayer =
+              !curLayerId || (latest.framesReplaced && shellLayerIds.has(curLayerId));
+            if (!shouldUpdateLayer) {
+              return { projects: latest.nextProjects };
+            }
+            const inkLyr =
+              latest.mergedProject.frames[0]?.layers.find((l) => l.role === 'ink') ??
+              latest.mergedProject.frames[0]?.layers[0];
+            return {
+              projects: latest.nextProjects,
+              activeLayerId: inkLyr?.id ?? null,
+            };
           });
         } catch {
           // Non-fatal: synchronous starter shell remains usable even if canvas/IDB hydration fails
@@ -3137,9 +3212,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           }
 
           if (destination === 'puppet') {
-            const { createAnatomyMeshPins, generateMeshPresetFrames } = await import(
-              '../engine/meshWarpEngine'
-            );
+            const [{ createMeshPinsFromAutoRigReport, generateMeshPresetFrames }, { analyzeAutoRigRGBA }] =
+              await Promise.all([
+                import('../engine/meshWarpEngine'),
+                import('../engine/autoRigSetupEngine'),
+              ]);
             if (!ticket.isCurrentNav()) {
               cropped.width = 0;
               cropped.height = 0;
@@ -3151,16 +3228,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
               );
             }
 
-            const pins = createAnatomyMeshPins(anatomy, 'humanoid');
+            const cw = cropped.width;
+            const ch = cropped.height;
+            const cctx = cropped.getContext('2d', { willReadFrequently: true }) ?? cropped.getContext('2d');
+            const rgba = cctx ? cctx.getImageData(0, 0, cw, ch).data : new Uint8ClampedArray(cw * ch * 4);
+            const report = analyzeAutoRigRGBA(rgba, cw, ch, { anatomy });
+            const detectedClass = report.quality.detectedCreatureClass;
+            const pins = createMeshPinsFromAutoRigReport(report, anatomy);
             const totalFrames = 24;
+            const frames = generateMeshPresetFrames(pins, totalFrames, 'dance', detectedClass);
             const rig: MeshWarpRig = {
               id: makeId('mrg'),
               name: defaultTitle,
               sourceBlobKey: blobKey,
-              sourceW: cropped.width,
-              sourceH: cropped.height,
+              sourceW: cw,
+              sourceH: ch,
               pins,
-              frames: generateMeshPresetFrames(pins, totalFrames, 'dance'),
+              frames,
               totalFrames,
               lineBoil: 0.35,
               mouthPos: {
@@ -3169,6 +3253,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
                 scale: Number(anatomy.mouthScale.toFixed(2)),
               },
               autoBlink: true,
+              creatureClass: detectedClass,
+              autoRigSummary: {
+                score: report.quality.overallScore,
+                secondaryChainCount: report.quality.secondaryChainCount,
+                rigidPropCount: report.quality.rigidPropCount,
+              },
             };
             cropped.width = 0;
             cropped.height = 0;

@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const memIdb = vi.hoisted(() => new Map<string, unknown>());
+const starterHydrationHook = vi.hoisted(() => ({
+  impl: null as null | ((shell: StudioProject) => Promise<StudioProject>),
+}));
 
 vi.mock('idb-keyval', () => ({
   get: async (k: string) => memIdb.get(k),
@@ -15,6 +18,19 @@ vi.mock('idb-keyval', () => ({
   },
   keys: async () => Array.from(memIdb.keys()),
 }));
+
+vi.mock('../starterFlipbook', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../starterFlipbook')>();
+  return {
+    ...actual,
+    hydrateStarterFlipbookProject: async (shell: StudioProject) => {
+      if (starterHydrationHook.impl) {
+        return await starterHydrationHook.impl(shell);
+      }
+      return await actual.hydrateStarterFlipbookProject(shell);
+    },
+  };
+});
 
 function createMockWebStorage(): Storage {
   const map = new Map<string, string>();
@@ -117,13 +133,15 @@ import {
   type TabSyncEnvelope,
 } from '../tabSyncChannel';
 import { scopeEpochGuard } from '../scopeEpochGuard';
+import { createStarterFlipbookShellProject } from '../starterFlipbookShell';
 import {
   cancelPendingPersistenceTimers,
   flushActiveCanvasNow,
   registerCanvasFlusher,
   useStudioStore,
 } from '../../store/useStudioStore';
-import type { StudioProject } from '../../types/studio';
+import type { MeshWarpRig, StudioProject } from '../../types/studio';
+import type { FilmProjectGraph } from '../../types/film';
 
 function makeUserProject(id: string, name: string, layerBlobKey: string | null = null): StudioProject {
   const now = '2026-11-28T15:00:00.000Z';
@@ -632,5 +650,259 @@ describe('F2-06 QA-0 Adversarial Chaos Suite 3 — Cloud Status Honesty, Session
     expect(
       sweepLogoutCalls.every((c) => c.headers?.['x-preserve-oauth-link'] === '1')
     ).toBe(true);
+  });
+
+  it('7. [REGRESSION] ensureStarterProjectHydrated preserves concurrent and pre-existing meshRigs, filmGraph, isUntouchedStarterDemo: false, and user frames on a cold starter shell while clearing starterPendingHydration', async () => {
+    setActiveStorageScope('guest');
+    scopeEpochGuard.resetForTests('guest');
+
+    const customRig: MeshWarpRig = {
+      id: 'mrg_cold_race_1',
+      name: 'Kukla Kahraman',
+      sourceBlobKey: 'blob_rig_hero_1',
+      sourceW: 480,
+      sourceH: 640,
+      pins: [
+        { id: 'pin_root', label: 'Kök', role: 'root', x: 0.5, y: 0.5 },
+        { id: 'pin_head', label: 'Baş', role: 'head', x: 0.5, y: 0.2 },
+      ],
+      frames: [{ pin_root: { dx: 0, dy: 0 }, pin_head: { dx: 0.02, dy: -0.01 } }],
+      totalFrames: 1,
+      lineBoil: 0.35,
+      autoBlink: true,
+      creatureClass: 'humanoid',
+      autoRigSummary: { score: 94, secondaryChainCount: 1, rigidPropCount: 0 },
+    };
+
+    const customFilmGraph: FilmProjectGraph = {
+      version: '2.5d-v1',
+      prompt: 'Yağmurlu sokakta yürüyen kahraman.',
+      actor: {
+        id: 'act_cold_race_1',
+        name: 'Kahraman',
+        sourceBlobKey: 'blob_film_actor_1',
+        sourceW: 480,
+        sourceH: 640,
+        styleDna: {
+          palette: ['#1C1917', '#E54D2E'],
+          inkColor: '#1C1917',
+          accentColor: '#E54D2E',
+          warmTemp: 0.2,
+          contrast: 0.75,
+          lineWeightPx: 3,
+          styleTag: 'ink-watercolor',
+        },
+        rigidHeadEndY: 0.28,
+        secondaryPhysics: true,
+        creatureClass: 'humanoid',
+      },
+      world: {
+        setId: 'rainy-alley',
+        customBgBlobKey: null,
+        horizonY: 0.58,
+        weather: 'rain',
+        weatherIntensity: 0.6,
+        windStrength: 0.2,
+        klausLighting: true,
+        cinemaGrade: true,
+        lightAngleDeg: -35,
+        harmonizeToStyleDna: true,
+      },
+      shots: [
+        {
+          id: 'shot_1',
+          title: 'Sahne 1',
+          durationSec: 2.5,
+          framing: 'medium',
+          timingMode: 'on2s-12fps',
+          action: 'walk-hero',
+          emotion: 'determined',
+          prop: 'lantern',
+          headAngleX: 5,
+          motionPath: [
+            { x: 0.25, y: 0.75 },
+            { x: 0.65, y: 0.75 },
+          ],
+          lookAt: null,
+          dialogue: 'Devam edelim.',
+          lightningAtSec: null,
+          camera: {
+            fromX: 0,
+            fromY: 0,
+            fromZoom: 1,
+            toX: 0.04,
+            toY: 0,
+            toZoom: 1.12,
+            tiltDeg: 0,
+            dofStrength: 0.3,
+            handheld: 0.1,
+          },
+          transition: 'cut',
+        },
+      ],
+      foleyEnabled: true,
+      musicBedEnabled: true,
+    };
+
+    const makeHydratedStarter = (shell: StudioProject): StudioProject => {
+      const hydratedFrames = shell.frames.map((f, idx) => ({
+        ...f,
+        id: `${shell.id}_hf_${idx}`,
+        thumbKey: idx === 0 ? `hydrated_thumb_${idx}` : null,
+        layers: f.layers.map((l) => ({
+          ...l,
+          id: `${l.id}_hyd`,
+          blobKey: l.role === 'ink' ? `hydrated_ink_${idx}` : l.blobKey,
+        })),
+      }));
+      return {
+        ...shell,
+        frames: hydratedFrames,
+        scenes: [
+          {
+            id: shell.scenes?.[0]?.id ?? `${shell.id}_sc`,
+            name: 'Sahne 1 · Tepe',
+            frames: hydratedFrames,
+            backgroundBlobKey: null,
+            backgroundParallax: 0.35,
+            cameraKeyframes: [],
+            atmosphere: 'none',
+          },
+        ],
+        meshRigs: [],
+        filmGraph: undefined,
+        rigs: [],
+        starterPendingHydration: false,
+        isUntouchedStarterDemo: true,
+        updatedAt: '2026-11-28T00:00:00.000Z',
+      };
+    };
+
+    try {
+      // Phase A: Concurrent race — `ensureStarterProjectHydrated()` is in flight while the user
+      // attaches `meshRigs` (`upsertMeshRig`) and `filmGraph` (`updateFilmGraph`) and marks
+      // `isUntouchedStarterDemo: false` on the cold starter shell.
+      const shellA = createStarterFlipbookShellProject();
+      expect(shellA.starterPendingHydration).toBe(true);
+      expect(shellA.isUntouchedStarterDemo).toBe(true);
+
+      const initialInkLayerId = shellA.frames[0].layers.find((l) => l.role === 'ink')!.id;
+      useStudioStore.setState({
+        projects: [shellA],
+        activeProjectId: shellA.id,
+        activeLayerId: initialInkLayerId,
+        mode: 'desk',
+      });
+
+      let resolveHydration!: (p: StudioProject) => void;
+      starterHydrationHook.impl = () =>
+        new Promise<StudioProject>((resolve) => {
+          resolveHydration = resolve;
+        });
+
+      const hydrationPromise = useStudioStore.getState().ensureStarterProjectHydrated();
+      // Allow async boundary to enter `hydrateStarterFlipbookProject`
+      await Promise.resolve();
+
+      // Mutate cold starter shell while hydration is still resolving
+      useStudioStore.getState().upsertMeshRig(customRig);
+      useStudioStore.getState().updateFilmGraph(customFilmGraph);
+
+      const midRaceProj = useStudioStore.getState().projects[0];
+      expect(midRaceProj.isUntouchedStarterDemo).toBe(false);
+      expect(midRaceProj.meshRigs).toEqual([customRig]);
+      expect(midRaceProj.filmGraph).toEqual(customFilmGraph);
+      const userEditTimestamp = midRaceProj.updatedAt;
+
+      // Resolve starter hydration with empty `meshRigs: []`, `filmGraph: undefined`, `isUntouchedStarterDemo: true`
+      resolveHydration(makeHydratedStarter(shellA));
+      await hydrationPromise;
+
+      const storeAfterA = useStudioStore.getState();
+      const projAfterA = storeAfterA.projects.find((p) => p.id === shellA.id)!;
+      expect(projAfterA.starterPendingHydration).toBe(false);
+      expect(projAfterA.isUntouchedStarterDemo).toBe(false);
+      expect(projAfterA.meshRigs).toEqual([customRig]);
+      expect(projAfterA.filmGraph).toEqual(customFilmGraph);
+      expect(projAfterA.updatedAt).toBe(userEditTimestamp);
+      expect(projAfterA.frames[0].layers.find((l) => l.role === 'ink')?.blobKey).toBe('hydrated_ink_0');
+      expect(storeAfterA.activeLayerId).toBe(
+        projAfterA.frames[0].layers.find((l) => l.role === 'ink')?.id
+      );
+
+      const diskAfterA = await loadAllProjectsForScope('guest');
+      const diskProjA = diskAfterA.find((p) => p.id === shellA.id)!;
+      expect(diskProjA.starterPendingHydration).toBe(false);
+      expect(diskProjA.isUntouchedStarterDemo).toBe(false);
+      expect(diskProjA.meshRigs).toEqual([customRig]);
+      expect(diskProjA.filmGraph).toMatchObject({
+        version: customFilmGraph.version,
+        prompt: customFilmGraph.prompt,
+        actor: {
+          id: customFilmGraph.actor.id,
+          name: customFilmGraph.actor.name,
+          sourceBlobKey: customFilmGraph.actor.sourceBlobKey,
+        },
+        world: {
+          setId: customFilmGraph.world.setId,
+          weather: customFilmGraph.world.weather,
+        },
+      });
+      expect(diskProjA.filmGraph?.shots).toHaveLength(1);
+      expect(diskProjA.filmGraph?.shots[0].id).toBe('shot_1');
+
+      // Phase B: Pre-existing user frames + meshRigs + filmGraph on a `starterPendingHydration: true` shell
+      // before `ensureStarterProjectHydrated()` runs — user frames & rigs must BOTH stay 100% intact.
+      const shellB = createStarterFlipbookShellProject();
+      const userInkLayerB = shellB.frames[0].layers.find((l) => l.role === 'ink')!;
+      userInkLayerB.blobKey = 'user_drawn_ink_blob_1';
+      shellB.isUntouchedStarterDemo = false;
+      shellB.meshRigs = [customRig];
+      shellB.filmGraph = customFilmGraph;
+
+      useStudioStore.setState({
+        projects: [shellB],
+        activeProjectId: shellB.id,
+        activeLayerId: userInkLayerB.id,
+        mode: 'puppet',
+      });
+
+      starterHydrationHook.impl = async (shell) => makeHydratedStarter(shell);
+      await useStudioStore.getState().ensureStarterProjectHydrated();
+
+      const storeAfterB = useStudioStore.getState();
+      const projAfterB = storeAfterB.projects.find((p) => p.id === shellB.id)!;
+      expect(projAfterB.starterPendingHydration).toBe(false);
+      expect(projAfterB.isUntouchedStarterDemo).toBe(false);
+      expect(projAfterB.meshRigs).toEqual([customRig]);
+      expect(projAfterB.filmGraph).toEqual(customFilmGraph);
+      expect(projAfterB.frames[0].layers.find((l) => l.role === 'ink')?.blobKey).toBe(
+        'user_drawn_ink_blob_1'
+      );
+      expect(storeAfterB.activeLayerId).toBe(userInkLayerB.id);
+
+      const diskAfterB = await loadAllProjectsForScope('guest');
+      const diskProjB = diskAfterB.find((p) => p.id === shellB.id)!;
+      expect(diskProjB.starterPendingHydration).toBe(false);
+      expect(diskProjB.isUntouchedStarterDemo).toBe(false);
+      expect(diskProjB.meshRigs).toEqual([customRig]);
+      expect(diskProjB.filmGraph).toMatchObject({
+        version: customFilmGraph.version,
+        prompt: customFilmGraph.prompt,
+        actor: {
+          id: customFilmGraph.actor.id,
+          name: customFilmGraph.actor.name,
+          sourceBlobKey: customFilmGraph.actor.sourceBlobKey,
+        },
+        world: {
+          setId: customFilmGraph.world.setId,
+          weather: customFilmGraph.world.weather,
+        },
+      });
+      expect(diskProjB.filmGraph?.shots).toHaveLength(1);
+      expect(diskProjB.filmGraph?.shots[0].id).toBe('shot_1');
+    } finally {
+      starterHydrationHook.impl = null;
+    }
   });
 });

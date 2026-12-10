@@ -976,12 +976,14 @@ export default function MeshWarpStage() {
       const report = warmedPack?.autoRigReport ?? null;
       if (report) {
         setLiveAutoRigReport(report);
-        const curRig = activeRigRef.current;
+        const st = useStudioStore.getState();
+        const proj = st.projects.find((p) => p.id === st.activeProjectId);
+        const curRig = proj?.meshRigs?.find((r) => r.id === rigId) ?? activeRigRef.current;
         if (curRig && curRig.id === rigId && (!curRig.autoRigSummary || !curRig.creatureClass)) {
           upsertMeshRig({
             ...curRig,
             creatureClass: curRig.creatureClass ?? warmedPack?.creatureClass ?? report.quality.detectedCreatureClass,
-            autoRigSummary: {
+            autoRigSummary: curRig.autoRigSummary ?? {
               score: report.quality.overallScore,
               secondaryChainCount: report.quality.secondaryChainCount,
               rigidPropCount: report.quality.rigidPropCount,
@@ -1003,6 +1005,88 @@ export default function MeshWarpStage() {
     activeRig?.id,
     activeRig?.sourceBlobKey,
     getBitmapBag,
+    upsertMeshRig,
+  ]);
+
+  useEffect(() => {
+    const rigId = activeRig?.id ?? null;
+    const blobKey = activeRig?.sourceBlobKey ?? null;
+    const hasSummary = Boolean(activeRig?.autoRigSummary);
+    if (!rigId || !blobKey || hasSummary) return;
+    if (pendingAutoRigIdRef.current === rigId) return;
+
+    let cancelled = false;
+    const ctrl = new AbortController();
+
+    void (async () => {
+      try {
+        const bmp = await getBitmapBag().acquireKey(blobKey);
+        if (
+          !bmp ||
+          cancelled ||
+          ctrl.signal.aborted ||
+          !mountedRef.current ||
+          activeRigRef.current?.id !== rigId
+        ) {
+          return;
+        }
+        const srcC = getOrCreateScopedSourceCanvas(blobKey, bmp);
+        const sctx = srcC.getContext('2d', { willReadFrequently: true });
+        if (!sctx) return;
+        const sw = srcC.width;
+        const sh = srcC.height;
+        const rgba = sctx.getImageData(0, 0, sw, sh).data;
+        const anatomy = analyzeDrawingAnatomyFromPixels(rgba, sw, sh);
+        const report = await analyzeAutoRigAsync(rgba, sw, sh, {
+          anatomy,
+          creatureClass: activeRigRef.current?.creatureClass,
+          channelKey: 'mesh-warp-stage-auto-rig',
+          signal: ctrl.signal,
+        }).catch(() => null);
+        if (
+          !report ||
+          cancelled ||
+          ctrl.signal.aborted ||
+          !mountedRef.current ||
+          activeRigRef.current?.id !== rigId
+        ) {
+          return;
+        }
+        setLiveAutoRigReport(report);
+        setAutoSetupPending(false);
+
+        const st = useStudioStore.getState();
+        const proj = st.projects.find((p) => p.id === st.activeProjectId);
+        const latestRig = proj?.meshRigs?.find((r) => r.id === rigId);
+        if (!latestRig || latestRig.autoRigSummary) return;
+
+        upsertMeshRig({
+          ...latestRig,
+          creatureClass: latestRig.creatureClass ?? report.quality.detectedCreatureClass,
+          autoRigSummary: {
+            score: report.quality.overallScore,
+            secondaryChainCount: report.quality.secondaryChainCount,
+            rigidPropCount: report.quality.rigidPropCount,
+          },
+        });
+      } catch {
+        // Non-fatal: rig stays interactive even if background auto-rig analysis fails
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+      if (pendingAutoRigIdRef.current !== rigId) {
+        cancelRigChannel('mesh-warp-stage-auto-rig');
+      }
+    };
+  }, [
+    activeRig?.id,
+    activeRig?.sourceBlobKey,
+    activeRig?.autoRigSummary,
+    getBitmapBag,
+    getOrCreateScopedSourceCanvas,
     upsertMeshRig,
   ]);
 
@@ -1409,7 +1493,17 @@ export default function MeshWarpStage() {
 
   const handleLoadFromActiveFrame = async () => {
     if (!project) return;
-    const frame = project.frames[activeFrameIndex] ?? project.frames[0];
+    let targetProject = project;
+    if (targetProject.starterPendingHydration) {
+      await useStudioStore.getState().ensureStarterProjectHydrated();
+      if (!mountedRef.current) return;
+      const hydratedProject = useStudioStore
+        .getState()
+        .projects.find((p) => p.id === targetProject.id);
+      if (!hydratedProject) return;
+      targetProject = hydratedProject;
+    }
+    const frame = targetProject.frames[activeFrameIndex] ?? targetProject.frames[0];
     if (!frame || frame.layers.every((l) => !l.blobKey)) {
       notify(t('puppetBlankFrameInfo'), 'info');
       return;
@@ -1419,7 +1513,7 @@ export default function MeshWarpStage() {
     intakeAbortRef.current = ctrl;
     let c: HTMLCanvasElement | null = null;
     try {
-      c = await renderFrameComposite(project, frame, {
+      c = await renderFrameComposite(targetProject, frame, {
         transparentBg: true,
         hideRoughBlue: true,
       });
