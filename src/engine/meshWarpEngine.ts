@@ -1235,7 +1235,7 @@ export async function renderMeshWarpFrame(
           y: layout.drawY + (v + rootOff.dy) * layout.drawH,
         };
       };
-      renderSecondaryChainsForPack(ctx, pack, mapIkUV, actorDrawW, layout.drawH, stageFloorY, stageTimeSec, stageWindX);
+      renderSecondaryChainsForPack(null, pack, mapIkUV, actorDrawW, layout.drawH, stageFloorY, stageTimeSec, stageWindX);
     }
   } else if (pack.silhouetteMesh) {
     // Cached Global Cholesky Geodesic ARAP Pin Solver + Barycentric Face Anchors (`0.000 px` slip!)
@@ -1343,7 +1343,7 @@ export async function renderMeshWarpFrame(
     }
 
     if (pack.autoRigReport?.secondaryChains && pack.autoRigReport.secondaryChains.length > 0) {
-      renderSecondaryChainsForPack(ctx, pack, evalHeadUV, layout.drawW, layout.drawH, stageFloorY, stageTimeSec, stageWindX);
+      renderSecondaryChainsForPack(null, pack, evalHeadUV, layout.drawW, layout.drawH, stageFloorY, stageTimeSec, stageWindX);
     }
   } else {
     // Fallback Closed-Contour Gouache Elastic Grid with exact cell-triangle barycentrics
@@ -1448,7 +1448,7 @@ export async function renderMeshWarpFrame(
     }
 
     if (pack.autoRigReport?.secondaryChains && pack.autoRigReport.secondaryChains.length > 0) {
-      renderSecondaryChainsForPack(ctx, pack, evalGridUV, layout.drawW, layout.drawH, stageFloorY, stageTimeSec, stageWindX);
+      renderSecondaryChainsForPack(null, pack, evalGridUV, layout.drawW, layout.drawH, stageFloorY, stageTimeSec, stageWindX);
     }
   }
 

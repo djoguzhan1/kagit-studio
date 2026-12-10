@@ -352,4 +352,85 @@ describe('Phase 2-5 V4: 360° 2.5D Turnaround, Multi-Actor Cast, $19 Budget Brea
     );
     expect(secondaryOnly.map((x) => x.angle)).toEqual(['side', 'back']);
   });
+
+  it('8. [REGRESSION] POST /api/ai/direct-film returns HTTP 200 local_fallback (never 502/503) when env.AI is unavailable, throws, or returns malformed output', async () => {
+    const makeDirectorRequest = () =>
+      new Request('https://inktrope.com/api/ai/direct-film', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://inktrope.com',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          prompt: 'Kedi ve kuş yağmurlu sokakta buluşur.',
+          locale: 'tr',
+        }),
+      });
+
+    // (a) env.AI binding unavailable
+    const resNoAi = await workerDefault.fetch(makeDirectorRequest(), {}, {});
+    expect(resNoAi.status).toBe(200);
+    const jsonNoAi = (await resNoAi.json()) as {
+      ok: boolean;
+      code: string;
+      fallback?: boolean;
+    };
+    expect(jsonNoAi).toMatchObject({
+      ok: false,
+      code: 'local_fallback',
+      fallback: true,
+    });
+
+    // (b) env.AI.run throws at runtime
+    const resThrows = await workerDefault.fetch(
+      makeDirectorRequest(),
+      {
+        AI: {
+          run: async () => {
+            throw new Error('Workers AI inference unavailable');
+          },
+        },
+      },
+      {}
+    );
+    expect(resThrows.status).toBe(200);
+    const jsonThrows = (await resThrows.json()) as {
+      ok: boolean;
+      code: string;
+      fallback?: boolean;
+    };
+    expect(jsonThrows).toMatchObject({
+      ok: false,
+      code: 'local_fallback',
+      fallback: true,
+    });
+
+    // (c) env.AI.run returns malformed / unparseable string or empty shots
+    for (const badPayload of [
+      { response: 'totally invalid non-json output %%%' },
+      { response: '{"title":"Bozuk","shots":[]}' },
+      null,
+    ]) {
+      const resBad = await workerDefault.fetch(
+        makeDirectorRequest(),
+        {
+          AI: {
+            run: async () => badPayload,
+          },
+        },
+        {}
+      );
+      expect(resBad.status).toBe(200);
+      const jsonBad = (await resBad.json()) as {
+        ok: boolean;
+        code: string;
+        fallback?: boolean;
+      };
+      expect(jsonBad).toMatchObject({
+        ok: false,
+        code: 'local_fallback',
+        fallback: true,
+      });
+    }
+  });
 });

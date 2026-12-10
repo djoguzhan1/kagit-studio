@@ -913,6 +913,14 @@ export default function MeshWarpStage() {
 
   const redrawStageRef = useRef(redrawStage);
   redrawStageRef.current = redrawStage;
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const commitRigRef = useRef(commitRig);
+  commitRigRef.current = commitRig;
+  const tRef = useRef(t);
+  tRef.current = t;
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
   const playingRef = useRef(playing);
   playingRef.current = playing;
   const liveRecordingRef = useRef(liveRecording);
@@ -929,12 +937,20 @@ export default function MeshWarpStage() {
     const bmp = await getBitmapBag().acquireKey(activeRig.sourceBlobKey);
     if (!bmp) return;
     const c = getOrCreateScopedSourceCanvas(activeRig.sourceBlobKey, bmp);
-    const pack = (await prewarmSourceRigPackAsync(c)) ?? getOrBuildCachedRigPack(c);
+    const cachedPack = _asyncRigPackMap.get(c) ?? null;
+    let resolvedClass = activeRig.creatureClass ?? cachedPack?.creatureClass;
+    if (!resolvedClass) {
+      const pack = (await prewarmSourceRigPackAsync(c)) ?? getOrBuildCachedRigPack(c);
+      if (!mountedRef.current) return;
+      resolvedClass = pack.creatureClass;
+    } else if (!cachedPack) {
+      void prewarmSourceRigPackAsync(c);
+    }
     const anchors = extractViewAnchorsFromCanvas(c);
     setModalInitialRig(
       createMasterRigFromFront(
         c.toDataURL('image/png'),
-        pack.creatureClass,
+        resolvedClass,
         activeRig.name,
         anchors,
         c.width,
@@ -1115,9 +1131,17 @@ export default function MeshWarpStage() {
     }
   }, [rigFrame, activeRig, playing, liveRecording, redrawStage]);
 
-  // Smooth Playback & Live Puppeteering Clock (Stable refs, zero audio restart on edits!)
+  // Immediate non-resetting stage refresh when angle slider or backdrop changes mid-playback
   useEffect(() => {
-    if ((!playing && !liveRecording) || !activeRigRef.current || !project) {
+    if (playingRef.current && !liveRecordingRef.current) {
+      void redrawStageRef.current(rigFrameRef.current);
+    }
+  }, [puppetAngleDeg, backdrop]);
+
+  // Smooth Playback & Live Puppeteering Clock (Stable refs, zero playhead reset on edits!)
+  useEffect(() => {
+    const initProject = projectRef.current;
+    if ((!playing && !liveRecording) || !activeRigRef.current || !initProject) {
       audioPlayerRef.current?.stop();
       return;
     }
@@ -1125,6 +1149,24 @@ export default function MeshWarpStage() {
     const player = audioPlayerRef.current;
     let cancelled = false;
     let raf = 0;
+    let redrawInFlight = false;
+    let pendingDraw: { f: number; rigOverride?: MeshWarpRig } | null = null;
+
+    const schedulePlaybackRedraw = (f: number, rigOverride?: MeshWarpRig) => {
+      if (redrawInFlight) {
+        pendingDraw = { f, rigOverride };
+        return;
+      }
+      redrawInFlight = true;
+      void redrawStageRef.current(f, rigOverride).finally(() => {
+        redrawInFlight = false;
+        if (!cancelled && pendingDraw) {
+          const next = pendingDraw;
+          pendingDraw = null;
+          schedulePlaybackRedraw(next.f, next.rigOverride);
+        }
+      });
+    };
 
     if (liveRecording && activeRigRef.current) {
       const curRig = activeRigRef.current;
@@ -1134,11 +1176,12 @@ export default function MeshWarpStage() {
     }
 
     const run = async () => {
-      const canAudio = Boolean(project.audio && !project.audio.muted && soundEnabled);
-      if (canAudio && project.audio) {
-        await player.ensureLoaded(project.audio);
+      const curAudio = projectRef.current?.audio;
+      const canAudio = Boolean(curAudio && !curAudio.muted && soundEnabled);
+      if (canAudio && curAudio) {
+        await player.ensureLoaded(curAudio);
         if (!cancelled) {
-          player.startAt(0, project.audio.volume, false, project.audio.voiceEffect ?? 'natural');
+          player.startAt(0, curAudio.volume, false, curAudio.voiceEffect ?? 'natural');
         }
       }
       const start = performance.now();
@@ -1147,26 +1190,28 @@ export default function MeshWarpStage() {
       const tick = () => {
         if (cancelled) return;
         const curRig = activeRigRef.current;
-        if (!curRig) return;
+        const curProj = projectRef.current;
+        if (!curRig || !curProj) return;
         const elapsed = (performance.now() - start) / 1000;
-        const effectiveFps = project.fps * (liveRecording ? 1 : playSpeedRef.current);
+        const effectiveFps = curProj.fps * (liveRecording ? 1 : playSpeedRef.current);
         const rawF = Math.floor(elapsed * effectiveFps);
 
         if (liveRecording && rawF >= curRig.totalFrames) {
           const smoothed = smoothRecordedMeshFrames(liveRecFramesRef.current, curRig.pins);
-          commitRig({ ...curRig, frames: smoothed });
+          commitRigRef.current({ ...curRig, frames: smoothed });
           setActivePreset(null);
           setLiveRecording(false);
           setPlaying(true);
           soundEngine.clapperSnap();
-          notify(t('puppetPerfSavedToast'));
+          notifyRef.current(tRef.current('puppetPerfSavedToast'));
           return;
         }
 
         const f = rawF % Math.max(1, curRig.totalFrames);
         if (f !== lastF) {
-          if (f < lastF && canAudio && project.audio) {
-            player.startAt(0, project.audio.volume, false, project.audio.voiceEffect ?? 'natural');
+          const loopAudio = curProj.audio;
+          if (f < lastF && soundEnabled && loopAudio && !loopAudio.muted) {
+            player.startAt(0, loopAudio.volume, false, loopAudio.voiceEffect ?? 'natural');
           }
           lastF = f;
           rigFrameRef.current = f;
@@ -1180,9 +1225,9 @@ export default function MeshWarpStage() {
                 [drag.pinId]: { dx: drag.dx, dy: drag.dy },
               };
             }
-            void redrawStage(f, { ...curRig, frames: liveRecFramesRef.current });
+            schedulePlaybackRedraw(f, { ...curRig, frames: liveRecFramesRef.current });
           } else {
-            void redrawStage(f);
+            schedulePlaybackRedraw(f);
           }
         }
         raf = requestAnimationFrame(tick);
@@ -1193,10 +1238,11 @@ export default function MeshWarpStage() {
     void run();
     return () => {
       cancelled = true;
+      pendingDraw = null;
       cancelAnimationFrame(raf);
       player.stop();
     };
-  }, [playing, liveRecording, project, soundEnabled, redrawStage, commitRig, locale, notify, t]);
+  }, [playing, liveRecording, soundEnabled]);
 
   // Clean up worker channel, MasterRig cache, bitmaps, persistent canvases, mic, audio & timers on unmount!
   useEffect(() => {

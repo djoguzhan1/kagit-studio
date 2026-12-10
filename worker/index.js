@@ -2667,7 +2667,15 @@ Schema:
     }
 
     if (!env.AI) {
-      return json({ ok: false, code: 'ai_unavailable', error: 'Yerel hızlı yönetmen kullanılıyor.' }, 503);
+      return json(
+        {
+          ok: false,
+          code: 'local_fallback',
+          fallback: true,
+          error: 'Yerel hızlı yönetmen kullanılıyor.',
+        },
+        200
+      );
     }
 
     const { actorKey, signedIn } = await resolveAiActorIdentity(request, env);
@@ -2694,23 +2702,44 @@ Schema:
       );
     }
 
-    const aiResp = await env.AI.run(AI_MODEL_DIRECTOR, {
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: prompt },
-      ],
-      response_format: { type: 'json_object' },
-      max_tokens: 1400,
-      temperature: 0.45,
-    });
+    let aiResp = null;
+    try {
+      aiResp = await env.AI.run(AI_MODEL_DIRECTOR, {
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: prompt },
+        ],
+        max_tokens: 1400,
+        temperature: 0.45,
+      });
+    } catch {
+      return json(
+        {
+          ok: false,
+          code: 'local_fallback',
+          fallback: true,
+          error: 'Yerel hızlı yönetmen kullanılıyor.',
+        },
+        200
+      );
+    }
 
     let parsed = null;
     if (aiResp && typeof aiResp === 'object' && aiResp.response && typeof aiResp.response === 'object') {
       parsed = sanitizePlainValue(aiResp.response, 0);
     } else if (typeof aiResp?.response === 'string') {
       parsed = extractFirstJsonObject(aiResp.response);
+    } else if (aiResp && typeof aiResp === 'object' && aiResp.result && typeof aiResp.result === 'object') {
+      parsed = sanitizePlainValue(aiResp.result, 0);
+    } else if (typeof aiResp?.result === 'string') {
+      parsed = extractFirstJsonObject(aiResp.result);
     } else if (typeof aiResp?.choices?.[0]?.message?.content === 'string') {
       parsed = extractFirstJsonObject(aiResp.choices[0].message.content);
+    } else if (
+      aiResp?.choices?.[0]?.message?.content &&
+      typeof aiResp.choices[0].message.content === 'object'
+    ) {
+      parsed = sanitizePlainValue(aiResp.choices[0].message.content, 0);
     } else if (aiResp && Array.isArray(aiResp.shots)) {
       parsed = sanitizePlainValue(aiResp, 0);
     } else if (typeof aiResp === 'string') {
@@ -2718,9 +2747,19 @@ Schema:
     }
     if (parsed && !Array.isArray(parsed.shots) && parsed.response && Array.isArray(parsed.response.shots)) {
       parsed = parsed.response;
+    } else if (parsed && !Array.isArray(parsed.shots) && parsed.result && Array.isArray(parsed.result.shots)) {
+      parsed = parsed.result;
     }
     if (!parsed || !Array.isArray(parsed.shots) || parsed.shots.length === 0) {
-      return json({ ok: false, code: 'parse_error', error: 'Senaryo ayrıştırılamadı.' }, 502);
+      return json(
+        {
+          ok: false,
+          code: 'local_fallback',
+          fallback: true,
+          error: 'Yerel hızlı yönetmen kullanılıyor.',
+        },
+        200
+      );
     }
 
     return json({
