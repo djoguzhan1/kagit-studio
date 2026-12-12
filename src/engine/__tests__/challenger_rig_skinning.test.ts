@@ -323,10 +323,17 @@ function simulateGpuWorldPositions(
 
     const headWt = (b0 === 2 ? w0 : 0) + (b1 === 2 ? w1 : 0) + (b2 === 2 ? w2 : 0) + (b3 === 2 ? w3 : 0);
     if (headWt > 1e-5) {
-      if (Math.abs(faceAmp) > 1e-5 && v >= hcY - 0.08 && v <= hEndV - 0.02) {
-        const rx = Math.abs(u - hcX) / 0.16;
-        if (rx < 1) {
-          const depth = Math.sqrt(Math.max(0, 1 - rx * rx));
+      if (Math.abs(faceAmp) > 1e-5) {
+        const smooth = (e0: number, e1: number, val: number) => {
+          const s = Math.max(0, Math.min(1, (val - e0) / (e1 - e0)));
+          return s * s * (3 - 2 * s);
+        };
+        const rx = Math.min(1, Math.abs(u - hcX) / 0.22);
+        const hMask = (1 - smooth(0.25, 1.0, rx)) * (1 - 0.35 * rx * rx);
+        const vTop = smooth(hcY - 0.13, hcY - 0.05, v);
+        const vBot = 1 - smooth(hEndV - 0.055, hEndV + 0.015, v);
+        const depth = hMask * vTop * vBot;
+        if (depth > 1e-5) {
           const shift = faceAmp * depth * headWt;
           lx += shift * ch;
           ly += shift * sh;

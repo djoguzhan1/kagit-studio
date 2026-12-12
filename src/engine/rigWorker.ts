@@ -10,6 +10,13 @@ import {
 import { buildUniversalCreatureMeshRGBA } from './universalCreatureRig';
 import { computeDepthAndNormalRGBA } from './normalMapEngine';
 import {
+  buildRigPackManifestV1,
+  evaluateStage5RigQualityGate,
+  reheatMeshRegionSPD,
+  type RigPackBinaryManifestV1,
+  type Stage5QualityReport,
+} from './rigQualityGate';
+import {
   prepareRigPackBaseRGBA,
   resolveCreatureClassFromBaseRGBA,
   type LimbPartId,
@@ -27,6 +34,12 @@ import {
 
 const MAX_RIG_WORKER_DIM = 8_192;
 
+export type RigWorkerErrorCode =
+  | 'INVALID_DIMENSIONS'
+  | 'INVALID_BUFFER'
+  | 'QUALITY_GATE_FAILED'
+  | 'INTERNAL_ERROR';
+
 export interface RigWorkerRequest {
   id: number;
   kind:
@@ -35,13 +48,21 @@ export interface RigWorkerRequest {
     | 'build-creature-mesh'
     | 'build-silhouette-mesh'
     | 'compute-normals'
-    | 'analyze-auto-rig';
+    | 'analyze-auto-rig'
+    | 'run-quality-gate'
+    | 'reheat-region';
   width: number;
   height: number;
   rgbaBuffer: ArrayBuffer;
   anatomy?: DrawingAnatomy;
   creatureClass?: UniversalCreatureClass;
   meshOptions?: ConformingMeshBuildOptions;
+  mesh?: ConformingSkinnedMesh;
+  badVertices?: Uint32Array;
+  badVerticesBuffer?: ArrayBuffer;
+  autoReheat?: boolean;
+  sha256Source?: string;
+  includeManifest?: boolean;
 }
 
 export interface RigWorkerFullPackPayload {
@@ -59,8 +80,12 @@ export interface RigWorkerResponse {
   autoRigReport?: AutoRigReport;
   normalBuffer?: ArrayBuffer;
   depthBuffer?: ArrayBuffer;
+  qualityGateReport?: Stage5QualityReport;
+  reheatResult?: { updatedCount: number; elapsedMs: number };
+  rigPackManifest?: RigPackBinaryManifestV1;
   elapsedMs: number;
   error?: string;
+  errorCode?: RigWorkerErrorCode;
 }
 
 function addNonEmptyBuffer(view: ArrayBufferView | undefined | null, into: Set<Transferable>): void {
@@ -109,6 +134,14 @@ export function collectMeshTransferables(mesh: ConformingSkinnedMesh | null, int
   };
   addNonEmptyBuffer(meshExt.creaseJointData, into);
   addNonEmptyBuffer(meshExt.vertexStiffness, into);
+  addNonEmptyBuffer(mesh.faceMetaUint16, into);
+  addNonEmptyBuffer(mesh.psdDataFloat32, into);
+  addNonEmptyBuffer(mesh.isZeroAreaSlit, into);
+  addNonEmptyBuffer(mesh.triangleRole, into);
+  addNonEmptyBuffer(mesh.boneIndices2, into);
+  addNonEmptyBuffer(mesh.boneWeights2, into);
+  addNonEmptyBuffer(mesh.faceAuxAtlas?.atlasPremulRgba, into);
+  addNonEmptyBuffer(mesh.normalMapScratchRgba, into);
 
   if (mesh.inpaintedMiniAtlas) {
     addNonEmptyBuffer(mesh.inpaintedMiniAtlas.atlasRgba, into);
@@ -198,27 +231,101 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
         mesh: null,
         elapsedMs: performance.now() - t0,
         error: `Invalid rig dimensions (${String(req.width)}x${String(req.height)})`,
+        errorCode: 'INVALID_DIMENSIONS',
       });
       return;
     }
 
+    const isMeshOnlyOp = req.kind === 'run-quality-gate' || req.kind === 'reheat-region';
     const expectedByteLen = width * height * 4;
-    if (
-      !(req.rgbaBuffer instanceof ArrayBuffer) ||
-      req.rgbaBuffer.byteLength < expectedByteLen ||
-      expectedByteLen <= 0
-    ) {
+    if (!isMeshOnlyOp) {
+      if (
+        !(req.rgbaBuffer instanceof ArrayBuffer) ||
+        req.rgbaBuffer.byteLength < expectedByteLen ||
+        expectedByteLen <= 0
+      ) {
+        postWorkerResponseSafe(workerSelf, {
+          id: req.id,
+          ok: false,
+          mesh: null,
+          elapsedMs: performance.now() - t0,
+          error: 'Invalid, empty, or detached RGBA buffer',
+          errorCode: 'INVALID_BUFFER',
+        });
+        return;
+      }
+    } else if (!req.mesh) {
       postWorkerResponseSafe(workerSelf, {
         id: req.id,
         ok: false,
         mesh: null,
         elapsedMs: performance.now() - t0,
-        error: 'Invalid, empty, or detached RGBA buffer',
+        error: 'Missing mesh payload for quality gate or reheat operation',
+        errorCode: 'INVALID_BUFFER',
       });
       return;
     }
 
     try {
+      if (req.kind === 'run-quality-gate' && req.mesh) {
+        const report = evaluateStage5RigQualityGate(req.mesh, {
+          width,
+          height,
+          autoReheat: req.autoReheat ?? true,
+        });
+        req.mesh.qualityGateReport = report;
+        const xfer = new Set<Transferable>();
+        collectMeshTransferables(req.mesh, xfer);
+        const rigPackManifest =
+          req.includeManifest && req.sha256Source
+            ? buildRigPackManifestV1(req.mesh, {
+                sha256Source: req.sha256Source,
+                qualityGate: report,
+              }).manifest
+            : undefined;
+        postWorkerResponseSafe(
+          workerSelf,
+          {
+            id: req.id,
+            ok: report.passed,
+            mesh: req.mesh,
+            qualityGateReport: report,
+            rigPackManifest,
+            elapsedMs: performance.now() - t0,
+            errorCode: report.passed ? undefined : 'QUALITY_GATE_FAILED',
+            error: report.passed ? undefined : 'Stage 5 rig quality gate failed',
+          },
+          xfer,
+          req.rgbaBuffer
+        );
+        return;
+      }
+
+      if (req.kind === 'reheat-region' && req.mesh) {
+        const badVerts =
+          req.badVertices instanceof Uint32Array
+            ? req.badVertices
+            : req.badVerticesBuffer instanceof ArrayBuffer
+              ? new Uint32Array(req.badVerticesBuffer)
+              : new Uint32Array(0);
+        const reheatResult = reheatMeshRegionSPD(req.mesh, badVerts);
+        const xfer = new Set<Transferable>();
+        collectMeshTransferables(req.mesh, xfer);
+        postWorkerResponseSafe(
+          workerSelf,
+          {
+            id: req.id,
+            ok: true,
+            mesh: req.mesh,
+            reheatResult,
+            elapsedMs: performance.now() - t0,
+          },
+          xfer,
+          req.rgbaBuffer
+        );
+        return;
+      }
+
       const rgba = new Uint8ClampedArray(req.rgbaBuffer, 0, expectedByteLen);
       if (req.kind === 'build-full-pack' && req.anatomy) {
         const base = prepareRigPackBaseRGBA(rgba, width, height, req.anatomy);
@@ -228,6 +335,7 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
             ok: false,
             elapsedMs: performance.now() - t0,
             error: 'Empty or degenerate rig base buffer',
+            errorCode: 'INVALID_BUFFER',
           });
           return;
         }
@@ -244,6 +352,23 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
                 req.meshOptions
               );
         const skinnedMesh = sanitizeBuiltMesh(rawSkinned);
+        const qualityGateReport = skinnedMesh
+          ? evaluateStage5RigQualityGate(skinnedMesh, {
+              width: base.sw,
+              height: base.sh,
+              autoReheat: true,
+            })
+          : undefined;
+        if (skinnedMesh && qualityGateReport) {
+          skinnedMesh.qualityGateReport = qualityGateReport;
+        }
+        const rigPackManifest =
+          skinnedMesh && qualityGateReport && req.includeManifest && req.sha256Source
+            ? buildRigPackManifestV1(skinnedMesh, {
+                sha256Source: req.sha256Source,
+                qualityGate: qualityGateReport,
+              }).manifest
+            : undefined;
         const rawSilhouette =
           skinnedMesh ?? buildSilhouetteConformingMeshRGBA(base.filledRgba, base.sw, base.sh);
         const silhouetteMesh = sanitizeBuiltMesh(rawSilhouette);
@@ -264,6 +389,8 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
             skinnedMesh,
             silhouetteMesh,
           },
+          qualityGateReport,
+          rigPackManifest,
           elapsedMs: performance.now() - t0,
         };
         postWorkerResponseSafe(workerSelf, resp, xfer, req.rgbaBuffer);
@@ -271,12 +398,19 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
         const mesh = sanitizeBuiltMesh(
           buildConformingSkinnedMeshRGBA(rgba, width, height, req.anatomy, req.meshOptions)
         );
+        const qualityGateReport = mesh
+          ? evaluateStage5RigQualityGate(mesh, { width, height, autoReheat: true })
+          : undefined;
+        if (mesh && qualityGateReport) {
+          mesh.qualityGateReport = qualityGateReport;
+        }
         const xfer = new Set<Transferable>();
         collectMeshTransferables(mesh, xfer);
         const resp: RigWorkerResponse = {
           id: req.id,
           ok: true,
           mesh,
+          qualityGateReport,
           elapsedMs: performance.now() - t0,
         };
         postWorkerResponseSafe(workerSelf, resp, xfer, req.rgbaBuffer);
@@ -291,12 +425,19 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
             req.meshOptions
           )
         );
+        const qualityGateReport = mesh
+          ? evaluateStage5RigQualityGate(mesh, { width, height, autoReheat: true })
+          : undefined;
+        if (mesh && qualityGateReport) {
+          mesh.qualityGateReport = qualityGateReport;
+        }
         const xfer = new Set<Transferable>();
         collectMeshTransferables(mesh, xfer);
         const resp: RigWorkerResponse = {
           id: req.id,
           ok: true,
           mesh,
+          qualityGateReport,
           elapsedMs: performance.now() - t0,
         };
         postWorkerResponseSafe(workerSelf, resp, xfer, req.rgbaBuffer);
@@ -341,6 +482,7 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
           ok: false,
           elapsedMs: performance.now() - t0,
           error: 'Unknown or incomplete rig worker request',
+          errorCode: 'INTERNAL_ERROR',
         });
       }
     } catch (err) {
@@ -349,6 +491,7 @@ if (typeof self !== 'undefined' && typeof (self as unknown as { postMessage?: un
         ok: false,
         elapsedMs: performance.now() - t0,
         error: err instanceof Error ? err.message : String(err),
+        errorCode: 'INTERNAL_ERROR',
       });
     }
   };

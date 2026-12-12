@@ -70,6 +70,7 @@ export function KeycapButton({
 }: KeycapButtonProps) {
   const btnRef = useRef<HTMLButtonElement>(null);
   const rafRef = useRef<number | null>(null);
+  const rippleTimerRef = useRef<number | null>(null);
   const [ripple, setRipple] = useState<{ id: number; x: number; y: number } | null>(null);
 
   const variantClass = variant === 'graphite' ? '' : `k3d-${variant}`;
@@ -92,6 +93,10 @@ export function KeycapButton({
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      if (rippleTimerRef.current !== null) {
+        window.clearTimeout(rippleTimerRef.current);
+        rippleTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -151,7 +156,11 @@ export function KeycapButton({
       const y = e.clientY ? e.clientY - rect.top : rect.height / 2;
       const id = Date.now();
       setRipple({ id, x, y });
-      window.setTimeout(() => {
+      if (rippleTimerRef.current !== null) {
+        window.clearTimeout(rippleTimerRef.current);
+      }
+      rippleTimerRef.current = window.setTimeout(() => {
+        rippleTimerRef.current = null;
         setRipple((cur) => (cur?.id === id ? null : cur));
       }, 450);
     }
@@ -227,12 +236,22 @@ interface RefCountedBlobUrlEntry {
 
 const activeBlobImageUrls = new Map<string, RefCountedBlobUrlEntry>();
 const inFlightBlobImageLoads = new Map<string, Promise<string | null>>();
+const inFlightBlobSubscribers = new Map<string, number>();
+
+function releasePendingBlobSubscriber(cacheKey: string): void {
+  const cur = inFlightBlobSubscribers.get(cacheKey) ?? 0;
+  if (cur <= 1) {
+    inFlightBlobSubscribers.delete(cacheKey);
+  } else {
+    inFlightBlobSubscribers.set(cacheKey, cur - 1);
+  }
+}
 
 function releaseRefCountedBlobImageUrl(cacheKey: string): void {
   const entry = activeBlobImageUrls.get(cacheKey);
   if (!entry) return;
   entry.refCount = Math.max(0, entry.refCount - 1);
-  if (entry.refCount === 0) {
+  if (entry.refCount === 0 && (inFlightBlobSubscribers.get(cacheKey) ?? 0) === 0) {
     activeBlobImageUrls.delete(cacheKey);
     try {
       URL.revokeObjectURL(entry.url);
@@ -249,6 +268,7 @@ function releaseRefCountedBlobImageUrl(cacheKey: string): void {
 export function revokeAllBlobImageUrls(): number {
   const count = activeBlobImageUrls.size;
   inFlightBlobImageLoads.clear();
+  inFlightBlobSubscribers.clear();
   for (const entry of activeBlobImageUrls.values()) {
     try {
       URL.revokeObjectURL(entry.url);
@@ -306,12 +326,22 @@ export function BlobImage({
     }
 
     let loadPromise = inFlightBlobImageLoads.get(cacheKey);
+    let pendingSubActive = true;
+    inFlightBlobSubscribers.set(cacheKey, (inFlightBlobSubscribers.get(cacheKey) ?? 0) + 1);
+
     if (!loadPromise) {
-      loadPromise = (async (): Promise<string | null> => {
+      let createdPromise!: Promise<string | null>;
+      createdPromise = (async (): Promise<string | null> => {
         try {
           const blob = await loadBlobForScope(startScope, blobKey);
           if (!blob) return null;
           if (!scopeEpochGuard.isScopeCurrent(ticket) && getActiveStorageScope() !== startScope) {
+            return null;
+          }
+          if (
+            (inFlightBlobSubscribers.get(cacheKey) ?? 0) <= 0 ||
+            inFlightBlobImageLoads.get(cacheKey) !== createdPromise
+          ) {
             return null;
           }
           const alreadyCreated = activeBlobImageUrls.get(cacheKey);
@@ -326,20 +356,27 @@ export function BlobImage({
           });
           return createdUrl;
         } finally {
-          inFlightBlobImageLoads.delete(cacheKey);
+          if (inFlightBlobImageLoads.get(cacheKey) === createdPromise) {
+            inFlightBlobImageLoads.delete(cacheKey);
+          }
         }
       })();
-      inFlightBlobImageLoads.set(cacheKey, loadPromise);
+      loadPromise = createdPromise;
+      inFlightBlobImageLoads.set(cacheKey, createdPromise);
     }
 
     void loadPromise.then((resolvedUrl) => {
+      if (pendingSubActive) {
+        pendingSubActive = false;
+        releasePendingBlobSubscriber(cacheKey);
+      }
       if (!resolvedUrl) {
         if (!cancelled) setUrl(null);
         return;
       }
       const entry = activeBlobImageUrls.get(cacheKey);
       if (cancelled || (!scopeEpochGuard.isScopeCurrent(ticket) && getActiveStorageScope() !== startScope)) {
-        if (entry && entry.refCount === 0) {
+        if (entry && entry.refCount === 0 && (inFlightBlobSubscribers.get(cacheKey) ?? 0) === 0) {
           activeBlobImageUrls.delete(cacheKey);
           try {
             URL.revokeObjectURL(entry.url);
@@ -358,7 +395,12 @@ export function BlobImage({
 
     return () => {
       cancelled = true;
+      if (pendingSubActive) {
+        pendingSubActive = false;
+        releasePendingBlobSubscriber(cacheKey);
+      }
       if (acquired) {
+        acquired = false;
         releaseRefCountedBlobImageUrl(cacheKey);
       }
     };

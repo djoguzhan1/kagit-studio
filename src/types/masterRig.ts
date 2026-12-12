@@ -1,4 +1,10 @@
 import type { CustomSlitLine, UniversalCreatureClass } from '../engine/conformingMeshEngine';
+import type {
+  GestureOverlayId,
+  ListenerReactionId,
+  PersonalityTrait,
+  StanceGaitId,
+} from './film';
 
 /**
  * INKTROPE V4 — Multi-View 360° 2.5D Character Master Rig Types.
@@ -42,6 +48,111 @@ export interface RigViewSlot {
   width: number;
   height: number;
   createdAt: number;
+  /** Optional turnaround reference scale ratio relative to canonical Front view */
+  refScaleRatio?: number;
+  /** Optional detected character facing sign (-1 left, 0 front/unknown, +1 right) */
+  facingSign?: -1 | 0 | 1;
+  /** Optional 2D facial landmark coordinates in normalized UV [u0, v0, ...] */
+  faceLandmarks?: Float32Array;
+}
+
+export type FacePartRole =
+  | 0 // SKIN_SHELL (incl. B_open_cavity upper_teeth above Gamma_split)
+  | 1 // EYE_SOCKET_L (and eyes 0, 2 for N >= 3)
+  | 2 // EYE_SOCKET_R (and eyes 1, 3 for N >= 3)
+  | 3 // MOUTH_CAVITY (z < SKIN_SHELL; zero-area at rest for Mod A)
+  | 4 // RIGID_ACCESSORY (hats, crowns, horns, glasses frames: headVertIdPlus1 = 0, cranialSquash = 1)
+  | 5 // BACK_SHELL_HEAD (Level 2 V^- duplicate)
+  | 6 // OVERLAY_BANGS (hair bangs crossing eyes/brows; blink = 0)
+  | 7; // BROW_OVERLAY (isolated brow strokes above bangs; brow_* deltas only)
+
+export type HeadRigidityMode = 'elastic' | 'semi_rigid' | 'rigid_plate';
+
+export type EyeCapability =
+  | 'standard_pair'
+  | 'anime_multitone'
+  | 'dot_ink'
+  | 'led_visor'
+  | 'glasses_clear'
+  | 'cyclops'
+  | 'multi_eye'
+  | 'none';
+
+export type MouthRealityMode =
+  | 'A_closed_line'
+  | 'B_open_cavity'
+  | 'C_none_or_occluded'
+  | 'D_custom_sheet';
+
+export type MouthCapability =
+  | MouthRealityMode
+  | 'beak_hinge'
+  | 'muzzle_jaw_hinge'
+  | 'mech_jaw_plate'
+  | 'visor_eq_vent'
+  | 'delicate_cel_slit';
+
+export interface FacialCapability {
+  eyeCapability: EyeCapability;
+  mouthCapability: MouthCapability;
+  hasExplicitFace: boolean;
+  eyeCount: number;
+  allowSyntheticEyes: false;
+  allowSyntheticMouth: false;
+}
+
+export interface EyeLandmarkSpec {
+  id: number;
+  centerUV: { x: number; y: number };
+  radiusIso: number;
+  ring8UV: Float32Array;
+  blinkAxisRad: number;
+  placement: 'frontal' | 'lateral_left' | 'lateral_right' | 'central';
+  visualKind: 'organic_sclera' | 'dot_ink' | 'led_visor' | 'anime_multitone';
+  maxGazeShiftUV: { du: number; dv: number };
+  hasExistingBrow: boolean;
+  hasExistingLidCrease: boolean;
+}
+
+export interface FacialArchetypeProfile {
+  archetypeTag:
+    | 'humanoid_cel'
+    | 'anime_stylized'
+    | 'robot_visor'
+    | 'avian_beaked'
+    | 'quadruped_snout'
+    | 'transparent_lineart'
+    | 'cyclops_single'
+    | 'multi_eye'
+    | 'faceless_organic'
+    | 'faceless_vehicle';
+  rigidityMode: HeadRigidityMode;
+  cranialRigidity: number;
+  isRigidMechanical: boolean;
+  isTransparentLineart: boolean;
+  isRobedHumanoid: boolean;
+  capability: FacialCapability;
+  eyes: EyeLandmarkSpec[];
+  browLeftUV: Float32Array;
+  browRightUV: Float32Array;
+  mouthRealityMode: MouthRealityMode;
+  mouthCenterUV: { x: number; y: number };
+  mouthBoxUV: { cx: number; cy: number; invW: number; invH: number };
+  visorBoxUV?: { cx: number; cy: number; halfW: number; halfH: number; cornerR: number } | null;
+  eyewearType: 'none' | 'clear_glasses' | 'sunglasses';
+  occluderKind: 'none' | 'beard' | 'scarf' | 'mask' | 'mustache';
+  headBoneIdx: number;
+  jawBoneIdx: number;
+  headOpaqueRatio: number;
+  grainSigma: number;
+  stylePalette: {
+    inkRgba: [number, number, number, number];
+    cavityRgba: [number, number, number, number];
+    tongueRgba: [number, number, number, number];
+    teethRgba: [number, number, number, number];
+    backHeadFillRgba: [number, number, number, number];
+    inkWidthPx: number;
+  };
 }
 
 export type CustomMouthKey = 'closed' | 'A' | 'E' | 'O' | 'U' | 'smile';
@@ -68,6 +179,30 @@ export interface WeightStroke {
   strength: number;
 }
 
+export interface RigidAccessoryClearance {
+  hasGlasses: boolean;
+  hasHat: boolean;
+  crownHeightNorm: number;
+  visorForwardOffsetNorm: number;
+}
+
+export interface CharacterPersonalityConfig {
+  trait: PersonalityTrait;
+  energyScale?: number;
+  postureBiasRad?: number;
+  blinkRateMul?: number;
+}
+
+export interface ActingTrackSpec {
+  stance: StanceGaitId;
+  gesture: GestureOverlayId;
+  personality: PersonalityTrait;
+  listenerReaction: ListenerReactionId;
+  accessoryClearance?: RigidAccessoryClearance;
+  gazeLockMode?: 'auto' | 'target-locked';
+  allowDoubleBlink?: boolean;
+}
+
 export interface CharacterMasterRig {
   id: string;
   name: string;
@@ -82,6 +217,11 @@ export interface CharacterMasterRig {
   weightStrokes?: Array<{ region: number; x: number; y: number; radius: number; strength: number }>;
   /** Optional artist-drawn mouth/eye sprite replacements */
   faceSprites?: CustomFaceSprites;
+  /** Optional Faz 4B acting defaults and rigid accessory clearance */
+  actingProfile?: {
+    defaultPersonality?: PersonalityTrait;
+    accessoryClearance?: RigidAccessoryClearance;
+  };
   updatedAt: number;
 }
 

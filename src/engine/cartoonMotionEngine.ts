@@ -1,5 +1,6 @@
 import type { MeshFrameOffsets, MeshPin } from '../types/studio';
 import type { FilmEmotionId, VisemeId } from '../types/film';
+import type { CustomMouthKey, FacialArchetypeProfile } from '../types/masterRig';
 import {
   drawCroppedPartInActorBounds,
   solveTwoBoneIK,
@@ -7,6 +8,7 @@ import {
   type SegmentedLimbPart,
   type Vec2,
 } from './skeletonSkinEngine';
+import type { ConformingSkinnedMesh } from './conformingMeshEngine';
 import {
   evaluateArchetypeSilhouetteMesh,
   evaluateConformingSkinnedMesh,
@@ -14,14 +16,38 @@ import {
 import {
   renderConformingMeshAuto,
   renderConformingMeshWebGLGpuSkinned,
+  type RenderSkinnedMeshOptions,
 } from './webglSkinnedRenderer';
 import {
   evaluateUniversalCreatureMesh,
+  getCreatureHeadBoneIdx,
   UNIVERSAL_CREATURE_CATALOG,
+  type EvaluatedUniversalCreatureResult,
   type UniversalActionId,
 } from './universalCreatureRig';
-import type { KlausLightConfig } from './cpuRasterizer';
+import type { FaceRuntimeCpuParams, KlausLightConfig } from './cpuRasterizer';
 import { probeSoftwareRenderer } from './deviceTierEngine';
+import { SQUASH_SPEC, unwrapAngleNear, type GpuBoneTransform2D } from './renderParitySpec';
+import { buildFaceBlendshapeBank, type FaceBlendshapeBank } from './faceBlendshapeEngine';
+import {
+  CUSTOM_MOUTH_KEY_ORDER,
+  FACE_ARCHETYPE_FLAG_HAS_MOUTH_CAVITY_TILE,
+  FACE_ARCHETYPE_FLAG_HAS_SCLERA_TILES,
+  FACIAL_FRAME_BLOCK_FLOATS,
+  createFacialActingState,
+  evaluateFaceRuntimeStateZeroGC,
+  selectCustomMouthKey,
+  type FacialActingState,
+} from './facialActingEngine';
+
+declare module './skeletonSkinEngine' {
+  export interface RiggedCharacterPack {
+    useGpuFacePipeline?: boolean;
+    hasGpuFaceMorphs?: boolean;
+    faceMorphBank?: FaceBlendshapeBank | null;
+    facialActingState?: FacialActingState | null;
+  }
+}
 
 export type CartoonMoodId = 'natural' | 'joy' | 'cool' | 'sneak' | 'sprint';
 export type PrestonBlairViseme = VisemeId;
@@ -59,6 +85,7 @@ export interface DrawingAnatomy {
   footRightX: number; // 0..1
   groundV: number; // 0.85..0.99 actual bottom pixel contact line
   bipedal: boolean; // true if distinct left/right leg stance detected
+  isRobedHumanoid?: boolean; // true if non-bipedal silhouette has neck/shoulders + flared robe/skirt
 }
 
 export interface ArticulatedCartoonPose {
@@ -300,7 +327,7 @@ export function blendArticulatedPosesWithArc(
     lerp(fromPose.squashY, toPose.squashY, w) -
     bAnt * 0.03 * poseDelta +
     bOvr * 0.016 * poseDelta;
-  const squashY = Math.max(0.75, Math.min(1.25, rawSquashY));
+  const squashY = Math.max(SQUASH_SPEC.MIN_Y, Math.min(SQUASH_SPEC.MAX_Y, rawSquashY));
   const squashX = 1 / squashY;
 
   return {
@@ -491,8 +518,10 @@ export function analyzeDrawingAnatomyFromPixels(
   const bandMaxX = new Float32Array(bands).fill(0);
 
   let totalMass = 0;
+  let solidMass = 0;
   let totalSumX = 0;
   let maxOpaqueY = 0;
+  let solidMaxY = 0;
   let minOpaqueY = height - 1;
 
   // Bottom leg split detection (for bipedal vs single-base detection)
@@ -513,6 +542,8 @@ export function analyzeDrawingAnatomyFromPixels(
       if (a < 28) continue;
       const u = x / Math.max(1, width - 1);
       totalMass++;
+      if (a >= 200) solidMass++;
+      if (a >= 135 && y > solidMaxY) solidMaxY = y;
       totalSumX += u;
       if (y > maxOpaqueY) maxOpaqueY = y;
       if (y < minOpaqueY) minOpaqueY = y;
@@ -526,9 +557,16 @@ export function analyzeDrawingAnatomyFromPixels(
 
   if (totalMass < 12) return def;
 
+  const mostlySolid = solidMass > totalMass * 0.5;
+  const effectiveMaxY =
+    mostlySolid && solidMaxY > minOpaqueY + (maxOpaqueY - minOpaqueY) * 0.72
+      ? solidMaxY
+      : maxOpaqueY;
+  const legAlphaMin = mostlySolid ? 128 : 28;
+
   const centerX = Math.max(0.28, Math.min(0.72, totalSumX / totalMass));
   const topV = minOpaqueY / Math.max(1, height - 1);
-  const groundV = Math.max(0.75, Math.min(0.99, maxOpaqueY / Math.max(1, height - 1)));
+  const groundV = Math.max(0.75, Math.min(0.99, effectiveMaxY / Math.max(1, height - 1)));
   const spanV = Math.max(0.25, groundV - topV);
 
   // Locate head center in top 32% of actual drawn height
@@ -589,19 +627,66 @@ export function analyzeDrawingAnatomyFromPixels(
   }
 
   // Analyze bottom 26% of drawn height for foot locations & TRUE transparent leg-gap bipedal check!
+  // Also tolerate soft residual base shadows (translucent or pale neutral shadow between darker/colored ankles/feet)
   const legStartY = Math.floor((topV + spanV * 0.72) * (height - 1));
-  const legEndY = Math.min(maxOpaqueY, Math.floor((topV + spanV * 0.95) * (height - 1)));
+  const thighStartY = Math.floor((topV + spanV * 0.62) * (height - 1));
+  const legEndY = Math.min(effectiveMaxY, Math.floor((topV + spanV * 0.95) * (height - 1)));
   let legSplitRows = 0;
   let legTestedRows = 0;
-  for (let y = legStartY; y <= maxOpaqueY; y += stepY) {
+  let shadowAwareSplitRows = 0;
+  let upperLegSplitRows = 0;
+  let upperLegTestedRows = 0;
+
+  for (let y = thighStartY; y < legStartY; y += stepY) {
     let rowMinX = width;
     let rowMaxX = -1;
     for (let x = 0; x < width; x += stepX) {
-      const a = rgba[(y * width + x) * 4 + 3];
-      if (a < 28) continue;
+      if (rgba[(y * width + x) * 4 + 3] < legAlphaMin) continue;
+      if (x < rowMinX) rowMinX = x;
+      if (x > rowMaxX) rowMaxX = x;
+    }
+    if (rowMaxX - rowMinX >= Math.max(6, width * 0.08)) {
+      upperLegTestedRows++;
+      const midStart = Math.round(rowMinX + (rowMaxX - rowMinX) * 0.28);
+      const midEnd = Math.round(rowMinX + (rowMaxX - rowMinX) * 0.72);
+      let gapPx = 0;
+      for (let x = midStart; x <= midEnd; x += Math.max(1, stepX)) {
+        if (rgba[(y * width + x) * 4 + 3] < legAlphaMin) gapPx++;
+      }
+      if (gapPx >= 2) upperLegSplitRows++;
+    }
+  }
+
+  for (let y = legStartY; y <= effectiveMaxY; y += stepY) {
+    let rowMinX = width;
+    let rowMaxX = -1;
+    let nonShadowMinX = width;
+    let nonShadowMaxX = -1;
+    let leftNonShadow = 0;
+    let rightNonShadow = 0;
+    let rowMidShadow = 0;
+    let rowMidAll = 0;
+
+    for (let x = 0; x < width; x += stepX) {
+      const o = (y * width + x) * 4;
+      const a = rgba[o + 3];
+      if (a < legAlphaMin) continue;
       if (x < rowMinX) rowMinX = x;
       if (x > rowMaxX) rowMaxX = x;
       const u = x / Math.max(1, width - 1);
+      const r = rgba[o];
+      const g = rgba[o + 1];
+      const b = rgba[o + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      const isPaleNeutralShadow =
+        sat <= 28 && ((a < 235 && lum >= 150) || (lum >= 166 && lum <= 228));
+      if (!isPaleNeutralShadow) {
+        if (x < nonShadowMinX) nonShadowMinX = x;
+        if (x > nonShadowMaxX) nonShadowMaxX = x;
+        if (u < centerX - 0.04) leftNonShadow++;
+        else if (u > centerX + 0.04) rightNonShadow++;
+      }
       if (u < centerX - 0.04) {
         botLeftMass++;
         botLeftSumX += u;
@@ -609,9 +694,15 @@ export function analyzeDrawingAnatomyFromPixels(
         botRightMass++;
         botRightSumX += u;
       } else {
-        botMidMass++;
+        rowMidAll++;
+        if (isPaleNeutralShadow) rowMidShadow++;
+        else botMidMass++;
       }
     }
+    if (leftNonShadow === 0 || rightNonShadow === 0) {
+      botMidMass += rowMidShadow;
+    }
+
     // Check whether this leg-zone row has a genuine transparent air gap between left & right legs
     // (Prevents solid ghosts, blobs, and flared A-line dresses from falsely testing bipedal = true!)
     if (y <= legEndY && rowMaxX - rowMinX >= Math.max(6, width * 0.08)) {
@@ -620,9 +711,31 @@ export function analyzeDrawingAnatomyFromPixels(
       const midEnd = Math.round(rowMinX + (rowMaxX - rowMinX) * 0.72);
       let gapPx = 0;
       for (let x = midStart; x <= midEnd; x += Math.max(1, stepX)) {
-        if (rgba[(y * width + x) * 4 + 3] < 28) gapPx++;
+        if (rgba[(y * width + x) * 4 + 3] < legAlphaMin) gapPx++;
       }
-      if (gapPx >= 2) legSplitRows++;
+      if (gapPx >= 2) {
+        legSplitRows++;
+      } else if (
+        leftNonShadow > 0 &&
+        rightNonShadow > 0 &&
+        nonShadowMaxX - nonShadowMinX >= Math.max(6, width * 0.08)
+      ) {
+        const nsMid0 = Math.round(nonShadowMinX + (nonShadowMaxX - nonShadowMinX) * 0.28);
+        const nsMid1 = Math.round(nonShadowMinX + (nonShadowMaxX - nonShadowMinX) * 0.72);
+        let nsGapPx = 0;
+        for (let x = nsMid0; x <= nsMid1; x += Math.max(1, stepX)) {
+          const o = (y * width + x) * 4;
+          const pa = rgba[o + 3];
+          if (pa < legAlphaMin) {
+            nsGapPx++;
+          } else {
+            const lum = 0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2];
+            const sat = Math.max(rgba[o], rgba[o + 1], rgba[o + 2]) - Math.min(rgba[o], rgba[o + 1], rgba[o + 2]);
+            if (sat <= 28 && ((pa < 235 && lum >= 150) || (lum >= 166 && lum <= 228))) nsGapPx++;
+          }
+        }
+        if (nsGapPx >= 2) shadowAwareSplitRows++;
+      }
     }
   }
 
@@ -638,12 +751,86 @@ export function analyzeDrawingAnatomyFromPixels(
     botLeftMass > 2 ? Math.max(0.12, Math.min(centerX - 0.06, botLeftSumX / botLeftMass)) : centerX - 0.13;
   const footRightX =
     botRightMass > 2 ? Math.min(0.88, Math.max(centerX + 0.06, botRightSumX / botRightMass)) : centerX + 0.13;
-  const hasRealLegGap = legTestedRows > 0 && legSplitRows >= Math.max(2, Math.floor(legTestedRows * 0.34));
+  const effectiveShadowSplits =
+    legSplitRows + upperLegSplitRows >= 2 ? shadowAwareSplitRows : 0;
+  const hasRealLegGap =
+    (legTestedRows > 0 && legSplitRows + effectiveShadowSplits >= Math.max(2, Math.floor(legTestedRows * 0.34))) ||
+    (upperLegTestedRows >= 3 && upperLegSplitRows >= Math.max(2, Math.floor(upperLegTestedRows * 0.5)));
   const bipedal =
     botLeftMass > 2 &&
     botRightMass > 2 &&
     hasRealLegGap &&
     botMidMass < (botLeftMass + botRightMass) * 0.75;
+
+  // FR-09: Robed humanoid / flowing dress detection (preserves bipedal === false on solid gowns/skirts)
+  let bboxMinU = 1;
+  let bboxMaxU = 0;
+  for (let bi = 0; bi < bands; bi++) {
+    if (bandCount[bi] === 0) continue;
+    if (bandMinX[bi] < bboxMinU) bboxMinU = bandMinX[bi];
+    if (bandMaxX[bi] > bboxMaxU) bboxMaxU = bandMaxX[bi];
+  }
+  const bboxW = Math.max(1, (bboxMaxU - bboxMinU) * Math.max(1, width - 1));
+  const bboxH = Math.max(1, effectiveMaxY - minOpaqueY);
+  const aspect = bboxW / Math.max(1, bboxH);
+  const centerPxX = Math.max(0, Math.min(width - 1, Math.round(centerX * (width - 1))));
+  const measureContigCentralSpan = (
+    relV0: number,
+    relV1: number,
+    minAlpha = 28
+  ): { avgSpan: number; minSpan: number; solidFrac: number } => {
+    const y0 = Math.max(0, minOpaqueY + Math.floor(relV0 * bboxH));
+    const y1 = Math.min(effectiveMaxY, minOpaqueY + Math.ceil(relV1 * bboxH));
+    let spanSum = 0;
+    let minSpan = 1;
+    let solidRows = 0;
+    let rows = 0;
+    const seedSearchRad = Math.max(4, Math.round(width * 0.03));
+    for (let y = y0; y <= y1; y += stepY) {
+      const rowOff = y * width;
+      let seedX = -1;
+      for (let dx = 0; dx <= seedSearchRad && seedX < 0; dx++) {
+        if (centerPxX + dx < width && rgba[(rowOff + centerPxX + dx) * 4 + 3] >= minAlpha) seedX = centerPxX + dx;
+        else if (centerPxX - dx >= 0 && rgba[(rowOff + centerPxX - dx) * 4 + 3] >= minAlpha) seedX = centerPxX - dx;
+      }
+      if (seedX < 0) continue;
+      let lx = seedX;
+      let rx = seedX;
+      while (lx > 0 && rgba[(rowOff + lx - 1) * 4 + 3] >= minAlpha) lx--;
+      while (rx + 1 < width && rgba[(rowOff + rx + 1) * 4 + 3] >= minAlpha) rx++;
+      const span = Math.min(1, (rx - lx + 1) / bboxW);
+      rows++;
+      spanSum += span;
+      if (span < minSpan) minSpan = span;
+      if (rx - lx + 1 >= Math.max(6, bboxW * 0.12)) solidRows++;
+    }
+    return {
+      avgSpan: rows > 0 ? spanSum / rows : 0,
+      minSpan: rows > 0 ? minSpan : 0,
+      solidFrac: rows > 0 ? solidRows / rows : 0,
+    };
+  };
+  const headContig = measureContigCentralSpan(0.04, 0.24);
+  const upBand = measureContigCentralSpan(0.14, 0.34);
+  const neckBand = measureContigCentralSpan(0.22, 0.38);
+  const midBand = measureContigCentralSpan(0.42, 0.64);
+  const hipBand = measureContigCentralSpan(0.48, 0.74);
+  const waistBand = measureContigCentralSpan(0.48, 0.58);
+  const hemBandA = measureContigCentralSpan(0.74, 0.88, legAlphaMin);
+  const hemBandB = measureContigCentralSpan(0.80, 0.92, legAlphaMin);
+  const neckSpan = neckBand.minSpan > 0 ? Math.min(neckBand.avgSpan, neckBand.minSpan * 1.15) : neckBand.avgSpan;
+  const hemSpan = Math.max(hemBandA.avgSpan, hemBandB.avgSpan);
+  const hemSolidFrac = Math.max(hemBandA.solidFrac, hemBandB.solidFrac);
+  const hasNeckPinch = neckSpan > 0 && neckSpan < Math.max(upBand.avgSpan, hipBand.avgSpan, hemSpan) * 0.75;
+  const hasNeckAndShoulders = hasNeckPinch && upBand.avgSpan < Math.max(midBand.avgSpan, hemSpan) * 1.15;
+  const skirtFlareRatio = hemSpan / Math.max(0.05, waistBand.avgSpan);
+  const isRobedHumanoid =
+    !bipedal &&
+    hasNeckAndShoulders &&
+    hemSolidFrac >= 0.65 &&
+    skirtFlareRatio > 1.45 &&
+    headContig.avgSpan < hemSpan * 0.82 &&
+    aspect < 1.12;
 
   const safeHandLeftX = handLeftX < 0.9 ? Math.max(0.06, Math.min(centerX - 0.12, handLeftX)) : centerX - 0.28;
   const safeHandRightX = handRightX > 0.1 ? Math.min(0.94, Math.max(centerX + 0.12, handRightX)) : centerX + 0.28;
@@ -672,6 +859,7 @@ export function analyzeDrawingAnatomyFromPixels(
     footRightX,
     groundV,
     bipedal,
+    isRobedHumanoid,
   };
 }
 
@@ -769,7 +957,7 @@ export function evaluateCartoonDancePose(
         rightArmAngle = 0.35 * (1 - u) - 0.4 * Math.max(0, damp);
       }
 
-      squashY = Math.max(0.78, Math.min(1.22, squashY));
+      squashY = Math.max(SQUASH_SPEC.MIN_Y, Math.min(SQUASH_SPEC.MAX_Y, squashY));
       return {
         hipShiftX: 0,
         hipLiftY,
@@ -1050,7 +1238,7 @@ export function evaluateCartoonDancePose(
     rightArmAngle = 0.4 * (1 - u) - 0.35 * Math.max(0, damp);
   }
 
-  squashY = Math.max(0.8, Math.min(1.2, squashY));
+  squashY = Math.max(SQUASH_SPEC.MIN_Y, Math.min(SQUASH_SPEC.MAX_Y, squashY));
   return {
     hipShiftX: 0,
     hipLiftY,
@@ -1145,9 +1333,9 @@ export function evaluateCartoonRainWalkPose(
   const st = clamp01(startle);
   const squashAmp = mood === 'sprint' ? 0.085 : mood === 'natural' ? 0.032 : 0.062;
   const squashY = Math.max(
-    0.85,
+    SQUASH_SPEC.MIN_Y,
     Math.min(
-      1.15,
+      SQUASH_SPEC.MAX_Y,
       1 - downSquash * squashAmp + Math.max(0, hipY) * (mood === 'natural' ? 0.016 : 0.032) + breath * 0.01 + st * 0.12
     )
   );
@@ -1389,17 +1577,27 @@ export function deformArticulatedVertex(
     }
   }
 
-  // 4. Articulated Legs: Ground-Locked Stance + Curved Passing-Pose Foot Lift!
+  // 4. Articulated Legs: Piecewise-Linear Hip->Knee->Ankle Articulation (Zero Cubic S-Wave!)
   if (v > anatomy.hipV) {
-    const legT = clamp01((v - anatomy.hipV) / Math.max(0.12, gV - anatomy.hipV));
-    const smoothLeg = legT * legT * (3 - 2 * legT);
+    const hipV = anatomy.hipV;
+    const kneeV = (hipV + gV) * 0.5;
     const isLeft = u < cx;
     const stride = isLeft ? pose.leftLegStride : pose.rightLegStride;
     const lift = isLeft ? pose.leftFootLift : pose.rightFootLift;
-    // Knee bends subtly forward during passing lift, foot glides horizontally along stride
-    bx += stride * smoothLeg * 0.135;
-    // Planted foot (lift === 0) stays STRICTLY on gV! Swinging foot arcs cleanly upward!
-    by -= lift * smoothLeg * 0.095;
+    const ankleOffX = stride * 0.135;
+    const ankleOffY = -lift * 0.095;
+    const kneeLeadX = lift > 0.001 ? lift * 0.022 : 0;
+    const kneeOffX = ankleOffX * 0.5 + kneeLeadX;
+    const kneeOffY = ankleOffY * 0.48;
+    if (v <= kneeV) {
+      const thighT = clamp01((v - hipV) / Math.max(0.06, kneeV - hipV));
+      bx += kneeOffX * thighT;
+      by += kneeOffY * thighT;
+    } else {
+      const shinT = clamp01((v - kneeV) / Math.max(0.06, gV - kneeV));
+      bx += kneeOffX + (ankleOffX - kneeOffX) * shinT;
+      by += kneeOffY + (ankleOffY - kneeOffY) * shinT;
+    }
   }
 
   // 5. Rigid Skull Protection (rotates & translates cleanly around neck pivot — ZERO melting face!)
@@ -1437,8 +1635,8 @@ export function deformArticulatedVertex(
   }
 
   return {
-    x: Math.max(-0.35, Math.min(1.35, bx)),
-    y: Math.max(-0.55, Math.min(1.25, by)),
+    x: Math.max(-0.65, Math.min(1.65, bx)),
+    y: Math.max(-0.85, Math.min(1.55, by)),
   };
 }
 
@@ -1505,8 +1703,8 @@ export function renderArticulatedCharacter(
   footLeftScreen: { x: number; y: number };
   footRightScreen: { x: number; y: number };
 } {
-  const cols = opts?.cols ?? 12;
-  const rows = opts?.rows ?? 12;
+  const cols = Math.max(2, opts?.cols ?? 12);
+  const rows = Math.max(2, opts?.rows ?? 12);
   const boilAmt = opts?.boilAmount ?? 0.35;
   const boilTick = opts?.boilTick ?? 0;
 
@@ -1535,10 +1733,10 @@ export function renderArticulatedCharacter(
       const p10 = verts[i10];
       const p01 = verts[i01];
       const p11 = verts[i11];
-      const su0 = (c / cols) * aw;
-      const sv0 = (r / rows) * ah;
-      const su1 = ((c + 1) / cols) * aw;
-      const sv1 = ((r + 1) / rows) * ah;
+      const su0 = Math.max(0, Math.min(aw, (c / cols) * aw));
+      const sv0 = Math.max(0, Math.min(ah, (r / rows) * ah));
+      const su1 = Math.max(su0, Math.min(aw, ((c + 1) / cols) * aw));
+      const sv1 = Math.max(sv0, Math.min(ah, ((r + 1) / rows) * ah));
       drawSeamFreeTriangle(ctx, actor, su0, sv0, su1, sv0, su0, sv1, p00.x, p00.y, p10.x, p10.y, p01.x, p01.y);
       drawSeamFreeTriangle(ctx, actor, su1, sv0, su1, sv1, su0, sv1, p10.x, p10.y, p11.x, p11.y, p01.x, p01.y);
     }
@@ -1558,130 +1756,6 @@ export function renderArticulatedCharacter(
 }
 
 export type CustomMouthBitmapRecord = Partial<Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>>;
-
-/** Draws an expressive 6-shape hand-drawn cartoon mouth (or artist custom mouth sprite) with drawn-mouth underlay masking */
-export function drawCartoonMouth(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  scale: number,
-  viseme: VisemeId,
-  mouthOpen: number,
-  tiltRad: number,
-  opts?: {
-    maskUnderlayColor?: string;
-    hasDrawnMouth?: boolean;
-    customMouths?: CustomMouthBitmapRecord;
-  }
-) {
-  const isSilentClosed = viseme === 'closed' || mouthOpen < 0.06;
-  const customMouths = opts?.customMouths;
-  const mappedKey: 'closed' | 'A' | 'E' | 'O' = isSilentClosed
-    ? 'closed'
-    : viseme === 'AA'
-      ? 'A'
-      : viseme === 'EE' || viseme === 'FV'
-        ? 'E'
-        : 'O';
-  const customSprite = isSilentClosed
-    ? customMouths?.closed
-    : customMouths?.[mappedKey] ?? customMouths?.A ?? customMouths?.O ?? customMouths?.E;
-
-  if (isSilentClosed && !customSprite) return;
-
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(tiltRad);
-  const s = Math.max(0.7, Math.min(1.45, scale));
-
-  // Mask existing static drawn mouth with soft-edged skin/face ellipse so double-mouth NEVER appears!
-  if (opts?.hasDrawnMouth && (mouthOpen > 0.08 || Boolean(customSprite))) {
-    const maskCol = opts.maskUnderlayColor || '#F6E8D5';
-    const mRx = Math.max(16, 18.5 * s);
-    const mRy = Math.max(11, 12.5 * s);
-    const prevAlpha = ctx.globalAlpha;
-    ctx.fillStyle = maskCol;
-    for (const [mult, alpha] of [
-      [1.30, 0.36],
-      [1.14, 0.72],
-      [0.98, 1.0],
-    ] as const) {
-      ctx.globalAlpha = prevAlpha * alpha;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, mRx * mult, mRy * mult, 0, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.globalAlpha = prevAlpha;
-  }
-
-  if (customSprite) {
-    const rawDim = customSprite as { width?: number; height?: number; naturalWidth?: number; naturalHeight?: number };
-    const iw = Math.max(1, rawDim.naturalWidth ?? rawDim.width ?? 64);
-    const ih = Math.max(1, rawDim.naturalHeight ?? rawDim.height ?? 48);
-    const drawW = Math.max(20, 30 * s * (isSilentClosed ? 0.92 : 0.96 + Math.min(0.35, mouthOpen * 0.28)));
-    const drawH = drawW * (ih / iw);
-    ctx.drawImage(customSprite, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
-    ctx.restore();
-    return;
-  }
-
-  let rx = 11 * s;
-  let ry = 4 * s;
-  let showTeeth = false;
-  let showTongue = false;
-
-  if (viseme === 'AA') {
-    rx = (13 + mouthOpen * 7) * s;
-    ry = (10 + mouthOpen * 9) * s;
-    showTeeth = true;
-    showTongue = true;
-  } else if (viseme === 'OH') {
-    rx = (10 + mouthOpen * 5) * s;
-    ry = (11 + mouthOpen * 7) * s;
-    showTongue = true;
-  } else if (viseme === 'OO') {
-    rx = (7 + mouthOpen * 3) * s;
-    ry = (7.5 + mouthOpen * 4) * s;
-  } else if (viseme === 'EE') {
-    rx = (15 + mouthOpen * 6) * s;
-    ry = (5.5 + mouthOpen * 4) * s;
-    showTeeth = true;
-  } else if (viseme === 'FV') {
-    rx = 12 * s;
-    ry = 3.8 * s;
-    showTeeth = true;
-  }
-
-  // Crisp studio outline halo so mouth reads cleanly on dark OR light sketches
-  ctx.fillStyle = '#1E1614';
-  ctx.strokeStyle = '#FAF6EE';
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-
-  ctx.save();
-  ctx.clip();
-  if (showTeeth) {
-    ctx.fillStyle = '#FFFDF7';
-    ctx.fillRect(-rx, -ry, rx * 2, ry * 0.48);
-  }
-  if (showTongue) {
-    ctx.fillStyle = '#E54D2E';
-    ctx.beginPath();
-    ctx.ellipse(0, ry * 0.65, rx * 0.68, ry * 0.52, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  ctx.restore();
-
-  ctx.strokeStyle = '#1C1917';
-  ctx.lineWidth = 1.8;
-  ctx.beginPath();
-  ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.restore();
-}
 
 // ============================================================================
 // 6. MULTI-LAYER 2-BONE IK CHARACTER RENDERER (TRUE BENDING KNEES & ELBOWS!)
@@ -1829,10 +1903,10 @@ function renderTwoBoneLimb(
 
   const cropSpanU = Math.max(1e-6, patch.cropU1 - patch.cropU0);
   const cropSpanV = Math.max(1e-6, patch.cropV1 - patch.cropV0);
-  const su0 = Math.max(patch.cropU0, part.u0 - 0.03);
-  const sv0 = Math.max(patch.cropV0, part.v0 - 0.03);
-  const su1 = Math.min(patch.cropU1, part.u1 + 0.03);
-  const sv1 = Math.min(patch.cropV1, part.v1 + 0.03);
+  const su0 = Math.max(0, patch.cropU0, part.u0 - 0.03);
+  const sv0 = Math.max(0, patch.cropV0, part.v0 - 0.03);
+  const su1 = Math.min(1, patch.cropU1, part.u1 + 0.03);
+  const sv1 = Math.min(1, patch.cropV1, part.v1 + 0.03);
   if (su1 <= su0 || sv1 <= sv0) return;
 
   // Precompute invariants for hot-loop 5x7 curved mesh evaluation
@@ -1918,38 +1992,18 @@ function renderTwoBoneLimb(
       const vCell0 = sv0 + (r / rows) * (sv1 - sv0);
       const uCell1 = su0 + ((c + 1) / cols) * (su1 - su0);
       const vCell1 = sv0 + ((r + 1) / rows) * (sv1 - sv0);
-      const x0 = ((uCell0 - patch.cropU0) / cropSpanU) * patch.cropW;
-      const y0 = ((vCell0 - patch.cropV0) / cropSpanV) * patch.cropH;
-      const x1 = ((uCell1 - patch.cropU0) / cropSpanU) * patch.cropW;
-      const y1 = ((vCell1 - patch.cropV0) / cropSpanV) * patch.cropH;
+      const x0 = Math.max(0, Math.min(patch.cropW, ((uCell0 - patch.cropU0) / cropSpanU) * patch.cropW));
+      const y0 = Math.max(0, Math.min(patch.cropH, ((vCell0 - patch.cropV0) / cropSpanV) * patch.cropH));
+      const x1 = Math.max(x0, Math.min(patch.cropW, ((uCell1 - patch.cropU0) / cropSpanU) * patch.cropW));
+      const y1 = Math.max(y0, Math.min(patch.cropH, ((vCell1 - patch.cropV0) / cropSpanV) * patch.cropH));
       drawSeamFreeTriangle(ctx, texCanvas, x0, y0, x1, y0, x0, y1, p00.x, p00.y, p10.x, p10.y, p01.x, p01.y);
       drawSeamFreeTriangle(ctx, texCanvas, x1, y0, x1, y1, x0, y1, p10.x, p10.y, p11.x, p11.y, p01.x, p01.y);
     }
   }
 }
 
-// Module-scoped reusable scratch canvases & deformed vertex buffer for zero-GC 60 FPS skinning!
-let _actorCompCanvas: HTMLCanvasElement | null = null;
-let _actorHaloCanvas: HTMLCanvasElement | null = null;
+// Module-scoped reusable deformed vertex buffer for zero-GC 60 FPS skinning!
 let _skinnedPosBuf = new Float32Array(2048);
-
-function getUnifiedScratchCanvases(cw: number, ch: number): {
-  comp: HTMLCanvasElement;
-  halo: HTMLCanvasElement;
-} | null {
-  if (typeof document === 'undefined') return null;
-  if (!_actorCompCanvas) _actorCompCanvas = document.createElement('canvas');
-  if (!_actorHaloCanvas) _actorHaloCanvas = document.createElement('canvas');
-  if (_actorCompCanvas.width !== cw || _actorCompCanvas.height !== ch) {
-    _actorCompCanvas.width = cw;
-    _actorCompCanvas.height = ch;
-  }
-  if (_actorHaloCanvas.width !== cw || _actorHaloCanvas.height !== ch) {
-    _actorHaloCanvas.width = cw;
-    _actorHaloCanvas.height = ch;
-  }
-  return { comp: _actorCompCanvas, halo: _actorHaloCanvas };
-}
 
 /** Draws subtle hand-drawn eyelid blink arcs right over the character's detected eyes! */
 function drawNaturalBlinkEyelids(
@@ -1960,6 +2014,15 @@ function drawNaturalBlinkEyelids(
   actorW: number,
   headRot: number
 ) {
+  if (
+    pack.useGpuFacePipeline ||
+    pack.hasGpuFaceMorphs ||
+    pack.faceMorphBank ||
+    pack.skinnedMesh?.facialProfile ||
+    pack.silhouetteMesh?.facialProfile
+  ) {
+    return;
+  }
   if (!pack.eyes.found || blink < 0.14) return;
   const rPx = Math.max(3.5, Math.min(actorW * 0.045, pack.eyes.radius * actorW * 1.05));
   for (const eye of [pack.eyes.left, pack.eyes.right]) {
@@ -2005,10 +2068,20 @@ export function drawCharacterFacialActing(
     suppressCheekBlush?: boolean;
   }
 ) {
+  if (
+    pack.useGpuFacePipeline ||
+    pack.hasGpuFaceMorphs ||
+    pack.faceMorphBank ||
+    pack.skinnedMesh?.facialProfile ||
+    pack.silhouetteMesh?.facialProfile
+  ) {
+    return;
+  }
   const { blink, emotion = 'neutral', eyeLeadX = 0, headMap, actorW, headRot, mouthOpen = 0 } = opts;
   const eyes = pack.eyes;
   const rPx = Math.max(3.5, Math.min(actorW * 0.048, eyes.radius * actorW * 1.08));
   const ink = pack.inkColor || '#1C1917';
+  const faceFill = pack.faceFillColor || '#FAF3E4';
   const leftPt = headMap(eyes.left.x, eyes.left.y);
   const rightPt = headMap(eyes.right.x, eyes.right.y);
 
@@ -2040,31 +2113,63 @@ export function drawCharacterFacialActing(
   const browLineW = Math.max(2, rPx * 0.32);
 
   if (emotion === 'tired') {
-    // Heavy half-closed upper eyelids confined strictly inside detected eye socket (zero rectangular box over hat brims!)
-    for (const pt of [leftPt, rightPt]) {
+    // Always draw visible drooping half-closed upper eyelids, thick drooping lid stroke,
+    // downward-slanted tired brows, under-eye fatigue curve, and weary mouth cue (even if !eyes.found).
+    const pairs: { pt: Vec2; side: -1 | 1 }[] = [
+      { pt: leftPt, side: -1 },
+      { pt: rightPt, side: 1 },
+    ];
+    for (const { pt, side } of pairs) {
       ctx.save();
       ctx.translate(pt.x, pt.y);
       ctx.rotate(headRot);
-      if (eyes.found) {
-        ctx.fillStyle = pack.faceFillColor;
-        ctx.beginPath();
-        ctx.arc(0, 0, rPx * 0.84, Math.PI, 0, false);
-        ctx.closePath();
-        ctx.fill();
-      }
-      // Heavy lid line
+      // Drooping half-closed upper eyelid cover
+      ctx.fillStyle = faceFill;
+      ctx.beginPath();
+      ctx.arc(0, 0, rPx * 0.9, Math.PI, 0, false);
+      ctx.quadraticCurveTo(0, rPx * 0.28, -rPx * 0.9, 0);
+      ctx.closePath();
+      ctx.fill();
+      // Thick drooping upper lid stroke
       ctx.strokeStyle = ink;
-      ctx.lineWidth = Math.max(1.6, rPx * 0.24);
+      ctx.lineWidth = Math.max(2.0, rPx * 0.28);
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(-rPx * 0.88, -rPx * 0.04);
-      ctx.quadraticCurveTo(0, rPx * 0.1, rPx * 0.88, -rPx * 0.04);
+      ctx.moveTo(-rPx * 0.92, -rPx * 0.02);
+      ctx.quadraticCurveTo(0, rPx * 0.24, rPx * 0.92, -rPx * 0.02);
       ctx.stroke();
-      // Subtle under-eye tired bag
-      ctx.strokeStyle = 'rgba(72, 62, 58, 0.38)';
-      ctx.lineWidth = Math.max(1.1, rPx * 0.15);
+      // Downward-slanted tired eyebrow (outer corner droops down)
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = Math.max(1.8, browLineW * 0.88);
       ctx.beginPath();
-      ctx.arc(0, rPx * 0.58, rPx * 0.64, 0.25, Math.PI - 0.25);
+      ctx.moveTo(-browHalfW, browOffsetY + (side < 0 ? rPx * 0.26 : -rPx * 0.14));
+      ctx.lineTo(browHalfW, browOffsetY + (side < 0 ? -rPx * 0.14 : rPx * 0.26));
+      ctx.stroke();
+      // Under-eye fatigue curve
+      ctx.strokeStyle = 'rgba(72, 62, 58, 0.52)';
+      ctx.lineWidth = Math.max(1.2, rPx * 0.17);
+      ctx.beginPath();
+      ctx.arc(0, rPx * 0.56, rPx * 0.66, 0.25, Math.PI - 0.25);
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (mouthOpen < 0.08) {
+      const mPt = headMap(pack.anatomy.mouthX, pack.anatomy.mouthY);
+      ctx.save();
+      ctx.translate(mPt.x, mPt.y);
+      ctx.rotate(headRot);
+      if (pack.hasDrawnMouth) {
+        ctx.fillStyle = faceFill;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rPx * 1.45, rPx * 0.88, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = Math.max(1.8, rPx * 0.26);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-rPx * 0.95, rPx * 0.16);
+      ctx.quadraticCurveTo(0, -rPx * 0.22, rPx * 0.95, rPx * 0.22);
       ctx.stroke();
       ctx.restore();
     }
@@ -2072,7 +2177,7 @@ export function drawCharacterFacialActing(
   }
 
   if (emotion === 'angry') {
-    // Sharp V-angled furrowed studio cartoon eyebrows + socket-clipped squint
+    // Sharp V-angled furrowed studio cartoon eyebrows + socket-clipped squint (regardless of eyes.found)
     const pairs: { pt: Vec2; side: -1 | 1 }[] = [
       { pt: leftPt, side: -1 },
       { pt: rightPt, side: 1 },
@@ -2081,29 +2186,56 @@ export function drawCharacterFacialActing(
       ctx.save();
       ctx.translate(pt.x, pt.y);
       ctx.rotate(headRot);
-      if (eyes.found) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(0, 0, rPx * 0.84, 0, Math.PI * 2);
-        ctx.clip();
-        ctx.fillStyle = pack.faceFillColor;
-        ctx.beginPath();
-        ctx.moveTo(-rPx, -rPx);
-        ctx.lineTo(rPx, -rPx);
-        ctx.lineTo(rPx, side < 0 ? -rPx * 0.08 : -rPx * 0.58);
-        ctx.lineTo(-rPx, side < 0 ? -rPx * 0.58 : -rPx * 0.08);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
-      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, rPx * 0.88, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.fillStyle = faceFill;
+      ctx.beginPath();
+      ctx.moveTo(-rPx, -rPx);
+      ctx.lineTo(rPx, -rPx);
+      ctx.lineTo(rPx, side < 0 ? -rPx * 0.05 : -rPx * 0.54);
+      ctx.lineTo(-rPx, side < 0 ? -rPx * 0.54 : -rPx * 0.05);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Crisp angry upper-lid crease
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = Math.max(1.6, rPx * 0.22);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-rPx * 0.82, side < 0 ? -rPx * 0.46 : -rPx * 0.04);
+      ctx.lineTo(rPx * 0.82, side < 0 ? -rPx * 0.04 : -rPx * 0.46);
+      ctx.stroke();
 
       ctx.strokeStyle = ink;
-      ctx.lineWidth = browLineW * 1.1;
+      ctx.lineWidth = browLineW * 1.15;
       ctx.lineCap = 'round';
       ctx.beginPath();
       // Slants sharply downward toward the center nose bridge!
-      ctx.moveTo(-browHalfW, browOffsetY + (side < 0 ? -rPx * 0.25 : rPx * 0.52));
-      ctx.lineTo(browHalfW, browOffsetY + (side < 0 ? rPx * 0.52 : -rPx * 0.25));
+      ctx.moveTo(-browHalfW, browOffsetY + (side < 0 ? -rPx * 0.25 : rPx * 0.54));
+      ctx.lineTo(browHalfW, browOffsetY + (side < 0 ? rPx * 0.54 : -rPx * 0.25));
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (mouthOpen < 0.08) {
+      const mPt = headMap(pack.anatomy.mouthX, pack.anatomy.mouthY);
+      ctx.save();
+      ctx.translate(mPt.x, mPt.y);
+      ctx.rotate(headRot);
+      if (pack.hasDrawnMouth) {
+        ctx.fillStyle = faceFill;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rPx * 1.45, rPx * 0.88, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = Math.max(2, rPx * 0.28);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-rPx * 0.95, rPx * 0.28);
+      ctx.quadraticCurveTo(0, -rPx * 0.34, rPx * 0.95, rPx * 0.28);
       ctx.stroke();
       ctx.restore();
     }
@@ -2111,7 +2243,7 @@ export function drawCharacterFacialActing(
   }
 
   if (emotion === 'determined') {
-    // Focused heroic angled brows (less extreme than angry, crisp forward resolve!)
+    // Focused heroic angled brows + subtle focused eye squint & bright catchlight + resolute mouth
     const pairs: { pt: Vec2; side: -1 | 1 }[] = [
       { pt: leftPt, side: -1 },
       { pt: rightPt, side: 1 },
@@ -2120,12 +2252,51 @@ export function drawCharacterFacialActing(
       ctx.save();
       ctx.translate(pt.x, pt.y);
       ctx.rotate(headRot);
+      ctx.fillStyle = faceFill;
+      ctx.beginPath();
+      ctx.arc(0, 0, rPx * 0.82, Math.PI + 0.22, -0.22, false);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = Math.max(1.5, rPx * 0.2);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-rPx * 0.78, -rPx * 0.22);
+      ctx.lineTo(rPx * 0.78, -rPx * 0.22);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(255, 252, 240, 0.9)';
+      ctx.beginPath();
+      ctx.arc(rPx * 0.16, rPx * 0.04, Math.max(1.3, rPx * 0.2), 0, Math.PI * 2);
+      ctx.fill();
+
       ctx.strokeStyle = ink;
       ctx.lineWidth = browLineW;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(-browHalfW, browOffsetY + (side < 0 ? -rPx * 0.12 : rPx * 0.34));
-      ctx.lineTo(browHalfW, browOffsetY + (side < 0 ? rPx * 0.34 : -rPx * 0.12));
+      ctx.moveTo(-browHalfW, browOffsetY + (side < 0 ? -rPx * 0.12 : rPx * 0.36));
+      ctx.lineTo(browHalfW, browOffsetY + (side < 0 ? rPx * 0.36 : -rPx * 0.12));
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (mouthOpen < 0.08) {
+      const mPt = headMap(pack.anatomy.mouthX, pack.anatomy.mouthY);
+      ctx.save();
+      ctx.translate(mPt.x, mPt.y);
+      ctx.rotate(headRot);
+      if (pack.hasDrawnMouth) {
+        ctx.fillStyle = faceFill;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rPx * 1.4, rPx * 0.82, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = Math.max(2, rPx * 0.28);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-rPx * 0.9, rPx * 0.06);
+      ctx.lineTo(rPx * 0.9, -rPx * 0.08);
       ctx.stroke();
       ctx.restore();
     }
@@ -2133,32 +2304,42 @@ export function drawCharacterFacialActing(
   }
 
   if (emotion === 'happy') {
-    // Warm rosy cheek blushes + joyful raised curved brows + gentle resting smile if silent
+    // Warm rosy cheek blushes + joyful raised curved brows + bright eye gleam + resting smile regardless of hasDrawnMouth
     for (const pt of [leftPt, rightPt]) {
       ctx.save();
       ctx.translate(pt.x, pt.y);
       ctx.rotate(headRot);
-      // Optional subtle cheek warmth (suppressed by default on drawn-mouth characters or when requested)
-      if (!opts.suppressCheekBlush && !pack.hasDrawnMouth) {
-        ctx.fillStyle = 'rgba(235, 108, 92, 0.14)';
+      if (!opts.suppressCheekBlush) {
+        ctx.fillStyle = 'rgba(235, 108, 92, 0.22)';
         ctx.beginPath();
         ctx.ellipse(0, rPx * 1.45, rPx * 1.0, rPx * 0.48, 0, 0, Math.PI * 2);
         ctx.fill();
       }
+      // Bright happy eye sparkle
+      ctx.fillStyle = 'rgba(255, 252, 240, 0.92)';
+      ctx.beginPath();
+      ctx.arc(-rPx * 0.18, -rPx * 0.22, Math.max(1.4, rPx * 0.24), 0, Math.PI * 2);
+      ctx.fill();
       // Cheerful arched eyebrows
       ctx.strokeStyle = ink;
-      ctx.lineWidth = Math.max(1.8, browLineW * 0.82);
+      ctx.lineWidth = Math.max(1.8, browLineW * 0.85);
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.arc(0, browOffsetY + rPx * 0.55, browHalfW * 0.92, Math.PI + 0.45, -0.45);
       ctx.stroke();
       ctx.restore();
     }
-    if (mouthOpen < 0.08 && !pack.hasDrawnMouth) {
+    if (mouthOpen < 0.08) {
       const mPt = headMap(pack.anatomy.mouthX, pack.anatomy.mouthY);
       ctx.save();
       ctx.translate(mPt.x, mPt.y);
       ctx.rotate(headRot);
+      if (pack.hasDrawnMouth) {
+        ctx.fillStyle = faceFill;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rPx * 1.45, rPx * 0.9, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.strokeStyle = ink;
       ctx.lineWidth = Math.max(2, rPx * 0.3);
       ctx.lineCap = 'round';
@@ -2171,34 +2352,40 @@ export function drawCharacterFacialActing(
   }
 
   if (emotion === 'surprised') {
-    // High raised surprised brows + bright eye sparkle + small resting 'O' mouth when silent (if not already drawn!)
+    // High raised surprised brows + bright eye sparkle + small resting 'O' mouth when silent (regardless of hasDrawnMouth)
     for (const pt of [leftPt, rightPt]) {
       ctx.save();
       ctx.translate(pt.x, pt.y);
       ctx.rotate(headRot);
       ctx.strokeStyle = ink;
-      ctx.lineWidth = Math.max(1.8, browLineW * 0.85);
+      ctx.lineWidth = Math.max(1.8, browLineW * 0.88);
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.arc(0, browOffsetY - rPx * 0.1, browHalfW * 0.9, Math.PI + 0.35, -0.35);
+      ctx.arc(0, browOffsetY - rPx * 0.12, browHalfW * 0.92, Math.PI + 0.35, -0.35);
       ctx.stroke();
       // Crisp bright surprise glint
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
       ctx.beginPath();
-      ctx.arc(-rPx * 0.25, -rPx * 0.25, Math.max(1.5, rPx * 0.26), 0, Math.PI * 2);
+      ctx.arc(-rPx * 0.22, -rPx * 0.22, Math.max(1.6, rPx * 0.28), 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
-    if (mouthOpen < 0.08 && !pack.hasDrawnMouth) {
+    if (mouthOpen < 0.08) {
       const mPt = headMap(pack.anatomy.mouthX, pack.anatomy.mouthY);
       ctx.save();
       ctx.translate(mPt.x, mPt.y);
       ctx.rotate(headRot);
+      if (pack.hasDrawnMouth) {
+        ctx.fillStyle = faceFill;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rPx * 1.45, rPx * 0.92, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.fillStyle = '#7E1D15';
       ctx.strokeStyle = ink;
       ctx.lineWidth = Math.max(1.8, rPx * 0.26);
       ctx.beginPath();
-      ctx.ellipse(0, 0, rPx * 0.58, rPx * 0.76, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, rPx * 0.6, rPx * 0.78, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       ctx.restore();
@@ -2353,6 +2540,16 @@ export interface RiggedIKOverrides {
  * on dark stages (ZERO internal white seam cuts across joints!), true horizontal facing mirror,
  * full 6-emotion facial acting + 3-frame eye-lead + organic blinking, and direct IK pin targets!
  */
+export interface Root25DTransformOption {
+  pivotX: number;
+  pivotY: number;
+  squashX?: number;
+  effectiveSquashX?: number;
+  skewY: number;
+  scaleY?: number;
+  alignScaleY?: number;
+}
+
 export interface CartoonRenderOptions {
   boilTick?: number;
   timeSec?: number;
@@ -2370,6 +2567,486 @@ export interface CartoonRenderOptions {
   ambientTint?: { r: number; g: number; b: number; strength: number } | null;
   suppressCheekBlush?: boolean;
   customMouths?: CustomMouthBitmapRecord | null;
+  useGpuFacePipeline?: boolean;
+  hasGpuFaceMorphs?: boolean;
+  faceMorphBank?: FaceBlendshapeBank | null;
+  facialActingState?: FacialActingState | null;
+  rootTransform?: Root25DTransformOption | null;
+  morphWeights?: Float32Array | null;
+  faceRuntimeBlock?: Float32Array | null;
+  viewCorrPrev?: number;
+  viewCorrNext?: number;
+  hasSingleViewWrap?: boolean;
+  psiEffRad?: number;
+  customMouthAtlasRects?: Partial<Record<CustomMouthKey, ArrayLike<number>>> | null;
+  layerFilter?: 'all' | 'arm_back' | 'body_no_arms' | 'arm_front';
+  backArmRegion?: 2 | 3;
+}
+
+export type RenderMultiLayerOptions = CartoonRenderOptions;
+
+const _faceBankCache = new WeakMap<ConformingSkinnedMesh, FaceBlendshapeBank>();
+const _facialActingStateCache = new WeakMap<object, FacialActingState>();
+const _facialFrameF32Pool = Array.from(
+  { length: 8 },
+  () => new Float32Array(FACIAL_FRAME_BLOCK_FLOATS)
+);
+const _facialFrameU32Pool = _facialFrameF32Pool.map(
+  (f32) => new Uint32Array(f32.buffer, f32.byteOffset, FACIAL_FRAME_BLOCK_FLOATS)
+);
+let _facialFrameCursor = 0;
+
+const _rtBonesPool: GpuBoneTransform2D[][] = Array.from({ length: 4 }, () =>
+  Array.from({ length: 64 }, () => ({
+    m00: 1,
+    m01: 0,
+    tx: 0,
+    m10: 0,
+    m11: 1,
+    ty: 0,
+    rotRad: 0,
+    unwrappedRotRad: 0,
+  }))
+);
+const _rtBonesSlices = _rtBonesPool.map(() => new Map<number, GpuBoneTransform2D[]>());
+let _rtBonesCursor = 0;
+const _rtBboxPool = Array.from({ length: 4 }, () => ({
+  minX: 0,
+  minY: 0,
+  maxX: 0,
+  maxY: 0,
+}));
+
+interface PreparedFaceRuntimePayload {
+  useGpuFacePipeline: boolean;
+  hasGpuFaceMorphs: boolean;
+  faceMorphBank: FaceBlendshapeBank | null;
+  faceAuxAtlas: ConformingSkinnedMesh['faceAuxAtlas'] | null;
+  facialFrameData: Float32Array | null;
+  facialFrameBlockF32: Float32Array | null;
+  facialFrameBlockU32: Uint32Array | null;
+  quantizedFaceMorphHash: number;
+  faceRuntime: FaceRuntimeCpuParams | null;
+}
+
+function isGpuFacePipelineActive(
+  pack: RiggedCharacterPack,
+  mesh: ConformingSkinnedMesh | null | undefined,
+  opts?: CartoonRenderOptions
+): boolean {
+  if (opts?.useGpuFacePipeline === false || pack.useGpuFacePipeline === false) {
+    return false;
+  }
+  if (
+    opts?.useGpuFacePipeline ||
+    pack.useGpuFacePipeline ||
+    opts?.hasGpuFaceMorphs ||
+    pack.hasGpuFaceMorphs ||
+    opts?.faceMorphBank ||
+    pack.faceMorphBank
+  ) {
+    return true;
+  }
+  return Boolean(mesh?.facialProfile);
+}
+
+function writeBlockRect4(
+  out: Float32Array,
+  offset: number,
+  rect?: ArrayLike<number> | null
+): void {
+  if (rect && rect.length >= 4) {
+    out[offset] = Number.isFinite(rect[0]) ? rect[0] : 0;
+    out[offset + 1] = Number.isFinite(rect[1]) ? rect[1] : 0;
+    out[offset + 2] = Number.isFinite(rect[2]) ? rect[2] : 0;
+    out[offset + 3] = Number.isFinite(rect[3]) ? rect[3] : 0;
+  } else {
+    out[offset] = 0;
+    out[offset + 1] = 0;
+    out[offset + 2] = 0;
+    out[offset + 3] = 0;
+  }
+}
+
+function prepareConformingFaceRuntime(
+  pack: RiggedCharacterPack,
+  mesh: ConformingSkinnedMesh,
+  anatomy: DrawingAnatomy,
+  pose: ArticulatedCartoonPose,
+  W: number,
+  H: number,
+  continuousTimeSec: number,
+  emotion: FilmEmotionId,
+  facingLeft: boolean,
+  opts?: CartoonRenderOptions
+): PreparedFaceRuntimePayload {
+  const profile: FacialArchetypeProfile | null = mesh.facialProfile ?? null;
+  let bank = opts?.faceMorphBank ?? pack.faceMorphBank ?? null;
+  if (!bank && (mesh.headVertexCount ?? 0) > 0) {
+    bank = _faceBankCache.get(mesh) ?? null;
+    if (!bank) {
+      bank = buildFaceBlendshapeBank(mesh, {
+        facialProfile: profile,
+        drawW: W,
+        drawH: H,
+      });
+      _faceBankCache.set(mesh, bank);
+    }
+  }
+
+  let actingState =
+    opts?.facialActingState ??
+    pack.facialActingState ??
+    _facialActingStateCache.get(pack) ??
+    null;
+  if (!actingState) {
+    actingState = createFacialActingState();
+    _facialActingStateCache.set(pack, actingState);
+  }
+
+  const slotIdx = _facialFrameCursor;
+  _facialFrameCursor = (_facialFrameCursor + 1) & 7;
+  const frameF32 = _facialFrameF32Pool[slotIdx];
+  const frameU32 = _facialFrameU32Pool[slotIdx];
+
+  const packAux = mesh.faceAuxAtlas ?? null;
+  const callerBlock = opts?.faceRuntimeBlock;
+  if (callerBlock && callerBlock.length >= FACIAL_FRAME_BLOCK_FLOATS) {
+    frameF32.set(callerBlock.subarray(0, FACIAL_FRAME_BLOCK_FLOATS));
+    if (opts?.morphWeights && opts.morphWeights.length >= 32) {
+      for (let m = 0; m < 32; m++) {
+        frameF32[m] = opts.morphWeights[m];
+      }
+    }
+    if (opts?.viewCorrPrev !== undefined && Number.isFinite(opts.viewCorrPrev)) {
+      frameF32[30] = opts.viewCorrPrev;
+    }
+    if (opts?.viewCorrNext !== undefined && Number.isFinite(opts.viewCorrNext)) {
+      frameF32[31] = opts.viewCorrNext;
+    }
+    if (opts?.psiEffRad !== undefined && Number.isFinite(opts.psiEffRad)) {
+      frameF32[88] = opts.psiEffRad;
+    }
+
+    // Overlay pack's own faceAuxAtlas UV rects [36..83] so secondary turnaround layers never inherit primaryPack's atlas coords
+    if (packAux) {
+      writeBlockRect4(frameF32, 36, packAux.eyeBoxL);
+      writeBlockRect4(frameF32, 40, packAux.eyeBoxR);
+      writeBlockRect4(frameF32, 44, packAux.mouthBoxRest);
+      for (let k = 0; k < 4; k++) {
+        writeBlockRect4(frameF32, 48 + k * 4, packAux.eyeIrisAtlasRect[k]);
+        writeBlockRect4(frameF32, 64 + k * 4, packAux.eyeScleraAtlasRect[k]);
+      }
+      writeBlockRect4(frameF32, 80, packAux.mouthCavAtlasRect);
+    }
+
+    // Overlay active custom mouth atlas rect from opts.customMouthAtlasRects (Mod D)
+    if (opts?.customMouthAtlasRects) {
+      const rawKeyIdx = Math.round(callerBlock[121]);
+      const activeKey =
+        rawKeyIdx >= 0 && rawKeyIdx < CUSTOM_MOUTH_KEY_ORDER.length
+          ? CUSTOM_MOUTH_KEY_ORDER[rawKeyIdx]
+          : selectCustomMouthKey(
+              pose.viseme,
+              pose.mouthOpen,
+              opts?.isReflection ? 'neutral' : emotion
+            );
+      const customRect = opts.customMouthAtlasRects[activeKey];
+      if (customRect && customRect.length >= 4 && customRect[2] > 0 && customRect[3] > 0) {
+        writeBlockRect4(frameF32, 80, customRect);
+      }
+    }
+
+    // Sync u_faceMetaInt[0] (rowsPerCh) & u_faceMetaInt[3] (hasScleraTiles / hasMouthCavityTile) for pack
+    if (bank && bank.rowsPerChannel > 0) {
+      frameU32[112] = bank.rowsPerChannel >>> 0;
+    }
+    if (packAux) {
+      let flags = frameU32[115];
+      if (packAux.hasScleraTiles) flags |= FACE_ARCHETYPE_FLAG_HAS_SCLERA_TILES;
+      else flags &= ~FACE_ARCHETYPE_FLAG_HAS_SCLERA_TILES;
+      if (packAux.hasMouthCavityTile) flags |= FACE_ARCHETYPE_FLAG_HAS_MOUTH_CAVITY_TILE;
+      else flags &= ~FACE_ARCHETYPE_FLAG_HAS_MOUTH_CAVITY_TILE;
+      frameU32[115] = flags >>> 0;
+    }
+
+    const hash = frameU32[126] ?? 0;
+    return {
+      useGpuFacePipeline: true,
+      hasGpuFaceMorphs: Boolean(bank && bank.headVertexCount > 0),
+      faceMorphBank: bank,
+      faceAuxAtlas: packAux,
+      facialFrameData: frameF32,
+      facialFrameBlockF32: frameF32,
+      facialFrameBlockU32: frameU32,
+      quantizedFaceMorphHash: hash,
+      faceRuntime: {
+        morphWeights: frameF32.subarray(0, 32),
+        faceMorphBank: bank,
+        cpuBasisTable: bank?.cpuBasisTable ?? null,
+        faceAuxAtlas: packAux,
+        facialFrameBlockF32: frameF32,
+        facialFrameBlockU32: frameU32,
+        hasSingleViewWrap: opts?.hasSingleViewWrap,
+        isRigidMechanical: Boolean(mesh.isRigidMechanical || profile?.isRigidMechanical),
+        isTransparentLineart: Boolean(profile?.isTransparentLineart),
+      },
+    };
+  }
+
+  if (!profile) {
+    if (opts?.morphWeights && opts.morphWeights.length >= 32) {
+      frameF32.fill(0);
+      for (let m = 0; m < 32; m++) {
+        frameF32[m] = opts.morphWeights[m];
+      }
+      if (opts?.viewCorrPrev !== undefined && Number.isFinite(opts.viewCorrPrev)) {
+        frameF32[30] = opts.viewCorrPrev;
+      }
+      if (opts?.viewCorrNext !== undefined && Number.isFinite(opts.viewCorrNext)) {
+        frameF32[31] = opts.viewCorrNext;
+      }
+      if (opts?.psiEffRad !== undefined && Number.isFinite(opts.psiEffRad)) {
+        frameF32[88] = opts.psiEffRad;
+      }
+      return {
+        useGpuFacePipeline: true,
+        hasGpuFaceMorphs: Boolean(bank && bank.headVertexCount > 0),
+        faceMorphBank: bank,
+        faceAuxAtlas: mesh.faceAuxAtlas ?? null,
+        facialFrameData: frameF32,
+        facialFrameBlockF32: frameF32,
+        facialFrameBlockU32: frameU32,
+        quantizedFaceMorphHash: 0,
+        faceRuntime: {
+          morphWeights: frameF32.subarray(0, 32),
+          faceMorphBank: bank,
+          cpuBasisTable: bank?.cpuBasisTable ?? null,
+          faceAuxAtlas: mesh.faceAuxAtlas ?? null,
+          facialFrameBlockF32: frameF32,
+          facialFrameBlockU32: frameU32,
+          hasSingleViewWrap: opts?.hasSingleViewWrap,
+          isRigidMechanical: Boolean(mesh.isRigidMechanical),
+          isTransparentLineart: false,
+        },
+      };
+    }
+    return {
+      useGpuFacePipeline: true,
+      hasGpuFaceMorphs: Boolean(bank && bank.headVertexCount > 0),
+      faceMorphBank: bank,
+      faceAuxAtlas: mesh.faceAuxAtlas ?? null,
+      facialFrameData: null,
+      facialFrameBlockF32: null,
+      facialFrameBlockU32: null,
+      quantizedFaceMorphHash: 0,
+      faceRuntime: null,
+    };
+  }
+
+  const yawDeg = opts?.yawDeg ?? 0;
+  const headYawRad = (yawDeg * Math.PI) / 180;
+  const hash = evaluateFaceRuntimeStateZeroGC(
+    actingState,
+    {
+      profile,
+      auxAtlas: mesh.faceAuxAtlas ?? null,
+      timeSec: continuousTimeSec,
+      emotion: opts?.isReflection ? 'neutral' : emotion,
+      viseme: pose.viseme,
+      mouthOpen: pose.mouthOpen,
+      isBilabialClosed: pose.viseme === 'closed' || pose.mouthOpen < 0.06,
+      headYawRad,
+      lookAtX: opts?.eyeLeadX ?? 0,
+      hasMirror: facingLeft,
+      actorSquashY: pose.squashY,
+      collarU: anatomy.neckX,
+      collarV: bank?.collarV ?? anatomy.headEndV,
+      headCenterV: anatomy.headCenterY,
+      headRadiusV: Math.max(0.08, Math.abs(anatomy.headEndV - anatomy.headCenterY)),
+      psiEffRad: opts?.psiEffRad ?? headYawRad,
+      viewCorrPrev: opts?.viewCorrPrev ?? opts?.morphWeights?.[30] ?? 0,
+      viewCorrNext: opts?.viewCorrNext ?? opts?.morphWeights?.[31] ?? 0,
+      rowsPerChannel: bank?.rowsPerChannel ?? 1,
+      isSideProfile: Math.abs(yawDeg) >= 65,
+      customMouthAtlasRects: opts?.customMouthAtlasRects ?? null,
+    },
+    frameF32,
+    frameU32
+  );
+  if (opts?.morphWeights && opts.morphWeights.length >= 32) {
+    frameF32[30] = opts.morphWeights[30];
+    frameF32[31] = opts.morphWeights[31];
+  }
+  if (opts?.viewCorrPrev !== undefined && Number.isFinite(opts.viewCorrPrev)) {
+    frameF32[30] = opts.viewCorrPrev;
+  }
+  if (opts?.viewCorrNext !== undefined && Number.isFinite(opts.viewCorrNext)) {
+    frameF32[31] = opts.viewCorrNext;
+  }
+
+  return {
+    useGpuFacePipeline: true,
+    hasGpuFaceMorphs: Boolean(bank && bank.headVertexCount > 0),
+    faceMorphBank: bank,
+    faceAuxAtlas: mesh.faceAuxAtlas ?? null,
+    facialFrameData: frameF32,
+    facialFrameBlockF32: frameF32,
+    facialFrameBlockU32: frameU32,
+    quantizedFaceMorphHash: hash,
+    faceRuntime: {
+      morphWeights: frameF32.subarray(0, 32),
+      faceMorphBank: bank,
+      cpuBasisTable: bank?.cpuBasisTable ?? null,
+      faceAuxAtlas: mesh.faceAuxAtlas ?? null,
+      facialFrameBlockF32: frameF32,
+      facialFrameBlockU32: frameU32,
+      hasSingleViewWrap: opts?.hasSingleViewWrap,
+      isRigidMechanical: Boolean(mesh.isRigidMechanical || profile.isRigidMechanical),
+      isTransparentLineart: Boolean(profile.isTransparentLineart),
+    },
+  };
+}
+
+function applyRootTransformToConformingOutputs(
+  srcBones: readonly GpuBoneTransform2D[],
+  positions: Float32Array,
+  srcBbox: { minX: number; minY: number; maxX: number; maxY: number },
+  bounds: { x: number; y: number; w: number; h: number },
+  rt: Root25DTransformOption | null | undefined,
+  facingLeft: boolean,
+  pelvisX: number
+): {
+  gpuBones: readonly GpuBoneTransform2D[];
+  bbox: { minX: number; minY: number; maxX: number; maxY: number };
+  squashX: number | undefined;
+  squashY: number | undefined;
+} {
+  if (!rt) {
+    return {
+      gpuBones: srcBones,
+      bbox: srcBbox,
+      squashX: undefined,
+      squashY: undefined,
+    };
+  }
+  const sx = Number.isFinite(rt.effectiveSquashX ?? rt.squashX)
+    ? (rt.effectiveSquashX ?? rt.squashX)!
+    : 1;
+  const sy = Number.isFinite(rt.alignScaleY ?? rt.scaleY)
+    ? (rt.alignScaleY ?? rt.scaleY)!
+    : 1;
+  const rawSkewY = Number.isFinite(rt.skewY) ? rt.skewY : 0;
+  const rawPx = Number.isFinite(rt.pivotX) ? rt.pivotX : bounds.x + bounds.w * 0.5;
+  const rawPy = Number.isFinite(rt.pivotY) ? rt.pivotY : bounds.y + bounds.h;
+  const isIdentity =
+    Math.abs(sx - 1) <= 1e-6 &&
+    Math.abs(sy - 1) <= 1e-6 &&
+    Math.abs(rawSkewY) <= 1e-6;
+  if (isIdentity) {
+    return {
+      gpuBones: srcBones,
+      bbox: srcBbox,
+      squashX: sx,
+      squashY: sy,
+    };
+  }
+
+  const slotIdx = _rtBonesCursor;
+  _rtBonesCursor = (_rtBonesCursor + 1) & 3;
+  const pxLocal = (facingLeft ? 2 * pelvisX - rawPx : rawPx) - bounds.x;
+  const pyLocal = rawPy - bounds.y;
+  const skewY = facingLeft ? -rawSkewY : rawSkewY;
+
+  const nb = Math.min(64, srcBones.length);
+  const poolArr = _rtBonesPool[slotIdx];
+  const sliceMap = _rtBonesSlices[slotIdx];
+  let outBones = sliceMap.get(nb);
+  if (!outBones) {
+    outBones = poolArr.slice(0, nb);
+    sliceMap.set(nb, outBones);
+  }
+  for (let i = 0; i < nb; i++) {
+    const b = srcBones[i];
+    const dst = outBones[i];
+    const m00 = sx * b.m00;
+    const m01 = sx * b.m01;
+    const m10 = skewY * b.m00 + sy * b.m10;
+    const m11 = skewY * b.m01 + sy * b.m11;
+    const tx = pxLocal + sx * (b.tx - pxLocal);
+    const ty = pyLocal + skewY * (b.tx - pxLocal) + sy * (b.ty - pyLocal);
+    const refTheta = b.unwrappedRotRad ?? b.rotRad;
+    const newTheta = unwrapAngleNear(Math.atan2(m10, m00), refTheta);
+    dst.m00 = m00;
+    dst.m01 = m01;
+    dst.tx = tx;
+    dst.m10 = m10;
+    dst.m11 = m11;
+    dst.ty = ty;
+    dst.rotRad = newTheta;
+    dst.unwrappedRotRad = newTheta;
+    dst.pxx = undefined;
+    dst.pxy = undefined;
+    dst.pyy = undefined;
+    dst.sx = undefined;
+    dst.sy = undefined;
+    dst.restOx = b.restOx;
+    dst.restOy = b.restOy;
+  }
+
+  if (positions.length >= 2) {
+    for (let i = 0; i + 1 < positions.length; i += 2) {
+      const rx = positions[i] - bounds.x;
+      const ry = positions[i + 1] - bounds.y;
+      positions[i] = bounds.x + pxLocal + sx * (rx - pxLocal);
+      positions[i + 1] = bounds.y + pyLocal + skewY * (rx - pxLocal) + sy * (ry - pyLocal);
+    }
+  }
+
+  const outBox = _rtBboxPool[slotIdx];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let c = 0; c < 4; c++) {
+    const cx = c & 1 ? srcBbox.maxX : srcBbox.minX;
+    const cy = c & 2 ? srcBbox.maxY : srcBbox.minY;
+    const dx = cx - rawPx;
+    const tx = rawPx + sx * dx;
+    const ty = rawPy + rawSkewY * dx + sy * (cy - rawPy);
+    if (tx < minX) minX = tx;
+    if (tx > maxX) maxX = tx;
+    if (ty < minY) minY = ty;
+    if (ty > maxY) maxY = ty;
+  }
+  outBox.minX = minX;
+  outBox.minY = minY;
+  outBox.maxX = maxX;
+  outBox.maxY = maxY;
+
+  return {
+    gpuBones: outBones,
+    bbox: outBox,
+    squashX: sx,
+    squashY: sy,
+  };
+}
+
+function transformUvByGpuBone(
+  bone: GpuBoneTransform2D | undefined,
+  bounds: { x: number; y: number; w: number; h: number },
+  u: number,
+  v: number
+): Vec2 {
+  if (!bone) {
+    return { x: bounds.x + u * bounds.w, y: bounds.y + v * bounds.h };
+  }
+  const lx = u * bounds.w;
+  const ly = v * bounds.h;
+  return {
+    x: bounds.x + bone.m00 * lx + bone.m01 * ly + bone.tx,
+    y: bounds.y + bone.m10 * lx + bone.m11 * ly + bone.ty,
+  };
 }
 
 export function renderMultiLayerRiggedCharacter(
@@ -2418,6 +3095,9 @@ export function renderMultiLayerRiggedCharacter(
   const facingLeft = pose.facing < 0;
   const emotion = opts?.emotion ?? 'neutral';
   const rawEyeLead = opts?.eyeLeadX ?? 0;
+  const layerFilter = opts?.layerFilter ?? 'all';
+  const backArmRegion = opts?.backArmRegion;
+  const isArmOnly = layerFilter === 'arm_back' || layerFilter === 'arm_front';
 
   const pelvisRestX = bounds.x + anatomy.centerX * W;
   const pelvisX = pelvisRestX + pose.hipShiftX * W;
@@ -2451,25 +3131,54 @@ export function renderMultiLayerRiggedCharacter(
         },
         useGpuSkin
       );
-      const renderOpts = {
+      const gpuFaceActive = isGpuFacePipelineActive(pack, cMesh, opts);
+      const facePayload = gpuFaceActive
+        ? prepareConformingFaceRuntime(
+            pack,
+            cMesh,
+            anatomy,
+            pose,
+            W,
+            H,
+            continuousTimeSec,
+            emotion,
+            facingLeft,
+            opts
+          )
+        : null;
+      const rtApplied = applyRootTransformToConformingOutputs(
+        ev.gpuBones,
+        ev.positions,
+        ev.bbox,
+        bounds,
+        opts?.rootTransform,
+        facingLeft,
+        pelvisX
+      );
+      const renderOpts: RenderSkinnedMeshOptions & Partial<PreparedFaceRuntimePayload> = {
         nightHalo: isNight,
         isReflection: opts?.isReflection,
         mirroredOrder: facingLeft,
         mirrorAxisX: facingLeft ? pelvisX : null,
         klausLight: effectiveKlausLight,
-        gpuBones: ev.gpuBones,
+        gpuBones: rtApplied.gpuBones,
         bounds,
         forceCpuRaster: opts?.forceCpuRaster,
+        squashX: rtApplied.squashX,
+        squashY: rtApplied.squashY,
+        layerFilter,
+        backArmRegion,
+        ...(facePayload ?? {}),
       };
       let cDrawn = false;
-      if (useGpuSkin && ev.gpuBones.length > 0) {
+      if (useGpuSkin && rtApplied.gpuBones.length > 0) {
         cDrawn = renderConformingMeshWebGLGpuSkinned(
           ctx,
           pack.filledCanvas,
           cMesh,
-          ev.gpuBones,
+          rtApplied.gpuBones,
           bounds,
-          ev.bbox,
+          rtApplied.bbox,
           renderOpts
         );
         if (!cDrawn) {
@@ -2486,7 +3195,19 @@ export function renderMultiLayerRiggedCharacter(
             },
             false
           );
-          renderConformingMeshAuto(ctx, pack.filledCanvas, cMesh, cpuEv.positions, renderOpts);
+          const cpuRt = applyRootTransformToConformingOutputs(
+            cpuEv.gpuBones,
+            cpuEv.positions,
+            cpuEv.bbox,
+            bounds,
+            opts?.rootTransform,
+            facingLeft,
+            pelvisX
+          );
+          renderConformingMeshAuto(ctx, pack.filledCanvas, cMesh, cpuEv.positions, {
+            ...renderOpts,
+            gpuBones: cpuRt.gpuBones,
+          });
           cDrawn = true;
         }
       }
@@ -2494,8 +3215,8 @@ export function renderMultiLayerRiggedCharacter(
         renderConformingMeshAuto(ctx, pack.filledCanvas, cMesh, ev.positions, renderOpts);
       }
 
-      // Wire 6-emotion facial acting, organic blinking & saccadic catchlight onto Universal Creatures
-      if (!opts?.isReflection && W >= 28 && H >= 28 && ev.eyeAnchors && ev.headAnchor) {
+      // Wire 6-emotion facial acting ONLY on legacy non-FacialArchetypeProfile fallback (`FC-13`)
+      if (!isArmOnly && !gpuFaceActive && !opts?.isReflection && W >= 28 && H >= 28 && ev.eyeAnchors && ev.headAnchor) {
         const el = ev.eyeAnchors.left;
         const er = ev.eyeAnchors.right;
         const ha = ev.headAnchor;
@@ -2509,19 +3230,14 @@ export function renderMultiLayerRiggedCharacter(
         ) {
           const headIdx = Math.min(
             Math.max(0, cMesh.bones.length - 1),
-            cls === 'quadruped' ? 4 : cls === 'avian_winged' ? 3 : cls === 'biped_tailed' ? 2 : 0
+            cMesh.headBoneIdx ?? getCreatureHeadBoneIdx(cls)
           );
           const headBone = cMesh.bones[headIdx];
           const headBoneLen = headBone
             ? Math.hypot(headBone.end.x - headBone.start.x, headBone.end.y - headBone.start.y)
             : 0;
           const eyeSepPx = Math.hypot(er.x - el.x, er.y - el.y);
-          const hasExplicitFace =
-            cls === 'quadruped' ||
-            cls === 'avian_winged' ||
-            cls === 'biped_tailed' ||
-            cls === 'amorphous_vehicle' ||
-            pack.eyes.found;
+          const hasExplicitFace = pack.eyes.found;
           const isTinyWarning =
             pack.autoRigReport?.quality.warnings.includes('tiny_silhouette') && (W < 40 || H < 40);
           if (hasExplicitFace && !isTinyWarning && headBoneLen >= 0.03 && eyeSepPx >= 4.5) {
@@ -2583,17 +3299,76 @@ export function renderMultiLayerRiggedCharacter(
         }
       }
 
+      const headIdx = Math.min(
+        Math.max(0, cMesh.bones.length - 1),
+        cMesh.headBoneIdx ?? getCreatureHeadBoneIdx(cls)
+      );
+      const headBone = cMesh.bones[headIdx];
+      const headGpuBone = ev.gpuBones[headIdx];
+      const rootGpuBone = ev.gpuBones[0];
       const headPt = toWorld(ev.headAnchor);
-      const groundY = bounds.y + anatomy.groundV * H;
+      const evExt = ev as EvaluatedUniversalCreatureResult & {
+        footAnchors?: { left: Vec2; right: Vec2 };
+      };
+      const mouthCenterUV = cMesh.facialProfile?.mouthCenterUV;
+      const mouthLocal = mouthCenterUV
+        ? transformUvByGpuBone(headGpuBone, bounds, mouthCenterUV.x, mouthCenterUV.y)
+        : { x: ev.headAnchor.x, y: ev.headAnchor.y + H * 0.04 };
+      const neckLocal = headBone
+        ? transformUvByGpuBone(headGpuBone, bounds, headBone.start.x, headBone.start.y)
+        : { x: ev.headAnchor.x, y: ev.headAnchor.y + H * 0.09 };
+      const footLIdx =
+        cls === 'quadruped'
+          ? 7
+          : cls === 'avian_winged'
+            ? 11
+            : cls === 'biped_tailed'
+              ? 18
+              : 0;
+      const footRIdx =
+        cls === 'quadruped'
+          ? 10
+          : cls === 'avian_winged'
+            ? 13
+            : cls === 'biped_tailed'
+              ? 20
+              : 0;
+      const footLLocal = evExt.footAnchors?.left
+        ? evExt.footAnchors.left
+        : cMesh.footLeft?.ball
+          ? transformUvByGpuBone(ev.gpuBones[footLIdx] ?? rootGpuBone, bounds, cMesh.footLeft.ball.x, cMesh.footLeft.ball.y)
+          : cMesh.bones[footLIdx] && footLIdx > 0
+            ? transformUvByGpuBone(ev.gpuBones[footLIdx], bounds, cMesh.bones[footLIdx].end.x, cMesh.bones[footLIdx].end.y)
+            : transformUvByGpuBone(rootGpuBone, bounds, anatomy.footLeftX, anatomy.groundV);
+      const footRLocal = evExt.footAnchors?.right
+        ? evExt.footAnchors.right
+        : cMesh.footRight?.ball
+          ? transformUvByGpuBone(ev.gpuBones[footRIdx] ?? rootGpuBone, bounds, cMesh.footRight.ball.x, cMesh.footRight.ball.y)
+          : cMesh.bones[footRIdx] && footRIdx > 0
+            ? transformUvByGpuBone(ev.gpuBones[footRIdx], bounds, cMesh.bones[footRIdx].end.x, cMesh.bones[footRIdx].end.y)
+            : transformUvByGpuBone(rootGpuBone, bounds, anatomy.footRightX, anatomy.groundV);
+      const handLIdx = cls === 'quadruped' ? 7 : cls === 'avian_winged' ? 6 : cls === 'biped_tailed' ? 4 : 0;
+      const handRIdx = cls === 'quadruped' ? 10 : cls === 'avian_winged' ? 9 : cls === 'biped_tailed' ? 6 : 0;
+      const handLLocal =
+        cMesh.bones[handLIdx] && handLIdx > 0
+          ? transformUvByGpuBone(ev.gpuBones[handLIdx], bounds, cMesh.bones[handLIdx].end.x, cMesh.bones[handLIdx].end.y)
+          : transformUvByGpuBone(rootGpuBone, bounds, anatomy.handLeftX, anatomy.handLeftY);
+      const handRLocal =
+        cMesh.bones[handRIdx] && handRIdx > 0
+          ? transformUvByGpuBone(ev.gpuBones[handRIdx], bounds, cMesh.bones[handRIdx].end.x, cMesh.bones[handRIdx].end.y)
+          : transformUvByGpuBone(rootGpuBone, bounds, anatomy.handRightX, anatomy.handRightY);
+      const pelvisLocal = cMesh.bones[0]
+        ? transformUvByGpuBone(rootGpuBone, bounds, cMesh.bones[0].start.x, cMesh.bones[0].start.y)
+        : { x: pelvisX, y: bounds.y + anatomy.hipV * H };
       return {
-        mouthScreen: { x: headPt.x, y: headPt.y + H * 0.04 },
-        neckScreen: { x: headPt.x, y: headPt.y + H * 0.09 },
-        footLeftScreen: toWorld({ x: bounds.x + W * 0.34, y: groundY }),
-        footRightScreen: toWorld({ x: bounds.x + W * 0.66, y: groundY }),
+        mouthScreen: toWorld(mouthLocal),
+        neckScreen: toWorld(neckLocal),
+        footLeftScreen: toWorld(footLLocal),
+        footRightScreen: toWorld(footRLocal),
         headTopScreen: { x: headPt.x, y: Math.max(bounds.y, headPt.y - H * 0.08) },
-        handLeftScreen: toWorld({ x: bounds.x + W * 0.25, y: bounds.y + H * 0.52 }),
-        handRightScreen: toWorld({ x: bounds.x + W * 0.75, y: bounds.y + H * 0.52 }),
-        pelvisScreen: { x: pelvisX, y: bounds.y + anatomy.hipV * H },
+        handLeftScreen: toWorld(handLLocal),
+        handRightScreen: toWorld(handRLocal),
+        pelvisScreen: toWorld(pelvisLocal),
       };
     }
 
@@ -2613,17 +3388,47 @@ export function renderMultiLayerRiggedCharacter(
         phaseSec,
         _skinnedPosBuf
       );
-      renderConformingMeshAuto(ctx, pack.filledCanvas, silMesh, ev.positions, {
+      const gpuFaceActive = isGpuFacePipelineActive(pack, silMesh, opts);
+      const facePayload = gpuFaceActive
+        ? prepareConformingFaceRuntime(
+            pack,
+            silMesh,
+            anatomy,
+            pose,
+            W,
+            H,
+            continuousTimeSec,
+            emotion,
+            facingLeft,
+            opts
+          )
+        : null;
+      const rtSil = applyRootTransformToConformingOutputs(
+        ev.gpuBones,
+        ev.positions,
+        ev.screenBbox,
+        bounds,
+        opts?.rootTransform,
+        facingLeft,
+        ev.pelvisX
+      );
+      const silRenderOpts: RenderSkinnedMeshOptions & Partial<PreparedFaceRuntimePayload> = {
         nightHalo: isNight,
         isReflection: opts?.isReflection,
         mirroredOrder: facingLeft,
         mirrorAxisX: facingLeft ? ev.pelvisX : null,
         klausLight: effectiveKlausLight,
-        gpuBones: ev.gpuBones,
+        gpuBones: rtSil.gpuBones,
         bounds,
         forceCpuRaster: opts?.forceCpuRaster,
-      });
-      if (!opts?.isReflection) {
+        squashX: rtSil.squashX,
+        squashY: rtSil.squashY,
+        layerFilter,
+        backArmRegion,
+        ...(facePayload ?? {}),
+      };
+      renderConformingMeshAuto(ctx, pack.filledCanvas, silMesh, ev.positions, silRenderOpts);
+      if (!isArmOnly && !gpuFaceActive && !opts?.isReflection) {
         ctx.save();
         if (facingLeft) {
           ctx.translate(ev.pelvisX, 0);
@@ -2645,7 +3450,7 @@ export function renderMultiLayerRiggedCharacter(
       return ev.anchors;
     }
 
-    const tex = isNight ? pack.nightFilledCanvas : pack.filledCanvas;
+    const tex = pack.filledCanvas;
     const localPose: ArticulatedCartoonPose = facingLeft
       ? {
           ...pose,
@@ -2657,37 +3462,60 @@ export function renderMultiLayerRiggedCharacter(
         }
       : pose;
 
-    ctx.save();
-    if (facingLeft) {
-      ctx.translate(pelvisX, 0);
-      ctx.scale(-1, 1);
-      ctx.translate(-pelvisX, 0);
+    let anchors: {
+      neckScreen: Vec2;
+      mouthScreen: Vec2;
+      footLeftScreen: Vec2;
+      footRightScreen: Vec2;
+    };
+    if (isArmOnly) {
+      const mapAnchor = (u: number, v: number): Vec2 => {
+        const p = deformArticulatedVertex(u, v, anatomy, localPose, 0, boilTick);
+        return { x: bounds.x + p.x * W, y: bounds.y + p.y * H };
+      };
+      anchors = {
+        neckScreen: mapAnchor(anatomy.neckX, anatomy.neckY),
+        mouthScreen: mapAnchor(anatomy.mouthX, anatomy.mouthY),
+        footLeftScreen: mapAnchor(anatomy.footLeftX, anatomy.groundV),
+        footRightScreen: mapAnchor(anatomy.footRightX, anatomy.groundV),
+      };
+    } else {
+      ctx.save();
+      if (facingLeft) {
+        ctx.translate(pelvisX, 0);
+        ctx.scale(-1, 1);
+        ctx.translate(-pelvisX, 0);
+      }
+      anchors = renderArticulatedCharacter(ctx, tex, anatomy, localPose, bounds, {
+        cols: 12,
+        rows: 12,
+        boilAmount: opts?.isReflection ? 0 : 0.26,
+        boilTick,
+      });
+      if (
+        !opts?.isReflection &&
+        !(opts?.useGpuFacePipeline || pack.useGpuFacePipeline || opts?.hasGpuFaceMorphs || pack.hasGpuFaceMorphs)
+      ) {
+        drawCharacterFacialActing(ctx, pack, {
+          blink: localPose.blink,
+          emotion,
+          eyeLeadX: facingLeft ? -rawEyeLead : rawEyeLead,
+          headMap: (u, v) => {
+            const d = deformArticulatedVertex(u, v, anatomy, localPose, 0, boilTick);
+            return { x: bounds.x + d.x * W, y: bounds.y + d.y * H };
+          },
+          actorW: W,
+          headRot: localPose.headTiltRad + localPose.torsoLeanRad * 0.45,
+          mouthOpen: localPose.mouthOpen,
+          suppressCheekBlush: opts?.suppressCheekBlush,
+        });
+      }
+      ctx.restore();
     }
-    const anchors = renderArticulatedCharacter(ctx, tex, anatomy, localPose, bounds, {
-      cols: 12,
-      rows: 12,
-      boilAmount: opts?.isReflection ? 0 : 0.26,
-      boilTick,
-    });
     const headTopLocal = {
       x: anchors.neckScreen.x,
       y: bounds.y + Math.max(0.04, anatomy.headCenterY - 0.12) * H - localPose.hipLiftY * H,
     };
-    if (!opts?.isReflection) {
-      drawCharacterFacialActing(ctx, pack, {
-        blink: localPose.blink,
-        emotion,
-        eyeLeadX: facingLeft ? -rawEyeLead : rawEyeLead,
-        headMap: (u, v) => {
-          const d = deformArticulatedVertex(u, v, anatomy, localPose, 0, boilTick);
-          return { x: bounds.x + d.x * W, y: bounds.y + d.y * H };
-        },
-        actorW: W,
-        headRot: localPose.headTiltRad + localPose.torsoLeanRad * 0.45,
-        mouthOpen: localPose.mouthOpen,
-      });
-    }
-    ctx.restore();
 
     return {
       neckScreen: toWorld(anchors.neckScreen),
@@ -2731,7 +3559,7 @@ export function renderMultiLayerRiggedCharacter(
     );
 
     // Warm directional streetlamp backlight aura (world space behind character)
-    if (isNight && opts?.nightLampPos && !opts.isReflection) {
+    if (!isArmOnly && isNight && opts?.nightLampPos && !opts.isReflection) {
       const lampDirX = opts.nightLampPos.x >= ev.pelvisX ? 1 : -1;
       const glowX = ev.pelvisX + lampDirX * (W * 0.08);
       const glowY = ev.pelvisY - ev.torsoLen * 0.65;
@@ -2747,7 +3575,7 @@ export function renderMultiLayerRiggedCharacter(
 
     // Cartoon smear speed lines behind travel direction
     const smear = Math.abs(opts?.smearVelX ?? 0);
-    if (!opts?.isReflection && smear > 0.25) {
+    if (!isArmOnly && !opts?.isReflection && smear > 0.25) {
       const dir = (opts?.smearVelX ?? 1) >= 0 ? -1 : 1;
       ctx.save();
       ctx.strokeStyle = isNight ? 'rgba(255, 232, 182, 0.42)' : 'rgba(28, 25, 23, 0.2)';
@@ -2769,7 +3597,33 @@ export function renderMultiLayerRiggedCharacter(
       Math.abs(headTurnLocalGpu) > 0.04 ? Math.sin(headTurnLocalGpu * 0.46) * W * 0.016 : 0;
     const hatFollowPx = Math.max(-3.2, Math.min(3.2, pose.headLagY * H * 0.35));
 
-    const renderOpts = {
+    const gpuFaceActive = isGpuFacePipelineActive(pack, mesh, opts);
+    const facePayload = gpuFaceActive
+      ? prepareConformingFaceRuntime(
+          pack,
+          mesh,
+          anatomy,
+          pose,
+          W,
+          H,
+          continuousTimeSec,
+          emotion,
+          facingLeft,
+          opts
+        )
+      : null;
+
+    const rtApplied = applyRootTransformToConformingOutputs(
+      ev.gpuBones,
+      ev.positions,
+      ev.screenBbox,
+      bounds,
+      opts?.rootTransform,
+      facingLeft,
+      ev.pelvisX
+    );
+
+    const renderOpts: RenderSkinnedMeshOptions & Partial<PreparedFaceRuntimePayload> = {
       mirroredOrder: facingLeft,
       nightHalo: isNight,
       isReflection: opts?.isReflection,
@@ -2782,20 +3636,25 @@ export function renderMultiLayerRiggedCharacter(
         headEndV: anatomy.headEndV,
       },
       hatFollowPx,
-      gpuBones: ev.gpuBones,
+      gpuBones: rtApplied.gpuBones,
       bounds,
       forceCpuRaster: opts?.forceCpuRaster,
+      squashX: rtApplied.squashX,
+      squashY: rtApplied.squashY,
+      layerFilter,
+      backArmRegion,
+      ...(facePayload ?? {}),
     };
 
     let drawn = false;
-    if (canPureGpuSkin && ev.gpuBones.length > 0) {
+    if (canPureGpuSkin && rtApplied.gpuBones.length > 0) {
       drawn = renderConformingMeshWebGLGpuSkinned(
         ctx,
         pack.filledCanvas,
         mesh,
-        ev.gpuBones,
+        rtApplied.gpuBones,
         bounds,
-        ev.screenBbox,
+        rtApplied.bbox,
         renderOpts
       );
       if (!drawn) {
@@ -2809,7 +3668,19 @@ export function renderMultiLayerRiggedCharacter(
           _skinnedPosBuf,
           false
         );
-        renderConformingMeshAuto(ctx, pack.filledCanvas, mesh, cpuEv.positions, renderOpts);
+        const cpuRt = applyRootTransformToConformingOutputs(
+          cpuEv.gpuBones,
+          cpuEv.positions,
+          cpuEv.screenBbox,
+          bounds,
+          opts?.rootTransform,
+          facingLeft,
+          ev.pelvisX
+        );
+        renderConformingMeshAuto(ctx, pack.filledCanvas, mesh, cpuEv.positions, {
+          ...renderOpts,
+          gpuBones: cpuRt.gpuBones,
+        });
         drawn = true;
       }
     }
@@ -2817,8 +3688,8 @@ export function renderMultiLayerRiggedCharacter(
       renderConformingMeshAuto(ctx, pack.filledCanvas, mesh, ev.positions, renderOpts);
     }
 
-    // Crisp 6-emotion facial acting + organic eye blink + 3-frame eye-lead locked to live rigid head!
-    if (!opts?.isReflection) {
+    // Crisp 6-emotion facial acting ONLY on legacy non-FacialArchetypeProfile fallback (`FC-13`)
+    if (!isArmOnly && !gpuFaceActive && !opts?.isReflection) {
       ctx.save();
       if (facingLeft) {
         ctx.translate(ev.pelvisX, 0);
@@ -2833,6 +3704,7 @@ export function renderMultiLayerRiggedCharacter(
         actorW: W,
         headRot: ev.headTotalRot,
         mouthOpen: pose.mouthOpen,
+        suppressCheekBlush: opts?.suppressCheekBlush,
       });
       ctx.restore();
     }
@@ -2945,7 +3817,7 @@ export function renderMultiLayerRiggedCharacter(
   const armRIK = solveArm(pack.parts.arm_r, shRight, pose.rightArmAngle, pose.rightArmLag, false, ikOvr?.handRight);
 
   // ---- 4. SOFT WARM DIRECTIONAL STREETLAMP BACKLIGHT HALO (World Space!) ----
-  if (isNight && opts?.nightLampPos && !opts.isReflection) {
+  if (!isArmOnly && isNight && opts?.nightLampPos && !opts.isReflection) {
     const lampDirX = opts.nightLampPos.x >= pelvisX ? 1 : -1;
     const glowX = pelvisX + lampDirX * (W * 0.08);
     const glowY = pelvisY - torsoLen * 0.65;
@@ -2961,7 +3833,7 @@ export function renderMultiLayerRiggedCharacter(
 
   // ---- 5. OPTIONAL CARTOON SMEAR MOTION ARCS (World Space — ALWAYS Behind Direction of Travel!) ----
   const smear = Math.abs(opts?.smearVelX ?? 0);
-  if (!opts?.isReflection && smear > 0.25) {
+  if (!isArmOnly && !opts?.isReflection && smear > 0.25) {
     const dir = (opts?.smearVelX ?? 1) >= 0 ? -1 : 1;
     ctx.save();
     ctx.strokeStyle = isNight ? 'rgba(255, 232, 182, 0.42)' : 'rgba(28, 25, 23, 0.2)';
@@ -3030,7 +3902,10 @@ export function renderMultiLayerRiggedCharacter(
       );
       target.restore();
 
-      if (!opts?.isReflection) {
+      if (
+        !opts?.isReflection &&
+        !(opts?.useGpuFacePipeline || pack.useGpuFacePipeline || opts?.hasGpuFaceMorphs || pack.hasGpuFaceMorphs)
+      ) {
         drawCharacterFacialActing(target, pack, {
           blink: pose.blink,
           emotion,
@@ -3072,64 +3947,33 @@ export function renderMultiLayerRiggedCharacter(
 
     // Always draw far-side (right in local facing-right space) behind torso and near-side in front;
     // when facingLeft is active, the horizontal mirror flips the visual facing cleanly to LEFT!
-    drawLimb(pack.parts.arm_r, armRIK, true);
-    drawLimb(pack.parts.leg_r, legRIK, true);
-    drawTorsoClean();
-    drawLimb(pack.parts.leg_l, legLIK, false);
-    drawHeadClean();
-    drawLimb(pack.parts.arm_l, armLIK, false);
+    if (layerFilter === 'arm_back') {
+      drawLimb(pack.parts.arm_r, armRIK, true);
+    } else if (layerFilter === 'arm_front') {
+      drawLimb(pack.parts.arm_l, armLIK, false);
+    } else if (layerFilter === 'body_no_arms') {
+      drawLimb(pack.parts.leg_r, legRIK, true);
+      drawTorsoClean();
+      drawLimb(pack.parts.leg_l, legLIK, false);
+      drawHeadClean();
+    } else {
+      drawLimb(pack.parts.arm_r, armRIK, true);
+      drawLimb(pack.parts.leg_r, legRIK, true);
+      drawTorsoClean();
+      drawLimb(pack.parts.leg_l, legLIK, false);
+      drawHeadClean();
+      drawLimb(pack.parts.arm_l, armLIK, false);
+    }
   };
 
-  // ---- 6. UNIFIED COMPOSITE + OUTER-PERIMETER-ONLY PAPER HALO (ZERO INTERNAL WHITE SEAMS!) ----
+  // ---- 6. UNIFIED COMPOSITE (CLEAN INK EDGES ON ALL BACKGROUNDS, ZERO 8-OFFSET STICKER HALO!) ----
   ctx.save();
   if (facingLeft) {
     ctx.translate(pelvisX, 0);
     ctx.scale(-1, 1);
     ctx.translate(-pelvisX, 0);
   }
-  if (isNight) {
-    const padX = Math.ceil(W * 0.55);
-    const padY = Math.ceil(H * 0.45);
-    const cw = Math.max(64, Math.ceil(W + padX * 2));
-    const ch = Math.max(64, Math.ceil(H + padY * 2));
-    const ox = Math.floor(pelvisX - anatomy.centerX * W - padX);
-    const oy = Math.floor(pelvisY - anatomy.hipV * H - padY);
-    const scratch = getUnifiedScratchCanvases(cw, ch);
-
-    if (scratch) {
-      const cctx = scratch.comp.getContext('2d')!;
-      const hctx = scratch.halo.getContext('2d')!;
-      cctx.clearRect(0, 0, cw, ch);
-      renderUnifiedLayers(cctx, ox, oy);
-
-      if (!opts?.isReflection) {
-        // Subtle warm lantern rim light in dark film scenes (zero crude opaque white sticker!)
-        hctx.globalCompositeOperation = 'source-over';
-        hctx.clearRect(0, 0, cw, ch);
-        hctx.drawImage(scratch.comp, 0, 0);
-        hctx.globalCompositeOperation = 'source-in';
-        hctx.fillStyle = opts?.nightLampPos ? 'rgba(245, 208, 138, 0.36)' : 'rgba(250, 244, 228, 0.45)';
-        hctx.fillRect(0, 0, cw, ch);
-        hctx.globalCompositeOperation = 'source-over';
-
-        const r = 1.25;
-        const offsets: [number, number][] = [
-          [r, 0], [-r, 0], [0, r], [0, -r],
-          [r * 0.72, r * 0.72], [-r * 0.72, r * 0.72],
-          [r * 0.72, -r * 0.72], [-r * 0.72, -r * 0.72],
-        ];
-        for (const [dx, dy] of offsets) {
-          ctx.drawImage(scratch.halo, ox + dx, oy + dy);
-        }
-      }
-      // Draw crisp unbroken unified character right on top!
-      ctx.drawImage(scratch.comp, ox, oy);
-    } else {
-      renderUnifiedLayers(ctx, 0, 0);
-    }
-  } else {
-    renderUnifiedLayers(ctx, 0, 0);
-  }
+  renderUnifiedLayers(ctx, 0, 0);
   ctx.restore();
 
   // Compute exact world-space mouth & head-top anchors attached cleanly to live head transform

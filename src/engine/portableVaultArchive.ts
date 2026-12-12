@@ -61,6 +61,7 @@ import {
   sanitizeRasterDataUrl,
 } from './projectSchemaValidator';
 import { renderFrameComposite } from './frameComposite';
+import { translate } from '../i18n/translations';
 
 /**
  * Canonical Portable Vault Backup & Share Snapshot Engine (`src/engine/portableVaultArchive.ts`, Rank 3).
@@ -101,6 +102,10 @@ function resolveFallbackLocale(explicit?: StudioLocale): StudioLocale {
       return 'en';
     }
     if (typeof localStorage !== 'undefined') {
+      const uiRaw = localStorage.getItem('kagit:ui-prefs:v1');
+      if (uiRaw && uiRaw.includes('"en"')) {
+        return 'en';
+      }
       const raw = localStorage.getItem('kagit:prefs:v1');
       if (raw && raw.includes('"en"')) {
         return 'en';
@@ -925,6 +930,20 @@ export async function publishSharePayload(
 
 /** Creates a 1-click shareable URL for any multi-frame `StudioProject` */
 export async function createProjectShareLink(project: StudioProject): Promise<string> {
+  const hasDrawable =
+    Boolean(project.backgroundBlobKey) ||
+    (Array.isArray(project.frames) &&
+      project.frames.some(
+        (f) =>
+          Boolean(f) &&
+          (Boolean((f as { backgroundBlobKey?: string | null }).backgroundBlobKey) ||
+            Boolean(f.paperOriginalBlobKey) ||
+            (Array.isArray(f.layers) && f.layers.some((l) => Boolean(l?.blobKey))))
+      ));
+  if (!Array.isArray(project.frames) || project.frames.length === 0 || !hasDrawable) {
+    throw new Error(translate(resolveFallbackLocale(), 'exportErrEmptyFrames'));
+  }
+
   const maxFrames = Math.min(24, project.frames.length);
   const maxDim = maxFrames > 12 ? 320 : maxFrames > 6 ? 400 : 520;
   const webpQ = maxFrames > 10 ? 0.68 : 0.78;
@@ -942,7 +961,17 @@ export async function createProjectShareLink(project: StudioProject): Promise<st
       transparentBg: true,
       frameIndexInScene: i,
     });
-    const blob = await canvasToWebpOrJpegBlob(c, webpQ).catch(() => canvasToPngBlob(c));
+    let blob: Blob;
+    try {
+      blob = await canvasToWebpOrJpegBlob(c, webpQ).catch(() => canvasToPngBlob(c));
+    } finally {
+      try {
+        c.width = 0;
+        c.height = 0;
+      } catch {
+        // ignore non-DOM test mocks
+      }
+    }
     framesOut.push({
       hold: Math.max(1, f.hold),
       note: f.note,
@@ -986,21 +1015,31 @@ export async function createStageImageShareLink(opts: {
   const tmp = document.createElement('canvas');
   tmp.width = w;
   tmp.height = h;
-  tmp.getContext('2d')!.drawImage(opts.canvas, 0, 0, w, h);
+  let blob: Blob;
+  try {
+    tmp.getContext('2d')!.drawImage(opts.canvas, 0, 0, w, h);
 
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    tmp.toBlob(
-      (b) => {
-        if (b) return resolve(b);
-        tmp.toBlob(
-          (png) => (png ? resolve(png) : reject(new Error('PNG failed'))),
-          'image/png'
-        );
-      },
-      'image/webp',
-      0.84
-    );
-  });
+    blob = await new Promise<Blob>((resolve, reject) => {
+      tmp.toBlob(
+        (b) => {
+          if (b) return resolve(b);
+          tmp.toBlob(
+            (png) => (png ? resolve(png) : reject(new Error('PNG failed'))),
+            'image/png'
+          );
+        },
+        'image/webp',
+        0.84
+      );
+    });
+  } finally {
+    try {
+      tmp.width = 0;
+      tmp.height = 0;
+    } catch {
+      // ignore non-DOM test mocks
+    }
+  }
 
   const snap: SerializedStageImageSnapshot = {
     v: 1,

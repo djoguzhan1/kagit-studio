@@ -2,6 +2,7 @@
 KÂĞIT Phase 5 — Real AI Character Voice Acting TTS Pipeline:
   Tier 1: Gemini 3.8 Flash TTS (when GEMINI_API_KEY has active credits, 15.0s timeout)
   Tier 2: Free Neural Turkish / English Human Voices via edge-tts + FFmpeg WAV (15.0s timeout)
+  Tier 2.5: Local Piper VITS ONNX Neural Voices (/dev/shm/piper/*.onnx) + TD-PSOLA Prosody
   Tier 3: Deterministic Offline Formant Speech Fallback (zero internet required)
 """
 
@@ -20,11 +21,13 @@ import subprocess
 import tempfile
 import wave
 
+import numpy as np
+
 from .mp4_transcoder import find_ffmpeg_binary
 
 TTS_TIMEOUT_SEC = 15.0
 MAX_TTS_TEXT_CHARS = 4000
-MAX_SPOKEN_CHARS = 600
+MAX_SPOKEN_CHARS = 2400
 MAX_WAV_BYTES = 25 * 1024 * 1024
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
@@ -35,6 +38,126 @@ VOICE_PRESETS = {
     "Charon": "Derin Sinematik (Erkek · TR)",
     "Kore": "Yumuşak Duygusal (Kadın · TR)",
     "Fenrir": "Kararlı & Güçlü (Erkek · TR)",
+    # Canonical 8-voice TR/EN roster
+    "baron_tr_deep": "Baron · Derin & Karizmatik (TR)",
+    "hero_tr_youth": "Genç Kahraman · Dinamik (TR)",
+    "narrator_tr_warm": "Sıcak Anlatıcı (TR)",
+    "kid_tr_bright": "Neşeli Çocuk Sesi (TR)",
+    "hero_en_youth": "Youth Hero · Dynamic (EN)",
+    "narrator_en_warm": "Warm Storyteller (EN)",
+    "villain_en_gravel": "Gravel Villain · Deep (EN)",
+    "kid_en_bright": "Bright Kid Voice (EN)",
+}
+
+# 8 TR/EN Piper VITS ONNX voices (4 Turkish, 4 English)
+PIPER_VITS_VOICE_ROSTER: dict[str, dict[str, object]] = {
+    "tr_TR-dfki-medium": {
+        "voice_id": "tr_TR-dfki-medium",
+        "onnx_path": "/dev/shm/piper/tr_TR-dfki-medium.onnx",
+        "model_path": "/dev/shm/piper/tr_TR-dfki-medium.onnx",
+        "config_path": "/dev/shm/piper/tr_TR-dfki-medium.onnx.json",
+        "base_pitch_hz": 128.0,
+        "speaking_rate": 1.0,
+        "locale": "tr_TR",
+        "sample_rate": 22050,
+    },
+    "tr_TR-fahrettin-medium": {
+        "voice_id": "tr_TR-fahrettin-medium",
+        "onnx_path": "/dev/shm/piper/tr_TR-fahrettin-medium.onnx",
+        "model_path": "/dev/shm/piper/tr_TR-fahrettin-medium.onnx",
+        "config_path": "/dev/shm/piper/tr_TR-fahrettin-medium.onnx.json",
+        "base_pitch_hz": 112.0,
+        "speaking_rate": 0.94,
+        "locale": "tr_TR",
+        "sample_rate": 22050,
+    },
+    "tr_TR-fettah-medium": {
+        "voice_id": "tr_TR-fettah-medium",
+        "onnx_path": "/dev/shm/piper/tr_TR-fettah-medium.onnx",
+        "model_path": "/dev/shm/piper/tr_TR-fettah-medium.onnx",
+        "config_path": "/dev/shm/piper/tr_TR-fettah-medium.onnx.json",
+        "base_pitch_hz": 136.0,
+        "speaking_rate": 1.04,
+        "locale": "tr_TR",
+        "sample_rate": 22050,
+    },
+    "tr_TR-ayse-high": {
+        "voice_id": "tr_TR-ayse-high",
+        "onnx_path": "/dev/shm/piper/tr_TR-ayse-high.onnx",
+        "model_path": "/dev/shm/piper/tr_TR-ayse-high.onnx",
+        "config_path": "/dev/shm/piper/tr_TR-ayse-high.onnx.json",
+        "base_pitch_hz": 214.0,
+        "speaking_rate": 1.0,
+        "locale": "tr_TR",
+        "sample_rate": 22050,
+    },
+    "en_US-lessac-medium": {
+        "voice_id": "en_US-lessac-medium",
+        "onnx_path": "/dev/shm/piper/en_US-lessac-medium.onnx",
+        "model_path": "/dev/shm/piper/en_US-lessac-medium.onnx",
+        "config_path": "/dev/shm/piper/en_US-lessac-medium.onnx.json",
+        "base_pitch_hz": 196.0,
+        "speaking_rate": 1.0,
+        "locale": "en_US",
+        "sample_rate": 22050,
+    },
+    "en_US-ryan-high": {
+        "voice_id": "en_US-ryan-high",
+        "onnx_path": "/dev/shm/piper/en_US-ryan-high.onnx",
+        "model_path": "/dev/shm/piper/en_US-ryan-high.onnx",
+        "config_path": "/dev/shm/piper/en_US-ryan-high.onnx.json",
+        "base_pitch_hz": 124.0,
+        "speaking_rate": 1.03,
+        "locale": "en_US",
+        "sample_rate": 22050,
+    },
+    "en_US-amy-medium": {
+        "voice_id": "en_US-amy-medium",
+        "onnx_path": "/dev/shm/piper/en_US-amy-medium.onnx",
+        "model_path": "/dev/shm/piper/en_US-amy-medium.onnx",
+        "config_path": "/dev/shm/piper/en_US-amy-medium.onnx.json",
+        "base_pitch_hz": 218.0,
+        "speaking_rate": 1.02,
+        "locale": "en_US",
+        "sample_rate": 22050,
+    },
+    "en_GB-alan-medium": {
+        "voice_id": "en_GB-alan-medium",
+        "onnx_path": "/dev/shm/piper/en_GB-alan-medium.onnx",
+        "model_path": "/dev/shm/piper/en_GB-alan-medium.onnx",
+        "config_path": "/dev/shm/piper/en_GB-alan-medium.onnx.json",
+        "base_pitch_hz": 114.0,
+        "speaking_rate": 0.95,
+        "locale": "en_GB",
+        "sample_rate": 22050,
+    },
+}
+
+_PRESET_TO_PIPER_MAP: dict[str, tuple[str, str]] = {
+    "Puck": ("tr_TR-fettah-medium", "en_US-ryan-high"),
+    "Aoede": ("tr_TR-ayse-high", "en_US-lessac-medium"),
+    "Charon": ("tr_TR-fahrettin-medium", "en_GB-alan-medium"),
+    "Kore": ("tr_TR-ayse-high", "en_US-amy-medium"),
+    "Fenrir": ("tr_TR-dfki-medium", "en_GB-alan-medium"),
+    "baron_tr_deep": ("tr_TR-fahrettin-medium", "tr_TR-fahrettin-medium"),
+    "hero_tr_youth": ("tr_TR-fettah-medium", "tr_TR-fettah-medium"),
+    "narrator_tr_warm": ("tr_TR-ayse-high", "tr_TR-ayse-high"),
+    "kid_tr_bright": ("tr_TR-dfki-medium", "tr_TR-dfki-medium"),
+    "hero_en_youth": ("en_US-ryan-high", "en_US-ryan-high"),
+    "narrator_en_warm": ("en_US-lessac-medium", "en_US-lessac-medium"),
+    "villain_en_gravel": ("en_GB-alan-medium", "en_GB-alan-medium"),
+    "kid_en_bright": ("en_US-amy-medium", "en_US-amy-medium"),
+}
+
+_PIPER_TO_PRESET_MAP: dict[str, str] = {
+    "tr_TR-dfki-medium": "kid_tr_bright",
+    "tr_TR-fahrettin-medium": "baron_tr_deep",
+    "tr_TR-fettah-medium": "hero_tr_youth",
+    "tr_TR-ayse-high": "narrator_tr_warm",
+    "en_US-lessac-medium": "narrator_en_warm",
+    "en_US-ryan-high": "hero_en_youth",
+    "en_US-amy-medium": "kid_en_bright",
+    "en_GB-alan-medium": "villain_en_gravel",
 }
 
 # Emotion-calibrated prosody for free Neural Turkish/English acting via edge-tts
@@ -44,6 +167,26 @@ EDGE_VOICE_MAP = {
     "Charon": ("tr-TR-AhmetNeural", "en-US-GuyNeural", "-12Hz", "-8%"),
     "Kore": ("tr-TR-EmelNeural", "en-US-JennyNeural", "+8Hz", "-4%"),
     "Fenrir": ("tr-TR-AhmetNeural", "en-US-EricNeural", "-6Hz", "+2%"),
+    # Canonical 8-voice TR/EN roster mappings
+    "baron_tr_deep": ("tr-TR-AhmetNeural", "en-US-GuyNeural", "-12Hz", "-6%"),
+    "hero_tr_youth": ("tr-TR-AhmetNeural", "en-US-ChristopherNeural", "+6Hz", "+4%"),
+    "narrator_tr_warm": ("tr-TR-EmelNeural", "en-US-AriaNeural", "+2Hz", "+0%"),
+    "kid_tr_bright": ("tr-TR-EmelNeural", "en-US-AnaNeural", "+14Hz", "+6%"),
+    "hero_en_youth": ("en-US-ChristopherNeural", "en-US-ChristopherNeural", "+4Hz", "+4%"),
+    "narrator_en_warm": ("en-US-AriaNeural", "en-US-AriaNeural", "+0Hz", "-2%"),
+    "villain_en_gravel": ("en-US-GuyNeural", "en-US-GuyNeural", "-14Hz", "-8%"),
+    "kid_en_bright": ("en-US-AnaNeural", "en-US-AnaNeural", "+14Hz", "+6%"),
+}
+
+_GEMINI_VOICE_MAP = {
+    "baron_tr_deep": "Charon",
+    "hero_tr_youth": "Puck",
+    "narrator_tr_warm": "Aoede",
+    "kid_tr_bright": "Kore",
+    "hero_en_youth": "Puck",
+    "narrator_en_warm": "Aoede",
+    "villain_en_gravel": "Fenrir",
+    "kid_en_bright": "Kore",
 }
 
 EMOTION_DIRECTIONS = {
@@ -62,6 +205,15 @@ EMOTION_RATE_PITCH = {
     "happy": ("+6%", "+8Hz"),
     "determined": ("+2%", "-4Hz"),
     "angry": ("+12%", "+4Hz"),
+}
+
+_EMOTION_PSOLA_SCALES: dict[str, tuple[float, float]] = {
+    "neutral": (1.0, 1.0),
+    "tired": (0.94, 1.14),
+    "surprised": (1.12, 0.92),
+    "happy": (1.08, 0.95),
+    "determined": (0.96, 0.98),
+    "angry": (1.05, 0.90),
 }
 
 
@@ -87,6 +239,234 @@ def _looks_english(text: str) -> bool:
     return en_hits > tr_hits and en_hits >= 1
 
 
+def get_piper_voice_spec(voice_id: str | None = None, text: str = "") -> dict:
+    """Resolves a Piper VITS voice specification by model ID, preset ID, or text language."""
+    clean_id = voice_id.strip() if isinstance(voice_id, str) else ""
+    if clean_id in PIPER_VITS_VOICE_ROSTER:
+        model_id = clean_id
+    elif clean_id in _PRESET_TO_PIPER_MAP:
+        tr_model, en_model = _PRESET_TO_PIPER_MAP[clean_id]
+        model_id = en_model if _looks_english(text) else tr_model
+    else:
+        model_id = "en_US-lessac-medium" if _looks_english(text) else "tr_TR-dfki-medium"
+
+    spec = dict(PIPER_VITS_VOICE_ROSTER[model_id])
+    spec["available"] = os.path.isfile(str(spec["onnx_path"]))
+    spec["requested_voice_id"] = clean_id or None
+    return spec
+
+
+def list_piper_vits_voices() -> list[dict]:
+    """Returns metadata and availability for all 8 TR/EN Piper VITS voices."""
+    voices: list[dict] = []
+    for model_id, entry in PIPER_VITS_VOICE_ROSTER.items():
+        item = dict(entry)
+        item["voice_id"] = model_id
+        item["available"] = os.path.isfile(str(item["onnx_path"]))
+        voices.append(item)
+    return voices
+
+
+def apply_td_psola_prosody(
+    pcm: np.ndarray,
+    sample_rate: int,
+    pitch_scale: float = 1.0,
+    time_scale: float = 1.0,
+) -> np.ndarray:
+    """
+    Pure-Python/NumPy TD-PSOLA pitch and duration scaling using autocorrelation
+    pitch period estimation and Hann-windowed overlap-add.
+    Clamped to [0.65, 1.65] for pitch_scale and [0.65, 1.55] for time_scale.
+    """
+    arr = np.asarray(pcm)
+    orig_dtype = arr.dtype if arr.dtype != object else np.float32
+    is_int_dtype = np.issubdtype(orig_dtype, np.integer)
+    out_dtype = orig_dtype if (is_int_dtype or np.issubdtype(orig_dtype, np.floating)) else np.float32
+
+    if arr.size == 0:
+        return np.empty(0, dtype=out_dtype)
+
+    flat = np.nan_to_num(arr.astype(np.float64).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
+    if is_int_dtype:
+        info = np.iinfo(orig_dtype)
+        max_abs = float(max(abs(info.min), info.max))
+        if max_abs > 0:
+            flat = flat / max_abs
+
+    p_scale = float(pitch_scale) if isinstance(pitch_scale, (int, float)) and math.isfinite(pitch_scale) else 1.0
+    t_scale = float(time_scale) if isinstance(time_scale, (int, float)) and math.isfinite(time_scale) else 1.0
+    p_scale = max(0.65, min(1.65, p_scale))
+    t_scale = max(0.65, min(1.55, t_scale))
+
+    n = flat.shape[0]
+    if abs(p_scale - 1.0) < 1e-4 and abs(t_scale - 1.0) < 1e-4:
+        res = flat.copy()
+        if is_int_dtype:
+            info = np.iinfo(orig_dtype)
+            return np.clip(np.round(res * info.max), info.min, info.max).astype(orig_dtype)
+        return res.astype(out_dtype)
+
+    sr = int(sample_rate) if isinstance(sample_rate, (int, float)) and math.isfinite(sample_rate) else 24000
+    sr = max(4000, min(96000, sr))
+
+    out_len = max(1, int(round(n * t_scale)))
+    peak = float(np.max(np.abs(flat)))
+    if peak < 1e-6:
+        return np.zeros(out_len, dtype=out_dtype)
+
+    min_lag = max(4, int(round(sr / 450.0)))
+    max_lag = min(max(min_lag + 1, n // 2), int(round(sr / 65.0)))
+    default_period = max(min_lag, min(max_lag, int(round(sr / 150.0))))
+
+    if n < max(64, 2 * min_lag + 4):
+        # Very short array: safe linear time-resampling fallback
+        xp = np.linspace(0.0, 1.0, num=n, endpoint=True)
+        x_new = np.linspace(0.0, 1.0, num=out_len, endpoint=True)
+        res = np.interp(x_new, xp, flat)
+        if is_int_dtype:
+            info = np.iinfo(orig_dtype)
+            return np.clip(np.round(res * info.max), info.min, info.max).astype(orig_dtype)
+        return res.astype(out_dtype)
+
+    def _estimate_period(center: int) -> int:
+        win_half = max(max_lag, int(round(0.015 * sr)))
+        lo = max(0, center - win_half)
+        hi = min(n, center + win_half)
+        seg = flat[lo:hi]
+        if seg.shape[0] < 2 * min_lag + 2:
+            return default_period
+        seg_zm = seg - np.mean(seg)
+        energy = float(np.dot(seg_zm, seg_zm))
+        if energy < 1e-8:
+            return default_period
+        local_max_lag = min(max_lag, seg_zm.shape[0] - 2)
+        if local_max_lag <= min_lag:
+            return default_period
+        fft_len = 1 << (2 * seg_zm.shape[0] - 1).bit_length()
+        spec = np.fft.rfft(seg_zm, n=fft_len)
+        acf = np.fft.irfft(spec * np.conj(spec), n=fft_len)[: local_max_lag + 1]
+        if acf[0] <= 1e-10:
+            return default_period
+        search = acf[min_lag : local_max_lag + 1] / acf[0]
+        best_idx = int(np.argmax(search))
+        if float(search[best_idx]) < 0.22:
+            return default_period
+        return min_lag + best_idx
+
+    # Build analysis pitch marks
+    marks: list[int] = []
+    periods: list[int] = []
+    pos = default_period
+    while pos < n:
+        p_est = _estimate_period(pos)
+        snap_r = max(1, p_est // 4)
+        s_lo = max(0, pos - snap_r)
+        s_hi = min(n, pos + snap_r + 1)
+        if s_hi > s_lo:
+            peak_offset = int(np.argmax(flat[s_lo:s_hi]))
+            mark = s_lo + peak_offset
+        else:
+            mark = pos
+        if marks and mark <= marks[-1]:
+            mark = min(n - 1, marks[-1] + max(2, p_est // 2))
+        marks.append(mark)
+        periods.append(p_est)
+        if mark >= n - 1:
+            break
+        pos = mark + p_est
+
+    if not marks:
+        marks = [n // 2]
+        periods = [default_period]
+
+    marks_arr = np.asarray(marks, dtype=np.float64)
+    out = np.zeros(out_len, dtype=np.float64)
+    win_sum = np.zeros(out_len, dtype=np.float64)
+
+    t_s = 0.0
+    while t_s < out_len:
+        target_a = t_s / t_scale
+        idx = int(np.searchsorted(marks_arr, target_a))
+        if idx <= 0:
+            a_idx = 0
+        elif idx >= len(marks):
+            a_idx = len(marks) - 1
+        else:
+            a_idx = idx if abs(marks_arr[idx] - target_a) < abs(marks_arr[idx - 1] - target_a) else idx - 1
+
+        t_a = marks[a_idx]
+        p_a = periods[a_idx]
+        half_w = max(4, p_a)
+        win_len = 2 * half_w + 1
+        hann = np.hanning(win_len)
+
+        a_start = t_a - half_w
+        a_end = t_a + half_w + 1
+        g_start = 0
+        g_end = win_len
+        if a_start < 0:
+            g_start = -a_start
+            a_start = 0
+        if a_end > n:
+            g_end -= a_end - n
+            a_end = n
+
+        if a_end > a_start and g_end > g_start:
+            grain = flat[a_start:a_end] * hann[g_start:g_end]
+            w_slice = hann[g_start:g_end]
+
+            s_center = int(round(t_s))
+            s_start = s_center - half_w + g_start
+            s_end = s_start + (g_end - g_start)
+
+            o_clip_l = max(0, -s_start)
+            o_clip_r = max(0, s_end - out_len)
+            if (s_end - o_clip_r) > (s_start + o_clip_l):
+                out[s_start + o_clip_l : s_end - o_clip_r] += grain[o_clip_l : len(grain) - o_clip_r]
+                win_sum[s_start + o_clip_l : s_end - o_clip_r] += w_slice[o_clip_l : len(w_slice) - o_clip_r]
+
+        step_s = max(2.0, float(p_a) / p_scale)
+        t_s += step_s
+
+    valid = win_sum > 1e-6
+    out[valid] /= win_sum[valid]
+    out = np.clip(out, -1.0, 1.0)
+
+    if is_int_dtype:
+        info = np.iinfo(orig_dtype)
+        return np.clip(np.round(out * info.max), info.min, info.max).astype(orig_dtype)
+    return out.astype(out_dtype)
+
+
+def apply_wav_prosody(
+    wav_bytes: bytes,
+    pitch_scale: float = 1.0,
+    time_scale: float = 1.0,
+) -> bytes:
+    """Applies TD-PSOLA pitch/time scaling to a validated 16-bit PCM WAV buffer."""
+    validated = validate_wav_audio_bytes(wav_bytes)
+    p_scale = max(0.65, min(1.65, float(pitch_scale)))
+    t_scale = max(0.65, min(1.55, float(time_scale)))
+    if abs(p_scale - 1.0) < 1e-4 and abs(t_scale - 1.0) < 1e-4:
+        return validated
+
+    with wave.open(io.BytesIO(validated), "rb") as wf:
+        sr = wf.getframerate()
+        nchannels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        frames = wf.readframes(wf.getnframes())
+
+    if sampwidth != 2 or not frames:
+        return validated
+
+    pcm = np.frombuffer(frames, dtype=np.int16)
+    if nchannels > 1:
+        pcm = pcm.reshape(-1, nchannels).mean(axis=1).astype(np.int16)
+
+    processed = apply_td_psola_prosody(pcm, sr, pitch_scale=p_scale, time_scale=t_scale)
+    return _wrap_pcm16_to_wav(processed.astype(np.int16).tobytes(), sample_rate=sr)
+
+
 def validate_wav_audio_bytes(wav_bytes: bytes) -> bytes:
     """Verifies RIFF WAVE container integrity and rejects empty, silent, or NaN/Inf float buffers."""
     if not isinstance(wav_bytes, (bytes, bytearray)) or len(wav_bytes) < 44:
@@ -97,10 +477,13 @@ def validate_wav_audio_bytes(wav_bytes: bytes) -> bytes:
     if raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
         raise ValueError("Invalid RIFF WAVE header")
 
-    # Inspect fmt chunk directly to catch IEEE float (format_tag == 3) NaN/Inf before wave.open
+    # Inspect fmt and data chunks regardless of RIFF chunk order (e.g. data before fmt)
     offset = 12
     fmt_tag = 1
+    sample_rate = 24000
     bits_per_sample = 16
+    found_fmt = False
+    found_data = False
     data_payload = b""
     while offset + 8 <= len(raw):
         chunk_id = raw[offset : offset + 4]
@@ -113,16 +496,21 @@ def validate_wav_audio_bytes(wav_bytes: bytes) -> bytes:
             )
             if sample_rate < 4000 or sample_rate > 96000:
                 raise ValueError("Unsupported WAV sample rate")
+            found_fmt = True
         elif chunk_id == b"data":
             data_payload = raw[chunk_start:chunk_end]
+            found_data = True
+        if found_fmt and found_data:
             break
         offset = chunk_start + chunk_size + (chunk_size & 1)
 
+    if not found_fmt:
+        raise ValueError("WAV fmt chunk is missing")
     if len(data_payload) < 4:
         raise ValueError("WAV data chunk is empty")
 
     if fmt_tag == 3:
-        # IEEE float WAV: reject NaN/Inf and convert to clean 16-bit PCM
+        # IEEE float WAV: reject NaN/Inf and convert to clean 16-bit PCM preserving parsed sample_rate
         elem_fmt = "f" if bits_per_sample == 32 else ("d" if bits_per_sample == 64 else "")
         if not elem_fmt:
             raise ValueError("Unsupported float WAV bit depth")
@@ -141,7 +529,7 @@ def validate_wav_audio_bytes(wav_bytes: bytes) -> bytes:
             pcm16.append(int(round(clamped * 32767.0)))
         if peak < 1e-4:
             raise ValueError("WAV audio buffer is completely silent")
-        return _wrap_pcm16_to_wav(pcm16.tobytes(), sample_rate=24000)
+        return _wrap_pcm16_to_wav(pcm16.tobytes(), sample_rate=sample_rate)
 
     if fmt_tag != 1 or bits_per_sample != 16:
         try:
@@ -197,6 +585,48 @@ def _combine_prosody(base: str, delta: str, unit: str, lo: int, hi: int) -> str:
     return f"{total:+d}{unit}"
 
 
+def _synthesize_piper_vits_wav(
+    text: str,
+    emotion: str,
+    voice_name: str,
+    piper_spec: dict | None = None,
+) -> tuple[bytes, str] | None:
+    """Synthesizes offline neural speech via local Piper VITS ONNX model + TD-PSOLA prosody."""
+    spec = piper_spec if piper_spec is not None else get_piper_voice_spec(voice_name, text)
+    onnx_path = str(spec["onnx_path"])
+    if not os.path.isfile(onnx_path):
+        return None
+    piper_bin = shutil.which("piper")
+    if not piper_bin:
+        return None
+
+    tmp_dir: str | None = None
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="kagit_piper_")
+        wav_path = os.path.join(tmp_dir, "piper.wav")
+        proc = subprocess.run(
+            [piper_bin, "--model", onnx_path, "--output_file", wav_path],
+            input=text.encode("utf-8"),
+            shell=False,
+            capture_output=True,
+            timeout=TTS_TIMEOUT_SEC,
+        )
+        if proc.returncode != 0 or not os.path.isfile(wav_path):
+            return None
+        with open(wav_path, "rb") as f:
+            wav_raw = validate_wav_audio_bytes(f.read())
+        em_pitch, em_time = _EMOTION_PSOLA_SCALES.get(emotion, (1.0, 1.0))
+        sp_rate = float(spec.get("speaking_rate", 1.0) or 1.0)
+        time_scale = em_time / max(0.5, sp_rate)
+        wav_shaped = apply_wav_prosody(wav_raw, pitch_scale=em_pitch, time_scale=time_scale)
+        return wav_shaped, f"piper-vits ({spec['voice_id']})"
+    except Exception:
+        return None
+    finally:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _synthesize_edge_neural_wav(text: str, emotion: str, voice_name: str) -> tuple[bytes, str] | None:
     """Synthesizes human Turkish/English neural voice using edge-tts + host FFmpeg -> 24kHz WAV."""
     try:
@@ -211,7 +641,12 @@ def _synthesize_edge_neural_wav(text: str, emotion: str, voice_name: str) -> tup
     tr_voice, en_voice, base_pitch, base_rate = EDGE_VOICE_MAP.get(
         voice_name, EDGE_VOICE_MAP["Puck"]
     )
-    neural_voice = en_voice if _looks_english(text) else tr_voice
+    if voice_name.endswith("_en_youth") or voice_name.endswith("_en_warm") or voice_name.endswith("_en_gravel") or voice_name.endswith("_en_bright"):
+        neural_voice = en_voice
+    elif voice_name.endswith("_tr_deep") or voice_name.endswith("_tr_youth") or voice_name.endswith("_tr_warm") or voice_name.endswith("_tr_bright"):
+        neural_voice = tr_voice
+    else:
+        neural_voice = en_voice if _looks_english(text) else tr_voice
     em_rate, em_pitch = EMOTION_RATE_PITCH.get(emotion, ("+0%", "+0Hz"))
     rate = _combine_prosody(base_rate, em_rate, "%", -30, 30)
     pitch = _combine_prosody(base_pitch, em_pitch, "Hz", -24, 24)
@@ -288,19 +723,35 @@ def _synthesize_edge_neural_wav(text: str, emotion: str, voice_name: str) -> tup
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _fallback_formant_wav(text: str) -> bytes:
+def _fallback_formant_wav(text: str, base_pitch_hz: float = 195.0) -> bytes:
     """Deterministic syllable-formant WAV fallback if completely offline."""
     sr = 24000
+    pitch_center = (
+        float(base_pitch_hz)
+        if isinstance(base_pitch_hz, (int, float)) and math.isfinite(base_pitch_hz)
+        else 195.0
+    )
+    pitch_center = max(75.0, min(360.0, pitch_center))
     safe_in = _CONTROL_CHARS_RE.sub("", text if isinstance(text, str) else "")
-    clean = [ch.lower() for ch in safe_in.strip() if ch.isalnum() or ch == " "]
-    if not clean or not any(ch != " " for ch in clean):
+    clean = [
+        ch.lower()
+        for ch in safe_in.strip()[:MAX_SPOKEN_CHARS]
+        if ch.isalnum() or ch in " .,!?;:"
+    ]
+    if not clean or not any(ch.isalnum() for ch in clean):
         clean = list("merhaba")
-    syl_dur = 0.085
+    syl_dur = 0.048
+    n_syl = int(sr * syl_dur)
     samples: list[int] = []
-    for idx, ch in enumerate(clean[:42]):
-        n = int(sr * syl_dur)
+    max_total_samples = int(sr * 60)  # Cap safely inside MAX_WAV_BYTES
+    for idx, ch in enumerate(clean):
+        if len(samples) >= max_total_samples:
+            break
         if ch == " ":
-            samples.extend([0] * (n // 2))
+            samples.extend([0] * (n_syl // 2))
+            continue
+        if ch in ".,!?;:":
+            samples.extend([0] * (n_syl * 3))
             continue
         if ch in "aâ":
             f1, f2, amp = 740.0, 1240.0, 0.55
@@ -314,10 +765,10 @@ def _fallback_formant_wav(text: str) -> bytes:
             f1, f2, amp = 3400.0, 4200.0, 0.28
         else:
             f1, f2, amp = 580.0, 1480.0, 0.34
-        base_pitch = 195.0 + 18.0 * math.sin(idx * 0.6)
-        for i in range(n):
+        base_pitch = pitch_center + 18.0 * math.sin(idx * 0.6)
+        for i in range(n_syl):
             t = i / sr
-            env = math.sin(math.pi * i / max(1, n))
+            env = math.sin(math.pi * i / max(1, n_syl))
             sig = (
                 0.45 * math.sin(2 * math.pi * base_pitch * t)
                 + 0.35 * math.sin(2 * math.pi * f1 * t)
@@ -334,14 +785,32 @@ def synthesize_character_voice(
     text: str,
     emotion: str = "neutral",
     voice_name: str = "Puck",
+    *,
+    pitch_scale: float = 1.0,
+    time_scale: float = 1.0,
 ) -> tuple[bytes, str]:
-    """Synthesizes real character speech WAV audio (Gemini TTS -> Free Neural TR/EN TTS -> Offline Fallback)."""
+    """Synthesizes real character speech WAV audio (Gemini TTS -> Edge Neural TTS -> Piper VITS -> Offline Fallback)."""
     validated_text = sanitize_tts_text(text)
     spoken_text = validated_text[:MAX_SPOKEN_CHARS]
 
-    chosen_voice = voice_name if voice_name in VOICE_PRESETS else "Puck"
+    raw_voice = voice_name.strip() if isinstance(voice_name, str) else ""
+    if raw_voice in PIPER_VITS_VOICE_ROSTER:
+        piper_spec = get_piper_voice_spec(raw_voice, spoken_text)
+        chosen_voice = _PIPER_TO_PRESET_MAP.get(raw_voice, "Puck")
+    elif raw_voice in VOICE_PRESETS:
+        chosen_voice = raw_voice
+        piper_spec = get_piper_voice_spec(chosen_voice, spoken_text)
+    else:
+        chosen_voice = "Puck"
+        piper_spec = get_piper_voice_spec(chosen_voice, spoken_text)
+    gemini_voice = _GEMINI_VOICE_MAP.get(chosen_voice, chosen_voice)
     direction = EMOTION_DIRECTIONS.get(emotion, EMOTION_DIRECTIONS["neutral"])
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
+
+    def _maybe_prosody(wav_bytes: bytes, engine_label: str) -> tuple[bytes, str]:
+        if abs(float(pitch_scale) - 1.0) >= 1e-4 or abs(float(time_scale) - 1.0) >= 1e-4:
+            return apply_wav_prosody(wav_bytes, pitch_scale=pitch_scale, time_scale=time_scale), engine_label
+        return wav_bytes, engine_label
 
     # Tier 1: Gemini 3.8 Flash TTS (when key has active credits, strictly bounded to 15.0s)
     if api_key:
@@ -370,27 +839,42 @@ def synthesize_character_voice(
                         speech_config=types.SpeechConfig(
                             voice_config=types.VoiceConfig(
                                 prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                    voice_name=chosen_voice
+                                    voice_name=gemini_voice
                                 )
                             )
                         ),
                     ),
                 )
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                resp: Any = pool.submit(_call_gemini_tts).result(timeout=TTS_TIMEOUT_SEC)
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            fut = pool.submit(_call_gemini_tts)
+            try:
+                resp = fut.result(timeout=TTS_TIMEOUT_SEC)
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
             for part in getattr(resp, "parts", None) or []:
                 if part.inline_data and part.inline_data.data:
                     wav_bytes = _wrap_pcm16_to_wav(part.inline_data.data, sample_rate=24000)
-                    return wav_bytes, f"gemini-3.8-flash-tts ({chosen_voice})"
+                    return _maybe_prosody(wav_bytes, f"gemini-3.8-flash-tts ({chosen_voice})")
         except Exception:
             pass
 
     # Tier 2: Free Broadcast-Quality Human Turkish / English Neural TTS (edge-tts + FFmpeg WAV!)
     neural = _synthesize_edge_neural_wav(spoken_text, emotion, chosen_voice)
     if neural is not None:
-        return neural
+        return _maybe_prosody(neural[0], neural[1])
+
+    # Tier 2.5: Local Piper VITS ONNX Neural TTS + TD-PSOLA prosody
+    piper_res = _synthesize_piper_vits_wav(
+        spoken_text, emotion, str(piper_spec["voice_id"]), piper_spec=piper_spec
+    )
+    if piper_res is not None:
+        return _maybe_prosody(piper_res[0], piper_res[1])
 
     # Tier 3: Deterministic Offline Formant Fallback
-    return _fallback_formant_wav(spoken_text), "local-formant-tts"
+    fallback_pitch = float(piper_spec.get("base_pitch_hz", 195.0) or 195.0)
+    return _maybe_prosody(
+        _fallback_formant_wav(spoken_text, base_pitch_hz=fallback_pitch),
+        f"local-formant-tts ({chosen_voice})",
+    )

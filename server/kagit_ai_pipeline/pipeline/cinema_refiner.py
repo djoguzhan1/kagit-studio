@@ -50,6 +50,14 @@ CINEMA_LOOKS = {
     "noir-35mm": "35mm dramatic graphic novel cinema grade with teal-amber split & film grain",
 }
 
+_LOOK_ALIASES = {
+    "watercolor": "ghibli-watercolor",
+    "vintage-ink": "klaus-3d-cel",
+    "vibrant-anime": "anime-makoto",
+    "cinema-35mm": "noir-35mm",
+    "natural": "ghibli-watercolor",
+}
+
 _FORBIDDEN_TEXT_SIGNATURES = (
     b"<svg",
     b"<?xml",
@@ -82,6 +90,32 @@ def _sanitize_grain_seed(grain_seed: int | float | None) -> int:
     return int(abs(int(fseed)) & 0x7FFFFFFF)
 
 
+def _parse_hex_rgb01(hex_str: Any, default: tuple[float, float, float] = (0.08, 0.07, 0.06)) -> tuple[float, float, float]:
+    if not isinstance(hex_str, str):
+        return default
+    clean = hex_str.strip().lstrip("#")
+    if len(clean) == 3:
+        clean = "".join(ch * 2 for ch in clean)
+    if len(clean) != 6:
+        return default
+    try:
+        r = int(clean[0:2], 16) / 255.0
+        g = int(clean[2:4], 16) / 255.0
+        b = int(clean[4:6], 16) / 255.0
+        return (r, g, b)
+    except ValueError:
+        return default
+
+
+def resolve_gemini_aspect_ratio(width: int, height: int) -> str:
+    ratio = float(width) / float(max(1, height))
+    if ratio < 0.8:
+        return "9:16"
+    if abs(ratio - 1.0) <= 0.15:
+        return "1:1"
+    return "16:9"
+
+
 def _sanitize_style_dna(style_dna: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(style_dna, dict):
         return {}
@@ -89,6 +123,9 @@ def _sanitize_style_dna(style_dna: dict[str, Any] | None) -> dict[str, Any]:
     raw_tag = style_dna.get("styleTag")
     if isinstance(raw_tag, str):
         safe["styleTag"] = "".join(ch for ch in raw_tag[:64] if ch.isprintable()).strip() or "ink-watercolor"
+    raw_ink = style_dna.get("inkColor")
+    if isinstance(raw_ink, str) and len(raw_ink.strip()) <= 16:
+        safe["inkColor"] = raw_ink.strip()
     raw_palette = style_dna.get("palette")
     if isinstance(raw_palette, list):
         clean_pal: list[str] = []
@@ -102,6 +139,8 @@ def _sanitize_style_dna(style_dna: dict[str, Any] | None) -> dict[str, Any]:
         ("lightIntensity", (1.0, 0.0, 3.0)),
         ("bloomStrength", (0.5, 0.0, 2.0)),
         ("lineWeightPx", (2.5, 0.5, 16.0)),
+        ("warmTemp", (0.0, -1.0, 1.0)),
+        ("contrast", (0.65, 0.0, 1.0)),
     ):
         if num_key in style_dna:
             safe[num_key] = _clamp_finite(style_dna.get(num_key), dflt, lo, hi)
@@ -204,6 +243,24 @@ def _refine_with_gpu_opencv(
     safe_angle = _clamp_finite(light_angle_deg, 22.0, -360.0, 360.0)
     safe_dna = _sanitize_style_dna(style_dna)
     bloom_gain = _clamp_finite(safe_dna.get("bloomStrength", 1.0), 1.0, 0.2, 1.5)
+    warm_temp = _clamp_finite(safe_dna.get("warmTemp", 0.0), 0.0, -1.0, 1.0)
+    line_weight_px = _clamp_finite(safe_dna.get("lineWeightPx", 2.5), 2.5, 0.5, 16.0)
+    style_tag = str(safe_dna.get("styleTag", "ink-watercolor"))
+    ink_rgb = _parse_hex_rgb01(safe_dna.get("inkColor"))
+    dna_palette = safe_dna.get("palette") or []
+    palette_tint = _parse_hex_rgb01(dna_palette[0], (1.0, 1.0, 1.0)) if dna_palette else (1.0, 1.0, 1.0)
+
+    # Style-DNA calibrated multipliers shared identically by CUDA and CPU paths
+    warm_dna = (
+        1.0 + 0.05 * warm_temp + (palette_tint[0] - 0.5) * 0.02,
+        1.0,
+        1.0 - 0.05 * warm_temp + (palette_tint[2] - 0.5) * 0.02,
+    )
+    ink_scale = max(0.75, min(1.35, 0.85 + (line_weight_px / 10.0)))
+    if style_tag == "sketch":
+        ink_scale = min(1.45, ink_scale * 1.12)
+    elif style_tag == "storybook":
+        warm_dna = (warm_dna[0] * 1.02, warm_dna[1], warm_dna[2] * 0.98)
 
     rgb = img.convert("RGB")
     arr = np.asarray(rgb, dtype=np.uint8)
@@ -262,33 +319,40 @@ def _refine_with_gpu_opencv(
         vignette = torch.clamp(1.0 - (xx * xx + yy * yy) * 0.22, 0.62, 1.0)
 
         if look == "ghibli-watercolor":
-            warm = torch.tensor([1.06, 1.02, 0.94], device=dev)
+            warm = torch.tensor([1.06 * warm_dna[0], 1.02 * warm_dna[1], 0.94 * warm_dna[2]], device=dev)
             out = t_img * warm + t_bloom * torch.tensor([0.52, 0.42, 0.28], device=dev)
             out = out * (0.94 + 0.12 * dir_grad)
-            ink_strength = 0.26
+            ink_strength = min(0.65, 0.26 * ink_scale)
             grain_amt = 0.022
         elif look == "klaus-3d-cel":
-            warm_key = torch.tensor([1.10, 1.03, 0.92], device=dev)
+            warm_key = torch.tensor([1.10 * warm_dna[0], 1.03 * warm_dna[1], 0.92 * warm_dna[2]], device=dev)
             cool_sh = torch.tensor([0.86, 0.92, 1.08], device=dev)
             tint = cool_sh * (1.0 - dir_grad) + warm_key * dir_grad
             out = t_img * tint + t_bloom * torch.tensor([0.48, 0.40, 0.26], device=dev)
-            ink_strength = 0.22
+            ink_strength = min(0.65, 0.22 * ink_scale)
             grain_amt = 0.016
         elif look == "anime-makoto":
-            out = torch.pow(torch.clamp(t_img, 0.0, 1.0), 0.95) * torch.tensor([1.02, 1.03, 1.08], device=dev)
+            gamma_exp = 0.92 if style_tag == "anime-cel" else 0.95
+            out = torch.pow(torch.clamp(t_img, 0.0, 1.0), gamma_exp) * torch.tensor(
+                [1.02 * warm_dna[0], 1.03 * warm_dna[1], 1.08 * warm_dna[2]], device=dev
+            )
             out = out + t_bloom * torch.tensor([0.78, 0.66, 0.55], device=dev)
-            ink_strength = 0.34
+            ink_strength = min(0.65, 0.34 * ink_scale)
             grain_amt = 0.010
         else:  # noir-35mm
             out = torch.pow(torch.clamp(t_img, 0.0, 1.0), 1.12)
             lum_t = 0.299 * out[:, :, 0:1] + 0.587 * out[:, :, 1:2] + 0.114 * out[:, :, 2:3]
-            split = (1.0 - lum_t) * torch.tensor([0.82, 0.94, 1.06], device=dev) + lum_t * torch.tensor([1.12, 1.02, 0.90], device=dev)
+            split = (1.0 - lum_t) * torch.tensor([0.82, 0.94, 1.06], device=dev) + lum_t * torch.tensor(
+                [1.12 * warm_dna[0], 1.02 * warm_dna[1], 0.90 * warm_dna[2]], device=dev
+            )
             out = out * split + t_bloom * torch.tensor([0.62, 0.44, 0.30], device=dev)
-            ink_strength = 0.30
+            ink_strength = min(0.65, 0.30 * ink_scale)
             grain_amt = 0.032
 
-        # Re-ink crisp hand-drawn line art so silhouette stays razor sharp
-        out = out * (1.0 - t_edge * ink_strength) * vignette
+        # Re-ink crisp hand-drawn line art tinted by Style-DNA inkColor
+        t_ink = torch.tensor(ink_rgb, device=dev).view(1, 1, 3)
+        edge_blend = t_edge * ink_strength
+        out = (out * (1.0 - edge_blend) + t_ink * edge_blend) * vignette
 
         # Dynamic per-frame organic 35mm/paper grain on GPU (avoids static "dirty lens" look!)
         gen = torch.Generator(device=dev)
@@ -303,13 +367,48 @@ def _refine_with_gpu_opencv(
         xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :, None]
         dir_grad = np.clip((xx * lx + yy * ly) * 0.5 + 0.5, 0.0, 1.0)
         vignette = np.clip(1.0 - (xx * xx + yy * yy) * 0.22, 0.62, 1.0)
-        out = base_rgb * (0.94 + 0.12 * dir_grad) + bloom * 0.52
-        out = out * (1.0 - edge_mask * 0.25) * vignette
+        wd = np.array(warm_dna, dtype=np.float32).reshape(1, 1, 3)
+
+        if look == "ghibli-watercolor":
+            warm = np.array([1.06, 1.02, 0.94], dtype=np.float32).reshape(1, 1, 3) * wd
+            out = base_rgb * warm + bloom * np.array([0.52, 0.42, 0.28], dtype=np.float32).reshape(1, 1, 3)
+            out = out * (0.94 + 0.12 * dir_grad)
+            ink_strength = min(0.65, 0.26 * ink_scale)
+            grain_amt = 0.022
+        elif look == "klaus-3d-cel":
+            warm_key = np.array([1.10, 1.03, 0.92], dtype=np.float32).reshape(1, 1, 3) * wd
+            cool_sh = np.array([0.86, 0.92, 1.08], dtype=np.float32).reshape(1, 1, 3)
+            tint = cool_sh * (1.0 - dir_grad) + warm_key * dir_grad
+            out = base_rgb * tint + bloom * np.array([0.48, 0.40, 0.26], dtype=np.float32).reshape(1, 1, 3)
+            ink_strength = min(0.65, 0.22 * ink_scale)
+            grain_amt = 0.016
+        elif look == "anime-makoto":
+            gamma_exp = 0.92 if style_tag == "anime-cel" else 0.95
+            tint = np.array([1.02, 1.03, 1.08], dtype=np.float32).reshape(1, 1, 3) * wd
+            out = np.power(np.clip(base_rgb, 0.0, 1.0), gamma_exp) * tint
+            out = out + bloom * np.array([0.78, 0.66, 0.55], dtype=np.float32).reshape(1, 1, 3)
+            ink_strength = min(0.65, 0.34 * ink_scale)
+            grain_amt = 0.010
+        else:  # noir-35mm
+            out = np.power(np.clip(base_rgb, 0.0, 1.0), 1.12)
+            lum_t = 0.299 * out[:, :, 0:1] + 0.587 * out[:, :, 1:2] + 0.114 * out[:, :, 2:3]
+            cool_noir = np.array([0.82, 0.94, 1.06], dtype=np.float32).reshape(1, 1, 3)
+            warm_noir = np.array([1.12, 1.02, 0.90], dtype=np.float32).reshape(1, 1, 3) * wd
+            split = (1.0 - lum_t) * cool_noir + lum_t * warm_noir
+            out = out * split + bloom * np.array([0.62, 0.44, 0.30], dtype=np.float32).reshape(1, 1, 3)
+            ink_strength = min(0.65, 0.30 * ink_scale)
+            grain_amt = 0.032
+
+        ink_arr = np.array(ink_rgb, dtype=np.float32).reshape(1, 1, 3)
+        edge_blend = edge_mask * ink_strength
+        out = (out * (1.0 - edge_blend) + ink_arr * edge_blend) * vignette
+
         rng = np.random.default_rng(active_seed)
-        grain = (rng.random((h, w, 1), dtype=np.float32) - 0.5) * 0.018
+        grain = (rng.random((h, w, 1), dtype=np.float32) - 0.5) * grain_amt
         out = np.nan_to_num(out + grain, nan=0.0, posinf=1.0, neginf=0.0)
         out = np.clip(out, 0.0, 1.0)
         final_u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
+        engine_tag = f"opencv-cpu-refiner ({look})"
 
     return Image.fromarray(final_u8, mode="RGB"), engine_tag
 
@@ -341,6 +440,7 @@ def _refine_with_gemini_neural(
         )
 
         orig_size = img.size
+        target_aspect = resolve_gemini_aspect_ratio(orig_size[0], orig_size[1])
         work = img.convert("RGB")
         if work.width > 1024:
             target_h = max(1, int(round(1024 * work.height / work.width)))
@@ -360,12 +460,22 @@ def _refine_with_gemini_neural(
                 contents=[prompt, img_part],
                 config=types.GenerateContentConfig(
                     response_modalities=["IMAGE"],
-                    image_config=types.ImageConfig(aspect_ratio="16:9"),
+                    image_config=types.ImageConfig(aspect_ratio=target_aspect),
                 ),
             )
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            resp = pool.submit(_call_gemini).result(timeout=GEMINI_TIMEOUT_SEC)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        fut = pool.submit(_call_gemini)
+        try:
+            resp = fut.result(timeout=GEMINI_TIMEOUT_SEC)
+        except concurrent.futures.TimeoutError:
+            pool.shutdown(wait=False, cancel_futures=True)
+            return None, None
+        except Exception:
+            pool.shutdown(wait=False, cancel_futures=True)
+            return None, None
+        else:
+            pool.shutdown(wait=False)
 
         for part in resp.parts or []:
             if part.inline_data and part.inline_data.data:
@@ -391,7 +501,8 @@ def refine_cinema_frame(
     valid_img = _validate_image_input(img)
     safe_angle = _clamp_finite(light_angle_deg, 22.0, -360.0, 360.0)
     safe_dna = _sanitize_style_dna(style_dna)
-    chosen_look = look if look in CINEMA_LOOKS else "ghibli-watercolor"
+    canonical_look = _LOOK_ALIASES.get(look, look)
+    chosen_look = canonical_look if canonical_look in CINEMA_LOOKS else "ghibli-watercolor"
 
     if engine == "gemini-neural":
         neural_img, neural_tag = _refine_with_gemini_neural(valid_img, chosen_look, safe_dna)

@@ -17,16 +17,50 @@ import { runGifEncode } from './paperWorkerClient';
 import { renderFrameComposite } from './frameComposite';
 import {
   ExportCancelledError,
+  SAFARI_MIN_NATIVE_MUX_VERSION,
+  detectSafariVersion,
   detectVideoExportSupport,
   encodeFramesToMp4WebCodecs,
+  exportVideoStreamed,
   isExportCancelledError,
+  muxVideoAudioForSafari,
   pickBestMediaRecorderFormat,
   resolveExportDimensions,
   type ExportAspectPreset,
+  type ExportVideoStreamedOptions,
+  type ExportVideoStreamedResult,
+  type MuxVideoAudioForSafariOptions,
+  type MuxVideoAudioResult,
+  type SafariVersionInfo,
+  type VideoMuxMode,
 } from './videoExportEngine';
+import {
+  OpfsStreamingWriter,
+  OPFS_MEMORY_CEILING_BYTES,
+  type OpfsAccessHandleLike,
+} from './opfsWriterWorker';
+import {
+  BOOST_POLL_TIMEOUT_MS,
+  BOOST_RECIPE_MAX_BYTES,
+  prepareBoostRecipePayload,
+  submitAndPollBoostRender,
+  type BoostBinaryAsset,
+  type BoostJobProgress,
+  type BoostRecipeInput,
+  type BoostRenderResult,
+  type FetchLike,
+} from './boostClient';
+import {
+  loadStarterPackManifest,
+  preloadStarterPackEssentials,
+  type LoadStarterPackManifestOptions,
+  type LoadStarterPackManifestResult,
+  type PreloadStarterPackEssentialsResult,
+  type StarterPackManifest,
+} from './starterPackLoader';
 import { renderAudioTrackOffline } from './audioEngine';
 import { translate, type TranslationKey } from '../i18n/translations';
-import { useStudioStore } from '../store/useStudioStore';
+import { hasProjectDrawableContent, useStudioStore } from '../store/useStudioStore';
 import {
   SAFE_IMPORT_MIMES,
   createProjectShareLink,
@@ -51,8 +85,20 @@ import {
 } from './portableVaultArchive';
 
 export {
+  BOOST_POLL_TIMEOUT_MS,
+  BOOST_RECIPE_MAX_BYTES,
   ExportCancelledError,
+  OPFS_MEMORY_CEILING_BYTES,
+  OpfsStreamingWriter,
+  SAFARI_MIN_NATIVE_MUX_VERSION,
   SAFE_IMPORT_MIMES,
+  detectSafariVersion,
+  exportVideoStreamed,
+  loadStarterPackManifest,
+  muxVideoAudioForSafari,
+  preloadStarterPackEssentials,
+  prepareBoostRecipePayload,
+  submitAndPollBoostRender,
   createProjectShareLink,
   createStageImageShareLink,
   exportEmergencyStudioBackupZip,
@@ -73,6 +119,21 @@ export {
   type ResolvedSharedSnapshot,
   type SerializedProjectSnapshot,
   type SerializedStageImageSnapshot,
+  type BoostBinaryAsset,
+  type BoostJobProgress,
+  type BoostRecipeInput,
+  type BoostRenderResult,
+  type ExportVideoStreamedOptions,
+  type ExportVideoStreamedResult,
+  type LoadStarterPackManifestOptions,
+  type LoadStarterPackManifestResult,
+  type MuxVideoAudioForSafariOptions,
+  type MuxVideoAudioResult,
+  type OpfsAccessHandleLike,
+  type PreloadStarterPackEssentialsResult,
+  type SafariVersionInfo,
+  type StarterPackManifest,
+  type VideoMuxMode,
 };
 
 /** Canonical alias for single-click project share URL generation (`portableVaultArchive`) */
@@ -346,6 +407,26 @@ function collectRenderItems(
   return items;
 }
 
+function assertHasDrawableExportItems(
+  project: StudioProject,
+  items: { scene: StudioScene; frame: CelFrame; indexInScene: number }[],
+  allScenes: boolean,
+  loc: StudioLocale
+): void {
+  if (items.length === 0) {
+    throw new Error(translate(loc, 'exportErrEmptyFrames'));
+  }
+  const hasContent =
+    hasProjectDrawableContent(
+      project,
+      items.map((it) => it.frame)
+    ) ||
+    (allScenes && items.some((it) => Boolean(it.scene.backgroundBlobKey)));
+  if (!hasContent) {
+    throw new Error(translate(loc, 'exportErrEmptyFrames'));
+  }
+}
+
 /**
  * 1. Real Video Export (WebCodecs H.264 fastStart MP4 primary path, MediaRecorder fallback ONLY when WebCodecs unavailable)
  * - O(1) Streaming Frame Composition (< 35 MB RAM even on 200+ frame HD movies!)
@@ -353,6 +434,95 @@ function collectRenderItems(
  * - Optional 1-click 9:16 Reels (`1080x1920`) & 1:1 Square (`1080x1080`) framing
  * - Enforces `VETO-S3-08` (never falls back to `MediaRecorder` on `ExportCancelledError`) & `VETO-S3-10` (`>= 256 B` lock)
  */
+function encodeAudioBufferToPcm16WavBytes(audioBuffer: AudioBuffer): Uint8Array {
+  const numChannels = Math.max(1, Math.min(2, audioBuffer.numberOfChannels | 0));
+  const sampleRate = Math.max(8000, Math.round(audioBuffer.sampleRate || 48_000));
+  const numFrames = Math.max(0, audioBuffer.length | 0);
+  const bytesPerSample = 2;
+  const blockAlign = numChannels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+  const dataBytes = numFrames * blockAlign;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM fmt chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true); // bits per sample
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  const channels: Float32Array[] = [];
+  for (let ch = 0; ch < numChannels; ch++) {
+    channels.push(audioBuffer.getChannelData(ch));
+  }
+
+  let writeOffset = 44;
+  for (let i = 0; i < numFrames; i++) {
+    for (let ch = 0; ch < numChannels; ch++) {
+      const sample = channels[ch][i] ?? 0;
+      const clamped = Number.isFinite(sample) ? Math.max(-1, Math.min(1, sample)) : 0;
+      const int16 = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+      view.setInt16(writeOffset, int16, true);
+      writeOffset += 2;
+    }
+  }
+
+  return new Uint8Array(buffer);
+}
+
+function createLinkedAbortController(
+  signal?: AbortSignal,
+  shouldAbort?: () => boolean
+): { controller: AbortController; cleanup: () => void } {
+  const controller = new AbortController();
+  const onParentAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(signal?.reason);
+    }
+  };
+
+  if (signal?.aborted || shouldAbort?.()) {
+    controller.abort(signal?.reason);
+  } else if (signal) {
+    signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  let pollId: ReturnType<typeof setInterval> | null = null;
+  if (shouldAbort && !controller.signal.aborted) {
+    pollId = setInterval(() => {
+      if (shouldAbort() && !controller.signal.aborted) {
+        controller.abort();
+      }
+    }, 50);
+  }
+
+  const cleanup = () => {
+    if (signal) {
+      signal.removeEventListener('abort', onParentAbort);
+    }
+    if (pollId !== null) {
+      clearInterval(pollId);
+      pollId = null;
+    }
+  };
+
+  return { controller, cleanup };
+}
+
 export async function exportVideoWithAudio(
   project: StudioProject,
   options: {
@@ -365,6 +535,10 @@ export async function exportVideoWithAudio(
     signal?: AbortSignal;
     shouldAbort?: () => boolean;
     onProgress?: ProgressCallback;
+    useOpfsStream?: boolean;
+    userAgent?: string;
+    serverMuxUrl?: string;
+    opfsHandle?: OpfsAccessHandleLike;
   }
 ): Promise<{ filename: string; mimeType: string; blob: Blob }> {
   const loc = getActiveLocale(options.locale);
@@ -378,7 +552,10 @@ export async function exportVideoWithAudio(
     aspectPreset
   );
 
-  const items = collectRenderItems(project, options.allScenes ?? false);
+  const allScenes = options.allScenes ?? false;
+  const items = collectRenderItems(project, allScenes);
+  assertHasDrawableExportItems(project, items, allScenes, loc);
+
   const exposureToItemIdx: number[] = [];
   for (let i = 0; i < items.length; i++) {
     const hold = Math.max(1, items[i].frame.hold);
@@ -386,15 +563,16 @@ export async function exportVideoWithAudio(
       exposureToItemIdx.push(i);
     }
   }
-  if (items.length === 0 || exposureToItemIdx.length === 0) {
+  if (exposureToItemIdx.length === 0) {
     throw new Error(translate(loc, 'exportErrEmptyFrames'));
   }
 
+  const encodeFps = Math.max(6, Math.min(60, Math.round(project.fps)));
   const totalExposures = exposureToItemIdx.length;
-  const minPlayableFrames = Math.max(6, Math.ceil(project.fps * 0.5));
+  const minPlayableFrames = Math.max(6, Math.ceil(encodeFps * 0.5));
   const effectiveEncodedFrames = Math.max(totalExposures, minPlayableFrames);
   const sealFrames = options.includeSeal
-    ? Math.min(effectiveEncodedFrames, Math.max(3, Math.round(project.fps * 0.45)))
+    ? Math.min(effectiveEncodedFrames, Math.max(3, Math.round(encodeFps * 0.45)))
     : 0;
   const sealStartIdx = Math.max(0, effectiveEncodedFrames - sealFrames);
 
@@ -456,7 +634,7 @@ export async function exportVideoWithAudio(
             .catch(() => null);
           throwIfExportAborted(options.signal, options.shouldAbort, loc);
           if (rawDecoded) {
-            const clipDurationSec = effectiveEncodedFrames / project.fps;
+            const clipDurationSec = effectiveEncodedFrames / encodeFps;
             processedAudio = await renderAudioTrackOffline({
               sourceBuffer: rawDecoded,
               durationSec: clipDurationSec,
@@ -471,9 +649,73 @@ export async function exportVideoWithAudio(
     }
 
     const support = detectVideoExportSupport();
+    const safariInfo = detectSafariVersion(options.userAgent);
     const aspectTag =
       aspectPreset === '9:16' ? '_9x16' : aspectPreset === '1:1' ? '_1x1' : '';
     const suffix = `${options.allScenes ? 'tam_film' : `${project.fps}fps`}${aspectTag}`;
+
+    // PATH 0 (SAFARI <26 SERVER MUX): Only route PNG frames to server mux when Safari <26 requires
+    // server-side muxing and `serverMuxUrl` is provided; non-Safari browsers proceed to WebCodecs/MediaRecorder.
+    if (Boolean(options.serverMuxUrl) && safariInfo.requiresServerMux) {
+      const filename = `${sanitizeName(project.name)}_${suffix}.mp4`;
+      const audioWavBytes = processedAudio
+        ? encodeAudioBufferToPcm16WavBytes(processedAudio)
+        : null;
+      const linkedAbort = createLinkedAbortController(options.signal, options.shouldAbort);
+      try {
+        const streamed = await exportVideoStreamed({
+          frameCount: effectiveEncodedFrames,
+          width: w,
+          height: h,
+          fps: encodeFps,
+          audioWavBytes,
+          filename,
+          userAgent: options.userAgent,
+          serverMuxUrl: options.serverMuxUrl,
+          opfsHandle: options.opfsHandle,
+          signal: linkedAbort.controller.signal,
+          renderFrame: async (frameIdx) => {
+            throwIfExportAborted(options.signal, options.shouldAbort, loc);
+            const frameCanvas = await getCompositeForExposure(frameIdx);
+            if (options.includeSeal && frameIdx >= sealStartIdx) {
+              const sealCtx = frameCanvas.getContext('2d');
+              if (sealCtx) {
+                const progress = (frameIdx - sealStartIdx + 1) / Math.max(1, sealFrames);
+                drawKagitSealStamp(sealCtx, w, h, Math.min(0.92, progress * 1.4));
+              }
+            }
+            const pngBlob = await canvasToPngBlob(frameCanvas).catch(() => null);
+            if (pngBlob) {
+              return new Uint8Array(await pngBlob.arrayBuffer());
+            }
+            const fctx = frameCanvas.getContext('2d');
+            const imgData = fctx?.getImageData(0, 0, frameCanvas.width || w, frameCanvas.height || h);
+            return imgData ? new Uint8Array(imgData.data.buffer) : new Uint8Array(0);
+          },
+          onProgress: (progress01) => {
+            if (isAbortRequested(options.signal, options.shouldAbort)) {
+              linkedAbort.controller.abort();
+              throw new ExportCancelledError(translate(loc, 'exportCancelledToast'));
+            }
+            options.onProgress?.(
+              `MP4 (${Math.round(progress01 * 100)}%)`,
+              16 + Math.round(progress01 * 80)
+            );
+          },
+        });
+        throwIfExportAborted(options.signal, options.shouldAbort, loc);
+        const validStreamed = assertNonEmptyExportBlob(streamed.blob, loc, MIN_VALID_EXPORT_BYTES);
+        triggerDownload(validStreamed, streamed.filename);
+        options.onProgress?.('MP4!', 100);
+        return {
+          filename: streamed.filename,
+          mimeType: validStreamed.type || 'video/mp4',
+          blob: validStreamed,
+        };
+      } finally {
+        linkedAbort.cleanup();
+      }
+    }
 
     // PATH 1 (PRIMARY UNIVERSAL REAL MP4): Always prefer offline WebCodecs H.264 + mp4-muxer (`fastStart`, `moof = false`)!
     if (support.webCodecsMp4) {
@@ -482,8 +724,8 @@ export async function exportVideoWithAudio(
         mp4Blob = await encodeFramesToMp4WebCodecs({
           width: w,
           height: h,
-          fps: project.fps,
-          totalFrames: totalExposures,
+          fps: encodeFps,
+          totalFrames: effectiveEncodedFrames,
           audioBuffer: processedAudio,
           audioVolume: 1,
           signal: options.signal,
@@ -657,7 +899,7 @@ export async function exportBeforeAfterReel(
   throwIfExportAborted(signal, shouldAbort, loc);
 
   const frames = project.frames;
-  if (!Array.isArray(frames) || frames.length === 0) {
+  if (!Array.isArray(frames) || frames.length === 0 || !hasProjectDrawableContent(project, frames)) {
     throw new Error(translate(loc, 'exportErrEmptyFrames'));
   }
 
@@ -895,10 +1137,9 @@ export async function exportAnimatedGif(
   const loc = getActiveLocale(options.locale);
   throwIfExportAborted(options.signal, options.shouldAbort, loc);
 
-  const items = collectRenderItems(project, options.allScenes ?? false);
-  if (items.length === 0) {
-    throw new Error(translate(loc, 'exportErrEmptyFrames'));
-  }
+  const allScenes = options.allScenes ?? false;
+  const items = collectRenderItems(project, allScenes);
+  assertHasDrawableExportItems(project, items, allScenes, loc);
 
   const maxW = options.maxWidth ?? 640;
   const rawTarget = resolveExportDimensions(
@@ -973,10 +1214,9 @@ export async function exportPngSequenceZip(
   const loc = getActiveLocale(options.locale);
   throwIfExportAborted(options.signal, options.shouldAbort, loc);
 
-  const items = collectRenderItems(project, options.allScenes ?? false);
-  if (items.length === 0) {
-    throw new Error(translate(loc, 'exportErrEmptyFrames'));
-  }
+  const allScenes = options.allScenes ?? false;
+  const items = collectRenderItems(project, allScenes);
+  assertHasDrawableExportItems(project, items, allScenes, loc);
 
   const entries: ZipEntryInput[] = [];
   const base = sanitizeName(project.name);
@@ -1034,11 +1274,10 @@ export async function exportSpriteSheetZip(
   const loc = getActiveLocale(options.locale);
   throwIfExportAborted(options.signal, options.shouldAbort, loc);
 
-  const items = collectRenderItems(project, options.allScenes ?? false);
+  const allScenes = options.allScenes ?? false;
+  const items = collectRenderItems(project, allScenes);
+  assertHasDrawableExportItems(project, items, allScenes, loc);
   const count = items.length;
-  if (count === 0) {
-    throw new Error(translate(loc, 'exportErrEmptyFrames'));
-  }
 
   const cellW = options.cellWidth ?? Math.min(512, project.width);
   const cellH = Math.max(16, Math.round((project.height / Math.max(1, project.width)) * cellW));
@@ -1140,10 +1379,9 @@ export async function exportPrintableFlipbookPdf(
   const loc = getActiveLocale(options.locale);
   throwIfExportAborted(options.signal, options.shouldAbort, loc);
 
-  const items = collectRenderItems(project, options.allScenes ?? false);
-  if (items.length === 0) {
-    throw new Error(translate(loc, 'exportErrEmptyFrames'));
-  }
+  const allScenes = options.allScenes ?? false;
+  const items = collectRenderItems(project, allScenes);
+  assertHasDrawableExportItems(project, items, allScenes, loc);
 
   const canvases: HTMLCanvasElement[] = [];
   const holds: number[] = [];
@@ -1214,4 +1452,203 @@ export async function exportPortableBackupZip(
   throwIfExportAborted(cancelOpts?.signal, cancelOpts?.shouldAbort, loc);
   assertNonEmptyExportBlob(res.blob, loc, MIN_VALID_EXPORT_BYTES);
   return res;
+}
+
+
+export interface ExportVideoWithBoostOrLocalOptions {
+  recipe: BoostRecipeInput;
+  frameCount: number;
+  width: number;
+  height: number;
+  fps: number;
+  renderFrame?: (frameIndex: number) => Promise<Uint8Array> | Uint8Array;
+  audioWavBytes?: Uint8Array | null;
+  assets?: Record<string, BoostBinaryAsset | null | undefined>;
+  filename?: string;
+  baseUrl?: string;
+  serverMuxUrl?: string;
+  userAgent?: string;
+  headers?: Record<string, string>;
+  fetchFn?: FetchLike;
+  opfsHandle?: OpfsAccessHandleLike;
+  pollTimeoutMs?: number;
+  pollIntervalMs?: number;
+  maxRecipeBytes?: number;
+  compactRecipe?: boolean;
+  signal?: AbortSignal;
+  shouldAbort?: () => boolean;
+  onProgress?: ProgressCallback;
+  onBoostProgress?: (progress: BoostJobProgress) => void;
+}
+
+export interface ExportVideoWithBoostOrLocalResult {
+  source: 'cloud-boost' | 'local-streamed';
+  mode: 'cloud-boost' | VideoMuxMode;
+  filename: string;
+  blob?: Blob;
+  outputUrl?: string;
+  jobId?: string;
+  sha256?: string;
+  recipeBytes: number;
+  totalBytesWritten?: number;
+  peakMemoryBytes?: number;
+  frameCount: number;
+  durationSec: number;
+  fallbackReason?: string;
+}
+
+/**
+ * Faz 7 Unified Cloud-Boost + Local OPFS-Streamed Video Export:
+ * - Submits the FilmProjectGraph / Recipe-JSON (<= 2 MiB ceiling) via `submitAndPollBoostRender`
+ *   with a 210s poll window.
+ * - Automatically downgrades to local `exportVideoStreamed` (`OpfsStreamingWriter` <= 150 MiB +
+ *   Safari <26 mux routing) whenever the server returns `{ fallback: 'local-webcodecs' }`,
+ *   times out, or is offline/unavailable.
+ */
+export async function exportVideoWithBoostOrLocal(
+  options: ExportVideoWithBoostOrLocalOptions
+): Promise<ExportVideoWithBoostOrLocalResult> {
+  throwIfExportAborted(options.signal, options.shouldAbort);
+
+  if (!Number.isFinite(options.frameCount) || options.frameCount < 1) {
+    throw new Error('exportVideoWithBoostOrLocal requires a finite frameCount >= 1.');
+  }
+
+  const safeFps = Number.isFinite(options.fps) && options.fps > 0 ? options.fps : 30;
+  const frameCount = Math.floor(options.frameCount);
+  const durationSec = frameCount / safeFps;
+  const filename =
+    options.filename && options.filename.trim().length > 0
+      ? options.filename.trim()
+      : 'kagit-boost-export.mp4';
+
+  const linkedAbort = createLinkedAbortController(options.signal, options.shouldAbort);
+  const effectiveSignal = linkedAbort.controller.signal;
+
+  try {
+    const boostResult = await submitAndPollBoostRender({
+      recipe: options.recipe,
+      baseUrl: options.baseUrl,
+      audio: options.audioWavBytes ?? null,
+      audioFilename: options.audioWavBytes ? 'audio.wav' : undefined,
+      assets: options.assets,
+      headers: options.headers,
+      signal: effectiveSignal,
+      fetchFn: options.fetchFn,
+      pollTimeoutMs: options.pollTimeoutMs ?? BOOST_POLL_TIMEOUT_MS,
+      pollIntervalMs: options.pollIntervalMs,
+      maxRecipeBytes: options.maxRecipeBytes ?? BOOST_RECIPE_MAX_BYTES,
+      compactRecipe: options.compactRecipe,
+      onProgress: (progress) => {
+        if (isAbortRequested(options.signal, options.shouldAbort)) {
+          linkedAbort.controller.abort();
+        }
+        options.onBoostProgress?.(progress);
+        if (typeof progress.progress === 'number') {
+          options.onProgress?.(
+            `Cloud Boost (${progress.status})`,
+            Math.max(0, Math.min(100, Math.round(progress.progress * 100)))
+          );
+        }
+      },
+    });
+
+    throwIfExportAborted(effectiveSignal, options.shouldAbort);
+
+    if (boostResult.status === 'completed') {
+      let fetchedBlob: Blob | undefined;
+      const fetchImpl = options.fetchFn ?? (typeof fetch === 'function' ? fetch : undefined);
+      if (fetchImpl && boostResult.outputUrl) {
+        try {
+          const res = await fetchImpl(boostResult.outputUrl, { signal: effectiveSignal });
+          throwIfExportAborted(effectiveSignal, options.shouldAbort);
+          if (res.ok) {
+            const buf = await res.arrayBuffer();
+            throwIfExportAborted(effectiveSignal, options.shouldAbort);
+            if (buf.byteLength > 0) {
+              fetchedBlob = new Blob([buf], { type: 'video/mp4' });
+            }
+          }
+        } catch (err) {
+          if (
+            isAbortLikeError(err) ||
+            isAbortRequested(effectiveSignal, options.shouldAbort)
+          ) {
+            throw isExportCancelledError(err) ? err : new ExportCancelledError();
+          }
+          // Keep outputUrl when remote output is cross-origin or fetched separately by caller
+        }
+      }
+
+      return {
+        source: 'cloud-boost',
+        mode: 'cloud-boost',
+        filename,
+        blob: fetchedBlob,
+        outputUrl: boostResult.outputUrl,
+        jobId: boostResult.jobId,
+        sha256: boostResult.sha256,
+        recipeBytes: boostResult.recipeBytes,
+        frameCount,
+        durationSec,
+      };
+    }
+
+    if (!options.renderFrame) {
+      throw new Error(
+        'exportVideoWithBoostOrLocal: renderFrame callback is required when falling back to local streamed export.'
+      );
+    }
+
+    const renderFrame = options.renderFrame;
+    const localResult = await exportVideoStreamed({
+      frameCount,
+      width: options.width,
+      height: options.height,
+      fps: safeFps,
+      renderFrame: (frameIndex) => {
+        if (isAbortRequested(effectiveSignal, options.shouldAbort)) {
+          linkedAbort.controller.abort();
+          throw new ExportCancelledError();
+        }
+        return renderFrame(frameIndex);
+      },
+      audioWavBytes: options.audioWavBytes,
+      filename,
+      userAgent: options.userAgent,
+      serverMuxUrl: options.serverMuxUrl,
+      fetchFn: options.fetchFn as typeof fetch | undefined,
+      opfsHandle: options.opfsHandle,
+      signal: effectiveSignal,
+      onProgress: (progress01) => {
+        if (isAbortRequested(effectiveSignal, options.shouldAbort)) {
+          linkedAbort.controller.abort();
+          throw new ExportCancelledError();
+        }
+        options.onProgress?.('Local Streamed Export', Math.round(progress01 * 100));
+      },
+    });
+
+    const fallbackReason =
+      boostResult.status === 'fallback'
+        ? boostResult.reason
+        : boostResult.status === 'failed'
+          ? boostResult.reason ?? boostResult.error
+          : 'timeout';
+
+    return {
+      source: 'local-streamed',
+      mode: localResult.mode,
+      filename: localResult.filename,
+      blob: localResult.blob,
+      recipeBytes: boostResult.recipeBytes,
+      totalBytesWritten: localResult.totalBytesWritten,
+      peakMemoryBytes: localResult.peakMemoryBytes,
+      frameCount: localResult.frameCount,
+      durationSec: localResult.durationSec,
+      fallbackReason,
+    };
+  } finally {
+    linkedAbort.cleanup();
+  }
 }

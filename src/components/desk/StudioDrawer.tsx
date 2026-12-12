@@ -402,7 +402,7 @@ export function StudioDrawer({ open, onToggle, onCreateFirst }: StudioDrawerProp
   return (
     <>
       {/* Sleek Bottom Pinned Brass-Handle Dock Strip (44px — Exact 3-Column Symmetric Center!) */}
-      <div className="relative z-30 border-t border-desk-border bg-desk-surface/92 backdrop-blur-md shrink-0">
+      <div className="relative z-30 border-t border-desk-border bg-desk-surface/95 backdrop-blur-md shrink-0">
         <div className="w-full px-4 sm:px-6 h-11 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-2">
           <div className="hidden sm:flex items-center gap-2 min-w-0 justify-self-start max-w-full overflow-hidden">
             <button

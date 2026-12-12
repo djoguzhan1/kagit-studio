@@ -72,9 +72,12 @@ export interface SocketInpaintResult {
   neckPixels: number;
 }
 
+export const SOCKET_INK_GRAD_L_THRESHOLD = 26;
+export const SOCKET_INTERIOR_INSET_PX = 2.0;
+
 const ATLAS_EXTRUDE_PX = 2;
 const ATLAS_TRANSPARENT_PAD_PX = 2;
-const ATLAS_GUTTER_PX = ATLAS_EXTRUDE_PX + ATLAS_TRANSPARENT_PAD_PX; // 4px total
+export const ATLAS_GUTTER_PX = ATLAS_EXTRUDE_PX + ATLAS_TRANSPARENT_PAD_PX; // 4px total
 
 function smoothstep01(t: number): number {
   const c = t < 0 ? 0 : t > 1 ? 1 : t;
@@ -327,15 +330,17 @@ export function inpaintBehindLimbSocketsRGBA(
     return 0;
   };
 
-  // 1. Estimate average torso luminance from interior torso pixels to reject dark ink outlines when bright fill exists
+  // 1. Estimate torso opacity ratio & fallback luminance statistics across topology torso texels
   let torsoLumSum = 0;
   let torsoCnt = 0;
+  let torsoTopoTotal = 0;
   for (let ty = 0; ty < effTopoH; ty++) {
     const sy = Math.min(srcH - 1, Math.floor(((ty + 0.5) * srcH) / effTopoH));
     const tRow = ty * effTopoW;
     for (let tx = 0; tx < effTopoW; tx++) {
       const idx = tRow + tx;
       if (idx >= minTopoBufLen || !topoOp[idx] || topoRegion[idx] !== cfg.torsoRegionId) continue;
+      torsoTopoTotal++;
       const sx = Math.min(srcW - 1, Math.floor(((tx + 0.5) * srcW) / effTopoW));
       const o = (sy * srcW + sx) * 4;
       if (srcRgba[o + 3] < 48) continue;
@@ -348,53 +353,287 @@ export function inpaintBehindLimbSocketsRGBA(
     return createLazySocketResult(srcRgba.length, srcW, srcH, [], undefined, 0, 0, 0, 0);
   }
 
-  const avgTorsoLum = torsoLumSum / torsoCnt;
-  const darkInkCutoff = avgTorsoLum > 92 ? Math.min(82, avgTorsoLum * 0.55) : -1;
+  const avgTorsoOpaqueRatio = torsoTopoTotal > 0 ? torsoCnt / torsoTopoTotal : 0;
 
-  // 2. Map every full-res pixel to its smooth region & seed clean interior torso colors directly into colR/G/B
+  // 2. Full-resolution bilinear region voting (weighting only `topoOp[ti] === 1`, 1px neighbor fallback if `a >= 24`)
   const pxReg = new Int8Array(N).fill(-1);
+  let needsNearestFallback = false;
+
+  for (let y = 0; y < srcH; y++) {
+    const fy = ((y + 0.5) * effTopoH) / srcH - 0.5;
+    const ty0 = Math.floor(fy);
+    const wy = fy - ty0;
+    const ty0c = ty0 < 0 ? 0 : ty0 >= effTopoH ? effTopoH - 1 : ty0;
+    const ty1 = ty0 + 1;
+    const ty1c = ty1 < 0 ? 0 : ty1 >= effTopoH ? effTopoH - 1 : ty1;
+    const row = y * srcW;
+    const tRow0 = ty0c * effTopoW;
+    const tRow1 = ty1c * effTopoW;
+    const wy0 = 1 - wy;
+
+    for (let x = 0; x < srcW; x++) {
+      const i = row + x;
+      const o = i * 4;
+      if (srcRgba[o + 3] < 24) continue;
+
+      const fx = ((x + 0.5) * effTopoW) / srcW - 0.5;
+      const tx0 = Math.floor(fx);
+      const wx = fx - tx0;
+      const tx0c = tx0 < 0 ? 0 : tx0 >= effTopoW ? effTopoW - 1 : tx0;
+      const tx1 = tx0 + 1;
+      const tx1c = tx1 < 0 ? 0 : tx1 >= effTopoW ? effTopoW - 1 : tx1;
+      const wx0 = 1 - wx;
+
+      let r0 = -1;
+      let r1 = -1;
+      let r2 = -1;
+      let r3 = -1;
+      let s0 = 0;
+      let s1 = 0;
+      let s2 = 0;
+      let s3 = 0;
+
+      const ti00 = tRow0 + tx0c;
+      if (ti00 < minTopoBufLen && topoOp[ti00] === 1) {
+        const reg = topoRegion[ti00];
+        if (reg >= 0) {
+          r0 = reg;
+          s0 += wx0 * wy0;
+        }
+      }
+
+      const ti10 = tRow0 + tx1c;
+      if (ti10 < minTopoBufLen && topoOp[ti10] === 1) {
+        const reg = topoRegion[ti10];
+        if (reg >= 0) {
+          const w = wx * wy0;
+          if (r0 === -1 || r0 === reg) {
+            r0 = reg;
+            s0 += w;
+          } else if (r1 === -1 || r1 === reg) {
+            r1 = reg;
+            s1 += w;
+          }
+        }
+      }
+
+      const ti01 = tRow1 + tx0c;
+      if (ti01 < minTopoBufLen && topoOp[ti01] === 1) {
+        const reg = topoRegion[ti01];
+        if (reg >= 0) {
+          const w = wx0 * wy;
+          if (r0 === -1 || r0 === reg) {
+            r0 = reg;
+            s0 += w;
+          } else if (r1 === -1 || r1 === reg) {
+            r1 = reg;
+            s1 += w;
+          } else if (r2 === -1 || r2 === reg) {
+            r2 = reg;
+            s2 += w;
+          }
+        }
+      }
+
+      const ti11 = tRow1 + tx1c;
+      if (ti11 < minTopoBufLen && topoOp[ti11] === 1) {
+        const reg = topoRegion[ti11];
+        if (reg >= 0) {
+          const w = wx * wy;
+          if (r0 === -1 || r0 === reg) {
+            r0 = reg;
+            s0 += w;
+          } else if (r1 === -1 || r1 === reg) {
+            r1 = reg;
+            s1 += w;
+          } else if (r2 === -1 || r2 === reg) {
+            r2 = reg;
+            s2 += w;
+          } else if (r3 === -1 || r3 === reg) {
+            r3 = reg;
+            s3 += w;
+          }
+        }
+      }
+
+      if (r0 >= 0) {
+        let bestReg = r0;
+        let bestScore = s0;
+        if (r1 >= 0 && s1 > bestScore) {
+          bestReg = r1;
+          bestScore = s1;
+        }
+        if (r2 >= 0 && s2 > bestScore) {
+          bestReg = r2;
+          bestScore = s2;
+        }
+        if (r3 >= 0 && s3 > bestScore) {
+          bestReg = r3;
+        }
+        pxReg[i] = bestReg;
+      } else {
+        needsNearestFallback = true;
+      }
+    }
+  }
+
+  // Fallback to nearest valid neighbor within 1 px if `a >= 24` and all 4 bilinear corners were air
+  if (needsNearestFallback) {
+    const pxRegSnap = pxReg.slice();
+    for (let y = 0; y < srcH; y++) {
+      const row = y * srcW;
+      for (let x = 0; x < srcW; x++) {
+        const i = row + x;
+        if (pxRegSnap[i] >= 0 || srcRgba[i * 4 + 3] < 24) continue;
+        let found = -1;
+        // Prefer 4-axial neighbors (dist = 1 px) before 4-diagonal neighbors (dist = sqrt(2) px)
+        if (x > 0 && pxRegSnap[i - 1] >= 0) found = pxRegSnap[i - 1];
+        else if (x + 1 < srcW && pxRegSnap[i + 1] >= 0) found = pxRegSnap[i + 1];
+        else if (y > 0 && pxRegSnap[i - srcW] >= 0) found = pxRegSnap[i - srcW];
+        else if (y + 1 < srcH && pxRegSnap[i + srcW] >= 0) found = pxRegSnap[i + srcW];
+        else if (x > 0 && y > 0 && pxRegSnap[i - srcW - 1] >= 0) found = pxRegSnap[i - srcW - 1];
+        else if (x + 1 < srcW && y > 0 && pxRegSnap[i - srcW + 1] >= 0) found = pxRegSnap[i - srcW + 1];
+        else if (x > 0 && y + 1 < srcH && pxRegSnap[i + srcW - 1] >= 0) found = pxRegSnap[i + srcW - 1];
+        else if (x + 1 < srcW && y + 1 < srcH && pxRegSnap[i + srcW + 1] >= 0) found = pxRegSnap[i + srcW + 1];
+
+        if (found < 0) {
+          const fx = ((x + 0.5) * effTopoW) / srcW - 0.5;
+          const fy = ((y + 0.5) * effTopoH) / srcH - 0.5;
+          const rtx = Math.max(0, Math.min(effTopoW - 1, Math.round(fx)));
+          const rty = Math.max(0, Math.min(effTopoH - 1, Math.round(fy)));
+          let bestD2 = 1e9;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ty = rty + dy;
+            if (ty < 0 || ty >= effTopoH) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const tx = rtx + dx;
+              if (tx < 0 || tx >= effTopoW) continue;
+              const ti = ty * effTopoW + tx;
+              if (ti < minTopoBufLen && topoOp[ti] === 1 && topoRegion[ti] >= 0) {
+                const d2 = (tx - fx) * (tx - fx) + (ty - fy) * (ty - fy);
+                if (d2 < bestD2) {
+                  bestD2 = d2;
+                  found = topoRegion[ti];
+                }
+              }
+            }
+          }
+        }
+        if (found >= 0) pxReg[i] = found;
+      }
+    }
+  }
+
+  // 3. Central-difference luminance & gradient `gradL(x, y)` across foreground (`a >= 48`) pixels
+  const lumArr = new Float32Array(N);
+  const fgMask = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    const o = i * 4;
+    if (srcRgba[o + 3] >= 48) {
+      fgMask[i] = 1;
+      lumArr[i] = 0.299 * srcRgba[o] + 0.587 * srcRgba[o + 1] + 0.114 * srcRgba[o + 2];
+    }
+  }
+
+  const gradL = new Float32Array(N);
+  for (let y = 0; y < srcH; y++) {
+    const row = y * srcW;
+    const hasUpRow = y > 0;
+    const hasDnRow = y + 1 < srcH;
+    for (let x = 0; x < srcW; x++) {
+      const i = row + x;
+      if (!fgMask[i]) continue;
+      const lc = lumArr[i];
+      const hasL = x > 0 && fgMask[i - 1] === 1;
+      const hasR = x + 1 < srcW && fgMask[i + 1] === 1;
+      const hasU = hasUpRow && fgMask[i - srcW] === 1;
+      const hasD = hasDnRow && fgMask[i + srcW] === 1;
+      const dx = hasL && hasR ? (lumArr[i + 1] - lumArr[i - 1]) * 0.5 : hasR ? lumArr[i + 1] - lc : hasL ? lc - lumArr[i - 1] : 0;
+      const dy = hasU && hasD ? (lumArr[i + srcW] - lumArr[i - srcW]) * 0.5 : hasD ? lumArr[i + srcW] - lc : hasU ? lc - lumArr[i - srcW] : 0;
+      gradL[i] = Math.hypot(dx, dy);
+    }
+  }
+
+  // 4. Eroded-interior (3, 4) Chamfer distance `torsoInsetPx[i]` from non-torso, transparent (`a < 48`), or ink-edge (`gradL > 26`)
+  const INSET_INF = 1e9;
+  const inset34 = new Int32Array(N);
+  for (let i = 0; i < N; i++) {
+    if (pxReg[i] !== cfg.torsoRegionId || !fgMask[i] || gradL[i] > SOCKET_INK_GRAD_L_THRESHOLD) {
+      inset34[i] = 0;
+    } else {
+      inset34[i] = INSET_INF;
+    }
+  }
+
+  for (let y = 0; y < srcH; y++) {
+    const row = y * srcW;
+    for (let x = 0; x < srcW; x++) {
+      const i = row + x;
+      let d = inset34[i];
+      if (d === 0) continue;
+      if (x > 0) {
+        const nd = inset34[i - 1] + 3;
+        if (nd < d) d = nd;
+      }
+      if (y > 0) {
+        const up = i - srcW;
+        const ndU = inset34[up] + 3;
+        if (ndU < d) d = ndU;
+        if (x > 0) {
+          const ndUL = inset34[up - 1] + 4;
+          if (ndUL < d) d = ndUL;
+        }
+        if (x + 1 < srcW) {
+          const ndUR = inset34[up + 1] + 4;
+          if (ndUR < d) d = ndUR;
+        }
+      }
+      inset34[i] = d;
+    }
+  }
+
+  for (let y = srcH - 1; y >= 0; y--) {
+    const row = y * srcW;
+    for (let x = srcW - 1; x >= 0; x--) {
+      const i = row + x;
+      let d = inset34[i];
+      if (d === 0) continue;
+      if (x + 1 < srcW) {
+        const nd = inset34[i + 1] + 3;
+        if (nd < d) d = nd;
+      }
+      if (y + 1 < srcH) {
+        const dn = i + srcW;
+        const ndD = inset34[dn] + 3;
+        if (ndD < d) d = ndD;
+        if (x + 1 < srcW) {
+          const ndDR = inset34[dn + 1] + 4;
+          if (ndDR < d) d = ndDR;
+        }
+        if (x > 0) {
+          const ndDL = inset34[dn - 1] + 4;
+          if (ndDL < d) d = ndDL;
+        }
+      }
+      inset34[i] = d;
+    }
+  }
+
+  // Seed clean interior torso colors directly into colR/G/B (`torsoInsetPx >= 2.0 && gradL <= 26`)
   const distPx = new Float32Array(N).fill(1e6);
   const colR = new Float32Array(N);
   const colG = new Float32Array(N);
   const colB = new Float32Array(N);
   let seedCount = 0;
+  const primaryInset34Min = Math.round(SOCKET_INTERIOR_INSET_PX * 3);
 
-  for (let y = 0; y < srcH; y++) {
-    const fy = ((y + 0.5) * effTopoH) / srcH - 0.5;
-    const ty = Math.max(0, Math.min(effTopoH - 1, Math.round(fy)));
-    const row = y * srcW;
-    const tRow = ty * effTopoW;
-    for (let x = 0; x < srcW; x++) {
-      const i = row + x;
-      const o = i * 4;
-      if (srcRgba[o + 3] < 24) continue;
-      const fx = ((x + 0.5) * effTopoW) / srcW - 0.5;
-      const tx = Math.max(0, Math.min(effTopoW - 1, Math.round(fx)));
-      const ti = tRow + tx;
-      if (ti < 0 || ti >= minTopoBufLen || !topoOp[ti]) continue;
-      const reg = topoRegion[ti];
-      pxReg[i] = reg;
-
-      if (reg === cfg.torsoRegionId) {
-        const r = srcRgba[o];
-        const g = srcRgba[o + 1];
-        const b = srcRgba[o + 2];
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        if (darkInkCutoff <= 0 || lum >= darkInkCutoff) {
-          distPx[i] = 0;
-          colR[i] = r;
-          colG[i] = g;
-          colB[i] = b;
-          seedCount++;
-        }
-      }
-    }
-  }
-
-  // Fallback for pure black torso characters (e.g. Baron's black tuxedo coat)
-  if (seedCount < 16) {
-    for (let i = 0; i < N; i++) {
-      if (pxReg[i] !== cfg.torsoRegionId) continue;
+  for (let i = 0; i < N; i++) {
+    if (
+      pxReg[i] === cfg.torsoRegionId &&
+      fgMask[i] === 1 &&
+      inset34[i] >= primaryInset34Min &&
+      gradL[i] <= SOCKET_INK_GRAD_L_THRESHOLD
+    ) {
       const o = i * 4;
       distPx[i] = 0;
       colR[i] = srcRgba[o];
@@ -404,22 +643,155 @@ export function inpaintBehindLimbSocketsRGBA(
     }
   }
 
+  // Adaptive fallback 1 for ultra-thin (1-3 px) stick torsos: relax inset to >= 1.0 px while preserving gradL <= 26
+  if (seedCount < 8) {
+    for (let i = 0; i < N; i++) {
+      if (distPx[i] === 0) continue;
+      if (
+        pxReg[i] === cfg.torsoRegionId &&
+        fgMask[i] === 1 &&
+        inset34[i] >= 3 &&
+        gradL[i] <= SOCKET_INK_GRAD_L_THRESHOLD
+      ) {
+        const o = i * 4;
+        distPx[i] = 0;
+        colR[i] = srcRgba[o];
+        colG[i] = srcRgba[o + 1];
+        colB[i] = srcRgba[o + 2];
+        seedCount++;
+      }
+    }
+  }
+
+  // Adaptive fallback 2 for 1 px solid lines: torso median RGB only if seedCount < 4
+  if (seedCount < 4) {
+    const histR = new Int32Array(256);
+    const histG = new Int32Array(256);
+    const histB = new Int32Array(256);
+    let histCnt = 0;
+    for (let i = 0; i < N; i++) {
+      if (pxReg[i] === cfg.torsoRegionId && fgMask[i] === 1) {
+        const o = i * 4;
+        histR[srcRgba[o]]++;
+        histG[srcRgba[o + 1]]++;
+        histB[srcRgba[o + 2]]++;
+        histCnt++;
+      }
+    }
+    if (histCnt === 0) {
+      for (let ty = 0; ty < effTopoH; ty++) {
+        const sy = Math.min(srcH - 1, Math.floor(((ty + 0.5) * srcH) / effTopoH));
+        const tRow = ty * effTopoW;
+        for (let tx = 0; tx < effTopoW; tx++) {
+          const idx = tRow + tx;
+          if (idx >= minTopoBufLen || !topoOp[idx] || topoRegion[idx] !== cfg.torsoRegionId) continue;
+          const sx = Math.min(srcW - 1, Math.floor(((tx + 0.5) * srcW) / effTopoW));
+          const o = (sy * srcW + sx) * 4;
+          if (srcRgba[o + 3] < 48) continue;
+          histR[srcRgba[o]]++;
+          histG[srcRgba[o + 1]]++;
+          histB[srcRgba[o + 2]]++;
+          histCnt++;
+        }
+      }
+    }
+    if (histCnt > 0) {
+      const medianFromHist = (hist: Int32Array, total: number): number => {
+        const half = (total - 1) >> 1;
+        let acc = 0;
+        for (let v = 0; v < 256; v++) {
+          acc += hist[v];
+          if (acc > half) return v;
+        }
+        return 0;
+      };
+      const medR = medianFromHist(histR, histCnt);
+      const medG = medianFromHist(histG, histCnt);
+      const medB = medianFromHist(histB, histCnt);
+      for (let i = 0; i < N; i++) {
+        if (pxReg[i] === cfg.torsoRegionId && fgMask[i] === 1) {
+          distPx[i] = 0;
+          colR[i] = medR;
+          colG[i] = medG;
+          colB[i] = medB;
+          seedCount++;
+        }
+      }
+    }
+  }
+
   const armMargin = Math.max(4, Math.round(marginPx));
   const legMargin = Math.max(3, Math.min(10, Math.round(marginPx * 0.68)));
   const neckMargin = Math.max(3, Math.min(8, Math.round(marginPx * 0.55)));
   const maxBand = Math.max(armMargin, legMargin, neckMargin) + 3;
 
-  const canPropagateInto = (reg: number): boolean => getRegRole(reg) !== 0;
+  // Identify narrow (<= 3 px) transparent armpit/collar gaps (`a < 24`) bridging closed solid torso to role in {2, 3, 4}
+  const gapRole = new Int8Array(N);
+  if (avgTorsoOpaqueRatio > 0.70) {
+    const dirs = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+      [1, 1],
+      [-1, 1],
+      [1, -1],
+      [-1, -1],
+    ] as const;
+    for (let y = 0; y < srcH; y++) {
+      const row = y * srcW;
+      for (let x = 0; x < srcW; x++) {
+        const i = row + x;
+        if (getRegRole(pxReg[i]) !== 1) continue;
+        for (let d = 0; d < 8; d++) {
+          const dx = dirs[d][0];
+          const dy = dirs[d][1];
+          const nx1 = x + dx;
+          const ny1 = y + dy;
+          if (nx1 < 0 || nx1 >= srcW || ny1 < 0 || ny1 >= srcH) continue;
+          const ni1 = ny1 * srcW + nx1;
+          if (srcRgba[ni1 * 4 + 3] >= 24 || getRegRole(pxReg[ni1]) !== 0) continue;
 
-  // Pass A: Left-to-right & right-to-left horizontal scanline continuation (preserves 1px horizontal shirt stripes!)
+          let hitRole = 0;
+          let gapLen = 0;
+          for (let step = 1; step <= 4; step++) {
+            const cx = x + dx * step;
+            const cy = y + dy * step;
+            if (cx < 0 || cx >= srcW || cy < 0 || cy >= srcH) break;
+            const ci = cy * srcW + cx;
+            const r = getRegRole(pxReg[ci]);
+            if (srcRgba[ci * 4 + 3] < 24 && r === 0) {
+              gapLen = step;
+              continue;
+            }
+            if ((r === 2 || r === 3 || r === 4) && gapLen >= 1 && gapLen <= 3) {
+              hitRole = r;
+            }
+            break;
+          }
+          if (hitRole !== 0) {
+            for (let step = 1; step <= gapLen; step++) {
+              const gi = (y + dy * step) * srcW + (x + dx * step);
+              if (gapRole[gi] === 0) gapRole[gi] = hitRole;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const canPropagateInto = (i: number): boolean => getRegRole(pxReg[i]) !== 0 || gapRole[i] !== 0;
+
+  // Pass A: Left-to-right & right-to-left horizontal scanline continuation (stripeCost = 1.0, preserves 1px horizontal shirt stripes!)
+  const stripeCost = 1.0;
   for (let y = 0; y < srcH; y++) {
     const row = y * srcW;
     for (let x = 1; x < srcW; x++) {
       const i = row + x;
-      if (!canPropagateInto(pxReg[i])) continue;
+      if (!canPropagateInto(i)) continue;
       const prev = i - 1;
-      const nd = distPx[prev] + 1;
-      if (nd <= maxBand && nd < distPx[i]) {
+      const nd = distPx[prev] + stripeCost;
+      if (nd <= maxBand && nd < distPx[i] - 1e-5) {
         distPx[i] = nd;
         colR[i] = colR[prev];
         colG[i] = colG[prev];
@@ -428,10 +800,10 @@ export function inpaintBehindLimbSocketsRGBA(
     }
     for (let x = srcW - 2; x >= 0; x--) {
       const i = row + x;
-      if (!canPropagateInto(pxReg[i])) continue;
+      if (!canPropagateInto(i)) continue;
       const next = i + 1;
-      const nd = distPx[next] + 1;
-      if (nd <= maxBand && nd < distPx[i]) {
+      const nd = distPx[next] + stripeCost;
+      if (nd <= maxBand && nd < distPx[i] - 1e-5) {
         distPx[i] = nd;
         colR[i] = colR[next];
         colG[i] = colG[next];
@@ -440,30 +812,102 @@ export function inpaintBehindLimbSocketsRGBA(
     }
   }
 
-  // Pass B: Top-to-bottom & bottom-to-top vertical continuation
-  for (let x = 0; x < srcW; x++) {
-    for (let y = 1; y < srcH; y++) {
-      const i = y * srcW + x;
-      if (!canPropagateInto(pxReg[i])) continue;
-      const up = i - srcW;
-      const nd = distPx[up] + 1;
-      if (nd <= maxBand && nd < distPx[i]) {
-        distPx[i] = nd;
-        colR[i] = colR[up];
-        colG[i] = colG[up];
-        colB[i] = colB[up];
+  // Pass B: Full 2-pass (3, 4) Chamfer distance transform scaled by 1/3 (axial = 1.0, diagonal = 4/3)
+  const axialStep = 1.0;
+  const diagStep = 4 / 3;
+  // Forward pass: (-1,0), (-1,-1), (0,-1), (1,-1)
+  for (let y = 0; y < srcH; y++) {
+    const row = y * srcW;
+    for (let x = 0; x < srcW; x++) {
+      const i = row + x;
+      if (!canPropagateInto(i)) continue;
+      let bestD = distPx[i];
+      let bestNb = -1;
+      if (x > 0) {
+        const nb = i - 1;
+        const nd = distPx[nb] + axialStep;
+        if (nd <= maxBand && nd < bestD - 1e-5) {
+          bestD = nd;
+          bestNb = nb;
+        }
+      }
+      if (y > 0) {
+        const up = i - srcW;
+        const ndU = distPx[up] + axialStep;
+        if (ndU <= maxBand && ndU < bestD - 1e-5) {
+          bestD = ndU;
+          bestNb = up;
+        }
+        if (x > 0) {
+          const nb = up - 1;
+          const nd = distPx[nb] + diagStep;
+          if (nd <= maxBand && nd < bestD - 1e-5) {
+            bestD = nd;
+            bestNb = nb;
+          }
+        }
+        if (x + 1 < srcW) {
+          const nb = up + 1;
+          const nd = distPx[nb] + diagStep;
+          if (nd <= maxBand && nd < bestD - 1e-5) {
+            bestD = nd;
+            bestNb = nb;
+          }
+        }
+      }
+      if (bestNb >= 0) {
+        distPx[i] = bestD;
+        colR[i] = colR[bestNb];
+        colG[i] = colG[bestNb];
+        colB[i] = colB[bestNb];
       }
     }
-    for (let y = srcH - 2; y >= 0; y--) {
-      const i = y * srcW + x;
-      if (!canPropagateInto(pxReg[i])) continue;
-      const dn = i + srcW;
-      const nd = distPx[dn] + 1;
-      if (nd <= maxBand && nd < distPx[i]) {
-        distPx[i] = nd;
-        colR[i] = colR[dn];
-        colG[i] = colG[dn];
-        colB[i] = colB[dn];
+  }
+  // Backward pass: (+1,0), (+1,+1), (0,+1), (-1,+1)
+  for (let y = srcH - 1; y >= 0; y--) {
+    const row = y * srcW;
+    for (let x = srcW - 1; x >= 0; x--) {
+      const i = row + x;
+      if (!canPropagateInto(i)) continue;
+      let bestD = distPx[i];
+      let bestNb = -1;
+      if (x + 1 < srcW) {
+        const nb = i + 1;
+        const nd = distPx[nb] + axialStep;
+        if (nd <= maxBand && nd < bestD - 1e-5) {
+          bestD = nd;
+          bestNb = nb;
+        }
+      }
+      if (y + 1 < srcH) {
+        const dn = i + srcW;
+        const ndD = distPx[dn] + axialStep;
+        if (ndD <= maxBand && ndD < bestD - 1e-5) {
+          bestD = ndD;
+          bestNb = dn;
+        }
+        if (x + 1 < srcW) {
+          const nb = dn + 1;
+          const nd = distPx[nb] + diagStep;
+          if (nd <= maxBand && nd < bestD - 1e-5) {
+            bestD = nd;
+            bestNb = nb;
+          }
+        }
+        if (x > 0) {
+          const nb = dn - 1;
+          const nd = distPx[nb] + diagStep;
+          if (nd <= maxBand && nd < bestD - 1e-5) {
+            bestD = nd;
+            bestNb = nb;
+          }
+        }
+      }
+      if (bestNb >= 0) {
+        distPx[i] = bestD;
+        colR[i] = colR[bestNb];
+        colG[i] = colG[bestNb];
+        colB[i] = colB[bestNb];
       }
     }
   }
@@ -526,7 +970,8 @@ export function inpaintBehindLimbSocketsRGBA(
     const row = y * srcW;
     for (let x = 0; x < srcW; x++) {
       const i = row + x;
-      const role = getRegRole(pxReg[i]);
+      const baseRole = getRegRole(pxReg[i]);
+      const role = baseRole !== 0 ? baseRole : gapRole[i];
       if (role !== 2 && role !== 3 && role !== 4) continue;
       if (role === 4 && cfg.neckBoneIdx === null) continue;
 

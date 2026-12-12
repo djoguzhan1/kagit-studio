@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Volume2, VolumeX, X } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
 import { ASPECT_DIMENSIONS, type AspectPreset, type StudioMode } from '../../types/studio';
@@ -84,6 +84,17 @@ export default function StudioDeskHub() {
   const [previewMode, setPreviewMode] = useState<DeskPreviewMode>('draw');
   const [hoveredObj, setHoveredObj] = useState<UniverseHoverTarget>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const pendingDeskSketchHandlerRef = useRef<
+    ((dest: 'draw' | 'paper' | 'puppet' | 'film') => Promise<boolean> | boolean) | null
+  >(null);
+  const registerPendingSketch = useCallback(
+    (
+      handler: ((dest: 'draw' | 'paper' | 'puppet' | 'film') => Promise<boolean> | boolean) | null
+    ) => {
+      pendingDeskSketchHandlerRef.current = handler;
+    },
+    []
+  );
 
   // Run the 1.0s non-blocking opening awakening stagger only on first visit per browser session
   const [firstAwaken] = useState(consumeFirstAwakenSessionFlag);
@@ -148,9 +159,12 @@ export default function StudioDeskHub() {
     ]
   );
 
-  const handleOpenPaperDemo = useCallback(() => {
+  const handleOpenPaperDemo = useCallback(async () => {
     safePreloadStudio('paper');
     try {
+      if (await pendingDeskSketchHandlerRef.current?.('paper')) {
+        return;
+      }
       openSamplePaperDemo();
     } catch (err) {
       console.warn('[INKTROPE Desk Paper Demo Guard]', err);
@@ -158,9 +172,29 @@ export default function StudioDeskHub() {
     }
   }, [notify, openSamplePaperDemo, t]);
 
+  const handleOpenPaperDoor = useCallback(async () => {
+    safePreloadStudio('paper');
+    try {
+      if (await pendingDeskSketchHandlerRef.current?.('paper')) {
+        return;
+      }
+      if (showcaseProject) {
+        safeOpenExistingProject(showcaseProject.id, 'paper');
+      } else {
+        handleCreate('paper');
+      }
+    } catch (err) {
+      console.warn('[INKTROPE Desk Paper Door Guard]', err);
+      notify(t('errWorkspaceDesc'), 'error');
+    }
+  }, [handleCreate, notify, safeOpenExistingProject, showcaseProject, t]);
+
   const handleOpenPuppetDemo = useCallback(async (): Promise<void> => {
     safePreloadStudio('puppet');
     try {
+      if (await pendingDeskSketchHandlerRef.current?.('puppet')) {
+        return;
+      }
       await openSampleMeshPuppetDemo();
     } catch (err) {
       console.warn('[INKTROPE Desk Puppet Demo Guard]', err);
@@ -171,6 +205,9 @@ export default function StudioDeskHub() {
   const handleOpenFilmDemo = useCallback(async (): Promise<void> => {
     safePreloadStudio('film');
     try {
+      if (await pendingDeskSketchHandlerRef.current?.('film')) {
+        return;
+      }
       await openFilmDirectorDemo();
     } catch (err) {
       console.warn('[INKTROPE Desk Film Demo Guard]', err);
@@ -225,7 +262,7 @@ export default function StudioDeskHub() {
       <AnimatedUniverseCanvas theme={theme} hoveredTarget={hoveredObj} active={!anyOverlayOpen} />
 
       {/* Minimal 4-Element Frosted Header Rail */}
-      <header className="sticky top-0 z-40 border-b border-desk-border/85 bg-desk-surface/88 backdrop-blur-md shrink-0">
+      <header className="sticky top-0 z-40 border-b border-desk-border/85 bg-desk-surface/95 backdrop-blur-md shrink-0">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
           {/* 1. Brand Emblem */}
           <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink-0">
@@ -309,6 +346,7 @@ export default function StudioDeskHub() {
               }
               onCommitSketch={handleCommitSketch}
               onSendSketchToStudio={handleSendSketchToStudio}
+              onRegisterPendingSketch={registerPendingSketch}
               onOpenPaperDemo={handleOpenPaperDemo}
               onOpenPuppetDemo={handleOpenPuppetDemo}
               onOpenFilmDemo={handleOpenFilmDemo}
@@ -318,7 +356,10 @@ export default function StudioDeskHub() {
           {/* Right 4 cols: 4 Clean Sculptural Studio Doors (Direct entry, zero distraction!) */}
           <div data-tour="desk-modules" className="lg:col-span-4 flex flex-col gap-3">
             {/* Door 1: 3D Cinema Clapperboard -> Draw Room */}
-            <div className={`relative ${awakenCls}`} style={awakenStyle(160)}>
+            <div
+              className={`relative ${showSpecPopover ? 'z-50' : 'z-10'} ${awakenCls}`}
+              style={awakenStyle(160)}
+            >
               <Clapperboard3DButton
                 title={t('clapperTitle')}
                 subtitle={t('clapperSubtitle')}
@@ -331,7 +372,14 @@ export default function StudioDeskHub() {
                   setPreviewMode('draw');
                   setHoveredObj('draw');
                 }}
-                onClick={() => handleCreate('draw')}
+                onClick={() => {
+                  void (async () => {
+                    if (!newName.trim() && (await pendingDeskSketchHandlerRef.current?.('draw'))) {
+                      return;
+                    }
+                    handleCreate('draw');
+                  })();
+                }}
                 onSettingsClick={() => setShowSpecPopover((v) => !v)}
               />
 
@@ -422,7 +470,7 @@ export default function StudioDeskHub() {
             </div>
 
             {/* Objects 2 & 3: Twin Compact 3D Mechanical Workshop Modules Side-by-Side */}
-            <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-stretch ${awakenCls}`} style={awakenStyle(240)}>
+            <div className={`relative z-0 grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-stretch ${awakenCls}`} style={awakenStyle(240)}>
               <ShutterLens3DButton
                 compact
                 badge={t('paperCardTag')}
@@ -433,11 +481,7 @@ export default function StudioDeskHub() {
                   setPreviewMode('paper');
                   setHoveredObj('paper');
                 }}
-                onClick={() =>
-                  showcaseProject
-                    ? safeOpenExistingProject(showcaseProject.id, 'paper')
-                    : handleCreate('paper')
-                }
+                onClick={() => void handleOpenPaperDoor()}
               />
 
               <Marionette3DButton
@@ -455,7 +499,7 @@ export default function StudioDeskHub() {
             </div>
 
             {/* Object 4: Sculptural 3D 16mm Twin-Reel Cinema Projector -> 2.5D Film Studio */}
-            <div className={awakenCls} style={awakenStyle(320)}>
+            <div className={`relative z-0 ${awakenCls}`} style={awakenStyle(320)}>
               <Projector3DButton
                 badge={t('projectorTag')}
                 title={t('projectorTitle')}

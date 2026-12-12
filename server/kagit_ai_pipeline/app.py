@@ -2,25 +2,32 @@
 KÂĞIT 2.5D Real Full-Stack GPU / OpenCV / Gemini / FFmpeg FastAPI Production Server.
 Endpoints:
   GET  /health
+  GET  /api/v1/health/budget          (Faz 8 Monthly Infrastructure Cost Budget <= 1500 TL/ay)
   POST /api/v1/decompose-character
   POST /api/v1/decompose-background
   POST /api/v1/direct-film
-  POST /api/v1/refine-frame          (Phase 5 RTX CUDA / OpenCV + Gemini Neural Cinema Refiner)
-  POST /api/v1/synthesize-voice      (Phase 5 Gemini 3.8 Flash TTS Character Voice Acting)
-  POST /api/v1/transcode-mp4         (Phase 5 Broadcast H.264/AAC FFmpeg MP4 Transcoder)
-  GET  /                             (Serves built production dist/ automatically when present!)
+  POST /api/v1/refine-frame           (Phase 5 RTX CUDA / OpenCV + Gemini Neural Cinema Refiner)
+  POST /api/v1/synthesize-voice       (Phase 5 Gemini 3.8 Flash TTS Character Voice Acting)
+  POST /api/v1/transcode-mp4          (Phase 5 Broadcast H.264/AAC FFmpeg MP4 Transcoder)
+  POST /api/v1/boost/render           (Faz 8 Hybrid Cloud GPU Render Orchestrator)
+  POST /api/v1/mux/safari             (Faz 8 Safari <26 H.264/AAC MP4 Muxer)
+  GET  /                              (Serves built production dist/ automatically when present!)
 """
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+import hashlib
 import hmac
 import json
 import logging
 import math
 import os
 from pathlib import Path
-from typing import Any
+import re
+import time
+from typing import Any, AsyncIterator
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -29,6 +36,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from pipeline.background_slicer import decompose_background
 from pipeline.character_decomposer import decompose_character, detect_hardware_capabilities
@@ -39,8 +47,27 @@ from pipeline.cinema_refiner import (
     refine_cinema_frame,
 )
 from pipeline.director_llm import MAX_PROMPT_CHARS, direct_film_script
-from pipeline.mp4_transcoder import MAX_TRANSCODE_FRAMES, transcode_to_broadcast_mp4
-from pipeline.voice_tts import MAX_TTS_TEXT_CHARS, VOICE_PRESETS, synthesize_character_voice
+from pipeline.gpu_render_worker import (
+    RUNPOD_MONTHLY_CAP_USD,
+    build_chromium_gpu_flags,
+    build_ffmpeg_nvenc_encode_cmd,
+    evaluate_monthly_cost_budget_tl,
+    mux_safari_mp4_bytes,
+    select_hybrid_render_provider,
+)
+from pipeline.mp4_transcoder import (
+    MAX_TRANSCODE_FRAMES,
+    get_max_video_input_bytes,
+    sniff_safe_transcode_input,
+    transcode_to_broadcast_mp4,
+)
+from pipeline.voice_tts import (
+    MAX_TTS_TEXT_CHARS,
+    MAX_WAV_BYTES,
+    VOICE_PRESETS,
+    synthesize_character_voice,
+    validate_wav_audio_bytes,
+)
 
 logger = logging.getLogger("kagit.ai_pipeline")
 
@@ -73,11 +100,147 @@ def _resolve_allowed_origins() -> list[str]:
 
 MAX_UPLOAD_BYTES = int(os.getenv("KAGIT_MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
 MAX_IMAGE_BYTES = min(MAX_UPLOAD_BYTES, int(os.getenv("KAGIT_MAX_IMAGE_BYTES", str(25 * 1024 * 1024))))
-MAX_VIDEO_BYTES = min(MAX_UPLOAD_BYTES, int(os.getenv("KAGIT_MAX_VIDEO_BYTES", str(25 * 1024 * 1024))))
+MAX_VIDEO_BYTES = get_max_video_input_bytes()
 MAX_JSON_BYTES = int(os.getenv("KAGIT_MAX_JSON_BYTES", str(256 * 1024)))
 MAX_STYLE_DNA_JSON_BYTES = 16 * 1024
+MAX_BOOST_RECIPE_JSON_BYTES = 2 * 1024 * 1024
+MAX_WAITING_JOBS = max(1, int(os.getenv("KAGIT_MAX_WAITING_JOBS", "8")))
+QUEUE_WAIT_TIMEOUT_SEC = max(0.05, float(os.getenv("KAGIT_QUEUE_WAIT_SEC", "12.0")))
+TUNNEL_HMAC_SKEW_SEC = 300.0
+_SAFE_SCENE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
 
 PIPELINE_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("KAGIT_MAX_CONCURRENT_JOBS", "2"))))
+_waiting_jobs = 0
+
+
+def _get_max_video_bytes() -> int:
+    return get_max_video_input_bytes()
+
+
+class _StreamingPayloadTooLarge(Exception):
+    def __init__(self, limit_bytes: int) -> None:
+        super().__init__("Payload too large")
+        self.limit_bytes = limit_bytes
+
+
+def _apply_security_headers_to_raw(headers: list[tuple[bytes, bytes]], path: str) -> list[tuple[bytes, bytes]]:
+    existing = {k.lower() for k, _ in headers}
+    out = list(headers)
+    if b"x-content-type-options" not in existing:
+        out.append((b"x-content-type-options", b"nosniff"))
+    if b"x-frame-options" not in existing:
+        out.append((b"x-frame-options", b"DENY"))
+    if b"referrer-policy" not in existing:
+        out.append((b"referrer-policy", b"strict-origin-when-cross-origin"))
+    if path in ("/", "/index.html", "/sw.js"):
+        out = [(k, v) for k, v in out if k.lower() != b"cache-control"]
+        out.append((b"cache-control", b"no-cache, no-store, must-revalidate"))
+    return out
+
+
+def _build_413_json_response(max_allowed: int) -> JSONResponse:
+    limit_label = (
+        f"{max_allowed // 1024} KB"
+        if max_allowed < 1024 * 1024
+        else f"{max(1, max_allowed // (1024 * 1024))} MB"
+    )
+    resp = JSONResponse(
+        status_code=413,
+        content={
+            "error": "payload_too_large",
+            "detail": f"Request payload exceeds max allowed size ({limit_label}).",
+        },
+    )
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return resp
+
+
+class _SecurityAndBodyLimitMiddleware:
+    """
+    Pure ASGI middleware enforcing streaming request body byte limits (including
+    Transfer-Encoding: chunked requests without Content-Length) + security headers.
+    """
+
+    def __init__(self, app_inner: Any) -> None:
+        self.app_inner = app_inner
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app_inner(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        headers_map: dict[bytes, bytes] = {}
+        for hk, hv in scope.get("headers") or []:
+            headers_map[hk.lower()] = hv
+
+        if path in ("/api/v1/direct-film", "/api/v1/synthesize-voice"):
+            max_allowed = min(MAX_UPLOAD_BYTES, MAX_JSON_BYTES)
+        elif path == "/api/v1/boost/render":
+            max_allowed = min(MAX_UPLOAD_BYTES, MAX_BOOST_RECIPE_JSON_BYTES + 64 * 1024)
+        elif path in ("/api/v1/transcode-mp4", "/api/v1/mux/safari"):
+            max_allowed = max(MAX_UPLOAD_BYTES, _get_max_video_bytes() + 512 * 1024)
+        else:
+            max_allowed = MAX_UPLOAD_BYTES
+
+        cl_raw = headers_map.get(b"content-length")
+        if cl_raw is not None:
+            try:
+                content_length = int(cl_raw.decode("latin-1").strip())
+            except ValueError:
+                resp = JSONResponse(
+                    status_code=400,
+                    content={"error": "bad_request", "detail": "Invalid Content-Length header."},
+                )
+                await resp(scope, receive, send)
+                return
+            if content_length < 0:
+                resp = JSONResponse(
+                    status_code=400,
+                    content={"error": "bad_request", "detail": "Negative Content-Length header."},
+                )
+                await resp(scope, receive, send)
+                return
+            if content_length > max_allowed:
+                resp = _build_413_json_response(max_allowed)
+                await resp(scope, receive, send)
+                return
+
+        received_bytes = 0
+        response_started = False
+
+        async def bounded_receive() -> dict[str, Any]:
+            nonlocal received_bytes
+            message = await receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body", b"")
+                received_bytes += len(chunk)
+                if received_bytes > max_allowed:
+                    scope["_kagit_body_too_large"] = max_allowed
+                    raise _StreamingPayloadTooLarge(max_allowed)
+            return message
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+                message = {
+                    **message,
+                    "headers": _apply_security_headers_to_raw(
+                        list(message.get("headers") or []), path
+                    ),
+                }
+            await send(message)
+
+        try:
+            await self.app_inner(scope, bounded_receive, send_with_headers)
+        except _StreamingPayloadTooLarge as exc:
+            if not response_started:
+                resp = _build_413_json_response(exc.limit_bytes)
+                await resp(scope, receive, send)
+
 
 app = FastAPI(
     title="KÂĞIT 2.5D Film AI & Cinema Pipeline",
@@ -85,13 +248,21 @@ app = FastAPI(
     description="RTX CUDA + OpenCV + Gemini + FFmpeg Production Backend for KÂĞIT Studio",
 )
 
+app.add_middleware(_SecurityAndBodyLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_resolve_allowed_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Pipeline-Token", "X-Kagit-Token"],
-    expose_headers=["X-Voice-Engine", "X-Video-Codec", "X-Refiner-Engine"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Pipeline-Token",
+        "X-Kagit-Token",
+        "X-Inktrope-Tunnel-Hmac",
+        "X-Inktrope-Tunnel-Timestamp",
+    ],
+    expose_headers=["X-Voice-Engine", "X-Video-Codec", "X-Refiner-Engine", "X-Render-Provider"],
 )
 
 
@@ -116,8 +287,10 @@ def _sanitize_public_message(detail: Any, fallback: str = "Request could not be 
     return detail.strip()[:240]
 
 
-@app.exception_handler(HTTPException)
-async def _handle_http_exception(_request: Request, exc: HTTPException) -> JSONResponse:
+@app.exception_handler(StarletteHTTPException)
+async def _handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    if request.scope.get("_kagit_body_too_large"):
+        return _build_413_json_response(int(request.scope["_kagit_body_too_large"]))
     safe_msg = _sanitize_public_message(exc.detail)
     return JSONResponse(
         status_code=exc.status_code,
@@ -126,8 +299,15 @@ async def _handle_http_exception(_request: Request, exc: HTTPException) -> JSONR
     )
 
 
+@app.exception_handler(_StreamingPayloadTooLarge)
+async def _handle_streaming_too_large(_request: Request, exc: _StreamingPayloadTooLarge) -> JSONResponse:
+    return _build_413_json_response(exc.limit_bytes)
+
+
 @app.exception_handler(RequestValidationError)
-async def _handle_validation_exception(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+async def _handle_validation_exception(request: Request, _exc: RequestValidationError) -> JSONResponse:
+    if request.scope.get("_kagit_body_too_large"):
+        return _build_413_json_response(int(request.scope["_kagit_body_too_large"]))
     return JSONResponse(
         status_code=422,
         content={
@@ -138,7 +318,9 @@ async def _handle_validation_exception(_request: Request, _exc: RequestValidatio
 
 
 @app.exception_handler(Exception)
-async def _handle_unexpected_exception(_request: Request, exc: Exception) -> JSONResponse:
+async def _handle_unexpected_exception(request: Request, exc: Exception) -> JSONResponse:
+    if request.scope.get("_kagit_body_too_large"):
+        return _build_413_json_response(int(request.scope["_kagit_body_too_large"]))
     logger.error("Unhandled pipeline exception (%s)", type(exc).__name__)
     return JSONResponse(
         status_code=500,
@@ -149,41 +331,67 @@ async def _handle_unexpected_exception(_request: Request, exc: Exception) -> JSO
     )
 
 
-@app.middleware("http")
-async def _request_size_and_security_headers(request: Request, call_next: Any) -> Response:
-    content_length_hdr = request.headers.get("content-length")
-    if content_length_hdr is not None:
-        try:
-            content_length = int(content_length_hdr.strip())
-        except ValueError:
-            return JSONResponse(
-                status_code=400,
-                content={"error": "bad_request", "detail": "Invalid Content-Length header."},
-            )
-        if content_length < 0:
-            return JSONResponse(
-                status_code=400,
-                content={"error": "bad_request", "detail": "Negative Content-Length header."},
-            )
-        max_allowed = MAX_UPLOAD_BYTES
-        if request.url.path in ("/api/v1/direct-film", "/api/v1/synthesize-voice"):
-            max_allowed = min(MAX_UPLOAD_BYTES, MAX_JSON_BYTES)
-        if content_length > max_allowed:
-            return JSONResponse(
-                status_code=413,
-                content={
-                    "error": "payload_too_large",
-                    "detail": f"Request payload exceeds max allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).",
-                },
-            )
+def _verify_tunnel_hmac(request: Request) -> None:
+    tunnel_secret = os.getenv("KAGIT_TUNNEL_HMAC_SECRET", "").strip()
+    if not tunnel_secret:
+        return
+    raw_hdr = request.headers.get("x-inktrope-tunnel-hmac", "").strip()
+    ts_hdr = request.headers.get("x-inktrope-tunnel-timestamp", "").strip()
+    ts_str = ""
+    sig_hex = ""
+    if raw_hdr:
+        if "t=" in raw_hdr and "sig=" in raw_hdr:
+            for part in raw_hdr.split(","):
+                k, _, v = part.strip().partition("=")
+                if k == "t":
+                    ts_str = v.strip()
+                elif k == "sig":
+                    sig_hex = v.strip().lower()
+        elif "." in raw_hdr:
+            ts_str, sig_hex = raw_hdr.split(".", 1)
+            ts_str = ts_str.strip()
+            sig_hex = sig_hex.strip().lower()
+        elif ts_hdr:
+            ts_str = ts_hdr
+            sig_hex = raw_hdr.lower()
+    if not ts_str or not sig_hex:
+        raise HTTPException(status_code=401, detail="Missing tunnel HMAC signature.")
+    try:
+        ts_val = float(ts_str)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail="Invalid tunnel HMAC timestamp.") from exc
+    if not math.isfinite(ts_val) or abs(time.time() - ts_val) > TUNNEL_HMAC_SKEW_SEC:
+        raise HTTPException(status_code=401, detail="Expired tunnel HMAC timestamp.")
+    msg = f"{ts_str}:{request.method.upper()}:{request.url.path}".encode("utf-8")
+    expected = hmac.new(tunnel_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest().lower()
+    if not hmac.compare_digest(sig_hex.encode("ascii"), expected.encode("ascii")):
+        raise HTTPException(status_code=401, detail="Invalid tunnel HMAC signature.")
 
-    response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    if request.url.path in ("/", "/index.html", "/sw.js"):
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    return response
+
+@asynccontextmanager
+async def _pipeline_slot() -> AsyncIterator[None]:
+    global _waiting_jobs
+    if PIPELINE_SEMAPHORE.locked() and _waiting_jobs >= MAX_WAITING_JOBS:
+        raise HTTPException(
+            status_code=429,
+            detail="Pipeline worker queue is saturated; please retry shortly.",
+        )
+    _waiting_jobs += 1
+    acquired = False
+    try:
+        try:
+            await asyncio.wait_for(PIPELINE_SEMAPHORE.acquire(), timeout=QUEUE_WAIT_TIMEOUT_SEC)
+            acquired = True
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail="Pipeline worker is busy; please retry shortly.",
+            ) from exc
+        yield
+    finally:
+        _waiting_jobs = max(0, _waiting_jobs - 1)
+        if acquired:
+            PIPELINE_SEMAPHORE.release()
 
 
 def _extract_request_token(request: Request) -> str:
@@ -200,8 +408,10 @@ async def _verify_pipeline_auth(request: Request) -> None:
     """
     Backwards-compatible constant-time authentication:
     - When KAGIT_PIPELINE_TOKEN is set: enforces Bearer / X-Pipeline-Token with hmac.compare_digest.
-    - When KAGIT_PIPELINE_TOKEN is unset/empty: permits local development & locked unit tests.
+    - When KAGIT_TUNNEL_HMAC_SECRET is set: enforces timestamped X-Inktrope-Tunnel-Hmac.
+    - When unset/empty: permits local development & locked unit tests.
     """
+    _verify_tunnel_hmac(request)
     expected_token = os.getenv("KAGIT_PIPELINE_TOKEN", "").strip()
     if not expected_token:
         return
@@ -253,6 +463,7 @@ def _parse_bounded_style_dna(style_dna_json: str) -> dict[str, Any]:
 class DirectFilmRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=MAX_PROMPT_CHARS)
     style_dna: dict[str, Any] | None = None
+    actor_ids: list[str] | None = Field(default=None, max_length=6)
     frame_count: int | None = Field(default=None, ge=1, le=MAX_TRANSCODE_FRAMES)
     width: int | None = Field(default=None, ge=16, le=MAX_IMAGE_DIMENSION)
     height: int | None = Field(default=None, ge=16, le=MAX_IMAGE_DIMENSION)
@@ -264,6 +475,20 @@ class SynthesizeVoiceRequest(BaseModel):
     voice_name: str = Field(default="Puck", max_length=32)
 
 
+class BoostRenderRequest(BaseModel):
+    jobId: str | None = Field(default=None, max_length=128)
+    scene_id: str = Field(default="scene-1", min_length=1, max_length=64)
+    duration_sec: float = Field(default=30.0, gt=0.0, le=3600.0)
+    needs_gpu: bool = Field(default=True)
+    fps: int = Field(default=30, ge=1, le=60)
+    width: int = Field(default=1280, ge=64, le=3840)
+    height: int = Field(default=720, ge=64, le=2160)
+    modal_spent_usd: float = Field(default=0.0, ge=0.0, le=1000.0)
+    runpod_spent_usd: float = Field(default=0.0, ge=0.0, le=1000.0)
+    active_modal_gpus: int = Field(default=0, ge=0, le=100)
+    recipe: dict[str, Any] = Field(default_factory=dict)
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     caps = detect_hardware_capabilities()
@@ -272,8 +497,23 @@ def health() -> dict[str, Any]:
         "version": "2.0.0",
         "auth_required": bool(os.getenv("KAGIT_PIPELINE_TOKEN", "").strip()),
         "max_upload_bytes": MAX_UPLOAD_BYTES,
+        "max_video_bytes": _get_max_video_bytes(),
         "voices": VOICE_PRESETS,
         **caps,
+    }
+
+
+@app.get("/api/v1/health/budget", dependencies=[Depends(_verify_pipeline_auth)])
+def api_health_budget(
+    modal_spent_usd: float = 0.0,
+    runpod_spent_usd: float = RUNPOD_MONTHLY_CAP_USD,
+) -> dict[str, Any]:
+    return {
+        "status": "ok",
+        **evaluate_monthly_cost_budget_tl(
+            runpod_spent_usd=runpod_spent_usd,
+            modal_spent_usd=modal_spent_usd,
+        ),
     }
 
 
@@ -285,7 +525,7 @@ async def api_decompose_character(file: UploadFile = File(...)) -> dict[str, Any
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=_sanitize_public_message(str(exc), "Invalid character image.")) from exc
 
-    async with PIPELINE_SEMAPHORE:
+    async with _pipeline_slot():
         return await asyncio.to_thread(decompose_character, img)
 
 
@@ -304,16 +544,22 @@ async def api_decompose_background(
     if isinstance(horizon_y, (int, float)) and math.isfinite(float(horizon_y)):
         safe_horizon = max(0.05, min(0.95, float(horizon_y)))
 
-    async with PIPELINE_SEMAPHORE:
+    async with _pipeline_slot():
         return await asyncio.to_thread(decompose_background, img, safe_horizon)
 
 
 @app.post("/api/v1/direct-film", dependencies=[Depends(_verify_pipeline_auth)])
-def api_direct_film(req: DirectFilmRequest) -> dict[str, Any]:
+async def api_direct_film(req: DirectFilmRequest) -> dict[str, Any]:
     if req.width is not None and req.height is not None and req.width * req.height > MAX_IMAGE_PIXELS:
         raise HTTPException(status_code=422, detail="Requested film dimensions exceed pixel budget.")
     try:
-        return direct_film_script(req.prompt, style_dna=req.style_dna)
+        async with _pipeline_slot():
+            return await asyncio.to_thread(
+                direct_film_script,
+                req.prompt,
+                style_dna=req.style_dna,
+                actor_ids=req.actor_ids,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=_sanitize_public_message(str(exc), "Invalid film prompt.")) from exc
 
@@ -325,6 +571,7 @@ async def api_refine_frame(
     engine: str = Form("gpu-opencv"),
     light_angle_deg: float = Form(22.0),
     style_dna_json: str = Form("{}"),
+    grain_seed: int | None = Form(None),
 ) -> dict[str, Any]:
     raw = await _read_bounded(file, MAX_IMAGE_BYTES, "Frame image")
     style_dna = _parse_bounded_style_dna(style_dna_json)
@@ -334,7 +581,7 @@ async def api_refine_frame(
 
     try:
         img = load_validated_raster_image(raw)
-        async with PIPELINE_SEMAPHORE:
+        async with _pipeline_slot():
             return await asyncio.to_thread(
                 refine_cinema_frame,
                 img,
@@ -342,21 +589,26 @@ async def api_refine_frame(
                 engine[:32],
                 safe_angle,
                 style_dna,
+                grain_seed,
             )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=_sanitize_public_message(str(exc), "Invalid frame image.")) from exc
 
 
 @app.post("/api/v1/synthesize-voice", dependencies=[Depends(_verify_pipeline_auth)])
-def api_synthesize_voice(req: SynthesizeVoiceRequest) -> Response:
+async def api_synthesize_voice(req: SynthesizeVoiceRequest) -> Response:
     try:
-        wav_bytes, engine_tag = synthesize_character_voice(
-            text=req.text,
-            emotion=req.emotion,
-            voice_name=req.voice_name,
-        )
+        async with _pipeline_slot():
+            wav_bytes, engine_tag = await asyncio.to_thread(
+                synthesize_character_voice,
+                text=req.text,
+                emotion=req.emotion,
+                voice_name=req.voice_name,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=_sanitize_public_message(str(exc), "Invalid dialogue text.")) from exc
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error("TTS synthesis error (%s)", type(exc).__name__)
         raise HTTPException(status_code=500, detail="Voice synthesis failed safely.") from exc
@@ -379,12 +631,12 @@ async def api_transcode_mp4(
             status_code=422,
             detail=f"frame_count must be between 1 and {MAX_TRANSCODE_FRAMES}.",
         )
-    raw = await _read_bounded(file, MAX_VIDEO_BYTES, "Video upload")
+    raw = await _read_bounded(file, _get_max_video_bytes(), "Video upload")
     ext = "webm"
     if file.filename and "." in file.filename:
         ext = file.filename.rsplit(".", 1)[-1][:12]
     try:
-        async with PIPELINE_SEMAPHORE:
+        async with _pipeline_slot():
             mp4_bytes = await asyncio.to_thread(
                 transcode_to_broadcast_mp4,
                 raw,
@@ -404,6 +656,92 @@ async def api_transcode_mp4(
         content=mp4_bytes,
         media_type="video/mp4",
         headers={"X-Video-Codec": "h264-aac-yuv420p"},
+    )
+
+
+@app.post("/api/v1/boost/render", dependencies=[Depends(_verify_pipeline_auth)])
+async def api_boost_render(req: BoostRenderRequest) -> JSONResponse:
+    if not _SAFE_SCENE_ID_RE.match(req.scene_id):
+        raise HTTPException(status_code=422, detail="scene_id must be alphanumeric/dash/underscore (1-64 chars, no leading dash).")
+    if req.width * req.height > MAX_IMAGE_PIXELS:
+        raise HTTPException(status_code=422, detail="Requested render dimensions exceed pixel budget.")
+    try:
+        recipe_serialized = json.dumps(req.recipe, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Render recipe must be valid JSON.") from exc
+    if len(recipe_serialized.encode("utf-8")) > MAX_BOOST_RECIPE_JSON_BYTES:
+        raise HTTPException(status_code=422, detail="Render recipe exceeds maximum allowed size (2 MiB).")
+
+    provider = select_hybrid_render_provider(
+        duration_sec=req.duration_sec,
+        needs_gpu=req.needs_gpu,
+        modal_spent_usd=req.modal_spent_usd,
+        runpod_spent_usd=req.runpod_spent_usd,
+        active_modal_gpus=req.active_modal_gpus,
+    )
+    use_nvenc = provider in ("modal-l4", "runpod-flex")
+    chromium_flags = build_chromium_gpu_flags(headless=True)
+    encode_cmd = build_ffmpeg_nvenc_encode_cmd(
+        input_pattern=f"/tmp/{req.scene_id}_%05d.png",
+        output_path=f"/tmp/{req.scene_id}_out.mp4",
+        fps=req.fps,
+        use_nvenc=use_nvenc,
+    )
+    budget = evaluate_monthly_cost_budget_tl(
+        runpod_spent_usd=req.runpod_spent_usd,
+        modal_spent_usd=req.modal_spent_usd,
+    )
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "planned",
+            "scene_id": req.scene_id,
+            "provider": provider,
+            "duration_sec": req.duration_sec,
+            "fps": req.fps,
+            "width": req.width,
+            "height": req.height,
+            "chromium_flags": chromium_flags,
+            "ffmpeg_encode_cmd": encode_cmd,
+            "budget": budget,
+        },
+        headers={"X-Render-Provider": provider},
+    )
+
+
+@app.post("/api/v1/mux/safari", dependencies=[Depends(_verify_pipeline_auth)])
+async def api_mux_safari(
+    video: UploadFile = File(...),
+    audio: UploadFile | None = File(default=None),
+) -> Response:
+    video_raw = await _read_bounded(video, _get_max_video_bytes(), "Video upload")
+    safe_wav: bytes | None = None
+    if audio is not None:
+        wav_raw = await _read_bounded(audio, MAX_WAV_BYTES, "Audio WAV upload")
+        safe_wav = validate_wav_audio_bytes(wav_raw)
+
+    v_ext = "mp4"
+    if video.filename and "." in video.filename:
+        v_ext = video.filename.rsplit(".", 1)[-1][:12]
+
+    try:
+        sniff_safe_transcode_input(video_raw, v_ext)
+        async with _pipeline_slot():
+            mp4_bytes = await asyncio.to_thread(mux_safari_mp4_bytes, video_raw, safe_wav)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=_sanitize_public_message(str(exc), "Unsupported or unsafe Safari mux media payload."),
+        ) from exc
+    except RuntimeError as exc:
+        logger.error("Safari mux error (%s)", type(exc).__name__)
+        raise HTTPException(status_code=422, detail="Video/audio streams could not be muxed for Safari.") from exc
+
+    return Response(
+        content=mp4_bytes,
+        media_type="video/mp4",
+        headers={"X-Video-Codec": "h264-aac-yuv420p-safari26"},
     )
 
 

@@ -9,6 +9,7 @@ import {
   renderMultiLayerRiggedCharacter,
 } from '../cartoonMotionEngine';
 import type { UniversalCreatureClass } from '../conformingMeshEngine';
+import { createFacialActingState } from '../facialActingEngine';
 import { analyzePCMToLipSyncTrack, sampleVoiceLipSync } from '../filmMocapLipSync';
 import { computeDepthAndNormalRGBA } from '../normalMapEngine';
 import type { RiggedCharacterPack } from '../skeletonSkinEngine';
@@ -353,18 +354,28 @@ describe('Milestone M3: Capsule-Collided & Bend-Constrained Verlet, Facial Micro
       const { ctx, ops } = createMockCanvas2dContext();
       const pose = evaluateCartoonRainWalkPose(0.25, anatomy, 24, 'natural', 0);
       pose.blink = 0.85;
+      const actingState = createFacialActingState();
 
       const anchors = renderMultiLayerRiggedCharacter(
         ctx,
         pack,
         pose,
         { x: 40, y: 40, w: 200, h: 200 },
-        { forceCpuRaster: true, emotion: 'happy', eyeLeadX: 0.35, timeSec: 0.25 }
+        {
+          forceCpuRaster: true,
+          emotion: 'happy',
+          eyeLeadX: 0.35,
+          timeSec: 0.25,
+          facialActingState: actingState,
+        }
       );
       expect(Number.isFinite(anchors.headTopScreen.x)).toBe(true);
-      // Facial acting draws eyelid ellipses & happy brow arcs on the creature head
-      expect(ops).toContain('ellipse');
-      expect(ops).toContain('arc');
+      // FC-13: conforming meshes w/ facialProfile retire Canvas2D ellipse/arc sticker draws
+      // and drive facial acting through CPU/GPU M=32 + FacialFrameBlock telemetry.
+      expect(ops.some((op) => op === 'putImageData' || op === 'drawImage')).toBe(true);
+      expect(ops.filter((op) => op === 'ellipse' || op === 'arc')).toHaveLength(0);
+      expect(actingState.quantizedFaceMorphHash).not.toBe(0);
+      expect(actingState.emoW3).toBeGreaterThan(0.5);
 
       // Tiny shape guard (16x16): must NOT draw oversized facial acting ellipses/arcs
       const tiny = createMockCanvas2dContext();

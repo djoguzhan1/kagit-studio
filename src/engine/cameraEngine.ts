@@ -1,4 +1,47 @@
 import type { CameraKeyframe, CelFrame, SceneAtmosphereId } from '../types/studio';
+import type { ShotGrammarId } from '../types/film';
+import {
+  CINEMA_CAMERA_MODE_IDS,
+  CINEMA_CAMERA_MODES,
+  CINEMA_TRANSITION_KINDS,
+  TRANSITION_UNIFORM_FLOATS,
+  getCinemaCameraModeSpec,
+  mapFramingToShotGrammar,
+  createCinemaCameraState,
+  stepCinemaCameraPhysics,
+  evaluateCinemaCameraDeterministic,
+  evaluateCameraTransition,
+  packTransitionUniforms,
+  renderCameraTransitionCanvas2D,
+} from './cinemaCameraPhysics';
+import type {
+  CinemaCameraModeSpec,
+  CinemaCameraRigState,
+  CameraTransitionState,
+  CameraTransitionOptions,
+} from './cinemaCameraPhysics';
+
+export {
+  CINEMA_CAMERA_MODE_IDS,
+  CINEMA_CAMERA_MODES,
+  CINEMA_TRANSITION_KINDS,
+  TRANSITION_UNIFORM_FLOATS,
+  getCinemaCameraModeSpec,
+  mapFramingToShotGrammar,
+  createCinemaCameraState,
+  stepCinemaCameraPhysics,
+  evaluateCinemaCameraDeterministic,
+  evaluateCameraTransition,
+  packTransitionUniforms,
+  renderCameraTransitionCanvas2D,
+};
+
+export type {
+  CinemaCameraModeSpec,
+  CinemaCameraRigState,
+  CameraTransitionState,
+  CameraTransitionOptions,
+};
 
 export interface CameraSample {
   zoom: number;
@@ -127,6 +170,57 @@ export function evaluateCameraAtFrame(
   }
 
   return { zoom, panX, panY, tiltDeg, shakeX, shakeY };
+}
+
+/**
+ * Evaluates a Faz 5 deterministic cinema camera rig at `timeSec` and adapts it
+ * into a backward-compatible `CameraSample` enriched with optical metadata.
+ */
+export function evaluateCinematicCameraSample(
+  mode: ShotGrammarId,
+  timeSec: number,
+  canvasW: number,
+  canvasH: number,
+  opts?: { targetX?: number; targetY?: number; trauma?: number; handheld?: boolean }
+): CameraSample & { dofBlurPx: number; focalLengthMm: number; parallaxGain: number } {
+  const spec = getCinemaCameraModeSpec(mode);
+  const safeW = Number.isFinite(canvasW) && canvasW > 0 ? canvasW : 1280;
+  const safeH = Number.isFinite(canvasH) && canvasH > 0 ? canvasH : 720;
+  const resScale = Math.min(safeW, safeH) / 720;
+  const trauma = typeof opts?.trauma === 'number' && Number.isFinite(opts.trauma) ? opts.trauma : 0;
+
+  const rig = evaluateCinemaCameraDeterministic(
+    timeSec,
+    {
+      mode: spec.id,
+      targetX: opts?.targetX,
+      targetY: opts?.targetY,
+      handheldGain: opts?.handheld === false ? 0 : 1,
+      traumaDecayPerSec: 0,
+      viewportWidthPx: safeW,
+    },
+    {
+      mode: spec.id,
+      trauma,
+    }
+  );
+
+  const panX = Math.max(-0.5, Math.min(0.5, rig.x));
+  const panY = Math.max(-0.5, Math.min(0.5, rig.y));
+  const shakeX = (rig.shakeX + rig.handheldX) * resScale;
+  const shakeY = (rig.shakeY + rig.handheldY) * resScale;
+
+  return {
+    zoom: rig.renderZoom,
+    panX,
+    panY,
+    tiltDeg: rig.renderTiltDeg,
+    shakeX,
+    shakeY,
+    dofBlurPx: rig.dofBlurPx,
+    focalLengthMm: spec.focalLengthMm,
+    parallaxGain: spec.parallaxGain,
+  };
 }
 
 /** Applies subtle, painterly Canvas2D scene lighting atmosphere (zero per-frame gradient allocation) */

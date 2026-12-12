@@ -15,7 +15,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type { StudioProject } from '../../types/studio';
+import type { CelFrame, CelLayer, StudioProject } from '../../types/studio';
 import { flushActiveCanvasNow, useStudioStore } from '../../store/useStudioStore';
 import {
   ExportCancelledError,
@@ -53,7 +53,32 @@ interface LastExportedArtifact {
 }
 
 const RAW_TECHNICAL_ERR_REGEX =
-  /failed to fetch|networkerror|load failed|typeerror|referenceerror|syntaxerror|domexception|abortcontroller|chunkloaderror|quotaexceeded|indexeddb/i;
+  /failed to fetch|networkerror|load failed|typeerror|referenceerror|syntaxerror|domexception|notsupportederror|encodingerror|invalidstateerror|securityerror|operationerror|out of memory|abortcontroller|chunkloaderror|quotaexceeded|indexeddb|videoencoder|audioencoder|webcodecs/i;
+
+export function framesHaveDrawableContent(
+  frames: ReadonlyArray<CelFrame> | undefined | null
+): boolean {
+  if (!Array.isArray(frames)) return false;
+  return frames.some(
+    (f: CelFrame) =>
+      Boolean((f as { backgroundBlobKey?: string | null })?.backgroundBlobKey) ||
+      (Array.isArray(f?.layers) && f.layers.some((l: CelLayer) => Boolean(l?.blobKey)))
+  );
+}
+
+export function projectHasDrawableContent(
+  proj: StudioProject | null | undefined,
+  includeAllScenes: boolean
+): boolean {
+  if (!proj) return false;
+  if (includeAllScenes && Array.isArray(proj.scenes) && proj.scenes.length > 0) {
+    return proj.scenes.some(
+      (s) => Boolean(s?.backgroundBlobKey) || framesHaveDrawableContent(s?.frames)
+    );
+  }
+  if (proj.backgroundBlobKey) return true;
+  return framesHaveDrawableContent(proj.frames);
+}
 
 export default function ExportModal() {
   const { projects, activeProjectId, exportOpen, setExportOpen, notify } = useStudioStore();
@@ -125,10 +150,13 @@ export default function ExportModal() {
   useEffect(() => {
     if (!exportOpen) {
       cancelActiveExport();
+      setLastExported(null);
       setShareUrl(null);
       setShareCopiedOk(false);
+      setShow3DFlipbook(false);
       return;
     }
+    void flushActiveCanvasNow({ timeoutMs: 1_500 }).catch(() => {});
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -143,6 +171,14 @@ export default function ExportModal() {
     return () => window.removeEventListener('keydown', onKey);
   }, [exportOpen, busy, shareBusy, cancelActiveExport, setExportOpen]);
 
+  useEffect(() => {
+    revokePartialArtifactUrl();
+    setLastExported(null);
+    setShareUrl(null);
+    setShareCopiedOk(false);
+    setShow3DFlipbook(false);
+  }, [project?.id, revokePartialArtifactUrl]);
+
   useEffect(
     () => () => {
       cancelActiveExport();
@@ -155,8 +191,12 @@ export default function ExportModal() {
   const sceneCount = project.scenes?.length ?? 1;
   const activeFramesList =
     allScenes && project.scenes && project.scenes.length > 0
-      ? project.scenes.flatMap((s) => s.frames)
-      : project.frames;
+      ? project.scenes.flatMap((s) => (Array.isArray(s?.frames) ? s.frames : []))
+      : Array.isArray(project.frames)
+        ? project.frames
+        : [];
+  const hasDrawableContent = projectHasDrawableContent(project, allScenes);
+  const hasDrawableShareContent = projectHasDrawableContent(project, false);
 
   const totalExposures = activeFramesList.reduce((s, f) => s + Math.max(1, f.hold), 0);
   const durationSec = (totalExposures / project.fps).toFixed(2);
@@ -196,7 +236,7 @@ export default function ExportModal() {
     if (/truncated|outputTooSmall|<\s*256/i.test(rawMsg)) {
       return t('exportErrOutputTooSmall');
     }
-    if (/not supported in this browser|MediaRecorder/i.test(rawMsg)) {
+    if (/not supported|NotSupportedError|MediaRecorder|captureStream|VideoEncoder|AudioEncoder|WebCodecs|codec/i.test(rawMsg)) {
       return t('exportWebViewFallbackToast');
     }
     if (err instanceof Error && rawMsg && !RAW_TECHNICAL_ERR_REGEX.test(rawMsg)) {
@@ -235,7 +275,8 @@ export default function ExportModal() {
       freshProject: StudioProject,
       signal: AbortSignal,
       shouldAbort: () => boolean
-    ) => Promise<string | { filename: string; blob?: Blob; mimeType?: string }>
+    ) => Promise<string | { filename: string; blob?: Blob; mimeType?: string }>,
+    opts?: { requiresFrames?: 'all' | 'active' }
   ) => {
     if (busy) return;
     const ctrl = new AbortController();
@@ -246,11 +287,23 @@ export default function ExportModal() {
     setProgressPct(5);
     setProgressLabel(t('exportPreparing'));
     try {
-      await flushActiveCanvasNow();
+      await flushActiveCanvasNow({ timeoutMs: 1_500 });
       if (ctrl.signal.aborted) {
         throw new ExportCancelledError(t('exportCancelledToast'));
       }
       const fresh = getFreshProject();
+      if (opts?.requiresFrames) {
+        const useAll = opts.requiresFrames === 'all' && allScenes;
+        const targetFrames =
+          useAll && fresh.scenes && fresh.scenes.length > 0
+            ? fresh.scenes.flatMap((s) => (Array.isArray(s?.frames) ? s.frames : []))
+            : Array.isArray(fresh.frames)
+              ? fresh.frames
+              : [];
+        if (targetFrames.length === 0 || !projectHasDrawableContent(fresh, useAll)) {
+          throw new Error(t('exportErrEmptyFrames'));
+        }
+      }
       const res = await task(fresh, ctrl.signal, shouldAbort);
       if (ctrl.signal.aborted) {
         throw new ExportCancelledError(t('exportCancelledToast'));
@@ -304,9 +357,9 @@ export default function ExportModal() {
     if (shareBusy || busy) return;
     setShareBusy(true);
     try {
-      await flushActiveCanvasNow();
+      await flushActiveCanvasNow({ timeoutMs: 1_500 });
       const fresh = getFreshProject();
-      if (!fresh.frames || fresh.frames.length === 0) {
+      if (!fresh.frames || fresh.frames.length === 0 || !projectHasDrawableContent(fresh, false)) {
         notify(t('exportErrEmptyFrames'), 'error');
         return;
       }
@@ -432,7 +485,7 @@ export default function ExportModal() {
               <KeycapButton
                 variant="brass"
                 size="sm"
-                disabled={shareBusy || busy}
+                disabled={shareBusy || busy || !hasDrawableShareContent}
                 onClick={() => void handleCreateShareLink()}
                 className="min-h-[44px]"
               >
@@ -553,6 +606,11 @@ export default function ExportModal() {
         </div>
 
         {/* 8 Real Export Cards */}
+        {!hasDrawableContent && (
+          <div className="mx-6 mt-4 px-3.5 py-2.5 rounded-xl bg-amber-500/15 border border-amber-400/40 text-xs font-semibold text-amber-200">
+            {t('exportErrEmptyFrames')}
+          </div>
+        )}
         <div className="p-6 grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {/* 1. Video MP4 / WebM with Audio + 2D Camera */}
           <div className="rounded-2xl console-well border border-desk-border p-4 flex flex-col justify-between gap-3">
@@ -571,20 +629,22 @@ export default function ExportModal() {
               variant="vermilion"
               size="md"
               sheenPulse
-              disabled={busy}
+              disabled={busy || !hasDrawableContent}
               onClick={() =>
-                void runExport((fresh, signal, shouldAbort) =>
-                  exportVideoWithAudio(fresh, {
-                    hideRoughBlue,
-                    scale: videoScale,
-                    aspectPreset,
-                    allScenes,
-                    includeSeal,
-                    locale,
-                    signal,
-                    shouldAbort,
-                    onProgress,
-                  })
+                void runExport(
+                  (fresh, signal, shouldAbort) =>
+                    exportVideoWithAudio(fresh, {
+                      hideRoughBlue,
+                      scale: videoScale,
+                      aspectPreset,
+                      allScenes,
+                      includeSeal,
+                      locale,
+                      signal,
+                      shouldAbort,
+                      onProgress,
+                    }),
+                  { requiresFrames: 'all' }
                 )
               }
               className="w-full"
@@ -647,6 +707,7 @@ export default function ExportModal() {
               <KeycapButton
                 variant="graphite"
                 size="md"
+                disabled={!hasDrawableContent}
                 onClick={() => setShow3DFlipbook((v) => !v)}
                 className="shrink-0"
               >
@@ -655,17 +716,19 @@ export default function ExportModal() {
               <KeycapButton
                 variant="brass"
                 size="md"
-                disabled={busy}
+                disabled={busy || !hasDrawableContent}
                 onClick={() =>
-                  void runExport((fresh, signal, shouldAbort) =>
-                    exportPrintableFlipbookPdf(fresh, {
-                      hideRoughBlue,
-                      allScenes,
-                      locale,
-                      signal,
-                      shouldAbort,
-                      onProgress,
-                    })
+                  void runExport(
+                    (fresh, signal, shouldAbort) =>
+                      exportPrintableFlipbookPdf(fresh, {
+                        hideRoughBlue,
+                        allScenes,
+                        locale,
+                        signal,
+                        shouldAbort,
+                        onProgress,
+                      }),
+                    { requiresFrames: 'all' }
                   )
                 }
                 className="flex-1"
@@ -688,18 +751,20 @@ export default function ExportModal() {
             <KeycapButton
               variant="ivory"
               size="sm"
-              disabled={busy}
+              disabled={busy || !hasDrawableContent}
               onClick={() =>
-                void runExport((fresh, signal, shouldAbort) =>
-                  exportAnimatedGif(fresh, {
-                    hideRoughBlue,
-                    aspectPreset,
-                    allScenes,
-                    locale,
-                    signal,
-                    shouldAbort,
-                    onProgress,
-                  })
+                void runExport(
+                  (fresh, signal, shouldAbort) =>
+                    exportAnimatedGif(fresh, {
+                      hideRoughBlue,
+                      aspectPreset,
+                      allScenes,
+                      locale,
+                      signal,
+                      shouldAbort,
+                      onProgress,
+                    }),
+                  { requiresFrames: 'all' }
                 )
               }
               className="w-full"
@@ -719,17 +784,19 @@ export default function ExportModal() {
             </div>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !hasDrawableContent}
               onClick={() =>
-                void runExport((fresh, signal, shouldAbort) =>
-                  exportBeforeAfterReel(fresh, onProgress, includeSeal, aspectPreset, {
-                    locale,
-                    signal,
-                    shouldAbort,
-                  })
+                void runExport(
+                  (fresh, signal, shouldAbort) =>
+                    exportBeforeAfterReel(fresh, onProgress, includeSeal, aspectPreset, {
+                      locale,
+                      signal,
+                      shouldAbort,
+                    }),
+                  { requiresFrames: 'active' }
                 )
               }
-              className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-desk-surface border border-desk-border hover:border-ink-vermilion text-xs font-bold text-desk-text transition-colors"
+              className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-desk-surface border border-desk-border hover:border-ink-vermilion disabled:opacity-40 text-xs font-bold text-desk-text transition-colors"
             >
               {t('exportReelBtn')}
             </button>
@@ -769,21 +836,23 @@ export default function ExportModal() {
             </div>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !hasDrawableContent}
               onClick={() =>
-                void runExport((fresh, signal, shouldAbort) =>
-                  exportPngSequenceZip(fresh, {
-                    hideRoughBlue,
-                    transparentBg: transparentPng,
-                    allScenes,
-                    locale,
-                    signal,
-                    shouldAbort,
-                    onProgress,
-                  })
+                void runExport(
+                  (fresh, signal, shouldAbort) =>
+                    exportPngSequenceZip(fresh, {
+                      hideRoughBlue,
+                      transparentBg: transparentPng,
+                      allScenes,
+                      locale,
+                      signal,
+                      shouldAbort,
+                      onProgress,
+                    }),
+                  { requiresFrames: 'all' }
                 )
               }
-              className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-desk-surface border border-desk-border hover:border-ink-emerald text-xs font-bold text-desk-text transition-colors"
+              className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-desk-surface border border-desk-border hover:border-ink-emerald disabled:opacity-40 text-xs font-bold text-desk-text transition-colors"
             >
               {t('exportPngZipBtn')}
             </button>
@@ -800,21 +869,23 @@ export default function ExportModal() {
             </div>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !hasDrawableContent}
               onClick={() =>
-                void runExport((fresh, signal, shouldAbort) =>
-                  exportSpriteSheetZip(fresh, {
-                    hideRoughBlue,
-                    transparentBg: transparentPng,
-                    allScenes,
-                    locale,
-                    signal,
-                    shouldAbort,
-                    onProgress,
-                  })
+                void runExport(
+                  (fresh, signal, shouldAbort) =>
+                    exportSpriteSheetZip(fresh, {
+                      hideRoughBlue,
+                      transparentBg: transparentPng,
+                      allScenes,
+                      locale,
+                      signal,
+                      shouldAbort,
+                      onProgress,
+                    }),
+                  { requiresFrames: 'all' }
                 )
               }
-              className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-desk-surface border border-desk-border hover:border-ink-brass text-xs font-bold text-desk-text transition-colors"
+              className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-desk-surface border border-desk-border hover:border-ink-brass disabled:opacity-40 text-xs font-bold text-desk-text transition-colors"
             >
               {t('exportSpriteBtn')}
             </button>

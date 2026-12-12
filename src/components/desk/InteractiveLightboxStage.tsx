@@ -1,6 +1,11 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Clapperboard, Eraser, MoveHorizontal, Sparkles, SunDim } from 'lucide-react';
-import type { MeshFrameOffsets, MeshPin, StudioProject, StudioTheme } from '../../types/studio';
+import type {
+  MeshFrameOffsets,
+  MeshPin,
+  StudioProject,
+  StudioTheme,
+} from '../../types/studio';
 import { BlobImage, KeycapButton } from '../ui/KeycapButton';
 import { ModalErrorBoundary } from '../ui/ModalErrorBoundary';
 import { BrassRotaryDial } from '../ui/Studio3DControls';
@@ -23,13 +28,20 @@ import {
   sniffAndValidateImageHeader,
 } from '../../engine/mediaIntakeGate';
 import { lazyWithRetry } from '../../engine/lazyWithRetry';
-import { localizePinOrPartLabel, localizeProjectName, localizeSceneOrNote, useT } from '../../i18n/translations';
+import { localizePinOrPartLabel, localizeProjectName, localizeSceneOrNote, useT, type TranslationKey } from '../../i18n/translations';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
 import type { UniverseHoverTarget } from './AnimatedUniverseCanvas';
-import { useStudioStore } from '../../store/useStudioStore';
+import * as studioStoreModule from '../../store/useStudioStore';
+const { useStudioStore } = studioStoreModule;
 import { useManagedRafLoop } from '../../hooks/useManagedRafLoop';
 
 import { InstantAliveStage } from './InstantAliveStage';
+
+type StoreWithPendingDeskSketch = typeof studioStoreModule & {
+  registerPendingDeskSketchHandler?: (
+    handler: ((dest: 'draw' | 'paper' | 'puppet' | 'film') => Promise<boolean> | boolean) | null
+  ) => void;
+};
 
 const POCKET_FLIPBOOK_MODULE_KEY = 'desk-pocket-flipbook-3d';
 const PocketFlipbook3DPreview = lazyWithRetry(POCKET_FLIPBOOK_MODULE_KEY, () =>
@@ -106,15 +118,18 @@ interface InteractiveLightboxStageProps {
     destination: 'draw' | 'puppet' | 'film',
     title?: string
   ) => Promise<void>;
+  onRegisterPendingSketch?: (
+    handler: ((dest: 'draw' | 'paper' | 'puppet' | 'film') => Promise<boolean> | boolean) | null
+  ) => void;
   onOpenPaperDemo: () => void;
   onOpenPuppetDemo: () => Promise<void>;
   onOpenFilmDemo: () => Promise<void>;
 }
 
-const DESK_INK_COLORS = [
-  { hex: '#1C1917', label: 'Sumi' },
-  { hex: '#E54D2E', label: 'Vermilion' },
-  { hex: '#2563EB', label: 'Eskiz' },
+const DESK_INK_COLORS: ReadonlyArray<{ hex: string; labelKey: TranslationKey }> = [
+  { hex: '#1C1917', labelKey: 'swatchInk' },
+  { hex: '#E54D2E', labelKey: 'swatchVermilion' },
+  { hex: '#2563EB', labelKey: 'swatchBlue' },
 ];
 
 /** Draws a crisp pair of A4 before (warm desk photo + blue rough) & after (clean cel ink) canvases */
@@ -414,6 +429,7 @@ export function InteractiveLightboxStage({
   onOpenDraw,
   onCommitSketch,
   onSendSketchToStudio,
+  onRegisterPendingSketch,
   onOpenPaperDemo,
   onOpenPuppetDemo,
   onOpenFilmDemo,
@@ -443,6 +459,9 @@ export function InteractiveLightboxStage({
   const [inkColor, setInkColor] = useState('#1C1917');
   const [strokeCount, setStrokeCount] = useState(0);
   const [committing, setCommitting] = useState(false);
+  const strokeCountRef = useRef(0);
+  strokeCountRef.current = strokeCount;
+  const showcaseCommittingRef = useRef(false);
 
   const sketchCanvasRef = useRef<HTMLCanvasElement>(null);
   const drawingRef = useRef<{ active: boolean; lx: number; ly: number; lt: number; lw: number }>({
@@ -598,6 +617,37 @@ export function InteractiveLightboxStage({
     },
     [notify, onSendSketchToStudio, previewMode, t]
   );
+
+  useEffect(() => {
+    if (stageView !== 'showcase' || previewMode !== 'draw' || show3DFlip) return;
+    const showcaseHandler = async (
+      dest: 'draw' | 'paper' | 'puppet' | 'film'
+    ): Promise<boolean> => {
+      const c = sketchCanvasRef.current;
+      if (!c || strokeCountRef.current <= 0 || showcaseCommittingRef.current) return false;
+      showcaseCommittingRef.current = true;
+      try {
+        const mappedDest: 'draw' | 'puppet' | 'film' =
+          dest === 'puppet' ? 'puppet' : dest === 'film' ? 'film' : 'draw';
+        await onSendSketchToStudio(c, mappedDest);
+        setStrokeCount(0);
+        if (dest === 'paper') {
+          useStudioStore.getState().setMode('paper');
+        }
+        return true;
+      } finally {
+        showcaseCommittingRef.current = false;
+      }
+    };
+    const registerInStore = (studioStoreModule as StoreWithPendingDeskSketch)
+      .registerPendingDeskSketchHandler;
+    onRegisterPendingSketch?.(showcaseHandler);
+    registerInStore?.(showcaseHandler);
+    return () => {
+      onRegisterPendingSketch?.(null);
+      registerInStore?.(null);
+    };
+  }, [onRegisterPendingSketch, onSendSketchToStudio, previewMode, show3DFlip, stageView]);
 
   useEffect(() => {
     if (stageView !== 'showcase' || show3DFlip) return;
@@ -1252,6 +1302,7 @@ export function InteractiveLightboxStage({
           hoveredDoor={hoveredDoor}
           paused={paused}
           onSendToStudio={onSendSketchToStudio}
+          onRegisterPendingSketch={onRegisterPendingSketch}
           onOpenBlankDesk={onOpenDraw}
         />
       ) : show3DFlip && project ? (
@@ -1332,7 +1383,7 @@ export function InteractiveLightboxStage({
               {activeShowcaseFrame?.thumbKey ? (
                 <BlobImage
                   blobKey={activeShowcaseFrame.thumbKey}
-                  alt={project?.name ?? 'Flipbook'}
+                  alt={project ? localizeProjectName(project.name, locale) : 'Flipbook'}
                   className="w-full h-full object-contain pointer-events-none select-none"
                 />
               ) : (
@@ -1361,22 +1412,25 @@ export function InteractiveLightboxStage({
                 </div>
 
                 <div className="pointer-events-auto flex items-center gap-1 px-1.5 py-1 rounded-full bg-neutral-950/80 backdrop-blur-sm border border-white/15 shadow">
-                  {DESK_INK_COLORS.map((c) => (
-                    <button
-                      key={c.hex}
-                      type="button"
-                      onClick={() => {
-                        soundEngine.click(1.1);
-                        setInkColor(c.hex);
-                      }}
-                      className={`w-4 h-4 rounded-full border transition-transform ${
-                        inkColor === c.hex ? 'border-white scale-110 ring-1 ring-white/80' : 'border-white/30'
-                      }`}
-                      style={{ backgroundColor: c.hex }}
-                      title={c.label}
-                      aria-label={c.label}
-                    />
-                  ))}
+                  {DESK_INK_COLORS.map((c) => {
+                    const inkLabel = t(c.labelKey);
+                    return (
+                      <button
+                        key={c.hex}
+                        type="button"
+                        onClick={() => {
+                          soundEngine.click(1.1);
+                          setInkColor(c.hex);
+                        }}
+                        className={`w-4 h-4 rounded-full border transition-transform ${
+                          inkColor === c.hex ? 'border-white scale-110 ring-1 ring-white/80' : 'border-white/30'
+                        }`}
+                        style={{ backgroundColor: c.hex }}
+                        title={inkLabel}
+                        aria-label={inkLabel}
+                      />
+                    );
+                  })}
                   {strokeCount > 0 && (
                     <button
                       type="button"
@@ -1533,7 +1587,7 @@ export function InteractiveLightboxStage({
           <div className="flex-1 flex flex-col gap-1 min-w-0 sm:order-2">
             <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-desk-muted">
               <span className="truncate">
-                {localizeSceneOrNote(activeShowcaseFrame?.note ?? "", locale) || project.name || t('frameScrubFallback')}
+                {localizeSceneOrNote(activeShowcaseFrame?.note ?? "", locale) || localizeProjectName(project.name, locale) || t('frameScrubFallback')}
               </span>
               <span className="shrink-0 text-desk-text/80">
                 #{String(activeShowcaseIdx + 1).padStart(2, '0')}/{String(frameCount).padStart(2, '0')} · {project.fps} FPS

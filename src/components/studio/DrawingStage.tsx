@@ -29,8 +29,89 @@ import { StudioAudioPlayer } from '../../engine/audioEngine';
 import { soundEngine } from '../../engine/soundEngine';
 import { KeycapButton } from '../ui/KeycapButton';
 import { BrassRotaryDial } from '../ui/Studio3DControls';
-import { localizeLayerName, useT } from '../../i18n/translations';
+import { localizeLayerName, useT, type StudioLocale } from '../../i18n/translations';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!target || typeof (target as HTMLElement).tagName !== 'string') return false;
+  const el = target as HTMLElement;
+  return (
+    el.tagName === 'INPUT' ||
+    el.tagName === 'TEXTAREA' ||
+    el.tagName === 'SELECT' ||
+    Boolean(el.isContentEditable)
+  );
+}
+
+function hasOpenModalDialog(): boolean {
+  return (
+    typeof document !== 'undefined' &&
+    Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'))
+  );
+}
+
+export interface PinchViewStartState {
+  dist: number;
+  angle: number;
+  cx: number;
+  cy: number;
+  zoom: number;
+  panX: number;
+  panY: number;
+  rot: number;
+}
+
+/**
+ * Computes midpoint-anchored pinch zoom, pan, and smooth 6° deadband-compensated rotation
+ * with [-π, π] wraparound normalization.
+ */
+export function computePinchViewTransform(
+  ps: PinchViewStartState,
+  cur: { dist: number; angle: number; cx: number; cy: number },
+  stageCenter: { x: number; y: number }
+): {
+  zoom: number;
+  pan: { x: number; y: number };
+  rotationDeg: number | null;
+  deltaDeg: number;
+} {
+  const nextZoom = Math.max(0.25, Math.min(6, Number((ps.zoom * (cur.dist / ps.dist)).toFixed(2))));
+  let rawDeltaRad = cur.angle - ps.angle;
+  while (rawDeltaRad > Math.PI) rawDeltaRad -= Math.PI * 2;
+  while (rawDeltaRad < -Math.PI) rawDeltaRad += Math.PI * 2;
+  const deltaDeg = (rawDeltaRad * 180) / Math.PI;
+
+  let rotationDeg: number | null = null;
+  let effectiveRotRad = 0;
+  if (Math.abs(deltaDeg) > 6) {
+    const effectiveDeg = deltaDeg - Math.sign(deltaDeg) * 6;
+    const nextRot = Math.round(ps.rot + effectiveDeg);
+    rotationDeg = nextRot;
+    effectiveRotRad = ((nextRot - ps.rot) * Math.PI) / 180;
+  }
+
+  const ratio = nextZoom / Math.max(0.05, ps.zoom);
+  const startMx = ps.cx - stageCenter.x;
+  const startMy = ps.cy - stageCenter.y;
+  const curMx = cur.cx - stageCenter.x;
+  const curMy = cur.cy - stageCenter.y;
+  const vx = startMx - ps.panX;
+  const vy = startMy - ps.panY;
+  const cosR = Math.cos(effectiveRotRad);
+  const sinR = Math.sin(effectiveRotRad);
+  const rx = (vx * cosR - vy * sinR) * ratio;
+  const ry = (vx * sinR + vy * cosR) * ratio;
+
+  return {
+    zoom: nextZoom,
+    pan: {
+      x: Math.round(curMx - rx),
+      y: Math.round(curMy - ry),
+    },
+    rotationDeg,
+    deltaDeg,
+  };
+}
 
 interface DrawingStageProps {
   onHistoryState: (canUndo: boolean, canRedo: boolean) => void;
@@ -51,6 +132,7 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
     guides,
     lightboxDim,
     theme,
+    locale,
     rightRailTab,
     isPlaying,
     loopPlayback,
@@ -435,6 +517,9 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
     };
 
     engineRef.current = eng;
+    (
+      eng as StudioCanvasEngine & { setLocale?: (loc: StudioLocale) => void }
+    ).setLocale?.(useStudioStore.getState().locale);
     return () => {
       if (pickedColorTimerRef.current) {
         clearTimeout(pickedColorTimerRef.current);
@@ -446,6 +531,12 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project?.id, project?.width, project?.height]);
+
+  useEffect(() => {
+    (
+      engineRef.current as (StudioCanvasEngine & { setLocale?: (loc: StudioLocale) => void }) | null
+    )?.setLocale?.(locale);
+  }, [locale, engineRef]);
 
   useEffect(() => {
     if (!engineRef.current || !project) return;
@@ -463,6 +554,12 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
       rightRailTab === 'camera'
     );
   }, [brush, onion, guides, project, lightboxDim, activeFrameIndex, rightRailTab, engineRef]);
+
+  useEffect(() => {
+    (
+      engineRef.current as (StudioCanvasEngine & { setLocale?: (loc: StudioLocale) => void }) | null
+    )?.setLocale?.(locale);
+  }, [locale, engineRef]);
 
   useEffect(() => {
     if (!engineRef.current || !project) return;
@@ -784,13 +881,7 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
   // Animator Keyboard Shortcuts + Cross-Frame Ctrl+C / Ctrl+V + Smart Space Pan/Play + Ctrl+S Flush
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-      if (
-        target.tagName === 'INPUT' ||
-        target.tagName === 'TEXTAREA' ||
-        target.tagName === 'SELECT' ||
-        target.isContentEditable
-      ) {
+      if (isEditableTarget(e.target) || hasOpenModalDialog()) {
         return;
       }
 
@@ -911,22 +1002,21 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') {
         setSpacePanning(false);
+        if (isEditableTarget(e.target) || hasOpenModalDialog()) {
+          return;
+        }
         if (!spaceUsedPanRef.current) {
           setPlaying(!useStudioStore.getState().isPlaying);
         }
       }
     };
 
+    const onWindowBlur = () => {
+      setSpacePanning(false);
+    };
+
     const onPaste = (e: ClipboardEvent) => {
-      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
+      if (hasOpenModalDialog() || isEditableTarget(e.target)) {
         return;
       }
       const files = e.clipboardData?.files;
@@ -938,10 +1028,12 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
     window.addEventListener('paste', onPaste);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('paste', onPaste);
     };
   }, [
@@ -1131,14 +1223,27 @@ export default function DrawingStage({ onHistoryState, engineRef }: DrawingStage
         const cx = (pts[0].x + pts[1].x) / 2;
         const cy = (pts[0].y + pts[1].y) / 2;
         const ps = pinchStartRef.current;
-        if (Math.abs(dist - ps.dist) > 10 || Math.hypot(cx - ps.cx, cy - ps.cy) > 10) {
+        const stageRect = stageRef.current?.getBoundingClientRect();
+        const stageCenter = stageRect
+          ? { x: stageRect.left + stageRect.width / 2, y: stageRect.top + stageRect.height / 2 }
+          : { x: ps.cx, y: ps.cy };
+        const nextTransform = computePinchViewTransform(
+          ps,
+          { dist, angle, cx, cy },
+          stageCenter
+        );
+        if (
+          Math.abs(dist - ps.dist) > 10 ||
+          Math.hypot(cx - ps.cx, cy - ps.cy) > 10 ||
+          Math.abs(nextTransform.deltaDeg) > 6
+        ) {
           ps.moved = true;
         }
-        const nextZoom = Math.max(0.25, Math.min(6, ps.zoom * (dist / ps.dist)));
-        const deltaDeg = ((angle - ps.angle) * 180) / Math.PI;
-        setZoom(Number(nextZoom.toFixed(2)));
-        setPan({ x: ps.panX + (cx - ps.cx), y: ps.panY + (cy - ps.cy) });
-        if (Math.abs(deltaDeg) > 6) setRotationDeg(Math.round(ps.rot + deltaDeg));
+        setZoom(nextTransform.zoom);
+        setPan(nextTransform.pan);
+        if (nextTransform.rotationDeg !== null) {
+          setRotationDeg(nextTransform.rotationDeg);
+        }
         return;
       }
     }

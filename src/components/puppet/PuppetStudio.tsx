@@ -17,7 +17,12 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { useStudioStore } from '../../store/useStudioStore';
+import {
+  hasNonStarterUserFrames,
+  isSampleHeroMeshRig,
+  pickPreferredMeshRig,
+  useStudioStore,
+} from '../../store/useStudioStore';
 import { localizeActorName, localizePinOrPartLabel, useT, useTFmt, type TranslationKey } from '../../i18n/translations';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
 import { useModalA11y } from '../../hooks/useModalA11y';
@@ -148,6 +153,16 @@ export default function PuppetStudio() {
       setEngineTab('mesh');
     }
   }, [activeTourMode, engineTab]);
+  useEffect(() => {
+    setPartNameDraft((cur) => localizePinOrPartLabel(cur, locale));
+  }, [locale]);
+
+  useEffect(() => {
+    pastRef.current = [];
+    futureRef.current = [];
+    setHistCounts({ past: 0, future: 0 });
+  }, [project?.id, activeRig?.id]);
+
   const cutoutExportDialogRef = useModalA11y<HTMLDivElement>({
     open: Boolean(engineTab === 'cutout' && puppetExportOpen && activeRig),
     onClose: () => setPuppetExportOpen(false),
@@ -471,28 +486,78 @@ export default function PuppetStudio() {
 
   const handleLoadFromCurrentFrame = async () => {
     if (!project) return;
-    const frame = project.frames[activeFrameIndex] ?? project.frames[0];
-    if (!frame || frame.layers.every((l) => !l.blobKey)) {
+    const hasUserFrames = hasNonStarterUserFrames(project);
+    const hasFilmActor = Boolean(project.filmGraph?.actor?.sourceBlobKey);
+    if (project.starterPendingHydration && !hasUserFrames && !hasFilmActor) {
       notify(t('puppetBlankFrameInfo'), 'info');
       return;
     }
+
+    const activeFrame = project.frames[activeFrameIndex] ?? project.frames[0];
+    const userFrame = hasUserFrames
+      ? activeFrame?.layers.some((l) => Boolean(l.blobKey))
+        ? activeFrame
+        : project.frames.find((f) => f.layers.some((l) => Boolean(l.blobKey))) ?? null
+      : null;
+
+    const actorFallbackBlobKey = project.filmGraph?.actor?.sourceBlobKey ?? null;
+    const preferredUserRig = pickPreferredMeshRig(project.meshRigs);
+    const rigFallbackBlobKey =
+      preferredUserRig && !isSampleHeroMeshRig(preferredUserRig)
+        ? preferredUserRig.sourceBlobKey
+        : null;
+
+    if (!userFrame && !actorFallbackBlobKey && !rigFallbackBlobKey) {
+      notify(t('puppetBlankFrameInfo'), 'info');
+      return;
+    }
+
     let raw: HTMLCanvasElement | null = null;
     let preparedCanvas: HTMLCanvasElement | null = null;
     try {
-      raw = await renderFrameComposite(project, frame, {
-        transparentBg: true,
-        hideRoughBlue: true,
-      });
+      if (userFrame) {
+        raw = await renderFrameComposite(project, userFrame, {
+          transparentBg: true,
+          hideRoughBlue: true,
+        });
+        const prepared = prepareCharacterCanvas(raw, { maxDim: 768, stripPaper: false });
+        preparedCanvas = prepared.canvas;
+        if (prepared.empty) {
+          notify(t('puppetEmptyUploadError'), 'error');
+          return;
+        }
+        await createRigFromCanvas(
+          prepared.canvas,
+          tf('puppetFramePuppetName', { num: activeFrameIndex + 1 })
+        );
+        return;
+      }
+
+      const sourceKey = actorFallbackBlobKey ?? rigFallbackBlobKey;
+      if (!sourceKey) {
+        notify(t('puppetBlankFrameInfo'), 'info');
+        return;
+      }
+      const bmp = await getSourceBitmapBag().acquireKey(sourceKey);
+      if (!bmp) {
+        notify(t('puppetBlankFrameInfo'), 'info');
+        return;
+      }
+      raw = document.createElement('canvas');
+      raw.width = Math.max(32, bmp.width || 512);
+      raw.height = Math.max(32, bmp.height || 512);
+      raw.getContext('2d', { willReadFrequently: true })?.drawImage(bmp, 0, 0, raw.width, raw.height);
       const prepared = prepareCharacterCanvas(raw, { maxDim: 768, stripPaper: false });
       preparedCanvas = prepared.canvas;
       if (prepared.empty) {
         notify(t('puppetEmptyUploadError'), 'error');
         return;
       }
-      await createRigFromCanvas(
-        prepared.canvas,
-        tf('puppetFramePuppetName', { num: activeFrameIndex + 1 })
-      );
+      const fallbackName =
+        project.filmGraph?.actor?.name ||
+        preferredUserRig?.name ||
+        tf('puppetMyDrawingName', { num: 1 });
+      await createRigFromCanvas(prepared.canvas, localizeActorName(fallbackName, locale));
     } catch (err) {
       if (!isMediaIntakeAbortError(err)) {
         const key: TranslationKey =
@@ -1202,9 +1267,13 @@ export default function PuppetStudio() {
           },
         }
       );
-      setPuppetExportOpen(false);
-      soundEngine.clapperSnap();
-      notify(tf('puppetFramesSentDraw', { count: added }));
+      if (added > 0) {
+        setPuppetExportOpen(false);
+        soundEngine.clapperSnap();
+        notify(tf('puppetFramesSentDraw', { count: added }));
+      } else {
+        notify(t('exportErrEmptyFrames'), 'error');
+      }
     } catch (err) {
       if (
         isExportCancelledError(err) ||
@@ -1701,6 +1770,9 @@ export default function PuppetStudio() {
   useEffect(() => {
     if (engineTab !== 'cutout') return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (typeof document !== 'undefined' && document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const inInput =
         target &&

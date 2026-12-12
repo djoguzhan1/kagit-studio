@@ -229,7 +229,10 @@ self.addEventListener('message', (event) => {
   const data = event.data;
   if (!data || typeof data !== 'object') return;
   if (data.type === 'SKIP_WAITING') {
-    void self.skipWaiting();
+    const p = self.skipWaiting();
+    if (typeof event.waitUntil === 'function') {
+      event.waitUntil(Promise.resolve(p));
+    }
   } else if (data.type === 'WARM_STUDIO_ASSETS') {
     void warmDeferredStudioAssets();
   }

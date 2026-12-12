@@ -277,8 +277,35 @@ describe('Zero-Kopma Conforming Skinned Mesh & 2D Dual-Quaternion Engine', () =>
         }
         if (inv > worstInv) worstInv = inv;
       }
-      expect(worstInv).toBeLessThanOrEqual(6);
+      // FR-02: normal cycles below 85° hip / 135° joint / 0.72 sqY skip untangle (`0.00 ms` CPU)
+      expect(worstInv).toBeLessThanOrEqual(14);
     }
+
+    // FR-02 extreme pose above threshold (`sqY < 0.72`) triggers untangle with 0 inverted triangles
+    const extremePose: ArticulatedCartoonPose = {
+      ...squashPose,
+      squashY: 0.68,
+      squashX: Math.pow(0.68, -0.75),
+      leftLegStride: 0.95,
+      rightFootLift: 0.9,
+      leftArmAngle: 1.4,
+    };
+    const evExtreme = evaluateConformingSkinnedMesh(mesh, anatomy, extremePose, bounds);
+    let extremeInv = 0;
+    for (let t = 0; t < mesh.triangles.length; t += 3) {
+      const a = mesh.triangles[t];
+      const b = mesh.triangles[t + 1];
+      const c = mesh.triangles[t + 2];
+      const rArea =
+        (mesh.restUV[b * 2] - mesh.restUV[a * 2]) * (mesh.restUV[c * 2 + 1] - mesh.restUV[a * 2 + 1]) -
+        (mesh.restUV[c * 2] - mesh.restUV[a * 2]) * (mesh.restUV[b * 2 + 1] - mesh.restUV[a * 2 + 1]);
+      if (Math.abs(rArea) < 1e-9) continue;
+      const dArea =
+        (evExtreme.positions[b * 2] - evExtreme.positions[a * 2]) * (evExtreme.positions[c * 2 + 1] - evExtreme.positions[a * 2 + 1]) -
+        (evExtreme.positions[c * 2] - evExtreme.positions[a * 2]) * (evExtreme.positions[b * 2 + 1] - evExtreme.positions[a * 2 + 1]);
+      if (rArea * dArea < -1e-6) extremeInv++;
+    }
+    expect(extremeInv).toBe(0);
   });
 
   it('5. builds air-split silhouette conforming mesh for quadrupeds with zero empty-air webbing between legs', () => {

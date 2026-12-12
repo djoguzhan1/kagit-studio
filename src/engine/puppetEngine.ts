@@ -15,7 +15,11 @@ import {
 } from './db';
 import { localizePinOrPartLabel, type StudioLocale } from '../i18n/translations';
 import { getVoiceEffectRate, rmsToMouthViseme, type MouthViseme } from './audioEngine';
-import { drawCartoonMouth, type PrestonBlairViseme } from './cartoonMotionEngine';
+import {
+  analyzeDrawingAnatomyFromPixels,
+  type PrestonBlairViseme,
+} from './cartoonMotionEngine';
+import { dispatchLegacyPuppetMouthActing } from './facialActingEngine';
 import { getOrBuildCachedRigPack } from './characterIntakeEngine';
 import { unwrapAngleNear } from './renderParitySpec';
 import type { LimbPartId, RiggedCharacterPack } from './skeletonSkinEngine';
@@ -75,7 +79,159 @@ export interface RenderPuppetFrameOptions {
   showSkeleton?: boolean;
   paperColor?: string;
   partBitmaps?: ReadonlyMap<string, CanvasImageSource>;
-  customMouths?: Partial<Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>>;
+  customMouths?: Partial<Record<'closed' | 'A' | 'E' | 'O' | 'U' | 'smile', CanvasImageSource>>;
+  maskUnderlayColor?: string;
+  hasDrawnMouth?: boolean;
+  anatomy?: { mouthX?: number; mouthY?: number; mouthScale?: number } | null;
+}
+
+const _headAnatomyMouthCache = new WeakMap<object, { mouthX: number; mouthY: number }>();
+
+function resolvePuppetHeadMouthAnchor(
+  bmp: CanvasImageSource,
+  isSinglePart: boolean,
+  override?: { mouthX?: number; mouthY?: number } | null
+): { mouthX: number; mouthY: number } {
+  if (
+    override &&
+    Number.isFinite(override.mouthX) &&
+    Number.isFinite(override.mouthY)
+  ) {
+    return { mouthX: override.mouthX!, mouthY: override.mouthY! };
+  }
+  const defaultRel = { mouthX: 0.5, mouthY: isSinglePart ? 0.24 : 0.72 };
+  if (!isSinglePart) {
+    return defaultRel;
+  }
+  if (typeof bmp === 'object' && bmp !== null) {
+    const cached = _headAnatomyMouthCache.get(bmp);
+    if (cached) return cached;
+  }
+  const maybeCanvas = bmp as {
+    width?: number;
+    height?: number;
+    getContext?: (id: '2d') => CanvasRenderingContext2D | null;
+  };
+  if (
+    typeof maybeCanvas.getContext === 'function' &&
+    typeof maybeCanvas.width === 'number' &&
+    typeof maybeCanvas.height === 'number' &&
+    maybeCanvas.width >= 8 &&
+    maybeCanvas.height >= 8
+  ) {
+    try {
+      const sctx = maybeCanvas.getContext('2d');
+      if (sctx && typeof sctx.getImageData === 'function') {
+        const img = sctx.getImageData(0, 0, maybeCanvas.width, maybeCanvas.height);
+        const anat = analyzeDrawingAnatomyFromPixels(img.data, maybeCanvas.width, maybeCanvas.height);
+        const res = { mouthX: anat.mouthX, mouthY: anat.mouthY };
+        if (typeof bmp === 'object' && bmp !== null) {
+          _headAnatomyMouthCache.set(bmp, res);
+        }
+        return res;
+      }
+    } catch {
+      // ignore tainted/headless canvas read failure
+    }
+  }
+  return defaultRel;
+}
+
+const _headMouthCache = new WeakMap<
+  object,
+  Map<string, { maskUnderlayColor: string; hasDrawnMouth: boolean }>
+>();
+
+function samplePuppetHeadMouthAppearance(
+  bmp: CanvasImageSource,
+  relX: number,
+  relY: number,
+  fallbackColor: string
+): { maskUnderlayColor: string; hasDrawnMouth: boolean } {
+  const key = `${relX.toFixed(2)},${relY.toFixed(2)}`;
+  if (typeof bmp === 'object' && bmp !== null) {
+    const perBmp = _headMouthCache.get(bmp);
+    const hit = perBmp?.get(key);
+    if (hit) return hit;
+  }
+  const fallback = { maskUnderlayColor: fallbackColor || '#FAF3E4', hasDrawnMouth: false };
+  if (typeof document === 'undefined') return fallback;
+
+  const dim = bmp as {
+    width?: number;
+    height?: number;
+    naturalWidth?: number;
+    naturalHeight?: number;
+  };
+  const bw = dim.naturalWidth ?? dim.width ?? 0;
+  const bh = dim.naturalHeight ?? dim.height ?? 0;
+  if (bw < 4 || bh < 4) return fallback;
+
+  const cw = 32;
+  const ch = 24;
+  const sx = Math.max(0, Math.min(bw - 1, Math.floor((relX - 0.14) * bw)));
+  const sy = Math.max(0, Math.min(bh - 1, Math.floor((relY - 0.10) * bh)));
+  const sw = Math.max(1, Math.min(bw - sx, Math.ceil(bw * 0.28)));
+  const sh = Math.max(1, Math.min(bh - sy, Math.ceil(bh * 0.20)));
+
+  const c = document.createElement('canvas');
+  c.width = cw;
+  c.height = ch;
+  try {
+    const sctx = c.getContext('2d', { willReadFrequently: true });
+    if (!sctx) return fallback;
+    sctx.clearRect(0, 0, cw, ch);
+    sctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, cw, ch);
+    const data = sctx.getImageData(0, 0, cw, ch).data;
+
+    let sr = 0;
+    let sg = 0;
+    let sb = 0;
+    let skinCnt = 0;
+    let mouthDark = 0;
+    let mouthTotal = 0;
+
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const o = (y * cw + x) * 4;
+        const a = data[o + 3];
+        if (a < 180) continue;
+        const lum = 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+        if (lum > 105) {
+          sr += data[o];
+          sg += data[o + 1];
+          sb += data[o + 2];
+          skinCnt++;
+        }
+        if (x >= 6 && x <= 25 && y >= 6 && y <= 17) {
+          mouthTotal++;
+          if (lum < 95) mouthDark++;
+        }
+      }
+    }
+
+    const res = {
+      maskUnderlayColor:
+        skinCnt > 0
+          ? `rgb(${Math.round(sr / skinCnt)}, ${Math.round(sg / skinCnt)}, ${Math.round(sb / skinCnt)})`
+          : fallback.maskUnderlayColor,
+      hasDrawnMouth: mouthTotal > 12 && (mouthDark / mouthTotal >= 0.10 || mouthDark >= 4),
+    };
+    if (typeof bmp === 'object' && bmp !== null && (skinCnt > 0 || mouthDark > 0)) {
+      let perBmp = _headMouthCache.get(bmp);
+      if (!perBmp) {
+        perBmp = new Map();
+        _headMouthCache.set(bmp, perBmp);
+      }
+      perBmp.set(key, res);
+    }
+    return res;
+  } catch {
+    return fallback;
+  } finally {
+    c.width = 0;
+    c.height = 0;
+  }
 }
 
 export function applyEasing(t: number, easing: EasingType): number {
@@ -159,7 +315,109 @@ export function interpolateRigTransforms(
 }
 
 /** 2D affine matrix [a, b, c, d, e, f] for pure world-space FK bone math */
-type Mat2D = [number, number, number, number, number, number];
+export type Mat2D = [number, number, number, number, number, number];
+
+export interface MatchedRigParts {
+  root: PuppetPart | undefined;
+  head: PuppetPart | undefined;
+  armR: PuppetPart | undefined;
+  armL: PuppetPart | undefined;
+  legR: PuppetPart | undefined;
+  legL: PuppetPart | undefined;
+  tail: PuppetPart | undefined;
+}
+
+function resolveAnatomicalPartsFromList(parts: readonly PuppetPart[]): MatchedRigParts {
+  const root = parts.find((p) => p.parentId === null) ?? parts[0];
+  const rootId = root?.id;
+  const armR = parts.find(
+    (p) =>
+      p.id !== rootId &&
+      /(?:sağ\s*kol|kol\s*sağ|right\s*arm|ön\s*sağ|front\s*right|sağ\s*kanat|right\s*wing|^sağ$|^right$)/i.test(
+        p.name
+      )
+  );
+  const armL = parts.find(
+    (p) =>
+      p.id !== rootId &&
+      p.id !== armR?.id &&
+      /(?:sol\s*kol|kol\s*sol|left\s*arm|ön\s*sol|front\s*left|sol\s*kanat|left\s*wing|^sol$|^left$)/i.test(
+        p.name
+      )
+  );
+  const legL = parts.find(
+    (p) =>
+      p.id !== rootId &&
+      /(?:sol\s*bacak|bacak\s*sol|left\s*leg|arka\s*sol|back\s*left|sol\s*ayak|left\s*foot)/i.test(
+        p.name
+      )
+  );
+  const legR = parts.find(
+    (p) =>
+      p.id !== rootId &&
+      p.id !== legL?.id &&
+      /(?:sağ\s*bacak|bacak\s*sağ|right\s*leg|arka\s*sağ|back\s*right|sağ\s*ayak|right\s*foot)/i.test(
+        p.name
+      )
+  );
+  const head = parts.find(
+    (p) =>
+      p.id !== rootId &&
+      /(?:^|(?<!\p{L}))(?:baş|kafa|head|üst|top)(?:$|(?=\P{L}))/iu.test(p.name)
+  );
+  const tail = parts.find((p) => p.id !== rootId && /kuyruk|tail/i.test(p.name));
+  return { root, head, armR, armL, legR, legL, tail };
+}
+
+export function resolveRigAnatomicalParts(rig: PuppetRig): MatchedRigParts {
+  return resolveAnatomicalPartsFromList(rig.parts);
+}
+
+export function sortPuppetPartsForDraw(
+  parts: readonly PuppetPart[],
+  worldMats: ReadonlyMap<string, Mat2D>,
+  baseMat: Mat2D
+): PuppetPart[] {
+  if (parts.length <= 1) return [...parts];
+
+  const matDet = (m: Mat2D): number => m[0] * m[3] - m[1] * m[2];
+  const { root, armL, armR, legL, legR } = resolveAnatomicalPartsFromList(parts);
+  const rootMat = root ? (worldMats.get(root.id) ?? baseMat) : baseMat;
+  const isRootMirrored = matDet(rootMat) < 0;
+
+  const orderIndex = new Map<string, number>();
+  const sortKey = new Map<string, { z: number; tie: number }>();
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    orderIndex.set(p.id, i);
+    sortKey.set(p.id, { z: p.zIndex, tie: i });
+  }
+
+  if (armL && armR) {
+    const detL = matDet(worldMats.get(armL.id) ?? baseMat);
+    const detR = matDet(worldMats.get(armR.id) ?? baseMat);
+    if (isRootMirrored || (detL < 0 && detR < 0)) {
+      sortKey.set(armL.id, { z: armR.zIndex, tie: orderIndex.get(armR.id)! });
+      sortKey.set(armR.id, { z: armL.zIndex, tie: orderIndex.get(armL.id)! });
+    }
+  }
+
+  if (legL && legR) {
+    const detL = matDet(worldMats.get(legL.id) ?? baseMat);
+    const detR = matDet(worldMats.get(legR.id) ?? baseMat);
+    if (isRootMirrored || (detL < 0 && detR < 0)) {
+      sortKey.set(legL.id, { z: legR.zIndex, tie: orderIndex.get(legR.id)! });
+      sortKey.set(legR.id, { z: legL.zIndex, tie: orderIndex.get(legL.id)! });
+    }
+  }
+
+  return [...parts].sort((a, b) => {
+    const ka = sortKey.get(a.id)!;
+    const kb = sortKey.get(b.id)!;
+    if (ka.z !== kb.z) return ka.z - kb.z;
+    return ka.tie - kb.tie;
+  });
+}
 
 function mulMat(m1: Mat2D, m2: Mat2D): Mat2D {
   return [
@@ -430,7 +688,7 @@ function drawPuppetFrameCore(
     rig.parts.find((p) => /baş|kafa|head/i.test(p.name)) ??
     (rig.parts.length === 1 ? rig.parts[0] : null);
 
-  const sorted = [...rig.parts].sort((a, b) => a.zIndex - b.zIndex);
+  const sorted = sortPuppetPartsForDraw(rig.parts, worldMats, baseMat);
 
   for (const part of sorted) {
     if (hasMouthSlots && part.mouthSlot && activeSlotViseme) {
@@ -443,34 +701,44 @@ function drawPuppetFrameCore(
     const wm = worldMats.get(part.id) ?? baseMat;
     ctx.save();
     ctx.transform(wm[0], wm[1], wm[2], wm[3], wm[4], wm[5]);
-
-    const ownTr = transforms[part.id] ?? IDENTITY_TRANSFORM;
-    if (part.parentId && Math.abs(ownTr.rotation) > 12) {
-      const sockR = Math.max(6, Math.min(part.w, part.h) * 0.32);
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(part.x + part.pivotX, part.y + part.pivotY, sockR, 0, Math.PI * 2);
-      ctx.clip();
-      ctx.drawImage(bmp, part.x - 1, part.y - 1, part.w + 2, part.h + 2);
-      ctx.restore();
-    }
-
     ctx.drawImage(bmp, part.x, part.y, part.w, part.h);
+    ctx.restore();
 
     if (!hasMouthSlots && headPart && part.id === headPart.id && (formantViseme || options?.customMouths?.closed)) {
       const mouthVis = formantViseme ?? 'closed';
       const mouthOpen = rms !== null ? Math.min(1, rms * 1.25) : 0;
       if (mouthVis !== 'closed' || options?.customMouths?.closed) {
-        const mx = part.x + part.w * 0.5;
-        const my = part.y + (rig.parts.length === 1 ? part.h * 0.24 : part.h * 0.72);
-        const mScale = Math.max(0.55, Math.min(1.45, part.w / 145));
-        drawCartoonMouth(ctx, mx, my, mScale, mouthVis, mouthVis === 'closed' ? 0 : Math.max(0.35, mouthOpen), 0, {
+        const isSinglePart = rig.parts.length === 1;
+        const mouthAnchor = resolvePuppetHeadMouthAnchor(bmp, isSinglePart, options?.anatomy);
+        const mxLocal = part.x + part.w * mouthAnchor.mouthX;
+        const myLocal = part.y + part.h * mouthAnchor.mouthY;
+        const mouthWorld = applyMat(wm, mxLocal, myLocal);
+        const headScale = Math.hypot(wm[0], wm[1]) || 1;
+        const headOwnRot = Math.atan2(wm[1], wm[0]);
+        const mScale = Math.max(0.55, Math.min(1.45, part.w / 145)) * headScale;
+        const mouthMeta =
+          options?.maskUnderlayColor !== undefined && options?.hasDrawnMouth !== undefined
+            ? { maskUnderlayColor: options.maskUnderlayColor, hasDrawnMouth: options.hasDrawnMouth }
+            : samplePuppetHeadMouthAppearance(
+                bmp,
+                mouthAnchor.mouthX,
+                mouthAnchor.mouthY,
+                options?.paperColor || '#FAF3E4'
+              );
+        dispatchLegacyPuppetMouthActing(ctx, {
+          x: mouthWorld.x,
+          y: mouthWorld.y,
+          scale: mScale,
+          viseme: mouthVis,
+          mouthOpen: mouthVis === 'closed' ? 0 : Math.max(0.35, mouthOpen),
+          tiltRad: headOwnRot,
+          maskUnderlayColor: options?.maskUnderlayColor ?? mouthMeta.maskUnderlayColor,
+          hasDrawnMouth: options?.hasDrawnMouth ?? mouthMeta.hasDrawnMouth,
           customMouths: options?.customMouths,
+          paperColor: options?.paperColor,
         });
       }
     }
-
-    ctx.restore();
   }
 
   if (options?.showSkeleton && rig.parts.length > 0) {
@@ -614,12 +882,7 @@ export function generateMotionPresetKeyframes(
     return m;
   };
 
-  const root = rig.parts.find((p) => p.parentId === null) ?? rig.parts[0];
-  const head = rig.parts.find((p) => /baş|kafa|head/i.test(p.name));
-  const armR = rig.parts.find((p) => /sağ kol|kol sağ|right arm|kol/i.test(p.name));
-  const armL = rig.parts.find((p) => /sol kol|kol sol|left arm/i.test(p.name));
-  const legL = rig.parts.find((p) => /sol bacak|bacak sol|left leg/i.test(p.name));
-  const legR = rig.parts.find((p) => /sağ bacak|bacak sağ|right leg/i.test(p.name));
+  const { root, head, armR, armL, legR, legL, tail } = resolveRigAnatomicalParts(rig);
 
   if (preset === 'breathe') {
     const inhale = base();
@@ -627,6 +890,7 @@ export function generateMotionPresetKeyframes(
     if (head) inhale[head.id] = { dx: 0, dy: -2, rotation: -3, scaleX: 1, scaleY: 1 };
     if (armR && armR.id !== root?.id) inhale[armR.id] = { dx: 0, dy: 0, rotation: -6, scaleX: 1, scaleY: 1 };
     if (armL && armL.id !== root?.id) inhale[armL.id] = { dx: 0, dy: 0, rotation: 6, scaleX: 1, scaleY: 1 };
+    if (tail && tail.id !== root?.id) inhale[tail.id] = { dx: 0, dy: 0, rotation: 6, scaleX: 1, scaleY: 1 };
 
     return [
       { id: makeId('kf'), frame: 0, easing: 'easeInOut', transforms: base() },
@@ -645,6 +909,10 @@ export function generateMotionPresetKeyframes(
     if (head && head.id !== root?.id) {
       squash[head.id] = { dx: 0, dy: 4, rotation: 3, scaleX: 1, scaleY: 1 };
       peak[head.id] = { dx: 0, dy: -2, rotation: -6, scaleX: 1, scaleY: 1 };
+    }
+    if (tail && tail.id !== root?.id) {
+      squash[tail.id] = { dx: 0, dy: 0, rotation: 8, scaleX: 1, scaleY: 1 };
+      peak[tail.id] = { dx: 0, dy: 0, rotation: -8, scaleX: 1, scaleY: 1 };
     }
     return [
       { id: makeId('kf'), frame: 0, easing: 'easeInOut', transforms: base() },
@@ -674,6 +942,10 @@ export function generateMotionPresetKeyframes(
     if (head && head.id !== targetArm?.id) {
       up[head.id] = { dx: 0, dy: 0, rotation: 8, scaleX: 1, scaleY: 1 };
       down[head.id] = { dx: 0, dy: 0, rotation: -6, scaleX: 1, scaleY: 1 };
+    }
+    if (tail && tail.id !== targetArm?.id && tail.id !== root?.id) {
+      up[tail.id] = { dx: 0, dy: 0, rotation: 8, scaleX: 1, scaleY: 1 };
+      down[tail.id] = { dx: 0, dy: 0, rotation: -8, scaleX: 1, scaleY: 1 };
     }
     return [
       { id: makeId('kf'), frame: 0, easing: 'easeInOut', transforms: base() },
@@ -715,6 +987,11 @@ export function generateMotionPresetKeyframes(
     if (legR && legR.id !== root?.id) {
       grooveL[legR.id] = { dx: 0, dy: 0, rotation: 8, scaleX: 1, scaleY: 1 };
       grooveR[legR.id] = { dx: 0, dy: -6, rotation: -12, scaleX: 1, scaleY: 1 };
+    }
+    if (tail && tail.id !== root?.id) {
+      grooveL[tail.id] = { dx: 0, dy: 0, rotation: 8, scaleX: 1, scaleY: 1 };
+      dipMid[tail.id] = { dx: 0, dy: 0, rotation: 0, scaleX: 1, scaleY: 1 };
+      grooveR[tail.id] = { dx: 0, dy: 0, rotation: -8, scaleX: 1, scaleY: 1 };
     }
     return [
       { id: makeId('kf'), frame: 0, easing: 'easeInOut', transforms: dipMid },
@@ -766,6 +1043,9 @@ export function generateMotionPresetKeyframes(
     }
     if (armR && armR.id !== root?.id) {
       tr[armR.id] = { dx: Math.round(-armRAng * 0.12), dy: 0, rotation: armRAng, scaleX: 1, scaleY: 1 };
+    }
+    if (tail && tail.id !== root?.id) {
+      tr[tail.id] = { dx: 0, dy: 0, rotation: Math.round(-hipRot * 2), scaleX: 1, scaleY: 1 };
     }
     return tr;
   };
@@ -1126,12 +1406,31 @@ async function autoSplitCreatureToPuppetParts(
       const pivY = pivBone.start.y * sh;
       const pad = Math.max(6, rJoint);
 
-      const x0 = Math.max(0, Math.min(minX[gi] - 4, Math.floor(pivX - pad)));
-      const y0 = Math.max(0, Math.min(minY[gi] - 4, Math.floor(pivY - pad)));
-      const x1 = Math.min(sw, Math.max(maxX[gi] + 5, Math.ceil(pivX + pad)));
-      const y1 = Math.min(sh, Math.max(maxY[gi] + 5, Math.ceil(pivY + pad)));
-      const pw = Math.max(8, x1 - x0);
-      const ph = Math.max(8, y1 - y0);
+      let minPxX = Math.min(minX[gi] - 4, Math.floor(pivX - pad));
+      let minPxY = Math.min(minY[gi] - 4, Math.floor(pivY - pad));
+      let maxPxX = Math.max(maxX[gi] + 5, Math.ceil(pivX + pad));
+      let maxPxY = Math.max(maxY[gi] + 5, Math.ceil(pivY + pad));
+
+      if (sp.isRoot) {
+        for (let ci = 0; ci < specs.length; ci++) {
+          if (ci === gi || specs[ci].isRoot || groupCounts[ci] < 18 || maxX[ci] < minX[ci]) continue;
+          const cSp = specs[ci];
+          const cPivBone = bones[Math.max(0, Math.min(bones.length - 1, cSp.pivotBoneIdx))];
+          const cPivX = cPivBone.start.x * sw;
+          const cPivY = cPivBone.start.y * sh;
+          minPxX = Math.min(minPxX, Math.floor(cPivX - pad));
+          minPxY = Math.min(minPxY, Math.floor(cPivY - pad));
+          maxPxX = Math.max(maxPxX, Math.ceil(cPivX + pad));
+          maxPxY = Math.max(maxPxY, Math.ceil(cPivY + pad));
+        }
+      }
+
+      const x1 = Math.min(sw, maxPxX);
+      const y1 = Math.min(sh, maxPxY);
+      const x0 = Math.max(0, Math.min(minPxX, x1 - 8));
+      const y0 = Math.max(0, Math.min(minPxY, y1 - 8));
+      const pw = Math.max(1, x1 - x0);
+      const ph = Math.max(1, y1 - y0);
 
       const pc = document.createElement('canvas');
       pc.width = pw;
@@ -1144,29 +1443,22 @@ async function autoSplitCreatureToPuppetParts(
             const out = imgData.data;
             for (let ly = 0; ly < ph; ly++) {
               const sy = y0 + ly;
+              if (sy < 0 || sy >= sh) continue;
               const sRow = sy * sw;
               const dRow = ly * pw;
               for (let lx = 0; lx < pw; lx++) {
                 const sx = x0 + lx;
+                if (sx < 0 || sx >= sw) continue;
                 const sIdx = sRow + sx;
                 const srcOff = sIdx * 4;
                 const srcA = filledData[srcOff + 3];
                 if (srcA < 16) continue;
-                let keep = pxGroup[sIdx] === gi ? 1 : 0;
-                if (keep === 0 && !sp.isRoot) {
-                  const d = Math.hypot(sx - pivX, sy - pivY);
-                  if (d < rJoint) {
-                    const t = 1 - d / rJoint;
-                    keep = t * t * (3 - 2 * t) * 0.9;
-                  }
-                }
-                if (keep > 0.02) {
-                  const doff = (dRow + lx) * 4;
-                  out[doff] = filledData[srcOff];
-                  out[doff + 1] = filledData[srcOff + 1];
-                  out[doff + 2] = filledData[srcOff + 2];
-                  out[doff + 3] = Math.round(srcA * keep);
-                }
+                if (pxGroup[sIdx] !== gi) continue;
+                const doff = (dRow + lx) * 4;
+                out[doff] = filledData[srcOff];
+                out[doff + 1] = filledData[srcOff + 1];
+                out[doff + 2] = filledData[srcOff + 2];
+                out[doff + 3] = srcA;
               }
             }
             pctx.putImageData(imgData, 0, 0);
@@ -1363,18 +1655,20 @@ export async function autoSplitCanvasToPuppetParts(
           }
         }
 
-        const x0 = Math.max(0, minPxX);
-        const y0 = Math.max(0, minPxY);
         const x1 = Math.min(sw, maxPxX);
         const y1 = Math.min(sh, maxPxY);
-        const pw = Math.max(8, x1 - x0);
-        const ph = Math.max(8, y1 - y0);
+        const x0 = Math.max(0, Math.min(minPxX, x1 - 8));
+        const y0 = Math.max(0, Math.min(minPxY, y1 - 8));
+        const pw = Math.max(1, x1 - x0);
+        const ph = Math.max(1, y1 - y0);
 
         const pc = document.createElement('canvas');
         pc.width = pw;
         pc.height = ph;
         try {
           const pctx = pc.getContext('2d')!;
+
+          pctx.drawImage(seg.canvas, x0, y0, pw, ph, 0, 0, pw, ph);
 
           if (sp.isRoot) {
             for (const childId of ['leg_l', 'leg_r', 'arm_l', 'arm_r', 'head'] as LimbPartId[]) {
@@ -1400,30 +1694,13 @@ export async function autoSplitCanvasToPuppetParts(
               pctx.clip();
               pctx.fillStyle = fillStyle;
               pctx.fillRect(0, 0, pw, ph);
-              pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
               pctx.restore();
             }
             if (socketCanvas) {
               pctx.drawImage(socketCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
             }
-          } else {
-            const pivLx = cap.pivX - x0;
-            const pivLy = cap.pivY - y0;
-            const limbFill = sampleLocalBodyFillStyle(pack.filledCanvas, cap.pivX, cap.pivY, pack.faceFillColor);
-            pctx.save();
-            pctx.beginPath();
-            pctx.arc(pivLx, pivLy, cap.rJoint, 0, Math.PI * 2);
-            pctx.clip();
-            pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
-            pctx.globalCompositeOperation = 'destination-over';
-            pctx.fillStyle = limbFill;
-            pctx.beginPath();
-            pctx.arc(pivLx, pivLy, cap.rJoint * 0.78, 0, Math.PI * 2);
-            pctx.fill();
-            pctx.restore();
           }
 
-          pctx.drawImage(seg.canvas, x0, y0, pw, ph, 0, 0, pw, ph);
           pctx.save();
           pctx.globalCompositeOperation = 'destination-in';
           pctx.drawImage(pack.filledCanvas, x0, y0, pw, ph, 0, 0, pw, ph);

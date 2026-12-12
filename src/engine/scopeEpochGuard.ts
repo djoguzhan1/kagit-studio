@@ -9,6 +9,24 @@ export type SessionPurgeHook = (
   nextScope: VaultScope
 ) => void | Promise<void>;
 
+export type CanvasPurgeReason =
+  | 'auth-scope'
+  | 'navigation'
+  | 'scene'
+  | 'phase-teardown'
+  | 'jetsam-pressure'
+  | 'manual';
+
+export interface CanvasPurgeContext {
+  readonly reason: CanvasPurgeReason;
+  readonly activeScope: VaultScope;
+  readonly authEpoch: number;
+  readonly navEpoch: number;
+  readonly sceneEpoch: number;
+}
+
+export type CanvasPurgeHook = (ctx: CanvasPurgeContext) => void | Promise<void>;
+
 export interface ScopeEpochSnapshot {
   readonly activeScope: VaultScope;
   readonly authEpoch: number;
@@ -83,6 +101,9 @@ export interface ScopeEpochController {
   ): boolean;
   registerSessionPurgeHook(fn: SessionPurgeHook): () => void;
   runSessionPurgeHooks(prevScope: VaultScope, nextScope: VaultScope): Promise<void>;
+  registerCanvasPurgeHook(fn: CanvasPurgeHook): () => void;
+  runCanvasPurgeHooks(reason?: CanvasPurgeReason): Promise<void>;
+  getPurgeHookCounts(): { session: number; canvas: number };
   resetForTests(initialScope?: VaultScope): ScopeEpochSnapshot;
 }
 
@@ -113,6 +134,7 @@ export function createScopeEpochController(initialScope: VaultScope = 'guest'): 
   let sceneAbort = new AbortController();
 
   const purgeHooks = new Set<SessionPurgeHook>();
+  const canvasPurgeHooks = new Set<CanvasPurgeHook>();
 
   function getSnapshot(): ScopeEpochSnapshot {
     return {
@@ -272,6 +294,33 @@ export function createScopeEpochController(initialScope: VaultScope = 'guest'): 
     };
   }
 
+  function registerCanvasPurgeHook(fn: CanvasPurgeHook): () => void {
+    canvasPurgeHooks.add(fn);
+    return () => {
+      canvasPurgeHooks.delete(fn);
+    };
+  }
+
+  async function runCanvasPurgeHooks(reason: CanvasPurgeReason = 'manual'): Promise<void> {
+    const ctx: CanvasPurgeContext = {
+      reason,
+      activeScope,
+      authEpoch,
+      navEpoch,
+      sceneEpoch,
+    };
+    const hooks = Array.from(canvasPurgeHooks);
+    await Promise.all(
+      hooks.map((hook) =>
+        Promise.resolve()
+          .then(() => hook(ctx))
+          .catch(() => {
+            // Fault-isolated: one throwing/rejecting hook must never block remaining canvas purges
+          })
+      )
+    );
+  }
+
   async function runSessionPurgeHooks(
     prevScope: VaultScope,
     nextScope: VaultScope
@@ -279,15 +328,23 @@ export function createScopeEpochController(initialScope: VaultScope = 'guest'): 
     const normalizedPrev = toUserVaultScope(prevScope);
     const normalizedNext = toUserVaultScope(nextScope);
     const hooks = Array.from(purgeHooks);
-    await Promise.all(
-      hooks.map((hook) =>
+    await Promise.all([
+      ...hooks.map((hook) =>
         Promise.resolve()
           .then(() => hook(normalizedPrev, normalizedNext))
           .catch(() => {
             // Fault-isolated: one throwing/rejecting hook must never block remaining session purges
           })
-      )
-    );
+      ),
+      runCanvasPurgeHooks('auth-scope'),
+    ]);
+  }
+
+  function getPurgeHookCounts(): { session: number; canvas: number } {
+    return {
+      session: purgeHooks.size,
+      canvas: canvasPurgeHooks.size,
+    };
   }
 
   function resetForTests(nextInitialScope: VaultScope = 'guest'): ScopeEpochSnapshot {
@@ -323,6 +380,9 @@ export function createScopeEpochController(initialScope: VaultScope = 'guest'): 
     isVaultCurrent,
     registerSessionPurgeHook,
     runSessionPurgeHooks,
+    registerCanvasPurgeHook,
+    runCanvasPurgeHooks,
+    getPurgeHookCounts,
     resetForTests,
   };
 }

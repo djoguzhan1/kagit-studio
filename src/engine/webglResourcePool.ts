@@ -1,11 +1,13 @@
 /**
- * INKTROPE V4 — Atomic `GpuCharacterHandle` VRAM Pool, 36-Slot WeakRef LRU & FinalizationRegistry
- * -----------------------------------------------------------------------------------------------
+ * INKTROPE V4/Faz 2 — Atomic `GpuCharacterHandle` VRAM Pool, 36-Slot WeakRef LRU & FinalizationRegistry
+ * -----------------------------------------------------------------------------------------------------
  * Manages per-character WebGL2 GPU resources as a single atomic unit (`GpuCharacterHandle`):
- *  - 44-byte static interleaved VBO (`a_restUV`, `a_corUV`, `a_weights`, `a_joints`, `a_regionAndFlags`)
- *  - Auxiliary dynamic crease-untangle VBO (`a_untangleDelta` `vec2` for >120° limb folds)
- *  - Dual VAOs (`vaoNormal` + `vaoMirrored`) bound in O(1) via `gl.bindVertexArray`
- *  - Premultiplied `RGBA8` character color texture + Voronoi-extrapolated 2.5D normal texture
+ *  - L1 (64 B/v: `loc 0..5, 8`) / L2 (80 B/v: `+ loc 6, 7`) + optional K=8 (`loc 9, 10`) static VBO
+ *  - Conditional dynamic crease-untangle VBO (`loc 11` `a_untangleDelta` `vec2`, gated by `FR-02`)
+ *  - Dual VAOs (`vaoNormal` + `vaoMirrored`) bound in O(1) via `gl.bindVertexArray` (`vertexAttribIPointer` on `loc 3, 4, 8, 10`)
+ *  - Premultiplied `RGBA8` character color texture (`u_tex` `UNIT 0`, 100% unmodified `srcRgba`) +
+ *    Voronoi-extrapolated 2.5D normal texture (`u_normalTex` `UNIT 1`, from iris/Mod-D-cleaned scratch or flat mechanical)
+ *  - `u_faceMorphTex` (`RGBA16F` `UNIT 5`) + `u_faceAuxAtlas` (`RGBA8` `UNIT 8`, `256x128` or `512x256` premul)
  *  - Single `SocketMiniAtlas` texture + dedicated `vaoSocket` (`vboSocket`) for `Pass 0` socket backing
  *  - Deterministic reclamation via `FinalizationRegistry` (with zero back-reference to `mesh`!)
  *    + `MAX_GPU_CHARACTER_HANDLES = 36` LRU cap + explicit `trimIdleGpuCharacterHandles` /
@@ -14,30 +16,56 @@
 
 import { computeDepthAndNormalRGBA } from './normalMapEngine';
 import {
+  CREASE_JOINT_PAIRS,
+  RENDER_PARITY_SPEC,
+  SQUASH_SPEC,
   evaluateCreaseVolumeBulge2D,
   evaluatePolarCoRPoint2D,
   getCanvasRevision,
   premultiplyRgbaBytes,
   quantizeParityShadeByte,
   resolveDistalHingePivotUV,
+  unwrapAngleNear,
   type GpuBoneTransform2D,
 } from './renderParitySpec';
 import type { ConformingSkinnedMesh } from './conformingMeshEngine';
+import type { FaceAuxAtlasData } from './eyeLayerInpaint';
+import type { IboZSliceDescriptor } from './dynamicZLayering';
 
-/** Exact 44-byte interleaved static vertex stride (`2*f32 + 2*f32 + 4*f32 + 4*u16 + 4*u8`) */
-export const STATIC_GPU_VERTEX_STRIDE_BYTES = 44;
+/** L1 interleaved static vertex stride (`loc 0..5, 8` = 64 bytes/vertex) */
+export const STATIC_GPU_VERTEX_STRIDE_L1_BYTES = 64;
+/** L2 interleaved static vertex stride (`loc 0..5, 8, 6, 7` = 80 bytes/vertex) */
+export const STATIC_GPU_VERTEX_STRIDE_L2_BYTES = 80;
+/** Optional K=8 secondary skinning extra stride (`loc 9 a_weights2` 16 B + `loc 10 a_joints2` 8 B = 24 B) */
+export const STATIC_GPU_K8_EXTRA_BYTES = 24;
+/** Canonical default static vertex stride (L1 64 bytes/vertex) */
+export const STATIC_GPU_VERTEX_STRIDE_BYTES = STATIC_GPU_VERTEX_STRIDE_L1_BYTES;
+
+/** Computes interleaved static VBO stride in bytes for `(isLevel2, useK8)` */
+export function getStaticVertexStrideBytes(isLevel2 = false, useK8 = false): number {
+  return (
+    (isLevel2 ? STATIC_GPU_VERTEX_STRIDE_L2_BYTES : STATIC_GPU_VERTEX_STRIDE_L1_BYTES) +
+    (useK8 ? STATIC_GPU_K8_EXTRA_BYTES : 0)
+  );
+}
 
 /** Maximum resident character GPU handles before LRU eviction frees oldest VRAM allocations */
 export const MAX_GPU_CHARACTER_HANDLES = 36;
 
-/** Attribute locations shared across `#version 300 es` GPU skinning VAO layouts */
+/** Attribute locations shared across `#version 300 es` GPU skinning VAO layouts (12 <= 16 WebGL2 max) */
 export const GPU_SKIN_ATTR = {
   REST_UV: 0,
   COR_UV: 1,
   WEIGHTS: 2,
   JOINTS: 3,
   REGION_FLAGS: 4,
-  UNTANGLE_DELTA: 5,
+  PSD_DATA: 5,
+  SMOOTH_NORMAL: 6,
+  RELIEF_META: 7,
+  FACE_META: 8,
+  WEIGHTS2: 9,
+  JOINTS2: 10,
+  UNTANGLE_DELTA: 11,
 } as const;
 
 /** Attribute locations for `Pass 0` `SocketMiniAtlas` VAO (`20 bytes/vertex`) */
@@ -49,67 +77,155 @@ export const SOCKET_ATLAS_ATTR = {
 
 export const SOCKET_VERTEX_STRIDE_BYTES = 20;
 
+export interface CharacterSourcePixelOptions {
+  /** Optional iris & Mod-D cleaned scratch RGBA used ONLY for `u_normalTex` (`FC-03`) */
+  normalMapScratchRgba?: Uint8ClampedArray | null;
+  /** When true, generates flat `[128, 128, 255, 255]` normals on opaque pixels (`A3` mechanical) */
+  isRigidMechanical?: boolean;
+}
+
 export interface CachedCharacterSourcePixels {
   w: number;
   h: number;
   rev: number;
-  /** Raw straight RGBA bytes from `sourceCanvas` */
+  /** Raw straight RGBA bytes from `sourceCanvas` (100% unmodified) */
   srcRgba: Uint8ClampedArray;
-  /** Deterministic `div255Exact` premultiplied RGBA8 bytes shared by WebGL2 & CPU Scanline */
+  /** Deterministic `div255Exact` premultiplied RGBA8 bytes shared by WebGL2 `u_tex` & CPU Scanline */
   premulRgba: Uint8Array;
   /** Voronoi-extrapolated straight RGB normal map (`alpha=0` exterior preserves contour RGB!) */
   normalRgba: Uint8ClampedArray;
 }
 
 const _sourcePixelsCache = new WeakMap<HTMLCanvasElement, CachedCharacterSourcePixels>();
+const _mechanicalPixelsCache = new WeakMap<HTMLCanvasElement, CachedCharacterSourcePixels>();
+const _scratchNormalCache = new WeakMap<
+  Uint8ClampedArray,
+  { w: number; h: number; rev: number; normalRgba: Uint8ClampedArray }
+>();
 const _miniAtlasPremulCache = new WeakMap<object, Uint8Array>();
 
+function buildFlatMechanicalNormalRgba(
+  srcRgba: Uint8ClampedArray,
+  sw: number,
+  sh: number
+): Uint8ClampedArray {
+  const totalBytes = sw * sh * 4;
+  const out = new Uint8ClampedArray(totalBytes);
+  const discardByte = RENDER_PARITY_SPEC.ALPHA_DISCARD_BYTE;
+  for (let o = 0; o + 3 < totalBytes; o += 4) {
+    out[o] = 128;
+    out[o + 1] = 128;
+    out[o + 2] = 255;
+    out[o + 3] = srcRgba[o + 3] >= discardByte ? 255 : 0;
+  }
+  return out;
+}
+
 /**
- * Extracts and caches straight RGBA, deterministic premultiplied RGBA8, and 2.5D Voronoi normal map
- * for `sourceCanvas`, invalidating automatically whenever dimensions or `getCanvasRevision` change.
+ * Extracts and caches straight RGBA, deterministic premultiplied RGBA8 (`u_tex`), and 2.5D Voronoi
+ * normal map (`u_normalTex`) for `sourceCanvas`, invalidating automatically whenever dimensions or
+ * `getCanvasRevision` change.
+ *
+ * `FC-03`: `premulRgba` (`u_tex` `UNIT 0`) is ALWAYS built from 100% unmodified `srcRgba`, while
+ * `normalRgba` (`u_normalTex` `UNIT 1`) uses `opts.normalMapScratchRgba` (when provided) or flat
+ * `[128, 128, 255, 255]` on opaque pixels when `opts.isRigidMechanical` is true.
  */
 export function getOrComputeCharacterSourcePixels(
-  sourceCanvas: HTMLCanvasElement
+  sourceCanvas: HTMLCanvasElement,
+  opts?: CharacterSourcePixelOptions
 ): CachedCharacterSourcePixels | null {
   const sw = sourceCanvas.width | 0;
   const sh = sourceCanvas.height | 0;
   if (sw < 2 || sh < 2) return null;
 
   const rev = getCanvasRevision(sourceCanvas);
-  const existing = _sourcePixelsCache.get(sourceCanvas);
-  if (existing && existing.w === sw && existing.h === sh && existing.rev === rev) {
-    return existing;
+  let baseEntry = _sourcePixelsCache.get(sourceCanvas);
+
+  if (!baseEntry || baseEntry.w !== sw || baseEntry.h !== sh || baseEntry.rev !== rev) {
+    let sctx: CanvasRenderingContext2D | null = null;
+    try {
+      sctx =
+        sourceCanvas.getContext('2d', { willReadFrequently: true }) ??
+        sourceCanvas.getContext('2d');
+    } catch {
+      sctx = null;
+    }
+    if (!sctx || typeof sctx.getImageData !== 'function') return null;
+
+    let srcRgba: Uint8ClampedArray;
+    try {
+      srcRgba = sctx.getImageData(0, 0, sw, sh).data;
+    } catch {
+      return null;
+    }
+
+    const premulRgba = premultiplyRgbaBytes(srcRgba);
+    const hasCustomNormal =
+      Boolean(opts?.isRigidMechanical) ||
+      Boolean(opts?.normalMapScratchRgba && opts.normalMapScratchRgba.length >= sw * sh * 4);
+    const normalRgba = hasCustomNormal
+      ? new Uint8ClampedArray(0)
+      : computeDepthAndNormalRGBA(srcRgba, sw, sh).normalRgba;
+
+    baseEntry = {
+      w: sw,
+      h: sh,
+      rev,
+      srcRgba,
+      premulRgba,
+      normalRgba,
+    };
+    _sourcePixelsCache.set(sourceCanvas, baseEntry);
   }
 
-  let sctx: CanvasRenderingContext2D | null = null;
-  try {
-    sctx =
-      sourceCanvas.getContext('2d', { willReadFrequently: true }) ??
-      sourceCanvas.getContext('2d');
-  } catch {
-    sctx = null;
+  if (opts?.isRigidMechanical) {
+    const mechCached = _mechanicalPixelsCache.get(sourceCanvas);
+    if (mechCached && mechCached.w === sw && mechCached.h === sh && mechCached.rev === rev) {
+      return mechCached;
+    }
+    const mechEntry: CachedCharacterSourcePixels = {
+      w: sw,
+      h: sh,
+      rev,
+      srcRgba: baseEntry.srcRgba,
+      premulRgba: baseEntry.premulRgba,
+      normalRgba: buildFlatMechanicalNormalRgba(baseEntry.srcRgba, sw, sh),
+    };
+    _mechanicalPixelsCache.set(sourceCanvas, mechEntry);
+    return mechEntry;
   }
-  if (!sctx || typeof sctx.getImageData !== 'function') return null;
 
-  let srcRgba: Uint8ClampedArray;
-  try {
-    srcRgba = sctx.getImageData(0, 0, sw, sh).data;
-  } catch {
-    return null;
+  const scratch = opts?.normalMapScratchRgba;
+  if (scratch && scratch.length >= sw * sh * 4) {
+    let cachedScratch = _scratchNormalCache.get(scratch);
+    if (
+      !cachedScratch ||
+      cachedScratch.w !== sw ||
+      cachedScratch.h !== sh ||
+      cachedScratch.rev !== rev
+    ) {
+      const { normalRgba } = computeDepthAndNormalRGBA(scratch, sw, sh);
+      cachedScratch = { w: sw, h: sh, rev, normalRgba };
+      _scratchNormalCache.set(scratch, cachedScratch);
+    }
+    return {
+      w: sw,
+      h: sh,
+      rev,
+      srcRgba: baseEntry.srcRgba,
+      premulRgba: baseEntry.premulRgba,
+      normalRgba: cachedScratch.normalRgba,
+    };
   }
 
-  const premulRgba = premultiplyRgbaBytes(srcRgba);
-  const { normalRgba } = computeDepthAndNormalRGBA(srcRgba, sw, sh);
-  const entry: CachedCharacterSourcePixels = {
-    w: sw,
-    h: sh,
-    rev,
-    srcRgba,
-    premulRgba,
-    normalRgba,
-  };
-  _sourcePixelsCache.set(sourceCanvas, entry);
-  return entry;
+  if (baseEntry.normalRgba.length < sw * sh * 4) {
+    baseEntry = {
+      ...baseEntry,
+      normalRgba: computeDepthAndNormalRGBA(baseEntry.srcRgba, sw, sh).normalRgba,
+    };
+    _sourcePixelsCache.set(sourceCanvas, baseEntry);
+  }
+  return baseEntry;
 }
 
 export function getOrComputeMiniAtlasPremulBytes(
@@ -135,6 +251,8 @@ interface RawGlCleanupToken {
   texColor: WebGLTexture | null;
   texNormal: WebGLTexture | null;
   texSocketAtlas: WebGLTexture | null;
+  texFaceMorph: WebGLTexture | null;
+  texFaceAuxAtlas: WebGLTexture | null;
   vboStatic: WebGLBuffer | null;
   vboUntangle: WebGLBuffer | null;
   vboSocket: WebGLBuffer | null;
@@ -156,13 +274,28 @@ export interface GpuCharacterHandle {
   indexCount: number;
   indexType: number;
   socketIndexCount: number;
+  isLevel2: boolean;
+  useK8: boolean;
+  staticVertexStrideBytes: number;
   shoulderPivotsUV: Float32Array; // [shLU, shLV, shRU, shRV]
   lastUsedFrame: number;
   lastUsedMs: number;
   untangleZeroed: boolean;
+  faceMorphTexW: number;
+  faceMorphTexH: number;
+  faceMorphRowsPerChannel: number;
+  faceAuxAtlasW: number;
+  faceAuxAtlasH: number;
+  faceAuxDirty: boolean;
+  eyeIrisAtlasRect: [Float32Array, Float32Array, Float32Array, Float32Array];
+  eyeScleraAtlasRect: [Float32Array, Float32Array, Float32Array, Float32Array];
+  mouthCavAtlasRect: Float32Array;
+  iboSliceOffsets?: IboZSliceDescriptor[];
   texColor: WebGLTexture;
   texNormal: WebGLTexture;
   texSocketAtlas: WebGLTexture | null;
+  texFaceMorph: WebGLTexture | null;
+  texFaceAuxAtlas: WebGLTexture | null;
   vboStatic: WebGLBuffer;
   vboUntangle: WebGLBuffer;
   vboSocket: WebGLBuffer | null;
@@ -172,6 +305,10 @@ export interface GpuCharacterHandle {
   vaoNormal: WebGLVertexArrayObject;
   vaoMirrored: WebGLVertexArrayObject;
   vaoSocket: WebGLVertexArrayObject | null;
+  /** Internal tracking for `u_normalTex` & `u_faceAuxAtlas` incremental sync */
+  _normalScratchRef: Uint8ClampedArray | null;
+  _isRigidMechanical: boolean;
+  _faceAuxAtlasRef: FaceAuxAtlasData | null;
   /** Internal cleanup token shared with FinalizationRegistry */
   readonly _cleanup: RawGlCleanupToken;
 }
@@ -203,6 +340,8 @@ function destroyRawGlToken(token: RawGlCleanupToken): void {
     if (token.texColor) gl.deleteTexture(token.texColor);
     if (token.texNormal) gl.deleteTexture(token.texNormal);
     if (token.texSocketAtlas) gl.deleteTexture(token.texSocketAtlas);
+    if (token.texFaceMorph) gl.deleteTexture(token.texFaceMorph);
+    if (token.texFaceAuxAtlas) gl.deleteTexture(token.texFaceAuxAtlas);
   } catch {
     // Ignore context-loss teardown errors
   }
@@ -369,9 +508,55 @@ function updateRgba8TextureFromBytes(
   }
 }
 
-function buildStatic44ByteVertexBuffer(mesh: ConformingSkinnedMesh): ArrayBuffer {
+export interface GpuCharacterHandleOptions {
+  isLevel2?: boolean;
+  useK8?: boolean;
+  morphTexFloat32?: Float32Array | null;
+  morphTexW?: number;
+  morphTexH?: number;
+  morphRowsPerChannel?: number;
+}
+
+function emptyRect(): Float32Array {
+  return new Float32Array([0, 0, 0, 0]);
+}
+
+function copyRectInto(dst: Float32Array, src?: Float32Array | null): void {
+  if (!src || src.length < 4) {
+    dst[0] = 0;
+    dst[1] = 0;
+    dst[2] = 0;
+    dst[3] = 0;
+    return;
+  }
+  dst[0] = src[0];
+  dst[1] = src[1];
+  dst[2] = src[2];
+  dst[3] = src[3];
+}
+
+/**
+ * Builds an interleaved static GPU skinning VBO (`64 B/v` L1, `80 B/v` L2, `+ 24 B/v` optional K=8):
+ *  - `loc 0` (`0..8`):   `a_restUV` (`vec2 f32`)
+ *  - `loc 1` (`8..16`):  `a_corUV` (`vec2 f32`)
+ *  - `loc 2` (`16..32`): `a_weights` (`vec4 f32`)
+ *  - `loc 3` (`32..40`): `a_joints` (`uvec4 u16`, clamped `<= boneCount - 1`)
+ *  - `loc 4` (`40..44`): `a_regionAndFlags` (`uvec4 u8`)
+ *  - `loc 5` (`44..60`): `a_psdData` (`vec4 f32`: `[rEdtIso, signedBellWeight, nPerpRestX, nPerpRestY]`)
+ *  - `loc 8` (`60..64`): `a_faceMeta` (`uvec2 u16`: `[headVertIdPlus1, facePartRole 0..7]`) — L1 ends @ `64 B`
+ *  - `loc 6` (`64..76`, L2): `a_smoothNormal` (`vec3 f32`)
+ *  - `loc 7` (`76..80`, L2): `a_reliefMeta` (`vec4 unorm8`: `[reliefZ, alphaFace, shadowBias, hullWidth]`) — L2 ends @ `80 B`
+ *  - `loc 9` (`k8Base..+16`, K=8): `a_weights2` (`vec4 f32`)
+ *  - `loc 10` (`k8Base+16..+24`, K=8): `a_joints2` (`uvec4 u16`, clamped `<= boneCount - 1`)
+ */
+export function buildStaticVertexBuffer(
+  mesh: ConformingSkinnedMesh,
+  isLevel2 = false,
+  useK8 = false
+): ArrayBuffer {
   const vCount = mesh.vertexCount;
-  const raw = new ArrayBuffer(vCount * STATIC_GPU_VERTEX_STRIDE_BYTES);
+  const stride = getStaticVertexStrideBytes(isLevel2, useK8);
+  const raw = new ArrayBuffer(vCount * stride);
   const dv = new DataView(raw);
 
   const restUV = mesh.restUV;
@@ -383,21 +568,40 @@ function buildStatic44ByteVertexBuffer(mesh: ConformingSkinnedMesh): ArrayBuffer
   const shM = mesh.vertexShadeMirrored ?? shN;
   const vReg = mesh.vertexRegion;
   const bones = mesh.bones;
+  const maxJointIdx = bones && bones.length > 0 ? bones.length - 1 : 20;
+
+  const psdData = mesh.psdDataFloat32;
+  const hasPsd = Boolean(psdData && psdData.length >= vCount * 4);
+  const faceMeta = mesh.faceMetaUint16;
+  const hasFaceMeta = Boolean(faceMeta && faceMeta.length >= vCount * 2);
+
+  const bIdx2 = mesh.boneIndices2;
+  const bWt2 = mesh.boneWeights2;
+  const hasK8Data = Boolean(
+    useK8 && bIdx2 && bWt2 && bIdx2.length >= vCount * 4 && bWt2.length >= vCount * 4
+  );
+  const k8BaseOffset = isLevel2
+    ? STATIC_GPU_VERTEX_STRIDE_L2_BYTES
+    : STATIC_GPU_VERTEX_STRIDE_L1_BYTES;
 
   const isSpineBone = (b: number): boolean =>
     b === 0 || b === 1 || b === 11 || b === 12 || b === 13 || b === 15;
 
   for (let vi = 0; vi < vCount; vi++) {
-    const baseByte = vi * STATIC_GPU_VERTEX_STRIDE_BYTES;
+    const baseByte = vi * stride;
     const u2 = vi * 2;
     const u4 = vi * 4;
 
     const u = restUV[u2];
     const v = restUV[u2 + 1];
-    const b0 = bIdx[u4];
-    const b1 = bIdx[u4 + 1];
-    const b2 = bIdx[u4 + 2];
-    const b3 = bIdx[u4 + 3];
+    const rawB0 = bIdx[u4];
+    const rawB1 = bIdx[u4 + 1];
+    const rawB2 = bIdx[u4 + 2];
+    const rawB3 = bIdx[u4 + 3];
+    const b0 = rawB0 < maxJointIdx ? rawB0 : maxJointIdx;
+    const b1 = rawB1 < maxJointIdx ? rawB1 : maxJointIdx;
+    const b2 = rawB2 < maxJointIdx ? rawB2 : maxJointIdx;
+    const b3 = rawB3 < maxJointIdx ? rawB3 : maxJointIdx;
     const w0 = bWt[u4];
     const w1 = bWt[u4 + 1];
     const w2 = bWt[u4 + 2];
@@ -445,7 +649,7 @@ function buildStatic44ByteVertexBuffer(mesh: ConformingSkinnedMesh): ArrayBuffer
     dv.setFloat32(baseByte + 20, w1, true);
     dv.setFloat32(baseByte + 24, w2, true);
     dv.setFloat32(baseByte + 28, w3, true);
-    // Offset 32..40: a_joints (4 x uint16)
+    // Offset 32..40: a_joints (4 x uint16, clamped <= boneCount - 1)
     dv.setUint16(baseByte + 32, b0 & 0xffff, true);
     dv.setUint16(baseByte + 34, b1 & 0xffff, true);
     dv.setUint16(baseByte + 36, b2 & 0xffff, true);
@@ -453,96 +657,379 @@ function buildStatic44ByteVertexBuffer(mesh: ConformingSkinnedMesh): ArrayBuffer
     // Offset 40..44: a_regionAndFlags (4 x uint8)
     dv.setUint8(baseByte + 40, (vReg ? vReg[vi] : 0) & 0xff);
     dv.setUint8(baseByte + 41, shoulderFlag & 0xff);
-    dv.setUint8(baseByte + 42, quantizeParityShadeByte(shN[vi]));
-    dv.setUint8(baseByte + 43, quantizeParityShadeByte(shM[vi]));
+    dv.setUint8(baseByte + 42, quantizeParityShadeByte(shN ? shN[vi] : 1.0));
+    dv.setUint8(baseByte + 43, quantizeParityShadeByte(shM ? shM[vi] : 1.0));
+
+    // Offset 44..60: a_psdData (4 x float32)
+    if (hasPsd) {
+      dv.setFloat32(baseByte + 44, psdData![u4], true);
+      dv.setFloat32(baseByte + 48, psdData![u4 + 1], true);
+      dv.setFloat32(baseByte + 52, psdData![u4 + 2], true);
+      dv.setFloat32(baseByte + 56, psdData![u4 + 3], true);
+    } else {
+      dv.setFloat32(baseByte + 44, 0, true);
+      dv.setFloat32(baseByte + 48, 0, true);
+      dv.setFloat32(baseByte + 52, 0, true);
+      dv.setFloat32(baseByte + 56, 0, true);
+    }
+
+    // Offset 60..64: a_faceMeta (uvec2 u16: [headVertIdPlus1, facePartRole 0..7])
+    const headVertIdPlus1 = hasFaceMeta ? faceMeta![u2] & 0xffff : 0;
+    const facePartRole = hasFaceMeta ? Math.min(7, faceMeta![u2 + 1] & 0xffff) : 0;
+    dv.setUint16(baseByte + 60, headVertIdPlus1, true);
+    dv.setUint16(baseByte + 62, facePartRole, true);
+
+    if (isLevel2) {
+      // Offset 64..76: a_smoothNormal (vec3 f32)
+      dv.setFloat32(baseByte + 64, 0, true);
+      dv.setFloat32(baseByte + 68, 0, true);
+      dv.setFloat32(baseByte + 72, 1, true);
+      // Offset 76..80: a_reliefMeta (vec4 unorm8: [reliefZ, alphaFace, shadowBias, hullWidth])
+      const isBackShell = facePartRole === 5;
+      dv.setUint8(baseByte + 76, isBackShell ? 0 : 128);
+      dv.setUint8(baseByte + 77, 255);
+      dv.setUint8(baseByte + 78, 128);
+      dv.setUint8(baseByte + 79, 128);
+    }
+
+    if (useK8) {
+      const k8Off = baseByte + k8BaseOffset;
+      if (hasK8Data) {
+        const kb0 = bIdx2![u4];
+        const kb1 = bIdx2![u4 + 1];
+        const kb2 = bIdx2![u4 + 2];
+        const kb3 = bIdx2![u4 + 3];
+        dv.setFloat32(k8Off + 0, bWt2![u4], true);
+        dv.setFloat32(k8Off + 4, bWt2![u4 + 1], true);
+        dv.setFloat32(k8Off + 8, bWt2![u4 + 2], true);
+        dv.setFloat32(k8Off + 12, bWt2![u4 + 3], true);
+        dv.setUint16(k8Off + 16, (kb0 < maxJointIdx ? kb0 : maxJointIdx) & 0xffff, true);
+        dv.setUint16(k8Off + 18, (kb1 < maxJointIdx ? kb1 : maxJointIdx) & 0xffff, true);
+        dv.setUint16(k8Off + 20, (kb2 < maxJointIdx ? kb2 : maxJointIdx) & 0xffff, true);
+        dv.setUint16(k8Off + 22, (kb3 < maxJointIdx ? kb3 : maxJointIdx) & 0xffff, true);
+      } else {
+        dv.setFloat32(k8Off + 0, 0, true);
+        dv.setFloat32(k8Off + 4, 0, true);
+        dv.setFloat32(k8Off + 8, 0, true);
+        dv.setFloat32(k8Off + 12, 0, true);
+        dv.setUint16(k8Off + 16, 0, true);
+        dv.setUint16(k8Off + 18, 0, true);
+        dv.setUint16(k8Off + 20, 0, true);
+        dv.setUint16(k8Off + 22, 0, true);
+      }
+    }
   }
 
   return raw;
 }
 
-function bindStaticGpuSkinVaoAttributes(
+/** Backward-compatible wrapper returning L1 static vertex buffer (`buildStaticVertexBuffer(mesh)`) */
+export function buildStatic44ByteVertexBuffer(mesh: ConformingSkinnedMesh): ArrayBuffer {
+  return buildStaticVertexBuffer(mesh, false, false);
+}
+
+/**
+ * Toggles conditional `loc 11` (`a_untangleDelta`) on an already-bound or specified VAO (`FR-02`).
+ * When inactive (`false`), disables attrib array 11 and sets constant `(0, 0)`.
+ */
+export function setVaoUntangleAttributeActive(
+  gl: WebGL2RenderingContext,
+  vao: WebGLVertexArrayObject | null,
+  vboUntangle: WebGLBuffer,
+  active: boolean
+): void {
+  if (vao) gl.bindVertexArray(vao);
+  if (active) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, vboUntangle);
+    gl.enableVertexAttribArray(GPU_SKIN_ATTR.UNTANGLE_DELTA);
+    gl.vertexAttribPointer(GPU_SKIN_ATTR.UNTANGLE_DELTA, 2, gl.FLOAT, false, 8, 0);
+  } else {
+    if (typeof gl.disableVertexAttribArray === 'function') {
+      gl.disableVertexAttribArray(GPU_SKIN_ATTR.UNTANGLE_DELTA);
+    }
+    if (typeof gl.vertexAttrib2f === 'function') {
+      gl.vertexAttrib2f(GPU_SKIN_ATTR.UNTANGLE_DELTA, 0, 0);
+    }
+  }
+  if (vao) gl.bindVertexArray(null);
+}
+
+export function bindStaticGpuSkinVaoAttributes(
   gl: WebGL2RenderingContext,
   vao: WebGLVertexArrayObject,
   vboStatic: WebGLBuffer,
   vboUntangle: WebGLBuffer,
-  ibo: WebGLBuffer
+  ibo: WebGLBuffer,
+  isLevel2 = false,
+  useK8 = false,
+  untangleActive = false
 ): void {
+  const stride = getStaticVertexStrideBytes(isLevel2, useK8);
   gl.bindVertexArray(vao);
 
   gl.bindBuffer(gl.ARRAY_BUFFER, vboStatic);
   gl.enableVertexAttribArray(GPU_SKIN_ATTR.REST_UV);
-  gl.vertexAttribPointer(
-    GPU_SKIN_ATTR.REST_UV,
-    2,
-    gl.FLOAT,
-    false,
-    STATIC_GPU_VERTEX_STRIDE_BYTES,
-    0
-  );
+  gl.vertexAttribPointer(GPU_SKIN_ATTR.REST_UV, 2, gl.FLOAT, false, stride, 0);
 
   gl.enableVertexAttribArray(GPU_SKIN_ATTR.COR_UV);
-  gl.vertexAttribPointer(
-    GPU_SKIN_ATTR.COR_UV,
-    2,
-    gl.FLOAT,
-    false,
-    STATIC_GPU_VERTEX_STRIDE_BYTES,
-    8
-  );
+  gl.vertexAttribPointer(GPU_SKIN_ATTR.COR_UV, 2, gl.FLOAT, false, stride, 8);
 
   gl.enableVertexAttribArray(GPU_SKIN_ATTR.WEIGHTS);
-  gl.vertexAttribPointer(
-    GPU_SKIN_ATTR.WEIGHTS,
-    4,
-    gl.FLOAT,
-    false,
-    STATIC_GPU_VERTEX_STRIDE_BYTES,
-    16
-  );
+  gl.vertexAttribPointer(GPU_SKIN_ATTR.WEIGHTS, 4, gl.FLOAT, false, stride, 16);
 
+  // Integer attributes strictly bound via vertexAttribIPointer (`FC-04`)
   gl.enableVertexAttribArray(GPU_SKIN_ATTR.JOINTS);
-  gl.vertexAttribIPointer(
-    GPU_SKIN_ATTR.JOINTS,
-    4,
-    gl.UNSIGNED_SHORT,
-    STATIC_GPU_VERTEX_STRIDE_BYTES,
-    32
-  );
+  gl.vertexAttribIPointer(GPU_SKIN_ATTR.JOINTS, 4, gl.UNSIGNED_SHORT, stride, 32);
 
   gl.enableVertexAttribArray(GPU_SKIN_ATTR.REGION_FLAGS);
-  gl.vertexAttribIPointer(
-    GPU_SKIN_ATTR.REGION_FLAGS,
-    4,
-    gl.UNSIGNED_BYTE,
-    STATIC_GPU_VERTEX_STRIDE_BYTES,
-    40
-  );
+  gl.vertexAttribIPointer(GPU_SKIN_ATTR.REGION_FLAGS, 4, gl.UNSIGNED_BYTE, stride, 40);
 
+  gl.enableVertexAttribArray(GPU_SKIN_ATTR.PSD_DATA);
+  gl.vertexAttribPointer(GPU_SKIN_ATTR.PSD_DATA, 4, gl.FLOAT, false, stride, 44);
+
+  gl.enableVertexAttribArray(GPU_SKIN_ATTR.FACE_META);
+  gl.vertexAttribIPointer(GPU_SKIN_ATTR.FACE_META, 2, gl.UNSIGNED_SHORT, stride, 60);
+
+  if (isLevel2) {
+    gl.enableVertexAttribArray(GPU_SKIN_ATTR.SMOOTH_NORMAL);
+    gl.vertexAttribPointer(GPU_SKIN_ATTR.SMOOTH_NORMAL, 3, gl.FLOAT, false, stride, 64);
+
+    gl.enableVertexAttribArray(GPU_SKIN_ATTR.RELIEF_META);
+    gl.vertexAttribPointer(GPU_SKIN_ATTR.RELIEF_META, 4, gl.UNSIGNED_BYTE, true, stride, 76);
+  } else if (typeof gl.disableVertexAttribArray === 'function') {
+    gl.disableVertexAttribArray(GPU_SKIN_ATTR.SMOOTH_NORMAL);
+    gl.disableVertexAttribArray(GPU_SKIN_ATTR.RELIEF_META);
+  }
+
+  if (useK8) {
+    const k8Base = isLevel2 ? STATIC_GPU_VERTEX_STRIDE_L2_BYTES : STATIC_GPU_VERTEX_STRIDE_L1_BYTES;
+    gl.enableVertexAttribArray(GPU_SKIN_ATTR.WEIGHTS2);
+    gl.vertexAttribPointer(GPU_SKIN_ATTR.WEIGHTS2, 4, gl.FLOAT, false, stride, k8Base);
+
+    gl.enableVertexAttribArray(GPU_SKIN_ATTR.JOINTS2);
+    gl.vertexAttribIPointer(GPU_SKIN_ATTR.JOINTS2, 4, gl.UNSIGNED_SHORT, stride, k8Base + 16);
+  } else if (typeof gl.disableVertexAttribArray === 'function') {
+    gl.disableVertexAttribArray(GPU_SKIN_ATTR.WEIGHTS2);
+    gl.disableVertexAttribArray(GPU_SKIN_ATTR.JOINTS2);
+  }
+
+  // Conditional `loc 11` (`a_untangleDelta`): bound at vboUntangle and disabled when inactive (`FR-02`)
   gl.bindBuffer(gl.ARRAY_BUFFER, vboUntangle);
-  gl.enableVertexAttribArray(GPU_SKIN_ATTR.UNTANGLE_DELTA);
   gl.vertexAttribPointer(GPU_SKIN_ATTR.UNTANGLE_DELTA, 2, gl.FLOAT, false, 8, 0);
+  if (untangleActive) {
+    gl.enableVertexAttribArray(GPU_SKIN_ATTR.UNTANGLE_DELTA);
+  } else {
+    if (typeof gl.disableVertexAttribArray === 'function') {
+      gl.disableVertexAttribArray(GPU_SKIN_ATTR.UNTANGLE_DELTA);
+    }
+    if (typeof gl.vertexAttrib2f === 'function') {
+      gl.vertexAttrib2f(GPU_SKIN_ATTR.UNTANGLE_DELTA, 0, 0);
+    }
+  }
 
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
   gl.bindVertexArray(null);
 }
 
+const GL_RGBA16F = 0x881a;
+
+/**
+ * Computes canonical `u_faceMorphTex` (`UNIT 5`) dimensions for `headVertexCount` (`FC-02`):
+ * `texW = min(2048, max(2, N_head * 2))`, `rowsPerCh = ceil((N_head * 2) / 2048)`, `texH = 32 * rowsPerCh`.
+ */
+export function computeFaceMorphTextureDims(headVertexCount: number): {
+  texW: number;
+  rowsPerChannel: number;
+  texH: number;
+} {
+  const nHead = Math.max(0, Math.floor(headVertexCount));
+  const texW = Math.min(2048, Math.max(2, nHead * 2));
+  const rowsPerChannel = Math.max(1, Math.ceil((Math.max(1, nHead) * 2) / 2048));
+  const texH = 32 * rowsPerChannel;
+  return { texW, rowsPerChannel, texH };
+}
+
+/**
+ * Uploads or updates `u_faceMorphTex` (`RGBA16F`, `NEAREST`, `CLAMP_TO_EDGE`) on `handle.texFaceMorph`.
+ */
+export function syncGpuCharacterFaceMorphTexture(
+  gl: WebGL2RenderingContext,
+  handle: GpuCharacterHandle,
+  morphTexFloat32: Float32Array,
+  texW: number,
+  texH: number,
+  rowsPerChannel?: number
+): WebGLTexture | null {
+  if (handle._cleanup.disposed) return null;
+  const w = Math.max(2, Math.floor(texW));
+  const h = Math.max(32, Math.floor(texH));
+  if (morphTexFloat32.length < w * h * 4) return null;
+
+  let tex = handle.texFaceMorph;
+  const isNew = !tex;
+  if (!tex) {
+    tex = gl.createTexture();
+    if (!tex) return null;
+    handle.texFaceMorph = tex;
+    handle._cleanup.texFaceMorph = tex;
+  }
+
+  const rgba16f = (gl as unknown as { RGBA16F?: number }).RGBA16F ?? GL_RGBA16F;
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  if (isNew) {
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  }
+  gl.texImage2D(gl.TEXTURE_2D, 0, rgba16f, w, h, 0, gl.RGBA, gl.FLOAT, morphTexFloat32);
+
+  handle.faceMorphTexW = w;
+  handle.faceMorphTexH = h;
+  handle.faceMorphRowsPerChannel =
+    rowsPerChannel !== undefined ? Math.max(1, Math.floor(rowsPerChannel)) : Math.max(1, Math.floor(h / 32));
+  return tex;
+}
+
+function buildScleraAlphaZeroAtlasCopy(auxAtlas: FaceAuxAtlasData): Uint8Array {
+  const copy = new Uint8Array(auxAtlas.atlasPremulRgba);
+  const w = auxAtlas.atlasW;
+  const h = auxAtlas.atlasH;
+  for (let s = 0; s < auxAtlas.eyeScleraAtlasRect.length; s++) {
+    const r = auxAtlas.eyeScleraAtlasRect[s];
+    if (!r || r.length < 4 || r[2] <= 0 || r[3] <= 0) continue;
+    const x0 = Math.max(0, Math.floor(r[0] * w) - 4);
+    const y0 = Math.max(0, Math.floor(r[1] * h) - 4);
+    const x1 = Math.min(w, Math.ceil((r[0] + r[2]) * w) + 4);
+    const y1 = Math.min(h, Math.ceil((r[1] + r[3]) * h) + 4);
+    for (let y = y0; y < y1; y++) {
+      const row = y * w;
+      for (let x = x0; x < x1; x++) {
+        const off = (row + x) * 4;
+        copy[off] = 0;
+        copy[off + 1] = 0;
+        copy[off + 2] = 0;
+        copy[off + 3] = 0;
+      }
+    }
+  }
+  return copy;
+}
+
+/**
+ * Uploads or updates `u_faceAuxAtlas` (`RGBA8` premul `UNIT 8`, `UNPACK_PREMULTIPLY_ALPHA_WEBGL = 0`,
+ * `LINEAR`, `CLAMP_TO_EDGE`, `256x128` or `512x256`) and syncs dynamic eye/mouth UV rects.
+ * Preserves `alpha = 0` on sclera tiles when `!auxAtlas.hasScleraTiles` or `isTransparentLineart`.
+ */
+export function syncGpuCharacterFaceAuxAtlas(
+  gl: WebGL2RenderingContext,
+  handle: GpuCharacterHandle,
+  auxAtlas: FaceAuxAtlasData,
+  isTransparentLineart = false
+): WebGLTexture | null {
+  if (handle._cleanup.disposed) return null;
+  const w = auxAtlas.atlasW;
+  const h = auxAtlas.atlasH;
+  if (w <= 0 || h <= 0 || auxAtlas.atlasPremulRgba.length < w * h * 4) return null;
+
+  const suppressSclera = !auxAtlas.hasScleraTiles || isTransparentLineart;
+  const uploadBytes = suppressSclera
+    ? buildScleraAlphaZeroAtlasCopy(auxAtlas)
+    : auxAtlas.atlasPremulRgba;
+
+  let tex = handle.texFaceAuxAtlas;
+  if (!tex) {
+    tex = createRgba8TextureFromBytes(gl, w, h, uploadBytes);
+    if (!tex) return null;
+    handle.texFaceAuxAtlas = tex;
+    handle._cleanup.texFaceAuxAtlas = tex;
+  } else {
+    const sameDims = handle.faceAuxAtlasW === w && handle.faceAuxAtlasH === h;
+    updateRgba8TextureFromBytes(gl, tex, w, h, uploadBytes, sameDims);
+  }
+
+  handle.faceAuxAtlasW = w;
+  handle.faceAuxAtlasH = h;
+  handle.faceAuxDirty = false;
+  handle._faceAuxAtlasRef = auxAtlas;
+  for (let i = 0; i < 4; i++) {
+    copyRectInto(handle.eyeIrisAtlasRect[i], auxAtlas.eyeIrisAtlasRect[i]);
+    if (suppressSclera) {
+      copyRectInto(handle.eyeScleraAtlasRect[i], null);
+    } else {
+      copyRectInto(handle.eyeScleraAtlasRect[i], auxAtlas.eyeScleraAtlasRect[i]);
+    }
+  }
+  copyRectInto(handle.mouthCavAtlasRect, auxAtlas.mouthCavAtlasRect);
+  return tex;
+}
+
+export function markGpuCharacterFaceAuxDirty(handle: GpuCharacterHandle): void {
+  handle.faceAuxDirty = true;
+}
+
+/**
+ * Updates `handle.iboSliceOffsets` (and optionally uploads dynamically Z-sorted IBO indices).
+ */
+export function syncGpuCharacterDynamicZOrder(
+  gl: WebGL2RenderingContext | null,
+  handle: GpuCharacterHandle,
+  slices: readonly IboZSliceDescriptor[],
+  sortedIndices?: Uint16Array | Uint32Array,
+  useMirrored = false
+): void {
+  handle.iboSliceOffsets = slices.map((s) => ({ ...s }));
+  if (gl && sortedIndices && sortedIndices.length > 0 && !handle._cleanup.disposed) {
+    const targetIbo = useMirrored ? handle.iboMirrored : handle.iboNormal;
+    const useU32 = handle.indexType === gl.UNSIGNED_INT || sortedIndices instanceof Uint32Array;
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, targetIbo);
+    gl.bufferData(
+      gl.ELEMENT_ARRAY_BUFFER,
+      useU32 && !(sortedIndices instanceof Uint32Array)
+        ? new Uint32Array(sortedIndices)
+        : sortedIndices,
+      gl.DYNAMIC_DRAW
+    );
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    handle.indexCount = sortedIndices.length;
+  }
+}
+
 /**
  * Fetches or atomically creates the `GpuCharacterHandle` for `(mesh, sourceCanvas)` on `gl`.
  * Enforces `MAX_GPU_CHARACTER_HANDLES = 36` LRU cap and refreshes textures automatically
- * if `getCanvasRevision(sourceCanvas)` advances.
+ * if `getCanvasRevision(sourceCanvas)` advances or `faceAuxDirty` is set.
  */
 export function getOrCreateGpuCharacterHandle(
   gl: WebGL2RenderingContext,
   contextEpoch: number,
   currentFrame: number,
   sourceCanvas: HTMLCanvasElement,
-  mesh: ConformingSkinnedMesh
+  mesh: ConformingSkinnedMesh,
+  opts?: GpuCharacterHandleOptions
 ): GpuCharacterHandle | null {
   if (typeof gl.isContextLost === 'function' && gl.isContextLost()) return null;
   syncResourcePoolContextEpoch(contextEpoch);
 
-  const srcPixels = getOrComputeCharacterSourcePixels(sourceCanvas);
+  const normalScratch = mesh.normalMapScratchRgba ?? null;
+  const isRigidMechanical = Boolean(mesh.isRigidMechanical);
+  const srcPixels = getOrComputeCharacterSourcePixels(sourceCanvas, {
+    normalMapScratchRgba: normalScratch,
+    isRigidMechanical,
+  });
   if (!srcPixels) return null;
+
+  const isLevel2 = Boolean(opts?.isLevel2);
+  const hasK8OnMesh = Boolean(
+    mesh.boneIndices2 &&
+      mesh.boneWeights2 &&
+      mesh.boneIndices2.length >= mesh.vertexCount * 4 &&
+      mesh.boneWeights2.length >= mesh.vertexCount * 4
+  );
+  const useK8 = Boolean(opts?.useK8 ?? hasK8OnMesh);
+  const isTransparentLineart = mesh.facialProfile?.archetypeTag === 'transparent_lineart';
 
   const existing = _handleMap.get(mesh);
   if (existing && !existing._cleanup.disposed && existing.contextEpoch === contextEpoch) {
@@ -555,6 +1042,10 @@ export function getOrCreateGpuCharacterHandle(
       const [slot] = _lruList.splice(idx, 1);
       _lruList.push(slot);
     }
+
+    const normalModeChanged =
+      existing._normalScratchRef !== normalScratch ||
+      existing._isRigidMechanical !== isRigidMechanical;
 
     // Refresh color & normal textures in-place if sourceCanvas was edited (`bumpCanvasRevision`)
     if (
@@ -584,6 +1075,70 @@ export function getOrCreateGpuCharacterHandle(
       existing.sourceW = srcPixels.w;
       existing.sourceH = srcPixels.h;
       existing.sourceRev = srcPixels.rev;
+      existing._normalScratchRef = normalScratch;
+      existing._isRigidMechanical = isRigidMechanical;
+    } else if (normalModeChanged) {
+      updateRgba8TextureFromBytes(
+        gl,
+        existing.texNormal,
+        srcPixels.w,
+        srcPixels.h,
+        srcPixels.normalRgba,
+        true
+      );
+      existing._normalScratchRef = normalScratch;
+      existing._isRigidMechanical = isRigidMechanical;
+    }
+
+    // Upgrade static VBO/VAOs in-place if L1/L2 or K=8 layout changed
+    if (existing.isLevel2 !== isLevel2 || existing.useK8 !== useK8) {
+      const staticBytes = buildStaticVertexBuffer(mesh, isLevel2, useK8);
+      gl.bindBuffer(gl.ARRAY_BUFFER, existing.vboStatic);
+      gl.bufferData(gl.ARRAY_BUFFER, staticBytes, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      bindStaticGpuSkinVaoAttributes(
+        gl,
+        existing.vaoNormal,
+        existing.vboStatic,
+        existing.vboUntangle,
+        existing.iboNormal,
+        isLevel2,
+        useK8,
+        !existing.untangleZeroed
+      );
+      bindStaticGpuSkinVaoAttributes(
+        gl,
+        existing.vaoMirrored,
+        existing.vboStatic,
+        existing.vboUntangle,
+        existing.iboMirrored,
+        isLevel2,
+        useK8,
+        !existing.untangleZeroed
+      );
+      existing.isLevel2 = isLevel2;
+      existing.useK8 = useK8;
+      existing.staticVertexStrideBytes = getStaticVertexStrideBytes(isLevel2, useK8);
+    }
+
+    // Sync u_faceAuxAtlas if provided or marked dirty
+    if (
+      mesh.faceAuxAtlas &&
+      (existing._faceAuxAtlasRef !== mesh.faceAuxAtlas || existing.faceAuxDirty)
+    ) {
+      syncGpuCharacterFaceAuxAtlas(gl, existing, mesh.faceAuxAtlas, isTransparentLineart);
+    }
+
+    // Sync u_faceMorphTex if caller supplied updated morphTexFloat32
+    if (opts?.morphTexFloat32 && opts.morphTexW && opts.morphTexH) {
+      syncGpuCharacterFaceMorphTexture(
+        gl,
+        existing,
+        opts.morphTexFloat32,
+        opts.morphTexW,
+        opts.morphTexH,
+        opts.morphRowsPerChannel
+      );
     }
 
     return existing;
@@ -612,6 +1167,8 @@ export function getOrCreateGpuCharacterHandle(
     texColor: null,
     texNormal: null,
     texSocketAtlas: null,
+    texFaceMorph: null,
+    texFaceAuxAtlas: null,
     vboStatic: null,
     vboUntangle: null,
     vboSocket: null,
@@ -666,7 +1223,7 @@ export function getOrCreateGpuCharacterHandle(
       return null;
     }
 
-    const staticBytes = buildStatic44ByteVertexBuffer(mesh);
+    const staticBytes = buildStaticVertexBuffer(mesh, isLevel2, useK8);
     gl.bindBuffer(gl.ARRAY_BUFFER, vboStatic);
     gl.bufferData(gl.ARRAY_BUFFER, staticBytes, gl.STATIC_DRAW);
 
@@ -696,8 +1253,26 @@ export function getOrCreateGpuCharacterHandle(
       gl.STATIC_DRAW
     );
 
-    bindStaticGpuSkinVaoAttributes(gl, vaoNormal, vboStatic, vboUntangle, iboNormal);
-    bindStaticGpuSkinVaoAttributes(gl, vaoMirrored, vboStatic, vboUntangle, iboMirrored);
+    bindStaticGpuSkinVaoAttributes(
+      gl,
+      vaoNormal,
+      vboStatic,
+      vboUntangle,
+      iboNormal,
+      isLevel2,
+      useK8,
+      false
+    );
+    bindStaticGpuSkinVaoAttributes(
+      gl,
+      vaoMirrored,
+      vboStatic,
+      vboUntangle,
+      iboMirrored,
+      isLevel2,
+      useK8,
+      false
+    );
 
     // Optional Pass 0 SocketMiniAtlas texture + dedicated VAO (never mixes with a_corUV!)
     let socketIndexCount = 0;
@@ -845,13 +1420,28 @@ export function getOrCreateGpuCharacterHandle(
       indexCount: trisNormal.length,
       indexType,
       socketIndexCount,
+      isLevel2,
+      useK8,
+      staticVertexStrideBytes: getStaticVertexStrideBytes(isLevel2, useK8),
       shoulderPivotsUV: new Float32Array([shL.x, shL.y, shR.x, shR.y]),
       lastUsedFrame: currentFrame,
       lastUsedMs: Date.now(),
       untangleZeroed: true,
+      faceMorphTexW: 0,
+      faceMorphTexH: 0,
+      faceMorphRowsPerChannel: 1,
+      faceAuxAtlasW: 0,
+      faceAuxAtlasH: 0,
+      faceAuxDirty: false,
+      eyeIrisAtlasRect: [emptyRect(), emptyRect(), emptyRect(), emptyRect()],
+      eyeScleraAtlasRect: [emptyRect(), emptyRect(), emptyRect(), emptyRect()],
+      mouthCavAtlasRect: emptyRect(),
+      iboSliceOffsets: undefined,
       texColor,
       texNormal,
       texSocketAtlas: token.texSocketAtlas,
+      texFaceMorph: null,
+      texFaceAuxAtlas: null,
       vboStatic,
       vboUntangle,
       vboSocket: token.vboSocket,
@@ -861,8 +1451,25 @@ export function getOrCreateGpuCharacterHandle(
       vaoNormal,
       vaoMirrored,
       vaoSocket: token.vaoSocket,
+      _normalScratchRef: normalScratch,
+      _isRigidMechanical: isRigidMechanical,
+      _faceAuxAtlasRef: null,
       _cleanup: token,
     };
+
+    if (mesh.faceAuxAtlas) {
+      syncGpuCharacterFaceAuxAtlas(gl, handle, mesh.faceAuxAtlas, isTransparentLineart);
+    }
+    if (opts?.morphTexFloat32 && opts.morphTexW && opts.morphTexH) {
+      syncGpuCharacterFaceMorphTexture(
+        gl,
+        handle,
+        opts.morphTexFloat32,
+        opts.morphTexW,
+        opts.morphTexH,
+        opts.morphRowsPerChannel
+      );
+    }
 
     _handleMap.set(mesh, handle);
     _lruList.push({ meshRef: new WeakRef(mesh), handle });
@@ -885,6 +1492,8 @@ interface UntangleTopo {
   twinOffsets: Uint32Array;
   twinMembers: Uint32Array;
   hasTwins: boolean;
+  /** Flattened triangle vertex triples `[a0, b0, c0, ...]` restricted to crease joint bands (`FR-02`) */
+  jointBandTriangles: Uint32Array;
 }
 
 const _untangleTopoCache = new WeakMap<ConformingSkinnedMesh, UntangleTopo>();
@@ -897,6 +1506,41 @@ let _untTmpY = new Float32Array(1024);
 const _corPtA = { x: 0, y: 0, j00: 1, j01: 0, j10: 0, j11: 1 };
 const _corPtB = { x: 0, y: 0, j00: 1, j01: 0, j10: 0, j11: 1 };
 
+function isVertexInJointBand(
+  vi: number,
+  bIdx: Uint8Array,
+  bWt: Float32Array,
+  creaseJointData?: Float32Array | null
+): boolean {
+  const o4 = vi * 4;
+  if (bWt[o4] < 0.995) return true;
+  if (creaseJointData && creaseJointData.length > o4 && creaseJointData[o4] > 1e-4) return true;
+  const b0 = bIdx[o4];
+  const b1 = bIdx[o4 + 1];
+  const b2 = bIdx[o4 + 2];
+  const b3 = bIdx[o4 + 3];
+  for (let k = 0; k < CREASE_JOINT_PAIRS.length; k++) {
+    const p = CREASE_JOINT_PAIRS[k][0];
+    const c = CREASE_JOINT_PAIRS[k][1];
+    const hasP =
+      b0 === p || (bWt[o4 + 1] > 1e-4 && b1 === p) || (bWt[o4 + 2] > 1e-4 && b2 === p) || (bWt[o4 + 3] > 1e-4 && b3 === p);
+    const hasC =
+      b0 === c || (bWt[o4 + 1] > 1e-4 && b1 === c) || (bWt[o4 + 2] > 1e-4 && b2 === c) || (bWt[o4 + 3] > 1e-4 && b3 === c);
+    if (hasP && hasC) return true;
+  }
+  return false;
+}
+
+function isPairCreaseJoint(a: number, b: number): boolean {
+  if (a === b) return false;
+  for (let k = 0; k < CREASE_JOINT_PAIRS.length; k++) {
+    const p = CREASE_JOINT_PAIRS[k][0];
+    const c = CREASE_JOINT_PAIRS[k][1];
+    if ((a === p && b === c) || (a === c && b === p)) return true;
+  }
+  return false;
+}
+
 function getOrBuildUntangleTopo(mesh: ConformingSkinnedMesh): UntangleTopo {
   let cached = _untangleTopoCache.get(mesh);
   if (cached) return cached;
@@ -904,8 +1548,18 @@ function getOrBuildUntangleTopo(mesh: ConformingSkinnedMesh): UntangleTopo {
   const vCount = mesh.vertexCount;
   const tris = mesh.triangles;
   const restUV = mesh.restUV;
+  const bIdx = mesh.boneIndices;
+  const bWt = mesh.boneWeights;
   const adjSets: Set<number>[] = Array.from({ length: vCount }, () => new Set<number>());
 
+  const vertInBand = new Uint8Array(vCount);
+  for (let v = 0; v < vCount; v++) {
+    if (isVertexInJointBand(v, bIdx, bWt, mesh.creaseJointData)) {
+      vertInBand[v] = 1;
+    }
+  }
+
+  const bandTriIndices: number[] = [];
   for (let i = 0; i + 2 < tris.length; i += 3) {
     const a = tris[i];
     const b = tris[i + 1];
@@ -923,8 +1577,20 @@ function getOrBuildUntangleTopo(mesh: ConformingSkinnedMesh): UntangleTopo {
         adjSets[c].add(a);
         adjSets[a].add(c);
       }
+      const touchesJointPair =
+        vertInBand[a] === 1 ||
+        vertInBand[b] === 1 ||
+        vertInBand[c] === 1 ||
+        isPairCreaseJoint(bIdx[a * 4], bIdx[b * 4]) ||
+        isPairCreaseJoint(bIdx[b * 4], bIdx[c * 4]) ||
+        isPairCreaseJoint(bIdx[c * 4], bIdx[a * 4]);
+      if (touchesJointPair) {
+        bandTriIndices.push(a, b, c);
+      }
     }
   }
+
+  const jointBandTriangles = new Uint32Array(bandTriIndices);
 
   const nbrOffsets = new Uint32Array(vCount + 1);
   let totalNbrs = 0;
@@ -972,6 +1638,7 @@ function getOrBuildUntangleTopo(mesh: ConformingSkinnedMesh): UntangleTopo {
     twinOffsets,
     twinMembers,
     hasTwins: twinGroups.length > 0,
+    jointBandTriangles,
   };
   _untangleTopoCache.set(mesh, cached);
   return cached;
@@ -1034,12 +1701,109 @@ const BONE_JOINT_PAIRS: readonly [number, number][] = [
   [9, 10],
   [10, 19],
   [19, 20],
+  [12, 2],
 ];
 
+const HIP_JOINT_PAIRS: readonly [number, number][] = [
+  [0, 7],
+  [0, 9],
+];
+
+export interface CreaseUntangleGateOptions {
+  maxHipBendRad?: number;
+  maxJointBendRad?: number;
+  sqY?: number;
+}
+
 /**
- * Checks whether any joint exhibits high flexion where concave crease triangles might invert;
- * if and only if inverted triangles exist, computes the exact zero-GC residual `(dx, dy)` view
- * to upload into `handle.vboUntangle` (`null` in 99% of poses where `initialInv === 0`!).
+ * Canonical `FR-02` Conditional Untangle Valve gate:
+ * Returns `true` ONLY when hip bend > 1.48 rad (85°), joint bend > 2.35 rad (135°),
+ * or squashY < 0.72. Normal poses return `false` (`0` CPU loops, `0 B/frame` upload).
+ */
+export function shouldRunCreaseUntangle(
+  maxHipBendRad: number,
+  maxJointBendRad: number,
+  sqY: number
+): boolean {
+  const hip = Number.isFinite(maxHipBendRad) ? Math.abs(maxHipBendRad) : 0;
+  const joint = Number.isFinite(maxJointBendRad) ? Math.abs(maxJointBendRad) : 0;
+  const sY = Number.isFinite(sqY) ? sqY : 1;
+  return (
+    hip > SQUASH_SPEC.UNTANGLE_HIP_RAD ||
+    joint > SQUASH_SPEC.UNTANGLE_BEND_RAD ||
+    sY < SQUASH_SPEC.UNTANGLE_SQUASH_Y
+  );
+}
+
+function inferHipBendRadFromBones(bones: readonly GpuBoneTransform2D[]): number {
+  let maxHip = 0;
+  for (let i = 0; i < HIP_JOINT_PAIRS.length; i++) {
+    const [p, c] = HIP_JOINT_PAIRS[i];
+    if (p < bones.length && c < bones.length && bones[p] && bones[c]) {
+      const tp = bones[p].unwrappedRotRad ?? bones[p].rotRad;
+      const tc = unwrapAngleNear(bones[c].unwrappedRotRad ?? bones[c].rotRad, tp);
+      const d = Math.abs(tc - tp);
+      if (d > maxHip) maxHip = d;
+    }
+  }
+  return maxHip;
+}
+
+function inferJointBendRadFromBones(bones: readonly GpuBoneTransform2D[]): number {
+  let maxBend = 0;
+  for (let i = 0; i < BONE_JOINT_PAIRS.length; i++) {
+    const [p, c] = BONE_JOINT_PAIRS[i];
+    if (p < bones.length && c < bones.length && bones[p] && bones[c]) {
+      const tp = bones[p].unwrappedRotRad ?? bones[p].rotRad;
+      const tc = unwrapAngleNear(bones[c].unwrappedRotRad ?? bones[c].rotRad, tp);
+      const d = Math.abs(tc - tp);
+      if (d > maxBend) maxBend = d;
+    }
+  }
+  for (let i = 0; i < CREASE_JOINT_PAIRS.length; i++) {
+    const [p, c] = CREASE_JOINT_PAIRS[i];
+    if (p < bones.length && c < bones.length && bones[p] && bones[c]) {
+      const tp = bones[p].unwrappedRotRad ?? bones[p].rotRad;
+      const tc = unwrapAngleNear(bones[c].unwrappedRotRad ?? bones[c].rotRad, tp);
+      const d = Math.abs(tc - tp);
+      if (d > maxBend) maxBend = d;
+    }
+  }
+  for (let i = 0; i < bones.length; i++) {
+    const b = bones[i];
+    if (b) {
+      const a = Math.abs(b.unwrappedRotRad ?? b.rotRad);
+      if (a > maxBend) maxBend = a;
+    }
+  }
+  return maxBend;
+}
+
+function inferMinSqYFromBones(bones: readonly GpuBoneTransform2D[]): number {
+  let minSqY = 1.0;
+  const checkIndices = [0, 1, 11];
+  for (let i = 0; i < checkIndices.length; i++) {
+    const idx = checkIndices[i];
+    const b = idx < bones.length ? bones[idx] : undefined;
+    if (!b) continue;
+    const sy =
+      b.sy !== undefined && Number.isFinite(b.sy)
+        ? b.sy
+        : b.pyy !== undefined && Number.isFinite(b.pyy)
+          ? Math.abs(b.pyy)
+          : Math.hypot(b.m01, b.m11);
+    if (Number.isFinite(sy) && sy > 1e-4 && sy < minSqY) {
+      minSqY = sy;
+    }
+  }
+  return minSqY;
+}
+
+/**
+ * Checks whether any joint exhibits extreme flexion (`FR-02`: `maxHipBend > 1.48 || maxJointBend > 2.35 || sqY < 0.72`)
+ * where concave crease triangles might invert; when gated off, returns `null` immediately with `0` CPU loops!
+ * When active, restricts inversion scan & projection to `jointBandTriangles` (`[0,7], [0,9], [12,2]`, elbows, knees, shoulders)
+ * and returns the zero-GC residual `(dx, dy)` view for `handle.vboUntangle`.
  */
 export function computeCreaseUntangleDeltaIfFolded(
   mesh: ConformingSkinnedMesh,
@@ -1049,24 +1813,30 @@ export function computeCreaseUntangleDeltaIfFolded(
     | { ampPx: number; headCenterX: number; headCenterY: number; headEndV: number }
     | null
     | undefined,
-  hatFollowPx: number
+  hatFollowPx: number,
+  gateOpts?: CreaseUntangleGateOptions
 ): Float32Array | null {
-  let maxBend = 0;
-  for (let i = 0; i < BONE_JOINT_PAIRS.length; i++) {
-    const [p, c] = BONE_JOINT_PAIRS[i];
-    if (p < bones.length && c < bones.length && bones[p] && bones[c]) {
-      const d = Math.abs(bones[c].rotRad - bones[p].rotRad);
-      if (d > maxBend) maxBend = d;
-    }
+  const maxHipBendRad =
+    gateOpts?.maxHipBendRad !== undefined
+      ? gateOpts.maxHipBendRad
+      : inferHipBendRadFromBones(bones);
+  const maxJointBendRad =
+    gateOpts?.maxJointBendRad !== undefined
+      ? gateOpts.maxJointBendRad
+      : inferJointBendRadFromBones(bones);
+  const sqY =
+    gateOpts?.sqY !== undefined ? gateOpts.sqY : inferMinSqYFromBones(bones);
+
+  if (!shouldRunCreaseUntangle(maxHipBendRad, maxJointBendRad, sqY)) {
+    return null;
   }
-  for (let i = 0; i < bones.length; i++) {
-    const b = bones[i];
-    if (b && Math.abs(b.rotRad) > maxBend) maxBend = Math.abs(b.rotRad);
-  }
-  if (maxBend < 0.02) return null;
 
   const vCount = mesh.vertexCount;
   if (vCount < 3 || mesh.triangles.length < 3) return null;
+
+  const topo = getOrBuildUntangleTopo(mesh);
+  const bandTris = topo.jointBandTriangles;
+  if (bandTris.length < 3) return null;
 
   if (_rawPosBuf.length < vCount * 2) {
     const cap2 = Math.max(vCount * 2, _rawPosBuf.length * 2);
@@ -1196,10 +1966,16 @@ export function computeCreaseUntangleDeltaIfFolded(
     const headWt =
       (b0 === 2 ? w0 : 0) + (b1 === 2 ? w1 : 0) + (b2 === 2 ? w2 : 0) + (b3 === 2 ? w3 : 0);
     if (headWt > 1e-5) {
-      if (Math.abs(faceAmp) > 1e-5 && v >= hcY - 0.08 && v <= hEndV - 0.02) {
-        const rx = Math.abs(u - hcX) / 0.16;
-        if (rx < 1) {
-          const depth = Math.sqrt(Math.max(0, 1 - rx * rx));
+      if (Math.abs(faceAmp) > 1e-5) {
+        const rx = Math.min(1, Math.abs(u - hcX) / 0.22);
+        const ht = Math.max(0, Math.min(1, (rx - 0.25) / 0.75));
+        const hMask = (1 - ht * ht * (3 - 2 * ht)) * (1 - 0.35 * rx * rx);
+        const tt = Math.max(0, Math.min(1, (v - (hcY - 0.13)) / 0.08));
+        const vTop = tt * tt * (3 - 2 * tt);
+        const tb = Math.max(0, Math.min(1, (v - (hEndV - 0.055)) / 0.07));
+        const vBot = 1 - tb * tb * (3 - 2 * tb);
+        const depth = hMask * vTop * vBot;
+        if (depth > 1e-5) {
           const shift = faceAmp * depth * headWt;
           localX += shift * ch;
           localY += shift * sh;
@@ -1232,12 +2008,11 @@ export function computeCreaseUntangleDeltaIfFolded(
     restUV
   );
 
-  const tris = mesh.triangles;
   let initialInv = 0;
-  for (let i = 0; i + 2 < tris.length; i += 3) {
-    const a = tris[i];
-    const b = tris[i + 1];
-    const c = tris[i + 2];
+  for (let i = 0; i + 2 < bandTris.length; i += 3) {
+    const a = bandTris[i];
+    const b = bandTris[i + 1];
+    const c = bandTris[i + 2];
     const rArea =
       (restUV[b * 2] - restUV[a * 2]) * (restUV[c * 2 + 1] - restUV[a * 2 + 1]) -
       (restUV[b * 2 + 1] - restUV[a * 2 + 1]) * (restUV[c * 2] - restUV[a * 2]);
@@ -1251,10 +2026,10 @@ export function computeCreaseUntangleDeltaIfFolded(
 
   if (initialInv > 0) {
     _untMask.fill(0, 0, vCount);
-    for (let i = 0; i + 2 < tris.length; i += 3) {
-      const a = tris[i];
-      const b = tris[i + 1];
-      const c = tris[i + 2];
+    for (let i = 0; i + 2 < bandTris.length; i += 3) {
+      const a = bandTris[i];
+      const b = bandTris[i + 1];
+      const c = bandTris[i + 2];
       const rArea =
         (restUV[b * 2] - restUV[a * 2]) * (restUV[c * 2 + 1] - restUV[a * 2 + 1]) -
         (restUV[b * 2 + 1] - restUV[a * 2 + 1]) * (restUV[c * 2] - restUV[a * 2]);
@@ -1268,8 +2043,6 @@ export function computeCreaseUntangleDeltaIfFolded(
         _untMask[c] = 1;
       }
     }
-
-    const topo = getOrBuildUntangleTopo(mesh);
 
     for (let lap = 0; lap < 2; lap++) {
       for (let v = 0; v < vCount; v++) {
@@ -1299,10 +2072,10 @@ export function computeCreaseUntangleDeltaIfFolded(
     const areaScale = Math.max(1, W * H);
     for (let iter = 0; iter < 48; iter++) {
       let fixedInPass = 0;
-      for (let i = 0; i + 2 < tris.length; i += 3) {
-        const i0 = tris[i];
-        const i1 = tris[i + 1];
-        const i2 = tris[i + 2];
+      for (let i = 0; i + 2 < bandTris.length; i += 3) {
+        const i0 = bandTris[i];
+        const i1 = bandTris[i + 1];
+        const i2 = bandTris[i + 2];
         const rArea =
           (restUV[i1 * 2] - restUV[i0 * 2]) * (restUV[i2 * 2 + 1] - restUV[i0 * 2 + 1]) -
           (restUV[i1 * 2 + 1] - restUV[i0 * 2 + 1]) * (restUV[i2 * 2] - restUV[i0 * 2]);

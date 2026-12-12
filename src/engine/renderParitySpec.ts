@@ -29,6 +29,47 @@ export const RENDER_PARITY_SPEC = {
   },
 } as const;
 
+/**
+ * Frozen Stage 3 Squash-and-Stretch & Untangle Gate SSoT (`AC-05`, `FR-02`, `FR-04`, `B30 §5.1`).
+ */
+export const SQUASH_SPEC = Object.freeze({
+  MIN_Y: 0.65,
+  MAX_Y: 1.45,
+  WIDTH_EXPONENT: -0.75,
+  SPINE_GRADE: 1.0,
+  CLAVICLE_GRADE: 0.90,
+  LIMB_GRADE: 0.72,
+  PROP_HAND_GRADE: 0.20,
+  HEAD_GRADE: 0.45,
+  UNTANGLE_HIP_RAD: 1.48,
+  UNTANGLE_BEND_RAD: 2.35,
+  UNTANGLE_SQUASH_Y: 0.72,
+} as const);
+
+/**
+ * Frozen Pose-Space Deformation (PSD) & Face Jacobian SSoT (`FR-03`, `FR-05`).
+ */
+export const PSD_SPEC = Object.freeze({
+  MAX_BULGE_RATIO: 0.48,
+  SCALE_BAR_Y_MIN: 0.55,
+  SCALE_BAR_Y_MAX: 1.45,
+  FACE_DET_J_MIN: 0.15,
+} as const);
+
+/**
+ * Frozen Velocity Motion-Smear SSoT (`FR-06`).
+ */
+export const SMEAR_SPEC = Object.freeze({
+  MAX_VEL_PX: 160,
+  STEP_WINDOW_MS: 33.4,
+  VEL_THRESH_MIN_PX: 6.0,
+  VEL_THRESH_ACTOR_RATIO: 0.025,
+  CUT_RESET_DIAG_RATIO: 0.45,
+  MAX_SCRUB_DT_SEC: 0.15,
+  TAPS_GPU: 7,
+  TAPS_CPU: 5,
+} as const);
+
 /** Symbol attached to mutable HTMLCanvasElement / OffscreenCanvas instances to track pixel edits */
 export const CANVAS_REV_SYM: unique symbol = Symbol.for('inktrope.canvasRevision') as never;
 
@@ -72,6 +113,13 @@ export interface GpuBoneTransform2D {
   sx?: number;
   /** Optional polar Y column scale (auto-extracted from `hypot(m01, m11)` when omitted) */
   sy?: number;
+  /** Optional symmetric Polar-Shear tensor P_b = [pxx pxy; pxy pyy] (`M_b = R(theta_b) * P_b`) */
+  pxx?: number;
+  pxy?: number;
+  pyy?: number;
+  /** Optional rest-space origin/pivot coordinate */
+  restOx?: number;
+  restOy?: number;
 }
 
 export interface PolarBoneDecomposition2D {
@@ -81,6 +129,97 @@ export interface PolarBoneDecomposition2D {
   sy: number;
   /** Unwrapped rotation angle in radians (`theta in R`) */
   theta: number;
+}
+
+export interface PolarShearBone2D {
+  pxx: number;
+  pxy: number;
+  pyy: number;
+  theta: number;
+  restOx: number;
+  restOy: number;
+}
+
+export interface Jac2x2 {
+  j00: number;
+  j01: number;
+  j10: number;
+  j11: number;
+}
+
+export interface Stage3UnifiedPointParams {
+  restU: number;
+  restV: number;
+  drawW: number;
+  drawH: number;
+  hasValidCor: boolean;
+  corPxX?: number;
+  corPxY?: number;
+  corU?: number;
+  corV?: number;
+  bones: ArrayLike<GpuBoneTransform2D>;
+  b0: number;
+  b1: number;
+  b2: number;
+  b3: number;
+  w0: number;
+  w1: number;
+  w2: number;
+  w3: number;
+  b4?: number;
+  b5?: number;
+  b6?: number;
+  b7?: number;
+  w4?: number;
+  w5?: number;
+  w6?: number;
+  w7?: number;
+  /** Step 1: M=32 face morphs */
+  headVertIdPlus1?: number;
+  facePartRole?: number;
+  morphWeights?: ArrayLike<number> | null;
+  cpuBasisTable?: Float32Array | null;
+  /** Step 2: p_collar analytic cranial squash (FR-04, FC-09) */
+  cranialSquashActive?: boolean;
+  isRigidMechanical?: boolean;
+  collarU?: number;
+  collarV?: number;
+  headCenterV?: number;
+  headRadiusV?: number;
+  sxHead?: number;
+  syHead?: number;
+  /** Step 3: J_wrap single-view ellipsoidal wrap (FC-11) */
+  hasSingleViewWrap?: boolean;
+  psiEffRad?: number;
+  wrapCenterU?: number;
+  wrapCenterV?: number;
+  wrapRadiusU?: number;
+  wrapRadiusV?: number;
+  wrapDepthScale?: number;
+  /** Step 4: PSD & untangle delta (FR-02, FR-03) */
+  rEdtIso?: number;
+  signedBellWeight?: number;
+  nPerpRestX?: number;
+  nPerpRestY?: number;
+  bulgeScalar?: number;
+  scaleBarY?: number;
+  untangleDeltaX?: number;
+  untangleDeltaY?: number;
+}
+
+export interface Stage3UnifiedPointResult {
+  x: number;
+  y: number;
+  j00: number;
+  j01: number;
+  j10: number;
+  j11: number;
+  faceU: number;
+  faceV: number;
+  morphDeltaU: number;
+  morphDeltaV: number;
+  faceDetJ: number;
+  morphDampScale: number;
 }
 
 /**
@@ -94,6 +233,140 @@ export function unwrapAngleNear(targetRad: number, refRad: number): number {
 }
 
 const _polarScratch: PolarBoneDecomposition2D = { sx: 1, sy: 1, theta: 0 };
+const _polarShearScratch: PolarShearBone2D = { pxx: 1, pxy: 0, pyy: 1, theta: 0, restOx: 0, restOy: 0 };
+const _psScratch0: PolarShearBone2D = { pxx: 1, pxy: 0, pyy: 1, theta: 0, restOx: 0, restOy: 0 };
+const _psScratch1: PolarShearBone2D = { pxx: 1, pxy: 0, pyy: 1, theta: 0, restOx: 0, restOy: 0 };
+const _jacScratchCF: Jac2x2 = { j00: 1, j01: 0, j10: 0, j11: 1 };
+const _jacScratchWCF: Jac2x2 = { j00: 1, j01: 0, j10: 0, j11: 1 };
+const _jacScratchTot: Jac2x2 = { j00: 1, j01: 0, j10: 0, j11: 1 };
+
+/**
+ * Row-major 2x2 Jacobian matrix product `out = A * B` (zero heap allocation).
+ */
+export function mulRowJac2x2(
+  a00: number,
+  a01: number,
+  a10: number,
+  a11: number,
+  b00: number,
+  b01: number,
+  b10: number,
+  b11: number,
+  out: Jac2x2
+): Jac2x2 {
+  out.j00 = a00 * b00 + a01 * b10;
+  out.j01 = a00 * b01 + a01 * b11;
+  out.j10 = a10 * b00 + a11 * b10;
+  out.j11 = a10 * b01 + a11 * b11;
+  return out;
+}
+
+/**
+ * Closed-form 2x2 Polar-Shear decomposition `M_b = R(theta_b) * P_b` where `P_b` is symmetric
+ * (`[pxx, pxy; pxy, pyy]`), preserving parent shear, `det < 0` mirror flips, and continuous
+ * angle unwrapping relative to `refTheta`.
+ */
+export function decomposeBonePolarShear2D(
+  bone: GpuBoneTransform2D,
+  refTheta?: number,
+  out?: PolarShearBone2D
+): PolarShearBone2D {
+  const restOx = bone.restOx !== undefined && Number.isFinite(bone.restOx) ? bone.restOx : 0;
+  const restOy = bone.restOy !== undefined && Number.isFinite(bone.restOy) ? bone.restOy : 0;
+  const fallbackTheta =
+    refTheta !== undefined && Number.isFinite(refTheta)
+      ? refTheta
+      : bone.unwrappedRotRad !== undefined && Number.isFinite(bone.unwrappedRotRad)
+        ? bone.unwrappedRotRad
+        : Number.isFinite(bone.rotRad)
+          ? bone.rotRad
+          : 0;
+
+  let pxx: number;
+  let pxy: number;
+  let pyy: number;
+  let theta: number;
+
+  if (
+    bone.pxx !== undefined &&
+    bone.pxy !== undefined &&
+    bone.pyy !== undefined &&
+    Number.isFinite(bone.pxx) &&
+    Number.isFinite(bone.pxy) &&
+    Number.isFinite(bone.pyy)
+  ) {
+    pxx = bone.pxx;
+    pxy = bone.pxy;
+    pyy = bone.pyy;
+    const rawTheta =
+      bone.unwrappedRotRad !== undefined && Number.isFinite(bone.unwrappedRotRad)
+        ? bone.unwrappedRotRad
+        : Number.isFinite(bone.rotRad)
+          ? bone.rotRad
+          : fallbackTheta;
+    theta =
+      refTheta !== undefined && Number.isFinite(refTheta)
+        ? unwrapAngleNear(rawTheta, refTheta)
+        : rawTheta;
+  } else {
+    const m00 = Number.isFinite(bone.m00) ? bone.m00 : 1;
+    const m01 = Number.isFinite(bone.m01) ? bone.m01 : 0;
+    const m10 = Number.isFinite(bone.m10) ? bone.m10 : 0;
+    const m11 = Number.isFinite(bone.m11) ? bone.m11 : 1;
+    const det = m00 * m11 - m01 * m10;
+    const qx = m00 + m11;
+    const qy = m10 - m01;
+    const qLen = Math.hypot(qx, qy);
+
+    let matTheta: number;
+    if (det < 0) {
+      const ux = -m00 + m11;
+      const uy = -m10 - m01;
+      if (qLen > 1e-8) {
+        const t1 = Math.atan2(qy, qx);
+        const dot = Math.cos(t1) * ux + Math.sin(t1) * uy;
+        matTheta = dot < 0 ? t1 + Math.PI : t1;
+      } else if (Math.hypot(ux, uy) > 1e-8) {
+        matTheta = Math.atan2(uy, ux);
+      } else {
+        matTheta = fallbackTheta;
+      }
+    } else if (qLen > 1e-8) {
+      matTheta = Math.atan2(qy, qx);
+    } else {
+      matTheta = fallbackTheta;
+    }
+
+    const wrapRef =
+      refTheta !== undefined && Number.isFinite(refTheta)
+        ? refTheta
+        : bone.unwrappedRotRad !== undefined && Number.isFinite(bone.unwrappedRotRad)
+          ? bone.unwrappedRotRad
+          : Number.isFinite(bone.rotRad)
+            ? bone.rotRad
+            : matTheta;
+    theta = unwrapAngleNear(matTheta, wrapRef);
+
+    const c = Math.cos(theta);
+    const s = Math.sin(theta);
+    pxx = c * m00 + s * m10;
+    const p01 = c * m01 + s * m11;
+    const p10 = -s * m00 + c * m10;
+    pxy = 0.5 * (p01 + p10);
+    pyy = -s * m01 + c * m11;
+  }
+
+  if (out) {
+    out.pxx = pxx;
+    out.pxy = pxy;
+    out.pyy = pyy;
+    out.theta = theta;
+    out.restOx = restOx;
+    out.restOy = restOy;
+    return out;
+  }
+  return { pxx, pxy, pyy, theta, restOx, restOy };
+}
 
 /**
  * Decomposes a 2x2 linear block `[m00 m01; m10 m11]` into `R(theta) * diag(sx, sy)`
@@ -248,6 +521,419 @@ export function evaluatePolarCoRPoint2D(
   out.j01 = -s * syBar;
   out.j10 = s * sxBar;
   out.j11 = c * syBar;
+}
+
+/**
+ * Single canonical Stage 3 parity evaluator (`FR-07`) shared 1:1 between CPU rasterization/skinning
+ * and WebGL2 ES 3.00 vertex skinning (`VERT_GPU_SKIN_ES300_SRC`). Strictly zero heap allocations.
+ *
+ * Pipeline:
+ * 1. `M = 32` face morphs (`headVertIdPlus1 > 0`, `facePartRole` 6/7 masking) + `det(J_face) >= 0.15` clamp.
+ * 2. `p_collar` analytic cranial squash (`FR-04`, `FC-09`; disabled on `role === 4` or `isRigidMechanical`).
+ * 3. `J_wrap` single-view ellipsoidal wrap (`FC-11`) with limb foldover clamp `dxpdx >= 0.15`.
+ * 4. 4- or 8-bone Polar-Shear CoR (`R(thetaBar) * P_bar`), `avgTheta` PSD (`0.48 * rEdtPx` & `clamp(scaleBar.y, 0.55, 1.45)`),
+ *    `a_untangleDelta`, and chained Jacobian `J_tot = J_bone * J_wrap * J_cranial * J_face`.
+ */
+export function evaluateStage3UnifiedPoint2D(
+  params: Stage3UnifiedPointParams,
+  out: Stage3UnifiedPointResult
+): Stage3UnifiedPointResult {
+  const drawW = Number.isFinite(params.drawW) && params.drawW > 0 ? params.drawW : 1;
+  const drawH = Number.isFinite(params.drawH) && params.drawH > 0 ? params.drawH : 1;
+  const drawAspect = drawW / Math.max(drawH, 1.0);
+  const invAspect = 1.0 / Math.max(drawAspect, 1e-6);
+
+  let faceU = params.restU;
+  let faceV = params.restV;
+
+  // ---- Step 1: M = 32 Face Morphs + det(jacFacePx) >= PSD_SPEC.FACE_DET_J_MIN (0.15) ----
+  const headVertIdPlus1 = params.headVertIdPlus1 ?? 0;
+  const role = params.facePartRole ?? 0;
+  const morphWeights = params.morphWeights;
+  const cpuBasisTable = params.cpuBasisTable;
+
+  let morphDu = 0;
+  let morphDv = 0;
+  let d00 = 0;
+  let d01 = 0;
+  let d10 = 0;
+  let d11 = 0;
+  let morphDampScale = 1;
+  let faceDetJ = 1;
+
+  if (
+    headVertIdPlus1 > 0 &&
+    role !== 4 &&
+    morphWeights &&
+    cpuBasisTable &&
+    morphWeights.length >= 32
+  ) {
+    const headVid = headVertIdPlus1 - 1;
+    const baseVert = headVid * 32 * 6;
+    if (baseVert + 32 * 6 <= cpuBasisTable.length) {
+      let accDu = 0;
+      let accDv = 0;
+      let acc00 = 0;
+      let acc01 = 0;
+      let acc10 = 0;
+      let acc11 = 0;
+
+      for (let m = 0; m < 32; m++) {
+        if (role === 6 && m >= 15 && m <= 18) continue;
+        if (role === 7 && !((m >= 21 && m <= 26) || m === 30 || m === 31)) continue;
+        const am = morphWeights[m];
+        if (!Number.isFinite(am) || am <= 1e-6) continue;
+        const off = baseVert + m * 6;
+        accDu += am * cpuBasisTable[off];
+        accDv += am * cpuBasisTable[off + 1];
+        acc00 += am * cpuBasisTable[off + 2];
+        acc01 += am * cpuBasisTable[off + 3];
+        acc10 += am * cpuBasisTable[off + 4];
+        acc11 += am * cpuBasisTable[off + 5];
+      }
+
+      const pxD00 = acc00;
+      const pxD01 = drawAspect * acc01;
+      const pxD10 = invAspect * acc10;
+      const pxD11 = acc11;
+
+      const tr = pxD00 + pxD11;
+      const detD = pxD00 * pxD11 - pxD01 * pxD10;
+      const det1 = 1 + tr + detD;
+      const dMin = PSD_SPEC.FACE_DET_J_MIN;
+
+      if (det1 < dMin) {
+        const a = detD;
+        const b = tr;
+        const c = 1 - (dMin + 1e-6);
+        let sClamp = 0;
+        if (Math.abs(a) <= 1e-9) {
+          sClamp = b < -1e-9 ? -c / b : 0;
+        } else {
+          const disc = Math.max(0, b * b - 4 * a * c);
+          const sq = Math.sqrt(disc);
+          sClamp = b <= 0 ? (2 * c) / (-b + sq) : (-b - sq) / (2 * a);
+        }
+        morphDampScale = Math.max(0, Math.min(1, Number.isFinite(sClamp) ? sClamp : 0));
+      }
+
+      morphDu = accDu * morphDampScale;
+      morphDv = accDv * morphDampScale;
+      d00 = pxD00 * morphDampScale;
+      d01 = pxD01 * morphDampScale;
+      d10 = pxD10 * morphDampScale;
+      d11 = pxD11 * morphDampScale;
+      faceDetJ = (1 + d00) * (1 + d11) - d01 * d10;
+      faceU += morphDu;
+      faceV += morphDv;
+    }
+  }
+
+  const jf00 = 1 + d00;
+  const jf01 = d01;
+  const jf10 = d10;
+  const jf11 = 1 + d11;
+
+  // ---- Step 2: p_collar Analytic Cranial Squash (FR-04, FC-09) ----
+  let jc00 = 1;
+  let jc01 = 0;
+  const jc10 = 0;
+  let jc11 = 1;
+
+  if (params.cranialSquashActive && role !== 4 && !params.isRigidMechanical) {
+    const collarU = params.collarU ?? 0.5;
+    const collarV = params.collarV ?? 0.35;
+    const headCenterV = params.headCenterV ?? 0.2;
+    const headRadiusV = params.headRadiusV ?? 0.12;
+    const sxHead = params.sxHead ?? 1;
+    const syHead = params.syHead ?? 1;
+
+    if (Math.abs(sxHead - 1) > 1e-6 || Math.abs(syHead - 1) > 1e-6) {
+      const spanV = Math.max(1e-4, 0.18 * (collarV - (headCenterV - headRadiusV)));
+      const rawH = (collarV - faceV) / spanV;
+      if (rawH > 0) {
+        const h = rawH >= 1 ? 1 : rawH;
+        const mSkull = h * h * (3 - 2 * h);
+        const sx = 1 + mSkull * (sxHead - 1);
+        const sy = 1 + mSkull * (syHead - 1);
+        const duCollar = faceU - collarU;
+        const dvCollar = faceV - collarV;
+        faceU = collarU + sx * duCollar;
+        faceV = collarV + sy * dvCollar;
+
+        jc00 = sx;
+        if (rawH < 1) {
+          const dmDv = (6 * h * (1 - h)) / -spanV;
+          jc01 = drawAspect * (sxHead - 1) * dmDv * duCollar;
+          jc11 = sy + (syHead - 1) * dmDv * dvCollar;
+        } else {
+          jc11 = sy;
+        }
+      }
+    }
+  }
+
+  // ---- Step 3: J_wrap Single-View Ellipsoidal Wrap (FC-11) ----
+  let jw00 = 1;
+  const jw01 = 0;
+  const jw10 = 0;
+  const jw11 = 1;
+
+  const psi = params.psiEffRad ?? 0;
+  if (params.hasSingleViewWrap && Math.abs(psi) > 1e-4) {
+    const cU = params.wrapCenterU ?? 0.5;
+    const cV = params.wrapCenterV ?? (params.headCenterV ?? 0.35);
+    const rU = Math.max(1e-4, params.wrapRadiusU ?? 0.25);
+    const rV = Math.max(1e-4, params.wrapRadiusV ?? (params.headRadiusV ?? 0.2));
+    const zScale = params.wrapDepthScale ?? 1.0;
+
+    const nrmX = (faceU - cU) / rU;
+    const nrmY = (faceV - cV) / rV;
+    const r2 = nrmX * nrmX + nrmY * nrmY;
+    const cosPsi = Math.cos(psi);
+    const sinPsi = Math.sin(psi);
+
+    let zDome = 0;
+    let dzdx = 0;
+    if (r2 < 1) {
+      const oneMinusR2 = 1 - r2;
+      const sq = Math.sqrt(oneMinusR2);
+      zDome = zScale * sq;
+      dzdx = (-zScale * nrmX) / Math.max(0.1, sq);
+    }
+
+    const xWrap = nrmX * cosPsi + zDome * sinPsi;
+    faceU = cU + rU * xWrap;
+    jw00 = Math.max(0.15, cosPsi + dzdx * sinPsi);
+  }
+
+  // ---- Step 4: 4- or 8-bone Polar-Shear CoR + avgTheta PSD + a_untangleDelta ----
+  const restPxX = faceU * drawW;
+  const restPxY = faceV * drawH;
+  const corPxX =
+    params.corPxX !== undefined ? params.corPxX : params.corU !== undefined ? params.corU * drawW : 0;
+  const corPxY =
+    params.corPxY !== undefined ? params.corPxY : params.corV !== undefined ? params.corV * drawH : 0;
+  const hasValidCor = params.hasValidCor;
+
+  const bones = params.bones;
+  const nb = bones.length;
+  const hasK8 =
+    (params.w4 !== undefined && params.w4 > 1e-6) ||
+    (params.w5 !== undefined && params.w5 > 1e-6) ||
+    (params.w6 !== undefined && params.w6 > 1e-6) ||
+    (params.w7 !== undefined && params.w7 > 1e-6);
+  const slotCount = hasK8 ? 8 : 4;
+
+  let wSum = 0;
+  let lbsX = 0;
+  let lbsY = 0;
+  let lbsCorX = 0;
+  let lbsCorY = 0;
+  let jl00 = 0;
+  let jl01 = 0;
+  let jl10 = 0;
+  let jl11 = 0;
+  let thetaBar = 0;
+  let pxxBar = 0;
+  let pxyBar = 0;
+  let pyyBar = 0;
+  let hasRefTheta = false;
+  let refTheta = 0;
+  let theta0 = 0;
+  let theta1 = 0;
+  let hasTheta0 = false;
+  let hasTheta1 = false;
+
+  for (let k = 0; k < slotCount; k++) {
+    let w = 0;
+    let bi = 0;
+    if (k === 0) {
+      w = params.w0;
+      bi = params.b0;
+    } else if (k === 1) {
+      w = params.w1;
+      bi = params.b1;
+    } else if (k === 2) {
+      w = params.w2;
+      bi = params.b2;
+    } else if (k === 3) {
+      w = params.w3;
+      bi = params.b3;
+    } else if (k === 4) {
+      w = params.w4 ?? 0;
+      bi = params.b4 ?? 0;
+    } else if (k === 5) {
+      w = params.w5 ?? 0;
+      bi = params.b5 ?? 0;
+    } else if (k === 6) {
+      w = params.w6 ?? 0;
+      bi = params.b6 ?? 0;
+    } else {
+      w = params.w7 ?? 0;
+      bi = params.b7 ?? 0;
+    }
+
+    if (w <= 1e-6) continue;
+    const bone = bi >= 0 && bi < nb ? bones[bi] : undefined;
+    if (!bone) continue;
+
+    wSum += w;
+    lbsX += w * (bone.m00 * restPxX + bone.m01 * restPxY + bone.tx);
+    lbsY += w * (bone.m10 * restPxX + bone.m11 * restPxY + bone.ty);
+    jl00 += w * bone.m00;
+    jl01 += w * bone.m01;
+    jl10 += w * bone.m10;
+    jl11 += w * bone.m11;
+
+    const ps = decomposeBonePolarShear2D(
+      bone,
+      hasRefTheta ? refTheta : undefined,
+      k === 0 ? _psScratch0 : _psScratch1
+    );
+    if (!hasRefTheta) {
+      hasRefTheta = true;
+      refTheta = ps.theta;
+    }
+    if (k === 0) {
+      theta0 = ps.theta;
+      hasTheta0 = true;
+    } else if (k === 1) {
+      theta1 = ps.theta;
+      hasTheta1 = true;
+    }
+
+    thetaBar += w * ps.theta;
+    pxxBar += w * ps.pxx;
+    pxyBar += w * ps.pxy;
+    pyyBar += w * ps.pyy;
+
+    if (hasValidCor) {
+      lbsCorX += w * (bone.m00 * corPxX + bone.m01 * corPxY + bone.tx);
+      lbsCorY += w * (bone.m10 * corPxX + bone.m11 * corPxY + bone.ty);
+    }
+  }
+
+  let localX = restPxX;
+  let localY = restPxY;
+  let jb00 = 1;
+  let jb01 = 0;
+  let jb10 = 0;
+  let jb11 = 1;
+  let avgTheta = 0;
+  let resolvedScaleY = 1;
+
+  if (wSum > 1e-6) {
+    const invW = 1 / wSum;
+    thetaBar *= invW;
+    pxxBar *= invW;
+    pxyBar *= invW;
+    pyyBar *= invW;
+    resolvedScaleY = Math.abs(pyyBar);
+
+    if (hasTheta0 && hasTheta1) {
+      avgTheta = 0.5 * (theta0 + unwrapAngleNear(theta1, theta0));
+    } else if (hasTheta0) {
+      avgTheta = theta0;
+    } else {
+      avgTheta = thetaBar;
+    }
+
+    if (!hasValidCor) {
+      localX = lbsX * invW;
+      localY = lbsY * invW;
+      jb00 = jl00 * invW;
+      jb01 = jl01 * invW;
+      jb10 = jl10 * invW;
+      jb11 = jl11 * invW;
+    } else {
+      lbsCorX *= invW;
+      lbsCorY *= invW;
+      const c = Math.cos(thetaBar);
+      const s = Math.sin(thetaBar);
+      // J_bone = R(thetaBar) * P_bar (exact C^infinity at w0 -> 1, no tRigid seam jump)
+      jb00 = c * pxxBar - s * pxyBar;
+      jb01 = c * pxyBar - s * pyyBar;
+      jb10 = s * pxxBar + c * pxyBar;
+      jb11 = s * pxyBar + c * pyyBar;
+
+      const dx = restPxX - corPxX;
+      const dy = restPxY - corPxY;
+      localX = lbsCorX + jb00 * dx + jb01 * dy;
+      localY = lbsCorY + jb10 * dx + jb11 * dy;
+    }
+  }
+
+  // avgTheta PSD radial volume bulge (FR-03)
+  const rEdtIso = params.rEdtIso ?? 0;
+  const signedBellWeight = params.signedBellWeight ?? 0;
+  const bulgeScalar = params.bulgeScalar ?? 0;
+  if (rEdtIso > 0 && Math.abs(signedBellWeight) > 1e-6 && bulgeScalar > 1e-6) {
+    const rawScaleY =
+      params.scaleBarY !== undefined && Number.isFinite(params.scaleBarY)
+        ? params.scaleBarY
+        : resolvedScaleY;
+    const clampedScaleY = Math.max(
+      PSD_SPEC.SCALE_BAR_Y_MIN,
+      Math.min(PSD_SPEC.SCALE_BAR_Y_MAX, rawScaleY)
+    );
+    const rEdtPx = rEdtIso * Math.max(drawW, drawH);
+    const ampPx = Math.min(
+      PSD_SPEC.MAX_BULGE_RATIO * rEdtPx,
+      (bulgeScalar * rEdtPx) / clampedScaleY
+    );
+    const nPerpRestX = params.nPerpRestX ?? 0;
+    const nPerpRestY = params.nPerpRestY ?? 0;
+    const cosAvg = Math.cos(avgTheta);
+    const sinAvg = Math.sin(avgTheta);
+    const nPerpCurrX = nPerpRestX * cosAvg - nPerpRestY * sinAvg;
+    const nPerpCurrY = nPerpRestX * sinAvg + nPerpRestY * cosAvg;
+    const psdDisp = signedBellWeight * ampPx;
+    localX += nPerpCurrX * psdDisp;
+    localY += nPerpCurrY * psdDisp;
+  }
+
+  localX += params.untangleDeltaX ?? 0;
+  localY += params.untangleDeltaY ?? 0;
+
+  // Chained Jacobian: J_tot = J_bone * J_wrap * J_cranial * J_face
+  mulRowJac2x2(jc00, jc01, jc10, jc11, jf00, jf01, jf10, jf11, _jacScratchCF);
+  mulRowJac2x2(
+    jw00,
+    jw01,
+    jw10,
+    jw11,
+    _jacScratchCF.j00,
+    _jacScratchCF.j01,
+    _jacScratchCF.j10,
+    _jacScratchCF.j11,
+    _jacScratchWCF
+  );
+  mulRowJac2x2(
+    jb00,
+    jb01,
+    jb10,
+    jb11,
+    _jacScratchWCF.j00,
+    _jacScratchWCF.j01,
+    _jacScratchWCF.j10,
+    _jacScratchWCF.j11,
+    _jacScratchTot
+  );
+
+  out.x = localX;
+  out.y = localY;
+  out.j00 = _jacScratchTot.j00;
+  out.j01 = _jacScratchTot.j01;
+  out.j10 = _jacScratchTot.j10;
+  out.j11 = _jacScratchTot.j11;
+  out.faceU = faceU;
+  out.faceV = faceV;
+  out.morphDeltaU = morphDu;
+  out.morphDeltaV = morphDv;
+  out.faceDetJ = faceDetJ;
+  out.morphDampScale = morphDampScale;
+  return out;
 }
 
 /**
@@ -452,7 +1138,7 @@ export function premultiplyRgbaBytes(src: Uint8ClampedArray | Uint8Array): Uint8
   return out;
 }
 
-const CREASE_JOINT_PAIRS: readonly [number, number][] = [
+export const CREASE_JOINT_PAIRS: readonly [number, number][] = [
   [3, 4],   // 0: elbow L
   [5, 6],   // 1: elbow R
   [7, 8],   // 2: knee L
@@ -467,11 +1153,14 @@ const CREASE_JOINT_PAIRS: readonly [number, number][] = [
   [6, 16],  // 11: wrist R
   [8, 17],  // 12: ankle L
   [10, 19], // 13: ankle R
+  [12, 2],  // 14: neck (AC-06)
 ];
 
-const _bulgeBoneTheta = new Float32Array(24);
+const _bulgeBoneTheta = new Float32Array(64);
+const _bulgeBoneScaleY = new Float32Array(64);
 const _pairAbsDelta = new Float32Array(CREASE_JOINT_PAIRS.length);
 const _pairAvgTheta = new Float32Array(CREASE_JOINT_PAIRS.length);
+const _pairScaleBarY = new Float32Array(CREASE_JOINT_PAIRS.length);
 
 interface BulgeTwinCache {
   twinOffsets: Uint32Array;
@@ -570,10 +1259,13 @@ export function evaluateCreaseVolumeBulge2D(
   W: number,
   H: number,
   boneIndices?: Uint8Array | null,
-  restUV?: Float32Array | null
+  restUV?: Float32Array | null,
+  psdData?: Float32Array | null,
+  scaleBarYOverride?: number
 ): number {
+  const hasPsdData = Boolean(psdData && psdData.length >= vCount * 4);
   if (
-    !creaseJointData ||
+    (!creaseJointData && !hasPsdData) ||
     !bones ||
     !positions ||
     !Number.isFinite(vCount) ||
@@ -582,22 +1274,32 @@ export function evaluateCreaseVolumeBulge2D(
     !Number.isFinite(H) ||
     W <= 0 ||
     H <= 0 ||
-    creaseJointData.length < vCount * 4 ||
+    (creaseJointData && creaseJointData.length < vCount * 4) ||
     positions.length < vCount * 2
   ) {
     return 0;
   }
-  const nb = Math.min(24, bones.length);
+  const nb = Math.min(64, bones.length);
   if (nb < 2) return 0;
 
   for (let b = 0; b < nb; b++) {
     const bone = bones[b];
-    const th = bone ? decomposeBonePolar2D(bone, _polarScratch).theta : 0;
-    _bulgeBoneTheta[b] = Number.isFinite(th) ? th : 0;
+    if (bone) {
+      const pol = decomposeBonePolar2D(bone, _polarScratch);
+      const th = pol.theta;
+      _bulgeBoneTheta[b] = Number.isFinite(th) ? th : 0;
+      const ps = decomposeBonePolarShear2D(bone, _bulgeBoneTheta[b], _polarShearScratch);
+      const syVal = Math.abs(ps.pyy);
+      _bulgeBoneScaleY[b] = Number.isFinite(syVal) && syVal > 1e-6 ? syVal : 1;
+    } else {
+      _bulgeBoneTheta[b] = 0;
+      _bulgeBoneScaleY[b] = 1;
+    }
   }
 
   let maxGlobalAbsDelta = 0;
   let maxGlobalAvgTheta = 0;
+  let maxGlobalScaleBarY = 1;
   for (let k = 0; k < CREASE_JOINT_PAIRS.length; k++) {
     const p = CREASE_JOINT_PAIRS[k][0];
     const c = CREASE_JOINT_PAIRS[k][1];
@@ -606,15 +1308,19 @@ export function evaluateCreaseVolumeBulge2D(
       const tc = unwrapAngleNear(_bulgeBoneTheta[c], tp);
       const absD = Math.abs(tc - tp);
       const avgT = 0.5 * (tp + tc);
+      const sY = 0.5 * (_bulgeBoneScaleY[p] + _bulgeBoneScaleY[c]);
       _pairAbsDelta[k] = absD;
       _pairAvgTheta[k] = avgT;
+      _pairScaleBarY[k] = sY;
       if (absD > maxGlobalAbsDelta) {
         maxGlobalAbsDelta = absD;
         maxGlobalAvgTheta = avgT;
+        maxGlobalScaleBarY = sY;
       }
     } else {
       _pairAbsDelta[k] = 0;
       _pairAvgTheta[k] = 0;
+      _pairScaleBarY[k] = 1;
     }
   }
 
@@ -626,6 +1332,7 @@ export function evaluateCreaseVolumeBulge2D(
     if (absD > maxGlobalAbsDelta) {
       maxGlobalAbsDelta = absD;
       maxGlobalAvgTheta = 0.5 * (tp + tc);
+      maxGlobalScaleBarY = 0.5 * (_bulgeBoneScaleY[0] + _bulgeBoneScaleY[1]);
     }
   }
 
@@ -633,17 +1340,20 @@ export function evaluateCreaseVolumeBulge2D(
 
   const hasBonesIdx = Boolean(boneIndices && boneIndices.length >= vCount * 4);
   const maxAllowedPx = 0.018 * W;
+  const maxWH = Math.max(W, H);
+  const hasScaleOverride = scaleBarYOverride !== undefined && Number.isFinite(scaleBarYOverride);
   let maxBulgeApplied = 0;
 
   for (let vi = 0; vi < vCount; vi++) {
     const cOff = vi * 4;
-    const jWeight = creaseJointData[cOff];
+    const jWeight = creaseJointData ? creaseJointData[cOff] : 1;
     if (!Number.isFinite(jWeight) || jWeight <= 1e-5) continue;
-    const maxBulgeNorm = creaseJointData[cOff + 3];
-    if (!Number.isFinite(maxBulgeNorm) || maxBulgeNorm <= 1e-6) continue;
+    const maxBulgeNorm = creaseJointData ? creaseJointData[cOff + 3] : 1;
+    if (!hasPsdData && (!Number.isFinite(maxBulgeNorm) || maxBulgeNorm <= 1e-6)) continue;
 
     let absD = maxGlobalAbsDelta;
     let avgT = maxGlobalAvgTheta;
+    let pairScaleY = maxGlobalScaleBarY;
     if (hasBonesIdx && nb > 2) {
       const bOff = vi * 4;
       const pIdx = findPairForVertex(
@@ -656,6 +1366,7 @@ export function evaluateCreaseVolumeBulge2D(
       if (pIdx >= 0) {
         absD = _pairAbsDelta[pIdx];
         avgT = _pairAvgTheta[pIdx];
+        pairScaleY = _pairScaleBarY[pIdx];
       } else {
         continue;
       }
@@ -665,21 +1376,62 @@ export function evaluateCreaseVolumeBulge2D(
     const t = Math.min(1, (absD - 0.35) / 1.45);
     const smoothT = t * t * (3 - 2 * t);
     const clampedWeight = jWeight > 1 ? 1 : jWeight;
-    const rawBulge = maxBulgeNorm * W * clampedWeight * smoothT;
-    const bulgePx = rawBulge > maxAllowedPx ? maxAllowedPx : rawBulge;
-    if (!Number.isFinite(bulgePx) || bulgePx <= 1e-6) continue;
 
-    const ax = creaseJointData[cOff + 1];
-    const ay = creaseJointData[cOff + 2];
-    if (!Number.isFinite(ax) || !Number.isFinite(ay)) continue;
-    const cosA = Math.cos(avgT);
-    const sinA = Math.sin(avgT);
-    const rx = ax * cosA - ay * sinA;
-    const ry = ax * sinA + ay * cosA;
+    let rx: number;
+    let ry: number;
+    let bulgePx: number;
+    let absBulgePx: number;
+
+    if (hasPsdData) {
+      const rEdtIso = psdData![cOff];
+      const signedBell = psdData![cOff + 1];
+      const nPerpRestX = psdData![cOff + 2];
+      const nPerpRestY = psdData![cOff + 3];
+      if (
+        !Number.isFinite(rEdtIso) ||
+        rEdtIso <= 0 ||
+        !Number.isFinite(signedBell) ||
+        Math.abs(signedBell) <= 1e-6 ||
+        !Number.isFinite(nPerpRestX) ||
+        !Number.isFinite(nPerpRestY)
+      ) {
+        continue;
+      }
+      const rEdtPx = rEdtIso * maxWH;
+      const clampedScaleY = Math.max(
+        PSD_SPEC.SCALE_BAR_Y_MIN,
+        Math.min(PSD_SPEC.SCALE_BAR_Y_MAX, hasScaleOverride ? scaleBarYOverride! : pairScaleY)
+      );
+      const bulgeScalar = clampedWeight * smoothT;
+      const ampPx = Math.min(
+        PSD_SPEC.MAX_BULGE_RATIO * rEdtPx,
+        (bulgeScalar * rEdtPx) / clampedScaleY
+      );
+      bulgePx = signedBell * ampPx;
+      absBulgePx = Math.abs(bulgePx);
+      if (!Number.isFinite(absBulgePx) || absBulgePx <= 1e-6) continue;
+      const cosA = Math.cos(avgT);
+      const sinA = Math.sin(avgT);
+      rx = nPerpRestX * cosA - nPerpRestY * sinA;
+      ry = nPerpRestX * sinA + nPerpRestY * cosA;
+    } else {
+      const rawBulge = maxBulgeNorm * W * clampedWeight * smoothT;
+      bulgePx = rawBulge > maxAllowedPx ? maxAllowedPx : rawBulge;
+      absBulgePx = bulgePx;
+      if (!Number.isFinite(bulgePx) || bulgePx <= 1e-6) continue;
+      const ax = creaseJointData![cOff + 1];
+      const ay = creaseJointData![cOff + 2];
+      if (!Number.isFinite(ax) || !Number.isFinite(ay)) continue;
+      const cosA = Math.cos(avgT);
+      const sinA = Math.sin(avgT);
+      rx = ax * cosA - ay * sinA;
+      ry = ax * sinA + ay * cosA;
+    }
+
     if (!Number.isFinite(positions[vi * 2]) || !Number.isFinite(positions[vi * 2 + 1])) continue;
     positions[vi * 2] += rx * bulgePx;
     positions[vi * 2 + 1] += ry * bulgePx;
-    if (bulgePx > maxBulgeApplied) maxBulgeApplied = bulgePx;
+    if (absBulgePx > maxBulgeApplied) maxBulgeApplied = absBulgePx;
   }
 
   if (maxBulgeApplied > 0 && restUV && restUV.length >= vCount * 2) {

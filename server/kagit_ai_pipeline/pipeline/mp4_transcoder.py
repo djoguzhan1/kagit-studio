@@ -19,8 +19,19 @@ from typing import Sequence
 from PIL import Image, UnidentifiedImageError
 
 FFMPEG_TIMEOUT_SEC = 45
-MAX_VIDEO_INPUT_BYTES = 25 * 1024 * 1024
 MAX_MP4_OUTPUT_BYTES = 100 * 1024 * 1024
+MAX_VIDEO_BYTES_CEILING = 100 * 1024 * 1024
+
+
+def get_max_video_input_bytes() -> int:
+    try:
+        val = int(os.getenv("KAGIT_MAX_VIDEO_BYTES", str(25 * 1024 * 1024)))
+    except ValueError:
+        val = 25 * 1024 * 1024
+    return max(1024 * 1024, min(MAX_VIDEO_BYTES_CEILING, val))
+
+
+MAX_VIDEO_INPUT_BYTES = get_max_video_input_bytes()
 MAX_TRANSCODE_FRAMES = 600
 MAX_FRAME_DIMENSION = 8192
 MAX_FRAME_PIXELS = 25_000_000
@@ -52,6 +63,13 @@ _FORBIDDEN_TEXT_PREFIXES = (
 )
 
 FFMPEG_LOOK_FILTERS = {
+    # Canonical TS CinemaLookId keys (src/types/film.ts)
+    "natural": "",
+    "watercolor": "eq=contrast=1.05:saturation=1.14:brightness=0.02,unsharp=3:3:0.55:3:3:0.0,vignette=PI/6",
+    "cinema-35mm": "eq=contrast=1.18:saturation=0.86:gamma=0.94,vignette=PI/4.5,noise=alls=8:allf=t+u",
+    "vibrant-anime": "eq=contrast=1.12:saturation=1.22:brightness=0.01,unsharp=3:3:0.85:3:3:0.0",
+    "vintage-ink": "eq=contrast=1.10:saturation=0.78:gamma=0.96,unsharp=5:5:0.7:5:5:0.0,vignette=PI/5.2",
+    # Legacy pipeline aliases
     "none": "",
     "ghibli-watercolor": "eq=contrast=1.05:saturation=1.14:brightness=0.02,unsharp=3:3:0.55:3:3:0.0,vignette=PI/6",
     "klaus-3d-cel": "eq=contrast=1.10:saturation=1.10:gamma=0.97,unsharp=5:5:0.7:5:5:0.0,vignette=PI/5.5",
@@ -106,7 +124,8 @@ def validate_frame_image_bytes(frame_bytes: bytes) -> str:
     if not isinstance(frame_bytes, (bytes, bytearray)) or len(frame_bytes) < 16:
         raise ValueError("Frame image bytes are empty or truncated")
     raw = bytes(frame_bytes)
-    if len(raw) > MAX_VIDEO_INPUT_BYTES:
+    max_input_bytes = get_max_video_input_bytes()
+    if len(raw) > max_input_bytes:
         raise ValueError("Frame image exceeds maximum byte size")
 
     # 1. Check binary raster magic signatures FIRST (never reject XMP metadata inside valid images)
@@ -158,8 +177,9 @@ def sniff_safe_transcode_input(input_bytes: bytes, input_ext: str = "webm") -> s
     if not isinstance(input_bytes, (bytes, bytearray)) or len(input_bytes) < 16:
         raise ValueError("Media input is empty or truncated")
     raw = bytes(input_bytes)
-    if len(raw) > MAX_VIDEO_INPUT_BYTES:
-        raise ValueError("Media input exceeds maximum allowed size (25 MB)")
+    max_input_bytes = get_max_video_input_bytes()
+    if len(raw) > max_input_bytes:
+        raise ValueError(f"Media input exceeds maximum allowed size ({max_input_bytes // (1024 * 1024)} MB)")
 
     clean_ext = "".join(ch for ch in (input_ext or "").strip().lower().lstrip(".") if ch.isalnum()) or "webm"
     if clean_ext in FORBIDDEN_PLAYLIST_EXTS or clean_ext not in ALLOWED_INPUT_EXTS:
@@ -267,7 +287,7 @@ def transcode_frames_to_mp4(
             "-movflags",
             "+faststart",
             "-t",
-            "120",
+            "240",
             out_path,
         ]
         return _run_hardened_ffmpeg(cmd, out_path)
@@ -332,7 +352,7 @@ def transcode_to_broadcast_mp4(
                 "192k",
                 "-shortest",
                 "-t",
-                "120",
+                "240",
                 out_path,
             ]
         )

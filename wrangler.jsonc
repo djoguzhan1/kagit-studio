@@ -17,6 +17,35 @@
       "database_id": "bb2b7499-4466-4dc1-a097-512f5c96964f"
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "BOOST_R2",
+      "bucket_name": "inktrope-boost-artifacts"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "BOOST_QUEUE",
+        "queue": "inktrope-boost-render"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "inktrope-boost-render",
+        "max_batch_size": 5,
+        "max_batch_timeout": 5,
+        "max_retries": 3,
+        "dead_letter_queue": "inktrope-boost-dlq"
+      }
+    ]
+  },
+  "vars": {
+    "MODAL_SOFT_CAP_USD": "27.50",
+    "MODAL_MAX_L4_GPUS": "10",
+    "RUNPOD_MONTHLY_CAP_USD": "8.50",
+    "HETZNER_MONTHLY_EUR": "16.49"
+  },
   "ai": {
     "binding": "AI"
   },

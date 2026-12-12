@@ -8,6 +8,7 @@ import type {
   SceneAtmosphereId,
   ShapeKind,
 } from '../types/studio';
+import { translate } from '../i18n/translations';
 import {
   canvasToPngBlob,
   canvasToWebpOrJpegBlob,
@@ -349,6 +350,7 @@ export class StudioCanvasEngine {
     rect: DirtyRect;
     before: Uint8ClampedArray;
   } | null = null;
+  private floatingCutUndoEntry: DirtyUndoEntry | null = null;
   private floatMode: 'none' | 'move' | 'scale' | 'rotate' = 'none';
   private floatDragStart = {
     x: 0,
@@ -369,12 +371,14 @@ export class StudioCanvasEngine {
   private brush: BrushSettings;
   private onion: OnionSkinConfig;
   private guides: FieldGuideConfig;
+  private locale: 'tr' | 'en' = 'tr';
 
   private dirty = false;
   private rafId: number | null = null;
   private disposed = false;
   private bgLoadSeq = 0;
   private frameLoadSeq = 0;
+  private fillSeq = 0;
 
   public onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
   public onFloatingChange?: (hasFloating: boolean) => void;
@@ -389,7 +393,8 @@ export class StudioCanvasEngine {
     paperColor: string,
     brush: BrushSettings,
     onion: OnionSkinConfig,
-    guides: FieldGuideConfig
+    guides: FieldGuideConfig,
+    locale: 'tr' | 'en' = 'tr'
   ) {
     this.displayCanvas = displayCanvas;
     this.displayCanvas.width = width;
@@ -403,6 +408,7 @@ export class StudioCanvasEngine {
     this.brush = brush;
     this.onion = onion;
     this.guides = guides;
+    this.locale = locale;
 
     this.tintCanvas = document.createElement('canvas');
     this.tintCanvas.width = width;
@@ -573,12 +579,33 @@ export class StudioCanvasEngine {
     this.requestRender();
   }
 
+  public setLocale(locale: 'tr' | 'en'): void {
+    if (this.locale === locale) return;
+    this.locale = locale;
+    this.requestRender();
+  }
+
   public setActiveLayerId(layerId: string | null): void {
+    if (layerId === this.activeLayerId) return;
     if (this.floating) this.commitFloatingSelection();
+    this.fillSeq++;
     this.activeLayerId = layerId;
   }
 
   public updateFrameMetadata(frame: CelFrame): void {
+    if (this.floating) {
+      const targetId = this.floatingOriginPatch?.layerId ?? this.activeLayerId;
+      const nextMeta = targetId ? frame.layers.find((l) => l.id === targetId) : undefined;
+      if (!nextMeta || nextMeta.locked || !nextMeta.visible) {
+        this.commitFloatingSelection();
+      }
+    }
+    if (this.activeLayerId) {
+      const nextActiveMeta = frame.layers.find((l) => l.id === this.activeLayerId);
+      if (!nextActiveMeta || nextActiveMeta.locked || !nextActiveMeta.visible) {
+        this.fillSeq++;
+      }
+    }
     this.frame = frame;
     const validIds = new Set<string>();
     for (const layer of frame.layers) {
@@ -619,6 +646,7 @@ export class StudioCanvasEngine {
     frameIndex = 0
   ): Promise<void> {
     if (this.floating) this.commitFloatingSelection();
+    this.fillSeq++;
     if (this.hasStrokeBuffer) {
       this.strokeCtx.clearRect(0, 0, this.width, this.height);
       this.hasStrokeBuffer = false;
@@ -796,6 +824,21 @@ export class StudioCanvasEngine {
     };
   }
 
+  private clampDirtyBounds(minX: number, minY: number, maxX: number, maxY: number): DirtyRect {
+    const maxW = Math.max(1, this.width);
+    const maxH = Math.max(1, this.height);
+    const x0 = Math.max(0, Math.min(maxW - 1, Math.floor(minX)));
+    const y0 = Math.max(0, Math.min(maxH - 1, Math.floor(minY)));
+    const x1 = Math.max(x0 + 1, Math.min(maxW, Math.ceil(maxX)));
+    const y1 = Math.max(y0 + 1, Math.min(maxH, Math.ceil(maxY)));
+    return {
+      x: x0,
+      y: y0,
+      w: x1 - x0,
+      h: y1 - y0,
+    };
+  }
+
   private getFloatingDirtyBounds(f: FloatingSelection): DirtyRect {
     const handles = this.getFloatingHandlePositions(f);
     let minX = this.width;
@@ -809,16 +852,7 @@ export class StudioCanvasEngine {
       if (c.y > maxY) maxY = c.y;
     }
     const pad = 4;
-    const x0 = Math.max(0, Math.floor(minX - pad));
-    const y0 = Math.max(0, Math.floor(minY - pad));
-    const x1 = Math.min(this.width, Math.ceil(maxX + pad));
-    const y1 = Math.min(this.height, Math.ceil(maxY + pad));
-    return {
-      x: x0,
-      y: y0,
-      w: Math.max(1, x1 - x0),
-      h: Math.max(1, y1 - y0),
-    };
+    return this.clampDirtyBounds(minX - pad, minY - pad, maxX + pad, maxY + pad);
   }
 
   public render(): void {
@@ -1126,9 +1160,10 @@ export class StudioCanvasEngine {
     const panXStr = `${cam.panX >= 0 ? '+' : ''}${Math.round(cam.panX * 100)}%`;
     const panYStr = `${cam.panY >= 0 ? '+' : ''}${Math.round(cam.panY * 100)}%`;
     const shakeStr = curShake > 0 ? ` · ⚡${curShake}` : '';
+    const camTag = translate(this.locale, 'railTabCamera').toUpperCase();
     const label = isTransformed
-      ? `KAMERA ${cam.zoom.toFixed(2)}x · ${panXStr}, ${panYStr}${shakeStr}`
-      : `KAMERA 1.00x`;
+      ? `${camTag} ${cam.zoom.toFixed(2)}x · ${panXStr}, ${panYStr}${shakeStr}`
+      : `${camTag} 1.00x`;
     const fontSize = Math.max(12, Math.round(w / 92));
     ctx.font = `700 ${fontSize}px "JetBrains Mono", monospace`;
     const textW = ctx.measureText(label).width;
@@ -1269,16 +1304,7 @@ export class StudioCanvasEngine {
   }
 
   private getClampedDirtyRect(): DirtyRect {
-    const x0 = Math.max(0, Math.floor(this.dirtyMinX));
-    const y0 = Math.max(0, Math.floor(this.dirtyMinY));
-    const x1 = Math.min(this.width, Math.ceil(this.dirtyMaxX));
-    const y1 = Math.min(this.height, Math.ceil(this.dirtyMaxY));
-    return {
-      x: x0,
-      y: y0,
-      w: Math.max(1, x1 - x0),
-      h: Math.max(1, y1 - y0),
-    };
+    return this.clampDirtyBounds(this.dirtyMinX, this.dirtyMinY, this.dirtyMaxX, this.dirtyMaxY);
   }
 
   /** Commits `strokeCanvas` onto `active.ctx` reading ONLY the dirty sub-rectangle (zero full-canvas readback!) */
@@ -1415,9 +1441,18 @@ export class StudioCanvasEngine {
 
     // Reference-Aware Gap-Closing Smart Flood Fill Bucket (strictly cropped dirty-rect undo!)
     if (this.brush.tool === 'bucket') {
+      const fillOpacity = Math.max(0, Math.min(1, this.brush.opacity));
+      if (fillOpacity <= 0.002) return;
+      const myFillSeq = ++this.fillSeq;
+      const targetFrameId = this.frame?.id ?? null;
+      const targetLayerId = active.id;
+      const targetCanvas = active.canvas;
+      const fillColorHex = this.brush.color;
+      const gapClosePxSetting = this.brush.bucketGapClose;
+
       const before = active.ctx.getImageData(0, 0, this.width, this.height);
       const otherInkLayer = this.brush.bucketReferenceInk
-        ? this.frame?.layers.find((l) => l.role === 'ink' && l.visible && l.id !== active.id)
+        ? this.frame?.layers.find((l) => l.role === 'ink' && l.visible && l.id !== targetLayerId)
         : undefined;
       const otherInkCanvas = otherInkLayer ? this.layerCanvases.get(otherInkLayer.id) : undefined;
       let barrierRgba: Uint8ClampedArray | undefined = otherInkCanvas
@@ -1430,7 +1465,7 @@ export class StudioCanvasEngine {
         : undefined;
       const isSeparateBarrier = Boolean(barrierRgba);
 
-      if (!barrierRgba && this.brush.bucketGapClose > 0) {
+      if (!barrierRgba && gapClosePxSetting > 0) {
         const sx = Math.max(0, Math.min(this.width - 1, Math.round(x)));
         const sy = Math.max(0, Math.min(this.height - 1, Math.round(y)));
         const seedAlpha = before.data[(sy * this.width + sx) * 4 + 3];
@@ -1439,6 +1474,7 @@ export class StudioCanvasEngine {
         }
       }
 
+      const [fr, fg, fb] = hexToRgba(fillColorHex, 255);
       const filled = await runSmartFloodFill({
         width: this.width,
         height: this.height,
@@ -1446,30 +1482,70 @@ export class StudioCanvasEngine {
         barrierRgba,
         startX: x,
         startY: y,
-        fillColor: hexToRgba(this.brush.color, Math.round(this.brush.opacity * 255)),
+        fillColor: [fr, fg, fb, 255],
         tolerance: 28,
         expandPx: isSeparateBarrier ? 1 : 0,
-        gapClosePx: barrierRgba ? this.brush.bucketGapClose : 0,
+        gapClosePx: barrierRgba ? gapClosePxSetting : 0,
       });
 
+      // Discard stale async fill if user switched frames/layers, clicked again, hid/locked layer, or disposed
+      if (
+        this.disposed ||
+        myFillSeq !== this.fillSeq ||
+        this.frame?.id !== targetFrameId ||
+        this.activeLayerId !== targetLayerId ||
+        this.layerCanvases.get(targetLayerId) !== targetCanvas
+      ) {
+        return;
+      }
+      const currentMeta = this.frame?.layers.find((l) => l.id === targetLayerId);
+      if (!currentMeta || currentMeta.locked || !currentMeta.visible) {
+        return;
+      }
+
       const afterFull = new Uint8ClampedArray(filled);
+      if (fillOpacity < 0.996) {
+        const sa = fillOpacity;
+        const invSa = 1 - sa;
+        const bData = before.data;
+        for (let p = 0; p < afterFull.length; p += 4) {
+          if (
+            afterFull[p] === bData[p] &&
+            afterFull[p + 1] === bData[p + 1] &&
+            afterFull[p + 2] === bData[p + 2] &&
+            afterFull[p + 3] === bData[p + 3]
+          ) {
+            continue;
+          }
+          const ba = bData[p + 3] / 255;
+          const outA = sa + ba * invSa;
+          if (outA > 1e-6) {
+            afterFull[p] = Math.round((fr * sa + bData[p] * ba * invSa) / outA);
+            afterFull[p + 1] = Math.round((fg * sa + bData[p + 1] * ba * invSa) / outA);
+            afterFull[p + 2] = Math.round((fb * sa + bData[p + 2] * ba * invSa) / outA);
+            afterFull[p + 3] = Math.round(outA * 255);
+          }
+        }
+      }
+
       const diffRect = computeDiffDirtyRect(before.data, afterFull, this.width, this.height);
       if (diffRect) {
         const beforePatch = extractRgbaRect(before.data, this.width, diffRect);
         const afterPatch = extractRgbaRect(afterFull, this.width, diffRect);
-        active.ctx.putImageData(
+        const targetCtx = targetCanvas.getContext('2d', { willReadFrequently: true })!;
+        targetCtx.putImageData(
           new ImageData(new Uint8ClampedArray(afterPatch), diffRect.w, diffRect.h),
           diffRect.x,
           diffRect.y
         );
         this.pushUndo({
-          layerId: active.id,
+          layerId: targetLayerId,
           rect: diffRect,
           before: beforePatch,
           after: afterPatch,
         });
         if (this.frame) {
-          this.onStrokeCommit?.(active.id, this.frame.id);
+          this.onStrokeCommit?.(targetLayerId, this.frame.id);
         }
       }
       this.requestRender();
@@ -1907,16 +1983,27 @@ export class StudioCanvasEngine {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
+    const chord =
+      Math.hypot(ctrl.x - p0.x, ctrl.y - p0.y) + Math.hypot(p1.x - ctrl.x, p1.y - ctrl.y);
+
     if (this.brush.tool === 'eraser') {
       // Accumulate opaque mask on `strokeCanvas`; `destination-out` + `activeStrokeOpacity` applied once!
       ctx.globalCompositeOperation = 'source-over';
-      ctx.strokeStyle = 'rgba(0,0,0,1)';
       ctx.globalAlpha = 1;
-      ctx.lineWidth = (w0 + w1) * 0.5;
-      ctx.beginPath();
-      ctx.moveTo(p0.x, p0.y);
-      ctx.quadraticCurveTo(ctrl.x, ctrl.y, p1.x, p1.y);
-      ctx.stroke();
+      const avgW = (w0 + w1) * 0.5;
+      if (chord < 0.5) {
+        ctx.fillStyle = 'rgba(0,0,0,1)';
+        ctx.beginPath();
+        ctx.arc(p0.x, p0.y, Math.max(0.5, avgW * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = 'rgba(0,0,0,1)';
+        ctx.lineWidth = avgW;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.quadraticCurveTo(ctrl.x, ctrl.y, p1.x, p1.y);
+        ctx.stroke();
+      }
       ctx.restore();
       return;
     }
@@ -1924,14 +2011,20 @@ export class StudioCanvasEngine {
     if (this.brush.tool === 'marker') {
       // Drawn at alpha=1 on `strokeCanvas` so overlapping turns have ZERO dark joint blobs!
       ctx.globalCompositeOperation = 'source-over';
-      ctx.strokeStyle = this.brush.color;
       ctx.globalAlpha = 1;
-      ctx.lineWidth = (w0 + w1) * 0.5;
-      ctx.lineCap = 'square';
-      ctx.beginPath();
-      ctx.moveTo(p0.x, p0.y);
-      ctx.quadraticCurveTo(ctrl.x, ctrl.y, p1.x, p1.y);
-      ctx.stroke();
+      const avgW = Math.max(1, (w0 + w1) * 0.5);
+      if (chord < 0.5) {
+        ctx.fillStyle = this.brush.color;
+        ctx.fillRect(p0.x - avgW * 0.5, p0.y - avgW * 0.5, avgW, avgW);
+      } else {
+        ctx.strokeStyle = this.brush.color;
+        ctx.lineWidth = avgW;
+        ctx.lineCap = 'square';
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.quadraticCurveTo(ctrl.x, ctrl.y, p1.x, p1.y);
+        ctx.stroke();
+      }
       ctx.restore();
       return;
     }
@@ -1939,19 +2032,24 @@ export class StudioCanvasEngine {
     if (this.brush.tool === 'screentone') {
       const pattern = getScreentonePattern(ctx, this.brush.color);
       ctx.globalCompositeOperation = 'source-over';
-      ctx.strokeStyle = pattern ?? this.brush.color;
       ctx.globalAlpha = 1;
-      ctx.lineWidth = (w0 + w1) * 0.5;
-      ctx.beginPath();
-      ctx.moveTo(p0.x, p0.y);
-      ctx.quadraticCurveTo(ctrl.x, ctrl.y, p1.x, p1.y);
-      ctx.stroke();
+      const avgW = (w0 + w1) * 0.5;
+      if (chord < 0.5) {
+        ctx.fillStyle = pattern ?? this.brush.color;
+        ctx.beginPath();
+        ctx.arc(p0.x, p0.y, Math.max(0.5, avgW * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = pattern ?? this.brush.color;
+        ctx.lineWidth = avgW;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.quadraticCurveTo(ctrl.x, ctrl.y, p1.x, p1.y);
+        ctx.stroke();
+      }
       ctx.restore();
       return;
     }
-
-    const chord =
-      Math.hypot(ctrl.x - p0.x, ctrl.y - p0.y) + Math.hypot(p1.x - ctrl.x, p1.y - ctrl.y);
 
     // 5-Bristle Dry Sumi-e Brush with continuous normal interpolation across curves (`0` corner cracks!)
     if (this.brush.tool === 'dry-brush') {
@@ -1989,16 +2087,24 @@ export class StudioCanvasEngine {
         const bf = bristles[b];
         const bAlpha = Math.max(0.24, 0.94 - dryBreak * (0.45 + (b % 2) * 0.4));
         ctx.globalAlpha = bAlpha;
-        ctx.lineWidth = Math.max(1.1, avgW * (b === 2 ? 0.34 : 0.22));
-        ctx.beginPath();
-        ctx.moveTo(p0.x + startN.nx * (bf * w0), p0.y + startN.ny * (bf * w0));
-        ctx.quadraticCurveTo(
-          ctrl.x + midN.nx * (bf * midW),
-          ctrl.y + midN.ny * (bf * midW),
-          p1.x + endN.nx * (bf * w1),
-          p1.y + endN.ny * (bf * w1)
-        );
-        ctx.stroke();
+        const bWidth = Math.max(1.1, avgW * (b === 2 ? 0.34 : 0.22));
+        if (chord < 0.5) {
+          ctx.fillStyle = this.brush.color;
+          ctx.beginPath();
+          ctx.arc(p0.x + startN.nx * (bf * w0), p0.y + startN.ny * (bf * w0), bWidth * 0.5, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.lineWidth = bWidth;
+          ctx.beginPath();
+          ctx.moveTo(p0.x + startN.nx * (bf * w0), p0.y + startN.ny * (bf * w0));
+          ctx.quadraticCurveTo(
+            ctrl.x + midN.nx * (bf * midW),
+            ctrl.y + midN.ny * (bf * midW),
+            p1.x + endN.nx * (bf * w1),
+            p1.y + endN.ny * (bf * w1)
+          );
+          ctx.stroke();
+        }
       }
       ctx.restore();
       return;
@@ -2090,6 +2196,7 @@ export class StudioCanvasEngine {
     canvas: HTMLCanvasElement;
     ctx: CanvasRenderingContext2D;
   }): void {
+    if (this.floating) this.commitFloatingSelection();
     const pts = this.lassoPoints;
     let minX = this.width;
     let minY = this.height;
@@ -2110,10 +2217,11 @@ export class StudioCanvasEngine {
     if (bw < 6 || bh < 6) return;
 
     const originRect: DirtyRect = { x: minX, y: minY, w: bw, h: bh };
+    const originBefore = new Uint8ClampedArray(active.ctx.getImageData(minX, minY, bw, bh).data);
     this.floatingOriginPatch = {
       layerId: active.id,
       rect: originRect,
-      before: new Uint8ClampedArray(active.ctx.getImageData(minX, minY, bw, bh).data),
+      before: originBefore,
     };
 
     const cut = document.createElement('canvas');
@@ -2137,6 +2245,16 @@ export class StudioCanvasEngine {
     active.ctx.closePath();
     active.ctx.fill();
     active.ctx.restore();
+
+    const originAfter = new Uint8ClampedArray(active.ctx.getImageData(minX, minY, bw, bh).data);
+    const cutUndoEntry: DirtyUndoEntry = {
+      layerId: active.id,
+      rect: originRect,
+      before: new Uint8ClampedArray(originBefore),
+      after: originAfter,
+    };
+    this.pushUndo(cutUndoEntry);
+    this.floatingCutUndoEntry = cutUndoEntry;
 
     this.floating = {
       canvas: cut,
@@ -2270,28 +2388,40 @@ export class StudioCanvasEngine {
     if (!this.floating) return;
     const active = this.getActiveLayer();
     const f = this.floating;
+    const orig = this.floatingOriginPatch;
+    const cutEntry = this.floatingCutUndoEntry;
+
+    const popCutUndoEntry = (): void => {
+      if (!this.frame || !cutEntry) return;
+      const hist = this.frameHistory.get(this.frame.id);
+      if (!hist) return;
+      const idx = hist.undo.lastIndexOf(cutEntry);
+      if (idx >= 0) {
+        const [removed] = hist.undo.splice(idx, 1);
+        hist.bytes = Math.max(0, hist.bytes - entryByteSize(removed));
+        this.onHistoryChange?.(hist.undo.length > 0, hist.redo.length > 0);
+      }
+    };
+
     if (active) {
       const destRect = this.getFloatingDirtyBounds(f);
-      const orig =
-        this.floatingOriginPatch && this.floatingOriginPatch.layerId === active.id
-          ? this.floatingOriginPatch
-          : null;
-      const rect = orig ? unionDirtyRect(orig.rect, destRect) : destRect;
+      const sameOrig = orig && orig.layerId === active.id ? orig : null;
+      const rect = sameOrig ? unionDirtyRect(sameOrig.rect, destRect) : destRect;
 
       const beforePatch = new Uint8ClampedArray(
         active.ctx.getImageData(rect.x, rect.y, rect.w, rect.h).data
       );
-      if (orig) {
+      if (sameOrig) {
         applyRgbaRect(
           beforePatch,
           rect.w,
           {
-            x: orig.rect.x - rect.x,
-            y: orig.rect.y - rect.y,
-            w: orig.rect.w,
-            h: orig.rect.h,
+            x: sameOrig.rect.x - rect.x,
+            y: sameOrig.rect.y - rect.y,
+            w: sameOrig.rect.w,
+            h: sameOrig.rect.h,
           },
-          orig.before
+          sameOrig.before
         );
       }
 
@@ -2307,17 +2437,37 @@ export class StudioCanvasEngine {
       const afterPatch = new Uint8ClampedArray(
         active.ctx.getImageData(rect.x, rect.y, rect.w, rect.h).data
       );
+      if (sameOrig) {
+        popCutUndoEntry();
+      }
       this.pushUndo({ layerId: active.id, rect, before: beforePatch, after: afterPatch });
       if (this.frame) {
         this.onStrokeCommit?.(active.id, this.frame.id);
       }
       this.render();
       this.captureCleanTimelapse();
+    } else if (orig) {
+      // Target layer became uneditable (locked/hidden/deleted) mid-transform: restore original pixels safely instead of discarding artwork!
+      const origCanvas = this.layerCanvases.get(orig.layerId);
+      if (origCanvas) {
+        const origCtx = origCanvas.getContext('2d', { willReadFrequently: true })!;
+        origCtx.putImageData(
+          new ImageData(new Uint8ClampedArray(orig.before), orig.rect.w, orig.rect.h),
+          orig.rect.x,
+          orig.rect.y
+        );
+        popCutUndoEntry();
+        if (this.frame) {
+          this.onStrokeCommit?.(orig.layerId, this.frame.id);
+        }
+        this.render();
+      }
     }
     f.canvas.width = 0;
     f.canvas.height = 0;
     this.floating = null;
     this.floatingOriginPatch = null;
+    this.floatingCutUndoEntry = null;
     this.onFloatingChange?.(false);
     this.requestRender();
   }
@@ -2326,6 +2476,7 @@ export class StudioCanvasEngine {
     const active = this.getActiveLayer();
     if (!active) return;
     if (this.floating) this.commitFloatingSelection();
+    this.fillSeq++;
     const full = active.ctx.getImageData(0, 0, this.width, this.height).data;
     const nonEmptyRect = computeNonEmptyDirtyRect(full, this.width, this.height);
     if (!nonEmptyRect) return;
@@ -2370,6 +2521,7 @@ export class StudioCanvasEngine {
 
   public undo(): string | null {
     if (this.floating) this.commitFloatingSelection();
+    this.fillSeq++;
     if (!this.frame) return null;
     const hist = this.frameHistory.get(this.frame.id);
     if (!hist) return null;
@@ -2392,6 +2544,8 @@ export class StudioCanvasEngine {
   }
 
   public redo(): string | null {
+    if (this.floating) this.commitFloatingSelection();
+    this.fillSeq++;
     if (!this.frame) return null;
     const hist = this.frameHistory.get(this.frame.id);
     if (!hist) return null;
@@ -2557,6 +2711,8 @@ export class StudioCanvasEngine {
 
   public dispose(): void {
     this.disposed = true;
+    this.fillSeq++;
+    this.floatingCutUndoEntry = null;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;

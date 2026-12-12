@@ -99,6 +99,125 @@ function percentileOf(values: number[], p: number): number {
   return sorted[idx];
 }
 
+const SRGB_LINEAR_LUT = (() => {
+  const lut = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const s = i / 255;
+    lut[i] = s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  }
+  return lut;
+})();
+
+function labF(t: number): number {
+  return t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+}
+
+function rgbToLab(r: number, g: number, b: number): [number, number, number] {
+  const rl = SRGB_LINEAR_LUT[Math.max(0, Math.min(255, Math.round(r)))];
+  const gl = SRGB_LINEAR_LUT[Math.max(0, Math.min(255, Math.round(g)))];
+  const bl = SRGB_LINEAR_LUT[Math.max(0, Math.min(255, Math.round(b)))];
+  const x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047;
+  const y = (0.2126729 * rl + 0.7151522 * gl + 0.072175 * bl) / 1.0;
+  const z = (0.0193339 * rl + 0.119192 * gl + 0.9503041 * bl) / 1.08883;
+  const fx = labF(x);
+  const fy = labF(y);
+  const fz = labF(z);
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
+
+function evaluatePeriodicLineLattice(
+  anchorMask: Uint8Array,
+  len: number,
+  minLines: number
+): { isPeriodic: boolean; centers: number[]; medianGap: number; coherence: number } {
+  const centers: number[] = [];
+  let i = 0;
+  while (i < len) {
+    if (!anchorMask[i]) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < len && (anchorMask[j + 1] || (j + 2 < len && anchorMask[j + 2]))) {
+      j++;
+    }
+    let sum = 0;
+    let cnt = 0;
+    for (let k = i; k <= j; k++) {
+      if (anchorMask[k]) {
+        sum += k;
+        cnt++;
+      }
+    }
+    if (cnt > 0) centers.push(sum / cnt);
+    i = j + 1;
+  }
+  if (centers.length < minLines) {
+    return { isPeriodic: false, centers, medianGap: 0, coherence: 0 };
+  }
+  const gaps: number[] = [];
+  for (let k = 1; k < centers.length; k++) {
+    gaps.push(centers[k] - centers[k - 1]);
+  }
+  if (gaps.length < minLines - 1) {
+    return { isPeriodic: false, centers, medianGap: 0, coherence: 0 };
+  }
+  const sortedGaps = [...gaps].sort((a, b) => a - b);
+  let bestMedianGap = 0;
+  let bestStepGaps: number[] = [];
+  let bestMatchedSteps = -1;
+  let bestCov = 1;
+  let bestSingleStepCount = 0;
+
+  for (let gi = 0; gi < sortedGaps.length; gi++) {
+    const candGap = sortedGaps[gi];
+    if (candGap < 6) continue;
+    const stepGaps: number[] = [];
+    let matchedSteps = 0;
+    let singleStepCount = 0;
+    for (const g of gaps) {
+      const mult = Math.max(1, Math.round(g / candGap));
+      if (mult <= 8 && Math.abs(g - mult * candGap) <= Math.max(2.5, candGap * 0.25)) {
+        matchedSteps++;
+        if (mult === 1) singleStepCount++;
+        stepGaps.push(g / mult);
+      } else {
+        stepGaps.push(g);
+      }
+    }
+    const mean = stepGaps.reduce((s, v) => s + v, 0) / stepGaps.length;
+    let varSum = 0;
+    for (const v of stepGaps) {
+      const d = v - mean;
+      varSum += d * d;
+    }
+    const cov = mean > 0 ? Math.sqrt(varSum / stepGaps.length) / mean : 1;
+    if (
+      matchedSteps > bestMatchedSteps ||
+      (matchedSteps === bestMatchedSteps && cov < bestCov)
+    ) {
+      bestMatchedSteps = matchedSteps;
+      bestCov = cov;
+      bestStepGaps = stepGaps;
+      bestMedianGap = candGap;
+      bestSingleStepCount = singleStepCount;
+    }
+  }
+
+  if (bestMedianGap < 6 || bestStepGaps.length === 0) {
+    return { isPeriodic: false, centers, medianGap: 0, coherence: 0 };
+  }
+  const minSingleSteps = gaps.length >= 3 ? 2 : 1;
+  const matchRatio = bestMatchedSteps / gaps.length;
+  const coherence = Math.max(0, Math.min(1, (1 - bestCov) * 0.6 + matchRatio * 0.4));
+  const isPeriodic =
+    bestSingleStepCount >= minSingleSteps &&
+    coherence >= 0.60 &&
+    bestCov <= 0.35 &&
+    matchRatio >= 0.65;
+  return { isPeriodic, centers, medianGap: bestMedianGap, coherence };
+}
+
 // ============================================================================
 // STAGE 1: LOCAL PAPER ILLUMINATION CEILING MAP (<1.5ms)
 // ============================================================================
@@ -301,16 +420,20 @@ export function stripPaperBackgroundBfsRGBA(
   const samplesB: number[] = [];
   const samplesLum: number[] = [];
   let totalSamples = 0;
+  let zeroAlphaSamples = 0;
   const steps = Math.min(16, Math.max(4, Math.min(w, h) - 2));
   const insetX = Math.min(2, Math.floor((w - 1) * 0.25));
   const insetY = Math.min(2, Math.floor((h - 1) * 0.25));
 
-  const sampleAt = (x: number, y: number) => {
+  const edgeHits = [0, 0, 0, 0];
+  const sampleAt = (x: number, y: number, edgeIdx: number) => {
     const cx = Math.max(0, Math.min(w - 1, x));
     const cy = Math.max(0, Math.min(h - 1, y));
     const o = (cy * w + cx) * 4;
     totalSamples++;
-    if (data[o + 3] > 215) {
+    const a = data[o + 3];
+    if (a === 0) zeroAlphaSamples++;
+    if (a > 215) {
       const r = data[o];
       const g = data[o + 1];
       const b = data[o + 2];
@@ -318,6 +441,7 @@ export function stripPaperBackgroundBfsRGBA(
       samplesG.push(g);
       samplesB.push(b);
       samplesLum.push(0.299 * r + 0.587 * g + 0.114 * b);
+      edgeHits[edgeIdx]++;
     }
   };
 
@@ -325,13 +449,42 @@ export function stripPaperBackgroundBfsRGBA(
     const t = steps === 1 ? 0.5 : i / (steps - 1);
     const sx = Math.round(insetX + t * (w - 1 - insetX * 2));
     const sy = Math.round(insetY + t * (h - 1 - insetY * 2));
-    sampleAt(sx, insetY);
-    sampleAt(sx, h - 1 - insetY);
-    sampleAt(insetX, sy);
-    sampleAt(w - 1 - insetX, sy);
+    sampleAt(sx, insetY, 0);
+    sampleAt(sx, h - 1 - insetY, 1);
+    sampleAt(insetX, sy, 2);
+    sampleAt(w - 1 - insetX, sy, 3);
   }
 
-  if (samplesR.length < totalSamples * 0.65) return false;
+  if (samplesR.length < totalSamples * 0.65) {
+    const minEdgeHits = Math.max(3, Math.ceil(steps * 0.25));
+    let activeEdges = 0;
+    for (let e = 0; e < 4; e++) {
+      if (edgeHits[e] >= minEdgeHits) activeEdges++;
+    }
+    if (
+      activeEdges < 3 ||
+      zeroAlphaSamples > totalSamples * 0.75 ||
+      samplesR.length < Math.max(16, Math.round(totalSamples * 0.25))
+    ) {
+      return false;
+    }
+    const cMedR = medianOf(samplesR);
+    const cMedG = medianOf(samplesG);
+    const cMedB = medianOf(samplesB);
+    const cMedLum = 0.299 * cMedR + 0.587 * cMedG + 0.114 * cMedB;
+    let sumSq = 0;
+    let coherentCnt = 0;
+    for (let i = 0; i < samplesR.length; i++) {
+      const dl = samplesLum[i] - cMedLum;
+      sumSq += dl * dl;
+      const dist = Math.hypot(samplesR[i] - cMedR, samplesG[i] - cMedG, samplesB[i] - cMedB);
+      if (Math.abs(dl) <= 32 && dist <= 48) coherentCnt++;
+    }
+    const lumStd = Math.sqrt(sumSq / samplesR.length);
+    if (lumStd > 36 || coherentCnt < samplesR.length * 0.6) {
+      return false;
+    }
+  }
 
   let bgR = medianOf(samplesR);
   let bgG = medianOf(samplesG);
@@ -392,14 +545,16 @@ export function stripPaperBackgroundBfsRGBA(
       const dq = new Int32Array(N);
       let dqh = 0;
       let dqt = 0;
+      const [bgLabL, bgLabA, bgLabB] = rgbToLab(bgR, bgG, bgB);
       const isDeskPx = (idx: number): boolean => {
         if (data[idx * 4 + 3] < 24) return true;
         if (lumArr[idx] >= 156 && satArr[idx] <= 48) return false;
         const o = idx * 4;
-        const dr = Math.abs(data[o] - bgR);
-        const dg = Math.abs(data[o + 1] - bgG);
-        const db = Math.abs(data[o + 2] - bgB);
-        return Math.abs(lumArr[idx] - bgLum) <= 52 && dr + dg + db <= 135;
+        const [l, a, b] = rgbToLab(data[o], data[o + 1], data[o + 2]);
+        const dL = l - bgLabL;
+        const chromaDist = Math.hypot(a - bgLabA, b - bgLabB);
+        const deltaE = Math.hypot(dL, chromaDist);
+        return deltaE <= 26 || (Math.abs(dL) <= 38 && chromaDist <= 18);
       };
       const seedDesk = (x: number, y: number) => {
         const idx = y * w + x;
@@ -428,7 +583,13 @@ export function stripPaperBackgroundBfsRGBA(
       if (dqt >= N * 0.04) {
         hadDeskFrame = true;
         for (let i = 0; i < N; i++) {
-          if (ds[i]) data[i * 4 + 3] = 0;
+          if (ds[i]) {
+            const o = i * 4;
+            data[o] = 0;
+            data[o + 1] = 0;
+            data[o + 2] = 0;
+            data[o + 3] = 0;
+          }
         }
         bgR = medianOf(sheetR);
         bgG = medianOf(sheetG);
@@ -485,30 +646,28 @@ export function stripPaperBackgroundBfsRGBA(
     const sat = satArr[idx];
     return lum >= Math.max(92, absMinLum - 12) && b >= r + 10 && b >= g + 3 && sat <= 98;
   };
-  const isThinBlueRulePx = (x: number, y: number): boolean => {
+  const isLocalPaperForRule = (px: number, py: number, ruleLum: number): boolean => {
+    if (px < 0 || px >= w || py < 0 || py >= h) return true;
+    const ni = py * w + px;
+    return (
+      data[ni * 4 + 3] < 24 ||
+      (lumArr[ni] >= Math.max(absMinLum, ruleLum + 3) && chromaDevOf(ni) <= maxChromaDev)
+    );
+  };
+  const isThinBlueRuleCandidate = (x: number, y: number, horiz: boolean): boolean => {
     const idx = y * w + x;
     if (!isBlueRuleColor(idx)) return false;
     const ruleLum = lumArr[idx];
-    const isLocalPaper = (px: number, py: number): boolean => {
-      if (px < 0 || px >= w || py < 0 || py >= h) return true;
-      const ni = py * w + px;
+    if (horiz) {
       return (
-        data[ni * 4 + 3] < 24 ||
-        (lumArr[ni] >= Math.max(absMinLum, ruleLum + 3) && chromaDevOf(ni) <= maxChromaDev)
+        (isLocalPaperForRule(x, y - 2, ruleLum) || isLocalPaperForRule(x, y - 3, ruleLum)) &&
+        (isLocalPaperForRule(x, y + 2, ruleLum) || isLocalPaperForRule(x, y + 3, ruleLum))
       );
-    };
-    const thinVert =
-      (isLocalPaper(x, y - 2) || isLocalPaper(x, y - 3)) &&
-      (isLocalPaper(x, y + 2) || isLocalPaper(x, y + 3));
-    const thinHoriz =
-      (isLocalPaper(x - 2, y) || isLocalPaper(x - 3, y)) &&
-      (isLocalPaper(x + 2, y) || isLocalPaper(x + 3, y));
-    const thinCross =
-      isLocalPaper(x - 2, y - 2) &&
-      isLocalPaper(x + 2, y - 2) &&
-      isLocalPaper(x - 2, y + 2) &&
-      isLocalPaper(x + 2, y + 2);
-    return thinVert || thinHoriz || thinCross;
+    }
+    return (
+      (isLocalPaperForRule(x - 2, y, ruleLum) || isLocalPaperForRule(x - 3, y, ruleLum)) &&
+      (isLocalPaperForRule(x + 2, y, ruleLum) || isLocalPaperForRule(x + 3, y, ruleLum))
+    );
   };
 
   const isThinGrayRuleCandidate = (x: number, y: number, horiz: boolean): boolean => {
@@ -544,136 +703,291 @@ export function stripPaperBackgroundBfsRGBA(
     return ltOk && rtOk;
   };
 
-  let blueRuleRows = 0;
-  let blueRuleCols = 0;
+  const blueAnchorRow = new Uint8Array(h);
+  const blueStubRow = new Uint8Array(h);
+  const grayAnchorRow = new Uint8Array(h);
+  const grayStubRow = new Uint8Array(h);
+  const blueAnchorCol = new Uint8Array(w);
+  const blueStubCol = new Uint8Array(w);
+  const grayAnchorCol = new Uint8Array(w);
+  const grayStubCol = new Uint8Array(w);
+
   const blueRuleRowMask = new Uint8Array(h);
   const blueRuleColMask = new Uint8Array(w);
   const grayRuleRowMask = new Uint8Array(h);
   const grayRuleColMask = new Uint8Array(w);
   const redMarginColMask = new Uint8Array(w);
-  let grayRuleRows = 0;
-  let grayRuleCols = 0;
   let hasRedMarginLine = false;
+
   const marginX = Math.max(8, Math.round(w * 0.22));
   const marginY = Math.max(8, Math.round(h * 0.22));
   const minRowHits = Math.max(4, Math.floor((marginX * 2) / 7));
   const minColHits = Math.max(4, Math.floor((marginY * 2) / 7));
+  const spanX0 = Math.max(2, Math.floor(w * 0.05));
+  const spanX1 = Math.min(w - 3, Math.ceil(w * 0.95));
+  const spanY0 = Math.max(2, Math.floor(h * 0.05));
+  const spanY1 = Math.min(h - 3, Math.ceil(h * 0.95));
+  const xSpanStep = w > 180 ? 3 : 2;
+  const ySpanStep = h > 180 ? 3 : 2;
+  const plainPaperFloor = bgLum - 5;
+  const plainSatCeil = bgSat + 6;
 
   for (let y = 2; y < h - 2; y++) {
+    const rowOff = y * w;
+    let bSpanHits = 0;
+    let gSpanHits = 0;
+    let spanProbes = 0;
     let bHitsL = 0;
     let bHitsR = 0;
     let gHitsL = 0;
     let gHitsR = 0;
-    let gProbesL = 0;
-    let gProbesR = 0;
-    const plainPaperFloor = bgLum - 5;
-    const plainSatCeil = bgSat + 6;
-    for (let x = 2; x < marginX; x += 3) {
-      gProbesL++;
-      const pi = y * w + x;
+    let probesL = 0;
+    let probesR = 0;
+    for (let x = spanX0; x <= spanX1; x += xSpanStep) {
+      spanProbes++;
+      const pi = rowOff + x;
       if (lumArr[pi] >= plainPaperFloor && satArr[pi] <= plainSatCeil) continue;
-      if (isThinBlueRulePx(x, y)) bHitsL++;
+      if (isThinBlueRuleCandidate(x, y, true)) bSpanHits++;
+      if (isThinGrayRuleCandidate(x, y, true)) gSpanHits++;
+    }
+    for (let x = 2; x < marginX; x += 3) {
+      probesL++;
+      const pi = rowOff + x;
+      if (lumArr[pi] >= plainPaperFloor && satArr[pi] <= plainSatCeil) continue;
+      if (isThinBlueRuleCandidate(x, y, true)) bHitsL++;
       if (isThinGrayRuleCandidate(x, y, true)) gHitsL++;
     }
     for (let x = w - marginX; x < w - 2; x += 3) {
-      gProbesR++;
-      const pi = y * w + x;
+      probesR++;
+      const pi = rowOff + x;
       if (lumArr[pi] >= plainPaperFloor && satArr[pi] <= plainSatCeil) continue;
-      if (isThinBlueRulePx(x, y)) bHitsR++;
+      if (isThinBlueRuleCandidate(x, y, true)) bHitsR++;
       if (isThinGrayRuleCandidate(x, y, true)) gHitsR++;
     }
+    if (spanProbes >= 6) {
+      if (bSpanHits / spanProbes > 0.55) blueAnchorRow[y] = 1;
+      if (gSpanHits / spanProbes > 0.55) grayAnchorRow[y] = 1;
+    }
     if (
-      gProbesL >= 3 &&
-      gProbesR >= 3 &&
-      bHitsL >= gProbesL * 0.5 &&
-      bHitsR >= gProbesR * 0.5 &&
+      probesL >= 3 &&
+      probesR >= 3 &&
+      bHitsL >= probesL * 0.5 &&
+      bHitsR >= probesR * 0.5 &&
       bHitsL + bHitsR >= Math.max(4, Math.floor((marginX * 2) / 9))
     ) {
-      blueRuleRowMask[y] = 1;
-      blueRuleRows++;
+      blueStubRow[y] = 1;
     }
     if (
-      gProbesL >= 3 &&
-      gProbesR >= 3 &&
-      gHitsL >= gProbesL * 0.55 &&
-      gHitsR >= gProbesR * 0.55 &&
+      probesL >= 3 &&
+      probesR >= 3 &&
+      gHitsL >= probesL * 0.55 &&
+      gHitsR >= probesR * 0.55 &&
       gHitsL + gHitsR >= minRowHits
     ) {
-      grayRuleRowMask[y] = 1;
-      grayRuleRows++;
+      grayStubRow[y] = 1;
     }
   }
+
   const redMarginBand = Math.max(8, Math.round(w * 0.26));
   for (let x = 2; x < w - 2; x++) {
+    let bSpanHits = 0;
+    let gSpanHits = 0;
+    let rSpanHits = 0;
+    let spanProbes = 0;
     let bHitsT = 0;
     let bHitsB = 0;
     let gHitsT = 0;
     let gHitsB = 0;
-    let gProbesT = 0;
-    let gProbesB = 0;
+    let probesT = 0;
+    let probesB = 0;
     let rHitsT = 0;
     let rHitsB = 0;
     const inSideMargin = x < redMarginBand || x > w - redMarginBand;
-    const plainPaperFloor = bgLum - 5;
-    const plainSatCeil = bgSat + 6;
-    for (let y = 2; y < marginY; y += 3) {
-      gProbesT++;
+    for (let y = spanY0; y <= spanY1; y += ySpanStep) {
+      spanProbes++;
       const pi = y * w + x;
       if (lumArr[pi] >= plainPaperFloor && satArr[pi] <= plainSatCeil) continue;
-      if (isThinBlueRulePx(x, y)) bHitsT++;
+      if (isThinBlueRuleCandidate(x, y, false)) bSpanHits++;
+      if (isThinGrayRuleCandidate(x, y, false)) gSpanHits++;
+      if (inSideMargin && isThinRedMarginCandidate(x, y)) rSpanHits++;
+    }
+    for (let y = 2; y < marginY; y += 3) {
+      probesT++;
+      const pi = y * w + x;
+      if (lumArr[pi] >= plainPaperFloor && satArr[pi] <= plainSatCeil) continue;
+      if (isThinBlueRuleCandidate(x, y, false)) bHitsT++;
       if (isThinGrayRuleCandidate(x, y, false)) gHitsT++;
       if (inSideMargin && isThinRedMarginCandidate(x, y)) rHitsT++;
     }
     for (let y = h - marginY; y < h - 2; y += 3) {
-      gProbesB++;
+      probesB++;
       const pi = y * w + x;
       if (lumArr[pi] >= plainPaperFloor && satArr[pi] <= plainSatCeil) continue;
-      if (isThinBlueRulePx(x, y)) bHitsB++;
+      if (isThinBlueRuleCandidate(x, y, false)) bHitsB++;
       if (isThinGrayRuleCandidate(x, y, false)) gHitsB++;
       if (inSideMargin && isThinRedMarginCandidate(x, y)) rHitsB++;
     }
-    if (
-      gProbesT >= 3 &&
-      gProbesB >= 3 &&
-      bHitsT >= gProbesT * 0.5 &&
-      bHitsB >= gProbesB * 0.5 &&
-      bHitsT + bHitsB >= Math.max(4, Math.floor((marginY * 2) / 9))
-    ) {
-      blueRuleColMask[x] = 1;
-      blueRuleCols++;
+    if (spanProbes >= 6) {
+      if (bSpanHits / spanProbes > 0.55) blueAnchorCol[x] = 1;
+      if (gSpanHits / spanProbes > 0.55) grayAnchorCol[x] = 1;
     }
     if (
-      gProbesT >= 3 &&
-      gProbesB >= 3 &&
-      gHitsT >= gProbesT * 0.55 &&
-      gHitsB >= gProbesB * 0.55 &&
+      probesT >= 3 &&
+      probesB >= 3 &&
+      bHitsT >= probesT * 0.5 &&
+      bHitsB >= probesB * 0.5 &&
+      bHitsT + bHitsB >= Math.max(4, Math.floor((marginY * 2) / 9))
+    ) {
+      blueStubCol[x] = 1;
+    }
+    if (
+      probesT >= 3 &&
+      probesB >= 3 &&
+      gHitsT >= probesT * 0.55 &&
+      gHitsB >= probesB * 0.55 &&
       gHitsT + gHitsB >= minColHits
     ) {
-      grayRuleColMask[x] = 1;
-      grayRuleCols++;
+      grayStubCol[x] = 1;
     }
     if (
       inSideMargin &&
-      gProbesT >= 3 &&
-      gProbesB >= 3 &&
-      rHitsT >= gProbesT * 0.55 &&
-      rHitsB >= gProbesB * 0.55
+      spanProbes >= 6 &&
+      rSpanHits / spanProbes > 0.55 &&
+      probesT >= 3 &&
+      probesB >= 3 &&
+      rHitsT >= probesT * 0.55 &&
+      rHitsB >= probesB * 0.55
     ) {
       redMarginColMask[x] = 1;
       hasRedMarginLine = true;
     }
   }
-  const isBlueRuledNotebook = blueRuleRows >= 3 || blueRuleCols >= 3;
-  const isGrayRuledNotebook = grayRuleRows >= 4 || grayRuleCols >= 4;
+
+  const blueRowLattice = evaluatePeriodicLineLattice(blueAnchorRow, h, 3);
+  const blueColLattice = evaluatePeriodicLineLattice(blueAnchorCol, w, 3);
+  const grayRowLattice = evaluatePeriodicLineLattice(grayAnchorRow, h, 4);
+  const grayColLattice = evaluatePeriodicLineLattice(grayAnchorCol, w, 4);
+
+  const populateRuleMask = (
+    dst: Uint8Array,
+    anchor: Uint8Array,
+    stub: Uint8Array,
+    lattice: { isPeriodic: boolean; centers: number[]; medianGap: number },
+    len: number
+  ) => {
+    if (!lattice.isPeriodic) return;
+    const baseC = lattice.centers[0];
+    const gap = lattice.medianGap;
+    for (let i = 0; i < len; i++) {
+      if (anchor[i] || stub[i]) {
+        dst[i] = 1;
+        continue;
+      }
+      if (gap >= 6) {
+        const k = Math.round((i - baseC) / gap);
+        if (Math.abs(i - (baseC + k * gap)) <= 1.25) {
+          dst[i] = 1;
+        }
+      }
+    }
+  };
+
+  populateRuleMask(blueRuleRowMask, blueAnchorRow, blueStubRow, blueRowLattice, h);
+  populateRuleMask(blueRuleColMask, blueAnchorCol, blueStubCol, blueColLattice, w);
+  populateRuleMask(grayRuleRowMask, grayAnchorRow, grayStubRow, grayRowLattice, h);
+  populateRuleMask(grayRuleColMask, grayAnchorCol, grayStubCol, grayColLattice, w);
+
+  const isBlueRuledNotebook = blueRowLattice.isPeriodic || blueColLattice.isPeriodic;
+  const isGrayRuledNotebook = grayRowLattice.isPeriodic || grayColLattice.isPeriodic;
   const hasAnyNotebookRule = isBlueRuledNotebook || isGrayRuledNotebook || hasRedMarginLine;
+
+  const isThinBlueRulePx = (x: number, y: number): boolean => {
+    const idx = y * w + x;
+    if (!isBlueRuleColor(idx)) return false;
+    const ruleLum = lumArr[idx];
+    const onBlueRow = isBlueRuledNotebook && blueRuleRowMask[y] === 1;
+    const onBlueCol = isBlueRuledNotebook && blueRuleColMask[x] === 1;
+    const thinVert =
+      onBlueRow &&
+      (isLocalPaperForRule(x, y - 2, ruleLum) || isLocalPaperForRule(x, y - 3, ruleLum)) &&
+      (isLocalPaperForRule(x, y + 2, ruleLum) || isLocalPaperForRule(x, y + 3, ruleLum));
+    const thinHoriz =
+      onBlueCol &&
+      (isLocalPaperForRule(x - 2, y, ruleLum) || isLocalPaperForRule(x - 3, y, ruleLum)) &&
+      (isLocalPaperForRule(x + 2, y, ruleLum) || isLocalPaperForRule(x + 3, y, ruleLum));
+    const thinCross =
+      onBlueRow &&
+      onBlueCol &&
+      isLocalPaperForRule(x - 2, y - 2, ruleLum) &&
+      isLocalPaperForRule(x + 2, y - 2, ruleLum) &&
+      isLocalPaperForRule(x - 2, y + 2, ruleLum) &&
+      isLocalPaperForRule(x + 2, y + 2, ruleLum);
+    return thinVert || thinHoriz || thinCross;
+  };
+
+  let blueRuleMedianLum = bgLum - 40;
+  let blueRuleMedianSat = 60;
+  let blueRuleMedianBR = 50;
+  if (isBlueRuledNotebook) {
+    const brLums: number[] = [];
+    const brSats: number[] = [];
+    const brBRs: number[] = [];
+    const yStep = Math.max(1, Math.floor(h / 48));
+    const xStep = Math.max(1, Math.floor(w / 48));
+    for (let y = 2; y < h - 2; y += yStep) {
+      if (!blueRuleRowMask[y]) continue;
+      for (let x = 2; x < w - 2; x += xStep) {
+        if (isThinBlueRulePx(x, y)) {
+          const idx = y * w + x;
+          const o4 = idx * 4;
+          brLums.push(lumArr[idx]);
+          brSats.push(satArr[idx]);
+          brBRs.push(data[o4 + 2] - data[o4]);
+        }
+      }
+    }
+    for (let x = 2; x < w - 2; x += xStep) {
+      if (!blueRuleColMask[x]) continue;
+      for (let y = 2; y < h - 2; y += yStep) {
+        if (isThinBlueRulePx(x, y)) {
+          const idx = y * w + x;
+          const o4 = idx * 4;
+          brLums.push(lumArr[idx]);
+          brSats.push(satArr[idx]);
+          brBRs.push(data[o4 + 2] - data[o4]);
+        }
+      }
+    }
+    if (brLums.length >= 4) {
+      blueRuleMedianLum = medianOf(brLums);
+      blueRuleMedianSat = medianOf(brSats);
+      blueRuleMedianBR = medianOf(brBRs);
+    }
+  }
+
   const isNotebookRulePx = (x: number, y: number): boolean => {
     if (!hasAnyNotebookRule) return false;
     if (isBlueRuledNotebook && (blueRuleRowMask[y] || blueRuleColMask[x]) && isThinBlueRulePx(x, y)) {
       return true;
     }
     if (isGrayRuledNotebook) {
-      if (grayRuleRowMask[y] && isThinGrayRuleCandidate(x, y, true)) return true;
-      if (grayRuleColMask[x] && isThinGrayRuleCandidate(x, y, false)) return true;
+      const onGrayRow = grayRuleRowMask[y] === 1;
+      const onGrayCol = grayRuleColMask[x] === 1;
+      if (onGrayRow && isThinGrayRuleCandidate(x, y, true)) return true;
+      if (onGrayCol && isThinGrayRuleCandidate(x, y, false)) return true;
+      if (
+        onGrayRow &&
+        onGrayCol &&
+        data[(y * w + x) * 4 + 3] >= 120 &&
+        lumArr[y * w + x] >= Math.max(132, absMinLum + 8) &&
+        chromaDevOf(y * w + x) <= 22 &&
+        isLocalPaperForRule(x - 2, y - 2, lumArr[y * w + x]) &&
+        isLocalPaperForRule(x + 2, y - 2, lumArr[y * w + x]) &&
+        isLocalPaperForRule(x - 2, y + 2, lumArr[y * w + x]) &&
+        isLocalPaperForRule(x + 2, y + 2, lumArr[y * w + x])
+      ) {
+        return true;
+      }
     }
     if (hasRedMarginLine && redMarginColMask[x] && isThinRedMarginCandidate(x, y)) return true;
     return false;
@@ -697,11 +1011,6 @@ export function stripPaperBackgroundBfsRGBA(
         chromaPass[i] = 1;
         continue;
       }
-      if (ruleMask && isNotebookRulePx(x, y)) {
-        ruleMask[i] = 1;
-        chromaPass[i] = 1;
-        continue;
-      }
       const o4 = i * 4;
       const rPx = data[o4];
       const gPx = data[o4 + 1];
@@ -717,18 +1026,82 @@ export function stripPaperBackgroundBfsRGBA(
       const m2 = (dr + dg + db) * 0.66;
       const cDev = m1 > m2 ? m1 : m2;
       if (cDev <= maxChromaDev) chromaPass[i] = 1;
+
+      // Evaluate blue-pen / blue-marker ink BEFORE notebook rules so overlapping blue strokes are protected
       let isBlueInk = false;
       if (bPx - rPx >= minRawBlueMinusRed) {
         const netBR = (bPx - rPx) - (eb - er);
         const netBG = (bPx - gPx) - (eb - eg);
         if (netBR >= 10 && netBG >= 2) {
           if (netBR >= 15 || satArr[i] >= bgSat + 12 || sampleLocalPaperCeiling(paperMap, x, y) - lum >= 5) {
-            isBlueInk = true;
-            protectedBlueMask[i] = 1;
+            const onVerifiedBlueRule =
+              isBlueRuledNotebook && (blueRuleRowMask[y] || blueRuleColMask[x]) && isThinBlueRulePx(x, y);
+            if (!onVerifiedBlueRule) {
+              isBlueInk = true;
+            } else {
+              const strongerThanRule =
+                lum < Math.max(128, blueRuleMedianLum - 18) ||
+                satArr[i] > Math.min(115, blueRuleMedianSat + 18) ||
+                bPx - rPx > blueRuleMedianBR + 22;
+              let hasOffRuleBlueNeighbor = false;
+              if (!strongerThanRule) {
+                if (x > 0 && !blueRuleRowMask[y] && !blueRuleColMask[x - 1]) {
+                  const no = (i - 1) * 4;
+                  if (data[no + 3] >= 48 && data[no + 2] - data[no] >= minRawBlueMinusRed) hasOffRuleBlueNeighbor = true;
+                }
+                if (!hasOffRuleBlueNeighbor && x + 1 < w && !blueRuleRowMask[y] && !blueRuleColMask[x + 1]) {
+                  const no = (i + 1) * 4;
+                  if (data[no + 3] >= 48 && data[no + 2] - data[no] >= minRawBlueMinusRed) hasOffRuleBlueNeighbor = true;
+                }
+                if (!hasOffRuleBlueNeighbor && y > 0 && !blueRuleRowMask[y - 1] && !blueRuleColMask[x]) {
+                  const no = (i - w) * 4;
+                  if (data[no + 3] >= 48 && data[no + 2] - data[no] >= minRawBlueMinusRed) hasOffRuleBlueNeighbor = true;
+                }
+                if (!hasOffRuleBlueNeighbor && y + 1 < h && !blueRuleRowMask[y + 1] && !blueRuleColMask[x]) {
+                  const no = (i + w) * 4;
+                  if (data[no + 3] >= 48 && data[no + 2] - data[no] >= minRawBlueMinusRed) hasOffRuleBlueNeighbor = true;
+                }
+              }
+              if (strongerThanRule || hasOffRuleBlueNeighbor) {
+                isBlueInk = true;
+              }
+            }
           }
         }
       }
-      if (lum < absMinLum || cDev > maxChromaDev || isBlueInk) {
+      if (isBlueInk) {
+        protectedBlueMask[i] = 1;
+        inkBarrier[i] = 1;
+        continue;
+      }
+
+      if (ruleMask && isNotebookRulePx(x, y)) {
+        let nearDarkStroke = false;
+        const yN0 = y >= 2 ? y - 2 : 0;
+        const yN1 = y + 2 < h ? y + 2 : h - 1;
+        const xN0 = x >= 2 ? x - 2 : 0;
+        const xN1 = x + 2 < w ? x + 2 : w - 1;
+        for (let ny = yN0; ny <= yN1 && !nearDarkStroke; ny++) {
+          const nRow = ny * w;
+          for (let nx = xN0; nx <= xN1; nx++) {
+            if (nx === x && ny === y) continue;
+            const ni = nRow + nx;
+            if (data[ni * 4 + 3] < 48) continue;
+            const nLum = lumArr[ni];
+            if (nLum < absMinLum || lum - nLum > 28) {
+              nearDarkStroke = true;
+              break;
+            }
+          }
+        }
+        if (!nearDarkStroke) {
+          ruleMask[i] = 1;
+          chromaPass[i] = 1;
+          continue;
+        }
+      }
+
+      if (lum < absMinLum || cDev > maxChromaDev) {
         inkBarrier[i] = 1;
         continue;
       }
@@ -915,9 +1288,22 @@ export function stripPaperBackgroundBfsRGBA(
       }
       if (closedBarrier[toIdx]) continue;
       if (ruleMask !== null && ruleMask[toIdx] === 1) {
-        visited[toIdx] = 1;
-        refLum[toIdx] = fromRef;
-        queue[qTail++] = toIdx;
+        const tx = toIdx % w;
+        const ty = (toIdx - tx) / w;
+        let openNeighbors = 0;
+        if (tx === 0 || !inkBarrier[toIdx - 1]) openNeighbors++;
+        if (tx === w - 1 || !inkBarrier[toIdx + 1]) openNeighbors++;
+        if (ty === 0 || !inkBarrier[toIdx - w]) openNeighbors++;
+        if (ty === h - 1 || !inkBarrier[toIdx + w]) openNeighbors++;
+        const walledHoriz =
+          tx > 0 && tx + 1 < w && closedBarrier[toIdx - 1] && closedBarrier[toIdx + 1];
+        const walledVert =
+          ty > 0 && ty + 1 < h && closedBarrier[toIdx - w] && closedBarrier[toIdx + w];
+        if (openNeighbors >= 2 && !walledHoriz && !walledVert) {
+          visited[toIdx] = 1;
+          refLum[toIdx] = fromRef;
+          queue[qTail++] = toIdx;
+        }
         continue;
       }
       const toLum = lumArr[toIdx];
@@ -937,62 +1323,930 @@ export function stripPaperBackgroundBfsRGBA(
     }
   }
 
-  let strippedCount = 0;
-  for (let i = 0; i < N; i++) {
-    if (visited[i]) {
-      if (data[i * 4 + 3] > 0) strippedCount++;
-      data[i * 4 + 3] = 0;
+  // Stage 2B: Safe drop-shadow gradient continuation & circular pastel medallion/halo peel.
+  // Strictly gated so real cartoon clothes/skin/caps inside closed ink outlines and contourless
+  // pastel/peach characters without an inner inked core are NEVER stripped.
+  const isDarkInkCorePx = (idx: number): boolean =>
+    data[idx * 4 + 3] >= 48 && lumArr[idx] < Math.min(96, bgLum * 0.44);
+
+  const computeRemainingStats = () => {
+    let fgCount = 0;
+    let darkInkCount = 0;
+    let fgMinX = w;
+    let fgMaxX = -1;
+    let fgMinY = h;
+    let fgMaxY = -1;
+    let inkMinX = w;
+    let inkMaxX = -1;
+    let inkMinY = h;
+    let inkMaxY = -1;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const idx = row + x;
+        if (visited[idx] || data[idx * 4 + 3] < 24) continue;
+        fgCount++;
+        if (x < fgMinX) fgMinX = x;
+        if (x > fgMaxX) fgMaxX = x;
+        if (y < fgMinY) fgMinY = y;
+        if (y > fgMaxY) fgMaxY = y;
+        if (isDarkInkCorePx(idx)) {
+          darkInkCount++;
+          if (x < inkMinX) inkMinX = x;
+          if (x > inkMaxX) inkMaxX = x;
+          if (y < inkMinY) inkMinY = y;
+          if (y > inkMaxY) inkMaxY = y;
+        }
+      }
     }
-  }
+    return {
+      fgCount,
+      darkInkCount,
+      fgMinX,
+      fgMaxX,
+      fgMinY,
+      fgMaxY,
+      inkMinX,
+      inkMaxX,
+      inkMinY,
+      inkMaxY,
+    };
+  };
 
-  if (strippedCount === 0) return false;
+  let remStats = computeRemainingStats();
+  const hasInkedSubject =
+    qTail > 0 &&
+    remStats.fgCount >= 64 &&
+    remStats.darkInkCount >= Math.max(24, Math.round(remStats.fgCount * 0.015)) &&
+    remStats.inkMaxX - remStats.inkMinX + 1 >= Math.max(4, (remStats.fgMaxX - remStats.fgMinX + 1) * 0.18) &&
+    remStats.inkMaxY - remStats.inkMinY + 1 >= Math.max(4, (remStats.fgMaxY - remStats.fgMinY + 1) * 0.22);
 
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const idx = row + x;
-      if (visited[idx]) continue;
-      if (protectedBlueMask[idx]) continue;
+  if (hasInkedSubject) {
+    // 2B-1: Radial / concentric low-saturation floor drop-shadow continuation (`Milo`)
+    const shadowMask = new Uint8Array(N);
+    const shadowQ = new Int32Array(N);
+    let sqH = 0;
+    let sqT = 0;
+    const minShadowLum = Math.max(82, bgLum * 0.34);
+    const shadowMaxChroma = Math.min(22, maxChromaDev + 4);
+    const shadowMaxSat = Math.min(30, bgSat + 18);
 
-      let neighborRef = 0;
-      let neighborCnt = 0;
-      if (visited[idx - 1]) {
-        neighborRef += refLum[idx - 1];
-        neighborCnt++;
-      }
-      if (visited[idx + 1]) {
-        neighborRef += refLum[idx + 1];
-        neighborCnt++;
-      }
-      if (visited[idx - w]) {
-        neighborRef += refLum[idx - w];
-        neighborCnt++;
-      }
-      if (visited[idx + w]) {
-        neighborRef += refLum[idx + w];
-        neighborCnt++;
-      }
-      if (neighborCnt === 0) continue;
+    const runShadowBfs = (strictSmooth: boolean) => {
+      sqH = 0;
+      sqT = 0;
+      shadowMask.fill(0, 0, N);
+      const inkW = Math.max(1, remStats.inkMaxX - remStats.inkMinX + 1);
+      const inkH = Math.max(1, remStats.inkMaxY - remStats.inkMinY + 1);
+      const floorStartY = Math.round(remStats.inkMinY + inkH * 0.62);
 
-      const o = idx * 4;
-      const a = data[o + 3];
-      if (a < 20) continue;
-      const lum = lumArr[idx];
-      const localRef = neighborRef / neighborCnt;
-      const relLum = lum / Math.max(1, localRef);
-      if (relLum > 0.72 && chromaPass[idx]) {
-        const strength = Math.max(0, Math.min(1, (0.94 - relLum) / 0.24));
-        data[o + 3] = Math.round(a * strength);
-        if (strength > 0.08 && strength < 0.9) {
-          data[o] = Math.max(0, Math.round(data[o] * 0.76));
-          data[o + 1] = Math.max(0, Math.round(data[o + 1] * 0.76));
-          data[o + 2] = Math.max(0, Math.round(data[o + 2] * 0.76));
+      const canEnterShadow = (toIdx: number, fromLum: number, fromVisited: boolean): boolean => {
+        if (visited[toIdx] || shadowMask[toIdx]) return false;
+        if (data[toIdx * 4 + 3] < 24) return false;
+        const toLum = lumArr[toIdx];
+        if (toLum < minShadowLum) return false;
+        if (strictSmooth) {
+          if (satArr[toIdx] > shadowMaxSat || chromaDevOf(toIdx) > shadowMaxChroma) return false;
+          const maxStepDown = fromVisited ? 22 : 24;
+          if (fromLum - toLum > maxStepDown || toLum > fromLum + 16) return false;
+          // Halt at sharp edge step into darker/colored ink or garment
+          const tx = toIdx % w;
+          const ty = (toIdx - tx) / w;
+          if (!fromVisited) {
+            if (Math.abs(toLum - fromLum) > 24) return false;
+            if (tx > 0 && !visited[toIdx - 1] && !shadowMask[toIdx - 1] && isDarkInkCorePx(toIdx - 1) && Math.abs(toLum - lumArr[toIdx - 1]) > 24 && satArr[toIdx - 1] > shadowMaxSat) return false;
+            if (tx + 1 < w && !visited[toIdx + 1] && !shadowMask[toIdx + 1] && isDarkInkCorePx(toIdx + 1) && Math.abs(toLum - lumArr[toIdx + 1]) > 24 && satArr[toIdx + 1] > shadowMaxSat) return false;
+          }
+          void ty;
+          return true;
+        } else {
+          // Strict neutral floor-apron concentric shadow fallback (for stepped drop-shadows like Milo)
+          const ty = Math.floor(toIdx / w);
+          if (ty < floorStartY) return false;
+          if (satArr[toIdx] > 10 || chromaDevOf(toIdx) > 10) return false;
+          const maxStepDown = fromVisited ? 44 : 48;
+          if (fromLum - toLum > maxStepDown || toLum > fromLum + 16) return false;
+          return true;
+        }
+      };
+
+      for (let y = 1; y < h - 1; y++) {
+        if (!strictSmooth && y < floorStartY) continue;
+        const row = y * w;
+        for (let x = 1; x < w - 1; x++) {
+          const idx = row + x;
+          if (visited[idx]) continue;
+          let visLumSum = 0;
+          let visCnt = 0;
+          for (const ni of [idx - 1, idx + 1, idx - w, idx + w]) {
+            if (visited[ni]) {
+              visLumSum += data[ni * 4 + 3] < 24 ? (refLum[ni] || bgLum) : lumArr[ni];
+              visCnt++;
+            }
+          }
+          if (visCnt > 0 && canEnterShadow(idx, visLumSum / visCnt, true)) {
+            shadowMask[idx] = 1;
+            shadowQ[sqT++] = idx;
+          }
+        }
+      }
+
+      let minShLum = 255;
+      let maxShLum = 0;
+      let sumShLum = 0;
+      let shMinX = w;
+      let shMaxX = -1;
+      let shMinY = h;
+      let shMaxY = -1;
+      while (sqH < sqT) {
+        const cur = shadowQ[sqH++];
+        const cLum = lumArr[cur];
+        if (cLum < minShLum) minShLum = cLum;
+        if (cLum > maxShLum) maxShLum = cLum;
+        sumShLum += cLum;
+        const cx = cur % w;
+        const cy = (cur - cx) / w;
+        if (cx < shMinX) shMinX = cx;
+        if (cx > shMaxX) shMaxX = cx;
+        if (cy < shMinY) shMinY = cy;
+        if (cy > shMaxY) shMaxY = cy;
+        if (cx > 0 && canEnterShadow(cur - 1, cLum, false)) { shadowMask[cur - 1] = 1; shadowQ[sqT++] = cur - 1; }
+        if (cx + 1 < w && canEnterShadow(cur + 1, cLum, false)) { shadowMask[cur + 1] = 1; shadowQ[sqT++] = cur + 1; }
+        if (cy > 0 && canEnterShadow(cur - w, cLum, false)) { shadowMask[cur - w] = 1; shadowQ[sqT++] = cur - w; }
+        if (cy + 1 < h && canEnterShadow(cur + w, cLum, false)) { shadowMask[cur + w] = 1; shadowQ[sqT++] = cur + w; }
+      }
+
+      if (sqT >= 16 && sqT < remStats.fgCount * 0.58 && remStats.fgCount - sqT >= Math.max(80, remStats.fgCount * 0.22)) {
+        const avgShLum = sumShLum / sqT;
+        const lumSpan = maxShLum - minShLum;
+        const shSpanW = shMaxX - shMinX + 1;
+        const isConcentricFloorApron =
+          shMinY >= floorStartY &&
+          shSpanW >= inkW * 0.52 &&
+          bgLum - avgShLum <= 78 &&
+          lumSpan >= 20 &&
+          shMaxY >= remStats.inkMaxY - 2 &&
+          (shMinX < remStats.inkMinX - 4 || shMaxX > remStats.inkMaxX + 4);
+        const isFlatUnderFootShadow =
+          !strictSmooth &&
+          !isConcentricFloorApron &&
+          shMinY >= remStats.inkMinY + inkH * 0.85 &&
+          shMaxY >= remStats.inkMaxY &&
+          shSpanW >= inkW * 0.52 &&
+          (shMinX < remStats.inkMinX || shMaxX > remStats.inkMaxX) &&
+          bgLum - avgShLum <= 42;
+        let isBetweenBootsFloorShadow = false;
+        if (
+          !strictSmooth &&
+          !isConcentricFloorApron &&
+          !isFlatUnderFootShadow &&
+          shMinY >= remStats.inkMinY + inkH * 0.78 &&
+          shMaxY >= remStats.inkMaxY - 4 &&
+          shSpanW < inkW * 0.52 &&
+          bgLum - avgShLum <= 44
+        ) {
+          const midShX = Math.round((shMinX + shMaxX) * 0.5);
+          const midShY = Math.round((shMinY + shMaxY) * 0.5);
+          const openTop =
+            shMinY > 0 &&
+            (visited[(shMinY - 1) * w + midShX] === 1 ||
+              (lumArr[(shMinY - 1) * w + midShX] >= bgLum - 12 &&
+                satArr[(shMinY - 1) * w + midShX] <= bgSat + 10));
+          const openBot = shMaxY + 1 < h && visited[(shMaxY + 1) * w + midShX] === 1;
+          const darkLeft = shMinX > 0 && isDarkInkCorePx(midShY * w + (shMinX - 1));
+          const darkRight = shMaxX + 1 < w && isDarkInkCorePx(midShY * w + (shMaxX + 1));
+          isBetweenBootsFloorShadow = openTop && openBot && darkLeft && darkRight;
+        }
+        const okToCommit = strictSmooth
+          ? (lumSpan >= 10 || isConcentricFloorApron)
+          : (isConcentricFloorApron || isFlatUnderFootShadow || isBetweenBootsFloorShadow);
+        if (okToCommit) {
+          let shadowEatsDarkInk = 0;
+          for (let k = 0; k < sqT; k++) {
+            if (isDarkInkCorePx(shadowQ[k])) shadowEatsDarkInk++;
+          }
+          if (shadowEatsDarkInk <= remStats.darkInkCount * 0.08) {
+            for (let k = 0; k < sqT; k++) {
+              const si = shadowQ[k];
+              visited[si] = 1;
+              refLum[si] = lumArr[si];
+            }
+            remStats = computeRemainingStats();
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    if (!runShadowBfs(true)) {
+      runShadowBfs(false);
+    }
+
+    // 2B-2: Circular / radial pastel medallion & halo shell peel (`Piko`)
+    const fgW = remStats.fgMaxX - remStats.fgMinX + 1;
+    const fgH = remStats.fgMaxY - remStats.fgMinY + 1;
+    const remHasInkedCore =
+      remStats.fgCount >= 80 &&
+      remStats.darkInkCount >= Math.max(24, Math.round(remStats.fgCount * 0.015)) &&
+      remStats.inkMaxX - remStats.inkMinX + 1 >= Math.max(4, fgW * 0.18) &&
+      remStats.inkMaxY - remStats.inkMinY + 1 >= Math.max(4, fgH * 0.22);
+
+    if (remHasInkedCore) {
+      const fgCx = (remStats.fgMinX + remStats.fgMaxX) * 0.5;
+      const fgCy = (remStats.fgMinY + remStats.fgMaxY) * 0.5;
+      const perimList: number[] = [];
+      for (let y = Math.max(1, remStats.fgMinY); y <= Math.min(h - 2, remStats.fgMaxY); y++) {
+        const row = y * w;
+        for (let x = Math.max(1, remStats.fgMinX); x <= Math.min(w - 2, remStats.fgMaxX); x++) {
+          const idx = row + x;
+          if (visited[idx] || data[idx * 4 + 3] < 24) continue;
+          if (visited[idx - 1] || visited[idx + 1] || visited[idx - w] || visited[idx + w]) {
+            perimList.push(idx);
+          }
+        }
+      }
+
+      const probeStep = Math.max(1, Math.floor(perimList.length / 128));
+      const shellR: number[] = [];
+      const shellG: number[] = [];
+      const shellB: number[] = [];
+      const shellQuads: number[] = [];
+      const probeDist: number[] = [];
+      let totalProbes = 0;
+
+      for (let pi = 0; pi < perimList.length; pi += probeStep) {
+        const bIdx = perimList[pi];
+        const bx = bIdx % w;
+        const by = (bIdx - bx) / w;
+        totalProbes++;
+        const vx = fgCx - bx;
+        const vy = fgCy - by;
+        const vLen = Math.hypot(vx, vy) || 1;
+        const ux = vx / vLen;
+        const uy = vy / vLen;
+        for (let d = 1; d <= 6; d++) {
+          const sx = Math.max(0, Math.min(w - 1, Math.round(bx + ux * d)));
+          const sy = Math.max(0, Math.min(h - 1, Math.round(by + uy * d)));
+          const sIdx = sy * w + sx;
+          if (visited[sIdx] || data[sIdx * 4 + 3] < 24) continue;
+          if (lumArr[sIdx] >= 130 && satArr[sIdx] <= 135) {
+            const so = sIdx * 4;
+            shellR.push(data[so]);
+            shellG.push(data[so + 1]);
+            shellB.push(data[so + 2]);
+            const qBit = (bx < fgCx ? 0 : 1) | (by < fgCy ? 0 : 2);
+            shellQuads.push(qBit);
+            probeDist.push(d);
+            break;
+          }
+        }
+      }
+
+      if (totalProbes >= 12 && shellR.length >= totalProbes * 0.55) {
+        const medR = medianOf(shellR);
+        const medG = medianOf(shellG);
+        const medB = medianOf(shellB);
+        let consistentCount = 0;
+        let quadMask = 0;
+        let bridgedProbes = 0;
+        let bridgedQuadMask = 0;
+        for (let i = 0; i < shellR.length; i++) {
+          const dist = Math.hypot(shellR[i] - medR, shellG[i] - medG, shellB[i] - medB);
+          if (dist <= 58) {
+            consistentCount++;
+            quadMask |= 1 << shellQuads[i];
+            if (probeDist[i] > 1) {
+              bridgedProbes++;
+              bridgedQuadMask |= 1 << shellQuads[i];
+            }
+          }
+        }
+        const quadCount =
+          ((quadMask & 1) ? 1 : 0) +
+          ((quadMask & 2) ? 1 : 0) +
+          ((quadMask & 4) ? 1 : 0) +
+          ((quadMask & 8) ? 1 : 0);
+        const bridgedQuadCount =
+          ((bridgedQuadMask & 1) ? 1 : 0) +
+          ((bridgedQuadMask & 2) ? 1 : 0) +
+          ((bridgedQuadMask & 4) ? 1 : 0) +
+          ((bridgedQuadMask & 8) ? 1 : 0);
+        const outerRingRatio = shellR.length > 0 ? bridgedProbes / shellR.length : 0;
+        const allowOuterStrokeBridge =
+          quadCount === 4 && (outerRingRatio === 0 || (bridgedQuadCount === 4 && outerRingRatio >= 0.45));
+
+        if (quadCount >= 3 && consistentCount >= shellR.length * 0.65) {
+          const isMedShellPx = (idx: number): boolean => {
+            if (visited[idx] || data[idx * 4 + 3] < 24) return false;
+            if (lumArr[idx] < 112 || satArr[idx] > 142) return false;
+            const o = idx * 4;
+            const dMed = Math.hypot(data[o] - medR, data[o + 1] - medG, data[o + 2] - medB);
+            return dMed <= 64 || chromaDevOf(idx) <= Math.max(maxChromaDev + 12, 34);
+          };
+
+          const medMask = new Uint8Array(N);
+          const bridgeMask = new Uint8Array(N);
+          const medQ = new Int32Array(N);
+          let mqH = 0;
+          let mqT = 0;
+          let usedOuterBridge = false;
+
+          for (let pi = 0; pi < perimList.length; pi++) {
+            const bIdx = perimList[pi];
+            if (medMask[bIdx]) continue;
+            if (isMedShellPx(bIdx)) {
+              medMask[bIdx] = 1;
+              medQ[mqT++] = bIdx;
+              continue;
+            }
+            if (!allowOuterStrokeBridge) continue;
+            // Bridge thin <= 5px outer circular medallion border stroke to enter the pastel shell inside
+            const bx = bIdx % w;
+            const by = (bIdx - bx) / w;
+            const vx = fgCx - bx;
+            const vy = fgCy - by;
+            const vLen = Math.hypot(vx, vy) || 1;
+            const ux = vx / vLen;
+            const uy = vy / vLen;
+            let hitStep = -1;
+            for (let d = 1; d <= 5; d++) {
+              const sx = Math.max(0, Math.min(w - 1, Math.round(bx + ux * d)));
+              const sy = Math.max(0, Math.min(h - 1, Math.round(by + uy * d)));
+              const sIdx = sy * w + sx;
+              if (isMedShellPx(sIdx)) {
+                hitStep = d;
+                break;
+              }
+            }
+            if (hitStep > 0) {
+              usedOuterBridge = true;
+              for (let d = 0; d < hitStep; d++) {
+                const sx = Math.max(0, Math.min(w - 1, Math.round(bx + ux * d)));
+                const sy = Math.max(0, Math.min(h - 1, Math.round(by + uy * d)));
+                const sIdx = sy * w + sx;
+                if (!visited[sIdx] && !medMask[sIdx] && !isMedShellPx(sIdx) && data[sIdx * 4 + 3] >= 24) {
+                  bridgeMask[sIdx] = 1;
+                }
+              }
+              const hitX = Math.max(0, Math.min(w - 1, Math.round(bx + ux * hitStep)));
+              const hitY = Math.max(0, Math.min(h - 1, Math.round(by + uy * hitStep)));
+              const hitIdx = hitY * w + hitX;
+              if (!visited[hitIdx] && !medMask[hitIdx] && data[hitIdx * 4 + 3] >= 24) {
+                medMask[hitIdx] = 1;
+                medQ[mqT++] = hitIdx;
+              }
+            }
+          }
+
+          while (mqH < mqT) {
+            const cur = medQ[mqH++];
+            const cx = cur % w;
+            const cy = (cur - cx) / w;
+            const co = cur * 4;
+            const cr = data[co];
+            const cg = data[co + 1];
+            const cb = data[co + 2];
+            for (const ni of [
+              cx > 0 ? cur - 1 : -1,
+              cx + 1 < w ? cur + 1 : -1,
+              cy > 0 ? cur - w : -1,
+              cy + 1 < h ? cur + w : -1,
+            ]) {
+              if (ni < 0 || medMask[ni] || !isMedShellPx(ni)) continue;
+              const no = ni * 4;
+              const stepDist = Math.hypot(data[no] - cr, data[no + 1] - cg, data[no + 2] - cb);
+              const ny = (ni - (ni % w)) / w;
+              const dMedNeighbor = Math.hypot(data[no] - medR, data[no + 1] - medG, data[no + 2] - medB);
+              // Bridge oval floor drop-shadows beneath wide legs/boots so enclosed between-legs paper/halo voids peel cleanly
+              const isLowerFloorShadowBridge =
+                ny >= remStats.fgMinY + fgH * 0.62 &&
+                lumArr[ni] >= 170 &&
+                lumArr[cur] >= 170 &&
+                dMedNeighbor <= 58;
+              if (stepDist <= (isLowerFloorShadowBridge ? 60 : 42)) {
+                medMask[ni] = 1;
+                medQ[mqT++] = ni;
+              }
+            }
+          }
+
+          if (usedOuterBridge) {
+            // Restrict bridged medallion mask to its single largest connected component so separate
+            // interior pockets (face + torso + legs) behind a character's ink outline are never merged.
+            const compVisited = new Uint8Array(N);
+            let bestComp: number[] = [];
+            for (let y = remStats.fgMinY; y <= remStats.fgMaxY; y++) {
+              const row = y * w;
+              for (let x = remStats.fgMinX; x <= remStats.fgMaxX; x++) {
+                const start = row + x;
+                if (!medMask[start] || compVisited[start]) continue;
+                const comp: number[] = [];
+                let cHead = 0;
+                let cTail = 0;
+                compVisited[start] = 1;
+                medQ[cTail++] = start;
+                while (cHead < cTail) {
+                  const cur = medQ[cHead++];
+                  comp.push(cur);
+                  const cx = cur % w;
+                  const cy = (cur - cx) / w;
+                  if (cx > 0 && medMask[cur - 1] && !compVisited[cur - 1]) { compVisited[cur - 1] = 1; medQ[cTail++] = cur - 1; }
+                  if (cx + 1 < w && medMask[cur + 1] && !compVisited[cur + 1]) { compVisited[cur + 1] = 1; medQ[cTail++] = cur + 1; }
+                  if (cy > 0 && medMask[cur - w] && !compVisited[cur - w]) { compVisited[cur - w] = 1; medQ[cTail++] = cur - w; }
+                  if (cy + 1 < h && medMask[cur + w] && !compVisited[cur + w]) { compVisited[cur + w] = 1; medQ[cTail++] = cur + w; }
+                }
+                if (comp.length > bestComp.length) bestComp = comp;
+              }
+            }
+            medMask.fill(0);
+            for (let k = 0; k < bestComp.length; k++) {
+              medMask[bestComp[k]] = 1;
+            }
+          }
+
+          let peeledMedCount = 0;
+          let medMinX = w;
+          let medMaxX = -1;
+          let medMinY = h;
+          let medMaxY = -1;
+          let remCount = 0;
+          let remDarkCount = 0;
+          let nonPerimDarkCount = 0;
+          let remMinX = w;
+          let remMaxX = -1;
+          let remMinY = h;
+          let remMaxY = -1;
+          let innerMinX = w;
+          let innerMaxX = -1;
+          let innerMinY = h;
+          let innerMaxY = -1;
+          let innerSeamTotal = 0;
+          let innerSeamDark = 0;
+
+          // Identify outer 5px perimeter band adjacent to visited paper so a dark circular frame
+          // stroke around a medallion doesn't cause the commit gate to reject an intact inner character.
+          const isOuterRingBand = (px: number, py: number): boolean => {
+            for (let dy = -5; dy <= 5; dy += 2) {
+              const ny = py + dy;
+              if (ny < 0 || ny >= h) return true;
+              for (let dx = -5; dx <= 5; dx += 2) {
+                const nx = px + dx;
+                if (nx < 0 || nx >= w || visited[ny * w + nx]) return true;
+              }
+            }
+            return false;
+          };
+
+          for (let y = remStats.fgMinY; y <= remStats.fgMaxY; y++) {
+            const row = y * w;
+            for (let x = remStats.fgMinX; x <= remStats.fgMaxX; x++) {
+              const idx = row + x;
+              if (visited[idx] || data[idx * 4 + 3] < 24) continue;
+              const isDark = isDarkInkCorePx(idx);
+              const inOuterBand = isOuterRingBand(x, y);
+              if (isDark && !inOuterBand) nonPerimDarkCount++;
+              if (medMask[idx]) {
+                peeledMedCount++;
+                if (x < medMinX) medMinX = x;
+                if (x > medMaxX) medMaxX = x;
+                if (y < medMinY) medMinY = y;
+                if (y > medMaxY) medMaxY = y;
+              } else if (!bridgeMask[idx]) {
+                remCount++;
+                if (isDark) remDarkCount++;
+                if (x < remMinX) remMinX = x;
+                if (x > remMaxX) remMaxX = x;
+                if (y < remMinY) remMinY = y;
+                if (y > remMaxY) remMaxY = y;
+                if (!inOuterBand) {
+                  if (x < innerMinX) innerMinX = x;
+                  if (x > innerMaxX) innerMaxX = x;
+                  if (y < innerMinY) innerMinY = y;
+                  if (y > innerMaxY) innerMaxY = y;
+                }
+                if (
+                  (x > 0 && medMask[idx - 1]) ||
+                  (x + 1 < w && medMask[idx + 1]) ||
+                  (y > 0 && medMask[idx - w]) ||
+                  (y + 1 < h && medMask[idx + w])
+                ) {
+                  innerSeamTotal++;
+                  if (isDark || lumArr[idx] < 120) innerSeamDark++;
+                }
+              }
+            }
+          }
+
+          const remW = remMaxX - remMinX + 1;
+          const remH = remMaxY - remMinY + 1;
+          const hasInnerSubject = innerMaxX >= innerMinX && innerMaxY >= innerMinY;
+          const spansOuterShell =
+            medMinX <= remStats.fgMinX + 6 &&
+            medMaxX >= remStats.fgMaxX - 6 &&
+            medMinY <= remStats.fgMinY + 6 &&
+            medMaxY >= remStats.fgMaxY - 6;
+          const surroundsInnerSubject = usedOuterBridge
+            ? hasInnerSubject &&
+              spansOuterShell &&
+              medMinX < innerMinX - 5 &&
+              medMaxX > innerMaxX + 5 &&
+              medMinY < innerMinY - 5 &&
+              medMaxY > innerMaxY + 5
+            : medMinX <= remMinX + 2 &&
+              medMaxX >= remMaxX - 2 &&
+              (medMinY <= remMinY + 2 || medMaxY >= remMaxY - 2);
+          const minInnerDark = Math.max(20, Math.round(remCount * 0.02), Math.round(nonPerimDarkCount * 0.85));
+          const innerInkSeamOk = !usedOuterBridge || (innerSeamTotal > 0 && innerSeamDark / innerSeamTotal >= 0.50);
+
+          if (
+            peeledMedCount >= remStats.fgCount * 0.08 &&
+            remCount >= Math.max(80, remStats.fgCount * 0.16) &&
+            remDarkCount >= minInnerDark &&
+            nonPerimDarkCount >= minInnerDark &&
+            remW >= fgW * 0.20 &&
+            remH >= fgH * 0.24 &&
+            remCount > remDarkCount * 1.12 &&
+            surroundsInnerSubject &&
+            innerInkSeamOk
+          ) {
+            for (let y = remStats.fgMinY; y <= remStats.fgMaxY; y++) {
+              const row = y * w;
+              for (let x = remStats.fgMinX; x <= remStats.fgMaxX; x++) {
+                const idx = row + x;
+                if (medMask[idx] || bridgeMask[idx]) {
+                  visited[idx] = 1;
+                  refLum[idx] = lumArr[idx];
+                }
+              }
+            }
+          }
         }
       }
     }
   }
 
-  return true;
+  let hasStrippedOpaque = false;
+  for (let i = 0; i < N; i++) {
+    if (visited[i] && data[i * 4 + 3] > 0) {
+      hasStrippedOpaque = true;
+      break;
+    }
+  }
+  if (!hasStrippedOpaque) return false;
+
+  const findBestFgNeighbor = (
+    cx: number,
+    cy: number,
+    pR: number,
+    pG: number,
+    pB: number
+  ): {
+    darkFound: boolean;
+    darkR: number;
+    darkG: number;
+    darkB: number;
+    darkLum: number;
+    solidFound: boolean;
+    solidR: number;
+    solidG: number;
+    solidB: number;
+    solidLum: number;
+    solidDistSq: number;
+  } => {
+    let darkFound = false;
+    let bestDarkLum = lumArr[cy * w + cx] - 12;
+    let darkR = 0;
+    let darkG = 0;
+    let darkB = 0;
+    let solidFound = false;
+    let solidR = 0;
+    let solidG = 0;
+    let solidB = 0;
+    let solidLum = 0;
+    let bestPaperDistSq = 18 * 18;
+    const y0 = cy >= 2 ? cy - 2 : 0;
+    const y1 = cy + 2 < h ? cy + 2 : h - 1;
+    const x0 = cx >= 2 ? cx - 2 : 0;
+    const x1 = cx + 2 < w ? cx + 2 : w - 1;
+    for (let ny = y0; ny <= y1; ny++) {
+      const nRow = ny * w;
+      for (let nx = x0; nx <= x1; nx++) {
+        if (nx === cx && ny === cy) continue;
+        const ni = nRow + nx;
+        if (visited[ni]) continue;
+        const no = ni * 4;
+        if (data[no + 3] < 200) continue;
+        const nr = data[no];
+        const ng = data[no + 1];
+        const nb = data[no + 2];
+        const nLum = lumArr[ni];
+        if (nLum < bestDarkLum) {
+          bestDarkLum = nLum;
+          darkR = nr;
+          darkG = ng;
+          darkB = nb;
+          darkFound = true;
+        }
+        const dSq = (nr - pR) * (nr - pR) + (ng - pG) * (ng - pG) + (nb - pB) * (nb - pB);
+        if (dSq > bestPaperDistSq) {
+          bestPaperDistSq = dSq;
+          solidR = nr;
+          solidG = ng;
+          solidB = nb;
+          solidLum = nLum;
+          solidFound = true;
+        }
+      }
+    }
+    return {
+      darkFound,
+      darkR,
+      darkG,
+      darkB,
+      darkLum: bestDarkLum,
+      solidFound,
+      solidR,
+      solidG,
+      solidB,
+      solidLum,
+      solidDistSq: bestPaperDistSq,
+    };
+  };
+
+  let softAlphaCount = 0;
+  let nonZeroFgCount = 0;
+  for (let i = 0; i < N; i++) {
+    if (visited[i]) continue;
+    const a = data[i * 4 + 3];
+    if (a > 0) {
+      nonZeroFgCount++;
+      if (a > 30 && a < 245) softAlphaCount++;
+    }
+  }
+  const isSoftMediaSubject = softAlphaCount / Math.max(1, nonZeroFgCount) > 0.25;
+
+  const unmattePaperBorderPixel = (
+    idx: number,
+    cx: number,
+    cy: number,
+    localRef: number,
+    pRIn: number,
+    pGIn: number,
+    pBIn: number,
+    newlyCleared: number[] | null,
+    protectBlueStroke = false
+  ): void => {
+    const o = idx * 4;
+    const a = data[o + 3];
+    if (a === 0) {
+      data[o] = 0;
+      data[o + 1] = 0;
+      data[o + 2] = 0;
+      return;
+    }
+    if (a < 20) {
+      data[o] = 0;
+      data[o + 1] = 0;
+      data[o + 2] = 0;
+      data[o + 3] = 0;
+      if (newlyCleared) newlyCleared.push(idx);
+      return;
+    }
+
+    if (isSoftMediaSubject) {
+      const fg = findBestFgNeighbor(cx, cy, pRIn, pGIn, pBIn);
+      if (fg.solidFound) {
+        const tAlpha = Math.max(0, Math.min(1, a / 255));
+        const blend = 0.25 * (1 - tAlpha) + 0.15;
+        data[o] = Math.max(0, Math.min(255, Math.round(data[o] + (fg.solidR - data[o]) * blend)));
+        data[o + 1] = Math.max(0, Math.min(255, Math.round(data[o + 1] + (fg.solidG - data[o + 1]) * blend)));
+        data[o + 2] = Math.max(0, Math.min(255, Math.round(data[o + 2] + (fg.solidB - data[o + 2]) * blend)));
+      }
+      return;
+    }
+
+    const lum = lumArr[idx];
+    const relLum = lum / Math.max(1, localRef);
+    if (!protectBlueStroke && relLum > 0.84 && chromaPass[idx]) {
+      data[o] = 0;
+      data[o + 1] = 0;
+      data[o + 2] = 0;
+      data[o + 3] = 0;
+      if (newlyCleared) newlyCleared.push(idx);
+      return;
+    }
+
+    const fg = findBestFgNeighbor(cx, cy, pRIn, pGIn, pBIn);
+    const pR = pRIn;
+    const pG = pGIn;
+    const pB = pBIn;
+
+    if (!protectBlueStroke && relLum > 0.72 && chromaPass[idx]) {
+      const strength = Math.max(0, Math.min(1, (0.86 - relLum) / 0.16));
+      let cover = Math.max(0.08, strength);
+      if (fg.darkFound && localRef > fg.darkLum + 20) {
+        cover = Math.max(0.05, Math.min(1, (localRef - lum) / (localRef - fg.darkLum)));
+      }
+      const newA = Math.round(a * Math.min(strength, cover));
+      if (newA <= 4) {
+        data[o] = 0;
+        data[o + 1] = 0;
+        data[o + 2] = 0;
+        data[o + 3] = 0;
+        if (newlyCleared) newlyCleared.push(idx);
+        return;
+      }
+      const invCover = 1 - cover;
+      let ur = Math.max(0, Math.min(255, Math.round((data[o] - invCover * pR) / cover)));
+      let ug = Math.max(0, Math.min(255, Math.round((data[o + 1] - invCover * pG) / cover)));
+      let ub = Math.max(0, Math.min(255, Math.round((data[o + 2] - invCover * pB) / cover)));
+      if (fg.darkFound && fg.darkLum < 120 && chromaPass[idx]) {
+        const uLum = 0.299 * ur + 0.587 * ug + 0.114 * ub;
+        if (uLum > fg.darkLum + 24) {
+          ur = fg.darkR;
+          ug = fg.darkG;
+          ub = fg.darkB;
+        }
+      }
+      data[o] = ur;
+      data[o + 1] = ug;
+      data[o + 2] = ub;
+      data[o + 3] = newA;
+    } else if (fg.darkFound && localRef > fg.darkLum + 24 && lum > fg.darkLum + 18 && (chromaPass[idx] || a < 255)) {
+      const cover = Math.max(0.08, Math.min(1, (localRef - lum) / (localRef - fg.darkLum)));
+      const newA = a === 255 ? Math.round(255 * cover) : a;
+      if (newA <= 4) {
+        data[o] = 0;
+        data[o + 1] = 0;
+        data[o + 2] = 0;
+        data[o + 3] = 0;
+        if (newlyCleared) newlyCleared.push(idx);
+        return;
+      }
+      const unmCov = a === 255 ? cover : Math.max(0.12, a / 255);
+      const invCov = 1 - unmCov;
+      let ur = Math.max(0, Math.min(255, Math.round((data[o] - invCov * pR) / unmCov)));
+      let ug = Math.max(0, Math.min(255, Math.round((data[o + 1] - invCov * pG) / unmCov)));
+      let ub = Math.max(0, Math.min(255, Math.round((data[o + 2] - invCov * pB) / unmCov)));
+      if (fg.darkLum < 120 && chromaPass[idx]) {
+        const uLum = 0.299 * ur + 0.587 * ug + 0.114 * ub;
+        if (uLum > fg.darkLum + 24) {
+          ur = fg.darkR;
+          ug = fg.darkG;
+          ub = fg.darkB;
+        }
+      }
+      data[o] = ur;
+      data[o + 1] = ug;
+      data[o + 2] = ub;
+      data[o + 3] = newA;
+    } else if (fg.solidFound || a < 255) {
+      // Colored or pre-translucent border pixels: solve out background/paper color along RGB blend segment
+      let solvedCov = a < 255 ? Math.max(0.12, a / 255) : 1;
+      let newA = a;
+      if (fg.solidFound) {
+        const vx = fg.solidR - pR;
+        const vy = fg.solidG - pG;
+        const vz = fg.solidB - pB;
+        const denom = vx * vx + vy * vy + vz * vz;
+        if (denom > 18 * 18) {
+          const ox = data[o] - pR;
+          const oy = data[o + 1] - pG;
+          const oz = data[o + 2] - pB;
+          const tProj = (ox * vx + oy * vy + oz * vz) / denom;
+          const resX = ox - tProj * vx;
+          const resY = oy - tProj * vy;
+          const resZ = oz - tProj * vz;
+          const perpDist = Math.hypot(resX, resY, resZ);
+          if (perpDist <= 28 && tProj >= 0.04 && tProj < 0.88) {
+            solvedCov = Math.max(0.08, Math.min(1, tProj));
+            if (a === 255) newA = Math.round(255 * solvedCov);
+            else solvedCov = Math.min(solvedCov, Math.max(0.08, a / 255));
+          }
+        }
+      }
+      if (newA <= 4) {
+        data[o] = 0;
+        data[o + 1] = 0;
+        data[o + 2] = 0;
+        data[o + 3] = 0;
+        if (newlyCleared) newlyCleared.push(idx);
+        return;
+      }
+      if (a < 255 || newA < a) {
+        const invCov = 1 - solvedCov;
+        data[o] = Math.max(0, Math.min(255, Math.round((data[o] - invCov * pR) / solvedCov)));
+        data[o + 1] = Math.max(0, Math.min(255, Math.round((data[o + 1] - invCov * pG) / solvedCov)));
+        data[o + 2] = Math.max(0, Math.min(255, Math.round((data[o + 2] - invCov * pB) / solvedCov)));
+        data[o + 3] = newA;
+      }
+    }
+  };
+
+  const ring1Cleared: number[] = [];
+  const ring1Unmatted: number[] = [];
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const idx = row + x;
+      if (visited[idx]) continue;
+
+      let neighborRef = 0;
+      let neighborCnt = 0;
+      let bgSumR = 0;
+      let bgSumG = 0;
+      let bgSumB = 0;
+      let bgRgbCnt = 0;
+      for (const ni of [idx - 1, idx + 1, idx - w, idx + w]) {
+        if (visited[ni]) {
+          const rLum = refLum[ni] || bgLum;
+          neighborRef += rLum;
+          neighborCnt++;
+          if (data[ni * 4 + 3] >= 48) {
+            const no = ni * 4;
+            bgSumR += data[no];
+            bgSumG += data[no + 1];
+            bgSumB += data[no + 2];
+            bgRgbCnt++;
+          }
+        }
+      }
+      if (neighborCnt === 0) continue;
+
+      const avgRef = neighborRef / neighborCnt;
+      const pR = bgRgbCnt > 0 ? bgSumR / bgRgbCnt : bgNr * avgRef;
+      const pG = bgRgbCnt > 0 ? bgSumG / bgRgbCnt : bgNg * avgRef;
+      const pB = bgRgbCnt > 0 ? bgSumB / bgRgbCnt : bgNb * avgRef;
+      const prevClearedLen = ring1Cleared.length;
+      const prevA = data[idx * 4 + 3];
+      unmattePaperBorderPixel(
+        idx,
+        x,
+        y,
+        avgRef,
+        pR,
+        pG,
+        pB,
+        ring1Cleared,
+        protectedBlueMask[idx] === 1
+      );
+      if (ring1Cleared.length === prevClearedLen && data[idx * 4 + 3] < prevA) {
+        ring1Unmatted.push(idx);
+      }
+    }
+  }
+
+  let strippedCount = 0;
+  for (let i = 0; i < N; i++) {
+    if (visited[i]) {
+      const o = i * 4;
+      if (data[o + 3] > 0) strippedCount++;
+      data[o] = 0;
+      data[o + 1] = 0;
+      data[o + 2] = 0;
+      data[o + 3] = 0;
+    }
+  }
+
+  if (ring1Cleared.length > 0 || ring1Unmatted.length > 0) {
+    for (let k = 0; k < ring1Cleared.length; k++) {
+      const idx = ring1Cleared[k];
+      visited[idx] = 1;
+      refLum[idx] = refLum[idx] || bgLum;
+      strippedCount++;
+    }
+    const seenRing2 = new Uint8Array(N);
+    const ring2Seeds = ring1Cleared.length > 0 ? [...ring1Cleared, ...ring1Unmatted] : ring1Unmatted;
+    for (let k = 0; k < ring2Seeds.length; k++) {
+      const cIdx = ring2Seeds[k];
+      const cx = cIdx % w;
+      const cy = (cIdx - cx) / w;
+      const localPaper = sampleLocalPaperCeiling(paperMap, cx, cy);
+      for (const [nx, ny] of [
+        [cx - 1, cy],
+        [cx + 1, cy],
+        [cx, cy - 1],
+        [cx, cy + 1],
+      ]) {
+        if (nx <= 0 || nx >= w - 1 || ny <= 0 || ny >= h - 1) continue;
+        const ni = ny * w + nx;
+        if (visited[ni] || seenRing2[ni] || protectedBlueMask[ni]) continue;
+        seenRing2[ni] = 1;
+        unmattePaperBorderPixel(
+          ni,
+          nx,
+          ny,
+          localPaper,
+          bgNr * localPaper,
+          bgNg * localPaper,
+          bgNb * localPaper,
+          null
+        );
+      }
+    }
+  }
+
+  return strippedCount > 0;
 }
 
 // ============================================================================
@@ -1118,6 +2372,10 @@ export function isolatePrimarySubjectRGBA(
     minY: number;
     maxX: number;
     maxY: number;
+    sumLum: number;
+    sumSat: number;
+    sumAlpha: number;
+    darkPx: number;
     minDistToPrimary: number;
   }
   const comps: CompStats[] = [];
@@ -1137,15 +2395,31 @@ export function isolatePrimarySubjectRGBA(
     let minY = h;
     let maxX = 0;
     let maxY = 0;
+    let sumLum = 0;
+    let sumSat = 0;
+    let sumAlpha = 0;
+    let darkPx = 0;
 
     while (qHead < qTail) {
       const cur = queue[qHead++];
       const cx = cur % w;
       const cy = (cur - cx) / w;
       if (fg[cur]) {
+        const o = cur * 4;
+        const r = data[o];
+        const g = data[o + 1];
+        const b = data[o + 2];
+        const a = data[o + 3];
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
         area++;
         sumX += cx;
         sumY += cy;
+        sumLum += lum;
+        sumSat += mx - mn;
+        sumAlpha += a;
+        if (lum < 128) darkPx++;
         if (cx < minX) minX = cx;
         if (cx > maxX) maxX = cx;
         if (cy < minY) minY = cy;
@@ -1177,6 +2451,10 @@ export function isolatePrimarySubjectRGBA(
       minY,
       maxX,
       maxY,
+      sumLum,
+      sumSat,
+      sumAlpha,
+      darkPx,
       minDistToPrimary: 1_000_000,
     });
   }
@@ -1207,6 +2485,7 @@ export function isolatePrimarySubjectRGBA(
 
   const primarySpan = Math.max(1, primary.maxX - primary.minX + 1, primary.maxY - primary.minY + 1);
   const keepNearRadius = Math.max(8, Math.round(primarySpan * 0.082));
+  const distScanRadius = Math.max(keepNearRadius, 14, Math.round(primarySpan * 0.55), 36);
 
   const dist = isc.dist;
   dist.fill(-1, 0, N);
@@ -1222,7 +2501,7 @@ export function isolatePrimarySubjectRGBA(
   while (qHead < qTail) {
     const cur = queue[qHead++];
     const d = dist[cur];
-    if (d >= keepNearRadius) continue;
+    if (d >= distScanRadius) continue;
     const nd = d + 1;
     const cx = cur % w;
     const cy = (cur - cx) / w;
@@ -1246,7 +2525,7 @@ export function isolatePrimarySubjectRGBA(
   }
 
   const keep = new Uint8Array(comps.length);
-  const minSpeckArea = Math.max(6, Math.round(primary.area * 0.0002));
+  const minSpeckArea = Math.max(10, Math.round(primary.area * 0.0005));
   let prunedAny = false;
 
   for (const c of comps) {
@@ -1273,21 +2552,61 @@ export function isolatePrimarySubjectRGBA(
       keep[c.id] = 1;
       continue;
     }
+    const avgLum = c.area > 0 ? c.sumLum / c.area : 255;
+    const avgSat = c.area > 0 ? c.sumSat / c.area : 0;
+    const avgAlpha = c.area > 0 ? c.sumAlpha / c.area : 0;
+    const aspectRatio = Math.max(cw, ch) / Math.max(1, Math.min(cw, ch));
+    const isElongatedProp =
+      aspectRatio >= 2.2 && (c.darkPx >= 6 || avgSat >= 32);
+    const isCloseInkProp =
+      c.minDistToPrimary <= 14 && avgLum <= 95;
     const isBorderSliver =
       touchesFrameEdge &&
       c.minDistToPrimary > 5 &&
       Math.min(cw, ch) <= 5 &&
-      c.area < primary.area * 0.012;
+      c.area < primary.area * 0.012 &&
+      !(isElongatedProp && c.minDistToPrimary <= Math.max(keepNearRadius, 24)) &&
+      !isCloseInkProp;
     const spiralMargin = Math.max(10, Math.round(w * 0.075));
     const isEdgeSpiralRing =
       (c.maxX <= spiralMargin || c.minX >= w - 1 - spiralMargin) &&
       c.minDistToPrimary > 6 &&
-      c.area < primary.area * 0.045;
+      c.area < primary.area * 0.045 &&
+      !isElongatedProp &&
+      !isCloseInkProp;
     if (isBorderSliver || isEdgeSpiralRing) {
       prunedAny = true;
       continue;
     }
-    if (c.minDistToPrimary <= keepNearRadius && (c.minDistToPrimary <= 4 || c.area >= minSpeckArea)) {
+    const isInsidePrimaryBBox =
+      c.minX >= primary.minX + 2 &&
+      c.maxX <= primary.maxX - 2 &&
+      c.minY >= primary.minY + 2 &&
+      c.maxY <= primary.maxY - 2;
+    const isBrightHalftoneSpeck =
+      !isInsidePrimaryBBox &&
+      c.darkPx === 0 &&
+      avgLum >= 168 &&
+      avgSat <= 38 &&
+      c.area < Math.max(64, Math.round(primary.area * 0.008));
+    const isFaintDetachedSmudge =
+      !isInsidePrimaryBBox &&
+      avgAlpha <= 115 &&
+      c.area <= Math.max(28, Math.round(primary.area * 0.002));
+    if (isBrightHalftoneSpeck || isFaintDetachedSmudge) {
+      prunedAny = true;
+      continue;
+    }
+    const hasInkOrColorFeature = c.darkPx > 0 || avgSat >= 42 || isInsidePrimaryBBox;
+    const propKeepRadius = isElongatedProp
+      ? Math.max(keepNearRadius, Math.round(primarySpan * 0.55), 36)
+      : isCloseInkProp
+      ? Math.max(keepNearRadius, 14)
+      : keepNearRadius;
+    if (
+      c.minDistToPrimary <= propKeepRadius &&
+      (c.area >= minSpeckArea || (c.minDistToPrimary <= 4 && hasInkOrColorFeature && c.area >= 4))
+    ) {
       keep[c.id] = 1;
       continue;
     }
@@ -1297,10 +2616,19 @@ export function isolatePrimarySubjectRGBA(
   if (!prunedAny) return false;
 
   for (let i = 0; i < N; i++) {
-    if (data[i * 4 + 3] === 0) continue;
+    const o = i * 4;
+    if (data[o + 3] === 0) {
+      data[o] = 0;
+      data[o + 1] = 0;
+      data[o + 2] = 0;
+      continue;
+    }
     const cid = labels[i];
     if (cid === -1 || !keep[cid]) {
-      data[i * 4 + 3] = 0;
+      data[o] = 0;
+      data[o + 1] = 0;
+      data[o + 2] = 0;
+      data[o + 3] = 0;
     }
   }
 
@@ -1506,6 +2834,8 @@ export function cleanClosedBodyPaperPocketsRGBA(
 
       let sumX = 0;
       let sumY = 0;
+      let pMinX = w;
+      let pMaxX = 0;
       let pMinY = h;
       let pMaxY = 0;
       let sumRelLum = 0;
@@ -1525,6 +2855,8 @@ export function cleanClosedBodyPaperPocketsRGBA(
         const cy = (cur - cx) / w;
         sumX += cx;
         sumY += cy;
+        if (cx < pMinX) pMinX = cx;
+        if (cx > pMaxX) pMaxX = cx;
         if (cy < pMinY) pMinY = cy;
         if (cy > pMaxY) pMaxY = cy;
 
@@ -1582,6 +2914,7 @@ export function cleanClosedBodyPaperPocketsRGBA(
       const areaRatio = area / primaryArea;
       if (area < 36) continue;
 
+      const pocketW = pMaxX - pMinX + 1;
       const cxNorm = (sumX / area - minX) / bw;
       const cyNorm = (sumY / area - minY) / bh;
       const minYNorm = (pMinY - minY) / bh;
@@ -1598,15 +2931,38 @@ export function cleanClosedBodyPaperPocketsRGBA(
       let reason = 'ok';
       let shouldClear = true;
 
+      const isLateralArmpitVoid =
+        thinAirBorderRatio <= 0.12 &&
+        avgWallLum < 80 &&
+        Math.abs(cxNorm - 0.5) > 0.18 &&
+        pocketW < bw * 0.28;
+      const isCollarShirt =
+        cyNorm < 0.46 && Math.abs(cxNorm - 0.5) < 0.16;
+      const isCenteredWideGarment =
+        Math.abs(cxNorm - 0.5) < 0.18 &&
+        pocketW >= bw * 0.28 &&
+        thinAirBorderRatio <= 0.12 &&
+        maxYNorm <= 0.95 &&
+        (minYNorm < 0.62 || pocketW >= bw * 0.62);
+      const isGarmentWallInterior =
+        Math.abs(cxNorm - 0.5) <= 0.22 &&
+        maxYNorm < 0.82;
+      const isLightGarment =
+        avgSat <= 20 &&
+        stdDevLum <= 26 &&
+        minYNorm >= 0.25 &&
+        !isLateralArmpitVoid &&
+        (isCollarShirt || isCenteredWideGarment || isGarmentWallInterior);
+
       if (cyNorm < 0.34 || minYNorm < 0.25) {
         shouldClear = false;
         reason = 'head-zone';
       } else if (areaRatio < 0.011 || areaRatio > 0.28) {
         shouldClear = false;
         reason = areaRatio < 0.011 ? 'too-small' : 'too-large';
-      } else if (cyNorm < 0.46 && Math.abs(cxNorm - 0.5) < 0.16) {
+      } else if (isLightGarment) {
         shouldClear = false;
-        reason = 'shirt-collar';
+        reason = 'light-garment';
       } else if (avgRelLum < 0.805 || avgSat > 20 || stdDevLum > 26) {
         shouldClear = false;
         reason = 'not-paper-texture';
@@ -1643,8 +2999,70 @@ export function cleanClosedBodyPaperPocketsRGBA(
       for (let k = 0; k < pocketIndices.length; k++) {
         const idx = pocketIndices[k];
         clearedMask[idx] = 1;
-        data[idx * 4 + 3] = 0;
+        const o = idx * 4;
+        data[o] = 0;
+        data[o + 1] = 0;
+        data[o + 2] = 0;
+        data[o + 3] = 0;
       }
+
+      const defringePocketNeighbor = (nx: number, ny: number, ceil: number, strength: number) => {
+        const ni = ny * w + nx;
+        const o = ni * 4;
+        const a = data[o + 3];
+        const newA = Math.round(a * strength);
+        if (newA <= 4) {
+          clearedMask[ni] = 1;
+          data[o] = 0;
+          data[o + 1] = 0;
+          data[o + 2] = 0;
+          data[o + 3] = 0;
+          return;
+        }
+        let bestLum = 255;
+        let fgR = 0;
+        let fgG = 0;
+        let fgB = 0;
+        let fgFound = false;
+        for (let dy = -1; dy <= 1; dy++) {
+          const sy = ny + dy;
+          if (sy < minY || sy > maxY) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const sx = nx + dx;
+            if (sx < minX || sx > maxX) continue;
+            const si = sy * w + sx;
+            if (clearedMask[si]) continue;
+            const so = si * 4;
+            if (data[so + 3] < 200) continue;
+            const sLum = 0.299 * data[so] + 0.587 * data[so + 1] + 0.114 * data[so + 2];
+            if (sLum < bestLum) {
+              bestLum = sLum;
+              fgR = data[so];
+              fgG = data[so + 1];
+              fgB = data[so + 2];
+              fgFound = true;
+            }
+          }
+        }
+        const cover = Math.max(0.08, strength);
+        const invCov = 1 - cover;
+        let ur = Math.max(0, Math.min(255, Math.round((data[o] - invCov * ceil) / cover)));
+        let ug = Math.max(0, Math.min(255, Math.round((data[o + 1] - invCov * ceil) / cover)));
+        let ub = Math.max(0, Math.min(255, Math.round((data[o + 2] - invCov * ceil) / cover)));
+        if (fgFound && bestLum < 120) {
+          const uLum = 0.299 * ur + 0.587 * ug + 0.114 * ub;
+          if (uLum > bestLum + 24) {
+            ur = fgR;
+            ug = fgG;
+            ub = fgB;
+          }
+        }
+        data[o] = ur;
+        data[o + 1] = ug;
+        data[o + 2] = ub;
+        data[o + 3] = newA;
+      };
 
       for (let k = 0; k < pocketIndices.length; k++) {
         const idx = pocketIndices[k];
@@ -1656,7 +3074,20 @@ export function cleanClosedBodyPaperPocketsRGBA(
           if (clearedMask[ni]) return;
           const o = ni * 4;
           const a = data[o + 3];
-          if (a < 24) return;
+          if (a === 0) {
+            data[o] = 0;
+            data[o + 1] = 0;
+            data[o + 2] = 0;
+            return;
+          }
+          if (a < 24) {
+            clearedMask[ni] = 1;
+            data[o] = 0;
+            data[o + 1] = 0;
+            data[o + 2] = 0;
+            data[o + 3] = 0;
+            return;
+          }
           const r = data[o];
           const g = data[o + 1];
           const b = data[o + 2];
@@ -1666,11 +3097,22 @@ export function cleanClosedBodyPaperPocketsRGBA(
           const relLum = lum / Math.max(1, ceil);
           if (relLum >= 0.71 && sat < maxPocketSat + 12) {
             clearedMask[ni] = 1;
+            data[o] = 0;
+            data[o + 1] = 0;
+            data[o + 2] = 0;
             data[o + 3] = 0;
             ring1.push(ni);
           } else if (relLum > 0.62 && sat < maxPocketSat + 12) {
-            const strength = Math.max(0, Math.min(1, (0.74 - relLum) / 0.16));
-            data[o + 3] = Math.round(a * strength);
+            if (relLum > 0.84) {
+              clearedMask[ni] = 1;
+              data[o] = 0;
+              data[o + 1] = 0;
+              data[o + 2] = 0;
+              data[o + 3] = 0;
+            } else {
+              const strength = Math.max(0, Math.min(1, (0.74 - relLum) / 0.16));
+              defringePocketNeighbor(nx, ny, ceil, strength);
+            }
           }
         };
         checkRing1(cx - 1, cy);
@@ -1689,7 +3131,20 @@ export function cleanClosedBodyPaperPocketsRGBA(
           if (clearedMask[ni]) return;
           const o = ni * 4;
           const a = data[o + 3];
-          if (a < 24) return;
+          if (a === 0) {
+            data[o] = 0;
+            data[o + 1] = 0;
+            data[o + 2] = 0;
+            return;
+          }
+          if (a < 24) {
+            clearedMask[ni] = 1;
+            data[o] = 0;
+            data[o + 1] = 0;
+            data[o + 2] = 0;
+            data[o + 3] = 0;
+            return;
+          }
           const r = data[o];
           const g = data[o + 1];
           const b = data[o + 2];
@@ -1697,9 +3152,15 @@ export function cleanClosedBodyPaperPocketsRGBA(
           const sat = Math.max(r, g, b) - Math.min(r, g, b);
           const ceil = paperMap ? sampleLocalPaperCeiling(paperMap, nx, ny) : fallbackCeil;
           const relLum = lum / Math.max(1, ceil);
-          if (relLum > 0.66 && sat < maxPocketSat + 12) {
+          if (relLum > 0.84 && sat < maxPocketSat + 12) {
+            clearedMask[ni] = 1;
+            data[o] = 0;
+            data[o + 1] = 0;
+            data[o + 2] = 0;
+            data[o + 3] = 0;
+          } else if (relLum > 0.66 && sat < maxPocketSat + 12) {
             const strength = Math.max(0, Math.min(1, (0.82 - relLum) / 0.18));
-            data[o + 3] = Math.round(a * strength);
+            defringePocketNeighbor(nx, ny, ceil, strength);
           }
         };
         featherRing2(cx - 1, cy);
@@ -1832,6 +3293,12 @@ export function enhanceInkIllustrationRGBA(
   for (let i = 0; i < N; i++) {
     const o = i * 4;
     const a = data[o + 3];
+    if (a === 0) {
+      data[o] = 0;
+      data[o + 1] = 0;
+      data[o + 2] = 0;
+      continue;
+    }
     if (a < 24) continue;
     const r = data[o];
     const g = data[o + 1];
@@ -1850,11 +3317,11 @@ export function enhanceInkIllustrationRGBA(
       if (a < 240 && p10Lum > 82) {
         data[o + 3] = Math.min(255, Math.round(a * 1.35));
       }
-    } else if (lum >= whitePoint) {
+    } else if (lum >= whitePoint && a >= 220) {
       data[o] = 250;
       data[o + 1] = 248;
       data[o + 2] = 243;
-    } else {
+    } else if (a >= 200) {
       const u = (lum - blackPoint) / span;
       const s = u * u * (3 - 2 * u);
       const targetLum = 42 + s * 204;
@@ -1954,7 +3421,11 @@ export function erasePaperPocketAtPointRGBA(
   }
 
   for (let i = 0; i < cleared.length; i++) {
-    data[cleared[i] * 4 + 3] = 0;
+    const o = cleared[i] * 4;
+    data[o] = 0;
+    data[o + 1] = 0;
+    data[o + 2] = 0;
+    data[o + 3] = 0;
   }
 
   for (let i = 0; i < cleared.length; i++) {
@@ -1972,19 +3443,201 @@ export function erasePaperPocketAtPointRGBA(
       if (visited[ni]) continue;
       const o = ni * 4;
       const a = data[o + 3];
-      if (a < 24) continue;
+      if (a === 0) {
+        data[o] = 0;
+        data[o + 1] = 0;
+        data[o + 2] = 0;
+        continue;
+      }
+      if (a < 24) {
+        data[o] = 0;
+        data[o + 1] = 0;
+        data[o + 2] = 0;
+        data[o + 3] = 0;
+        continue;
+      }
       const dr = data[o] - sr;
       const dg = data[o + 1] - sg;
       const db = data[o + 2] - sb;
       const dist = Math.sqrt(dr * dr + dg * dg + db * db);
       if (dist < tolerance * 1.65) {
         const k = Math.max(0, Math.min(1, (dist - tolerance * 0.7) / (tolerance * 0.95)));
-        data[o + 3] = Math.round(a * k);
+        const newA = Math.round(a * k);
+        if (newA <= 4) {
+          data[o] = 0;
+          data[o + 1] = 0;
+          data[o + 2] = 0;
+          data[o + 3] = 0;
+        } else {
+          const cov = Math.max(0.08, k);
+          data[o] = Math.max(0, Math.min(255, Math.round((data[o] - (1 - cov) * sr) / cov)));
+          data[o + 1] = Math.max(0, Math.min(255, Math.round((data[o + 1] - (1 - cov) * sg) / cov)));
+          data[o + 2] = Math.max(0, Math.min(255, Math.round((data[o + 2] - (1 - cov) * sb) / cov)));
+          data[o + 3] = newA;
+        }
       }
     }
   }
 
   return cleared.length;
+}
+
+export interface OptionalServerMaskMergeOptions {
+  /** Alpha/RGBA mask returned by CX43 `/api/boost/segment` (same dimensions or scaled to target) */
+  serverMaskRgba: Uint8ClampedArray;
+  maskWidth: number;
+  maskHeight: number;
+  /** Blend factor between local BFS cutout and CX43 ONNX alpha (default 0.85, preserving local sharp ink!) */
+  alphaWeight?: number;
+}
+
+/**
+ * Pure client-side mask merge seam for optional CX43 `/api/boost/segment` foreground masks.
+ * Zero network calls; preserves sharp local dark ink (`lum < 85`) inside a `2 px` dilation
+ * of the scaled server mask (`alpha > 32`) while clearing exterior clutter outside the mask.
+ */
+export function mergeOptionalServerSegmentationMaskRGBA(
+  localRgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  opts: OptionalServerMaskMergeOptions
+): boolean {
+  if (!localRgba || w <= 0 || h <= 0 || localRgba.length < w * h * 4) return false;
+  if (
+    !opts ||
+    !opts.serverMaskRgba ||
+    opts.maskWidth <= 0 ||
+    opts.maskHeight <= 0 ||
+    opts.serverMaskRgba.length < opts.maskWidth * opts.maskHeight * 4
+  ) {
+    return false;
+  }
+
+  const N = w * h;
+  const mw = opts.maskWidth;
+  const mh = opts.maskHeight;
+  const maskRgba = opts.serverMaskRgba;
+  const weight = Math.max(
+    0,
+    Math.min(1, typeof opts.alphaWeight === 'number' && Number.isFinite(opts.alphaWeight) ? opts.alphaWeight : 0.85)
+  );
+
+  const scaledAlpha = new Uint8Array(N);
+  const maskFg = new Uint8Array(N);
+  let maskFgCount = 0;
+
+  if (mw === w && mh === h) {
+    for (let i = 0; i < N; i++) {
+      const a = maskRgba[i * 4 + 3];
+      scaledAlpha[i] = a;
+      if (a > 32) {
+        maskFg[i] = 1;
+        maskFgCount++;
+      }
+    }
+  } else {
+    for (let y = 0; y < h; y++) {
+      const fy = (y / Math.max(1, h - 1)) * (mh - 1);
+      const y0 = Math.floor(fy);
+      const y1 = Math.min(mh - 1, y0 + 1);
+      const ty = fy - y0;
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const fx = (x / Math.max(1, w - 1)) * (mw - 1);
+        const x0 = Math.floor(fx);
+        const x1 = Math.min(mw - 1, x0 + 1);
+        const tx = fx - x0;
+        const a00 = maskRgba[(y0 * mw + x0) * 4 + 3];
+        const a10 = maskRgba[(y0 * mw + x1) * 4 + 3];
+        const a01 = maskRgba[(y1 * mw + x0) * 4 + 3];
+        const a11 = maskRgba[(y1 * mw + x1) * 4 + 3];
+        const top = a00 + (a10 - a00) * tx;
+        const bot = a01 + (a11 - a01) * tx;
+        const a = Math.round(top + (bot - top) * ty);
+        const idx = row + x;
+        scaledAlpha[idx] = a;
+        if (a > 32) {
+          maskFg[idx] = 1;
+          maskFgCount++;
+        }
+      }
+    }
+  }
+
+  if (maskFgCount === 0) return false;
+
+  const hDil = new Uint8Array(N);
+  const dilated = new Uint8Array(N);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const x0 = x >= 2 ? x - 2 : 0;
+      const x1 = x + 2 < w ? x + 2 : w - 1;
+      let hit = 0;
+      for (let sx = x0; sx <= x1; sx++) {
+        if (maskFg[row + sx]) {
+          hit = 1;
+          break;
+        }
+      }
+      hDil[row + x] = hit;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const y0 = y >= 2 ? y - 2 : 0;
+    const y1 = y + 2 < h ? y + 2 : h - 1;
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      let hit = 0;
+      for (let sy = y0; sy <= y1; sy++) {
+        if (hDil[sy * w + x]) {
+          hit = 1;
+          break;
+        }
+      }
+      dilated[row + x] = hit;
+    }
+  }
+
+  for (let i = 0; i < N; i++) {
+    const o = i * 4;
+    const localA = localRgba[o + 3];
+    if (localA === 0) {
+      localRgba[o] = 0;
+      localRgba[o + 1] = 0;
+      localRgba[o + 2] = 0;
+      continue;
+    }
+    if (!dilated[i]) {
+      localRgba[o] = 0;
+      localRgba[o + 1] = 0;
+      localRgba[o + 2] = 0;
+      localRgba[o + 3] = 0;
+      continue;
+    }
+    const lum = 0.299 * localRgba[o] + 0.587 * localRgba[o + 1] + 0.114 * localRgba[o + 2];
+    if (lum < 85 && localA >= 48) {
+      continue;
+    }
+    if (maskFg[i]) {
+      const targetA = Math.round(localA * (1 - weight) + Math.min(localA, scaledAlpha[i]) * weight);
+      if (targetA <= 4) {
+        localRgba[o] = 0;
+        localRgba[o + 1] = 0;
+        localRgba[o + 2] = 0;
+        localRgba[o + 3] = 0;
+      } else {
+        localRgba[o + 3] = targetA;
+      }
+    } else {
+      localRgba[o] = 0;
+      localRgba[o + 1] = 0;
+      localRgba[o + 2] = 0;
+      localRgba[o + 3] = 0;
+    }
+  }
+
+  return true;
 }
 
 function classifyArchetypeFastRGBA(
@@ -2091,13 +3744,22 @@ function computeFastSubsampledBoundsRGBA(
   let coarseHits = 0;
 
   for (let y = 0; y < h; y += stepY) {
-    const row = y * w;
+    const yEnd = Math.min(h, y + stepY);
     for (let x = 0; x < w; x += stepX) {
-      if (data[(row + x) * 4 + 3] > alphaThreshold) {
+      const xEnd = Math.min(w, x + stepX);
+      let cellMaxAlpha = 0;
+      for (let cy = y; cy < yEnd; cy++) {
+        const row = cy * w;
+        for (let cx = x; cx < xEnd; cx++) {
+          const a = data[(row + cx) * 4 + 3];
+          if (a > cellMaxAlpha) cellMaxAlpha = a;
+        }
+      }
+      if (cellMaxAlpha > alphaThreshold) {
         if (x < coarseMinX) coarseMinX = x;
-        if (x > coarseMaxX) coarseMaxX = x;
+        if (xEnd - 1 > coarseMaxX) coarseMaxX = xEnd - 1;
         if (y < coarseMinY) coarseMinY = y;
-        if (y > coarseMaxY) coarseMaxY = y;
+        if (yEnd - 1 > coarseMaxY) coarseMaxY = yEnd - 1;
         coarseHits++;
       }
     }
@@ -2107,57 +3769,69 @@ function computeFastSubsampledBoundsRGBA(
     return computeTightForegroundBoundsRGBA(data, w, h, alphaThreshold);
   }
 
-  const scanX0 = Math.max(0, coarseMinX - stepX * 2);
-  const scanX1 = Math.min(w - 1, coarseMaxX + stepX * 2);
-  const scanY0 = Math.max(0, coarseMinY - stepY * 2);
-  const scanY1 = Math.min(h - 1, coarseMaxY + stepY * 2);
+  const scanX0 = Math.max(0, coarseMinX);
+  const scanX1 = Math.min(w - 1, coarseMaxX);
+  const scanY0 = Math.max(0, coarseMinY);
+  const scanY1 = Math.min(h - 1, coarseMaxY);
 
-  let minX = coarseMinX;
-  let maxX = coarseMaxX;
-  let minY = coarseMinY;
-  let maxY = coarseMaxY;
+  let minX = scanX0;
+  let maxX = scanX1;
+  let minY = scanY0;
+  let maxY = scanY1;
 
-  for (let y = scanY0; y < coarseMinY; y++) {
+  for (let y = scanY0; y <= scanY1; y++) {
     const row = y * w;
-    let rowHits = 0;
-    for (let x = scanX0; x <= scanX1; x += 2) {
-      if (data[(row + x) * 4 + 3] > alphaThreshold && ++rowHits >= 2) {
-        minY = y;
+    let rowHit = false;
+    for (let x = scanX0; x <= scanX1; x++) {
+      if (data[(row + x) * 4 + 3] > alphaThreshold) {
+        rowHit = true;
         break;
       }
     }
-    if (minY === y) break;
+    if (rowHit) {
+      minY = y;
+      break;
+    }
   }
-  for (let y = scanY1; y > coarseMaxY; y--) {
+  for (let y = scanY1; y >= minY; y--) {
     const row = y * w;
-    let rowHits = 0;
-    for (let x = scanX0; x <= scanX1; x += 2) {
-      if (data[(row + x) * 4 + 3] > alphaThreshold && ++rowHits >= 2) {
-        maxY = y;
+    let rowHit = false;
+    for (let x = scanX0; x <= scanX1; x++) {
+      if (data[(row + x) * 4 + 3] > alphaThreshold) {
+        rowHit = true;
         break;
       }
     }
-    if (maxY === y) break;
+    if (rowHit) {
+      maxY = y;
+      break;
+    }
   }
-  for (let x = scanX0; x < coarseMinX; x++) {
-    let colHits = 0;
-    for (let y = minY; y <= maxY; y += 2) {
-      if (data[(y * w + x) * 4 + 3] > alphaThreshold && ++colHits >= 2) {
-        minX = x;
+  for (let x = scanX0; x <= scanX1; x++) {
+    let colHit = false;
+    for (let y = minY; y <= maxY; y++) {
+      if (data[(y * w + x) * 4 + 3] > alphaThreshold) {
+        colHit = true;
         break;
       }
     }
-    if (minX === x) break;
+    if (colHit) {
+      minX = x;
+      break;
+    }
   }
-  for (let x = scanX1; x > coarseMaxX; x--) {
-    let colHits = 0;
-    for (let y = minY; y <= maxY; y += 2) {
-      if (data[(y * w + x) * 4 + 3] > alphaThreshold && ++colHits >= 2) {
-        maxX = x;
+  for (let x = scanX1; x >= minX; x--) {
+    let colHit = false;
+    for (let y = minY; y <= maxY; y++) {
+      if (data[(y * w + x) * 4 + 3] > alphaThreshold) {
+        colHit = true;
         break;
       }
     }
-    if (maxX === x) break;
+    if (colHit) {
+      maxX = x;
+      break;
+    }
   }
 
   const bw = Math.max(1, maxX - minX + 1);
@@ -2203,29 +3877,53 @@ function analyzeSubrectAnatomyFast(
     _fastSubRgbaScratch = new Uint8ClampedArray(need);
   }
   const subRgba = _fastSubRgbaScratch.subarray(0, need);
-  if ((srcData.byteOffset & 3) === 0) {
+  if (subStep === 1 && (srcData.byteOffset & 3) === 0) {
     const src32 = new Uint32Array(srcData.buffer, srcData.byteOffset, srcData.byteLength >> 2);
     const dst32 = new Uint32Array(subRgba.buffer, subRgba.byteOffset, aw * ah);
     for (let ay = 0; ay < ah; ay++) {
-      const sy = originY + Math.min(subH - 1, ay * subStep);
+      const sy = originY + Math.min(subH - 1, ay);
       const sRow = sy * srcStrideW;
       const dRow = ay * aw;
       for (let ax = 0; ax < aw; ax++) {
-        dst32[dRow + ax] = src32[sRow + originX + Math.min(subW - 1, ax * subStep)];
+        dst32[dRow + ax] = src32[sRow + originX + Math.min(subW - 1, ax)];
       }
     }
   } else {
     for (let ay = 0; ay < ah; ay++) {
-      const sy = originY + Math.min(subH - 1, ay * subStep);
-      const sRow = sy * srcStrideW;
+      const sy0 = Math.min(subH - 1, ay * subStep);
+      const sy1 = Math.min(subH, sy0 + subStep);
       const dRow = ay * aw;
       for (let ax = 0; ax < aw; ax++) {
-        const sOff = (sRow + originX + Math.min(subW - 1, ax * subStep)) * 4;
+        const sx0 = Math.min(subW - 1, ax * subStep);
+        const sx1 = Math.min(subW, sx0 + subStep);
+        let bestOff = ((originY + sy0) * srcStrideW + (originX + sx0)) * 4;
+        if (subStep > 1) {
+          let bestAlpha = -1;
+          let bestLum = 256;
+          for (let ly = sy0; ly < sy1; ly++) {
+            const sRow = (originY + ly) * srcStrideW;
+            for (let lx = sx0; lx < sx1; lx++) {
+              const o = (sRow + originX + lx) * 4;
+              const a = srcData[o + 3];
+              if (a > bestAlpha) {
+                bestAlpha = a;
+                bestLum = 0.299 * srcData[o] + 0.587 * srcData[o + 1] + 0.114 * srcData[o + 2];
+                bestOff = o;
+              } else if (a === bestAlpha && a > 0) {
+                const lum = 0.299 * srcData[o] + 0.587 * srcData[o + 1] + 0.114 * srcData[o + 2];
+                if (lum < bestLum) {
+                  bestLum = lum;
+                  bestOff = o;
+                }
+              }
+            }
+          }
+        }
         const dOff = (dRow + ax) * 4;
-        subRgba[dOff] = srcData[sOff];
-        subRgba[dOff + 1] = srcData[sOff + 1];
-        subRgba[dOff + 2] = srcData[sOff + 2];
-        subRgba[dOff + 3] = srcData[sOff + 3];
+        subRgba[dOff] = srcData[bestOff];
+        subRgba[dOff + 1] = srcData[bestOff + 1];
+        subRgba[dOff + 2] = srcData[bestOff + 2];
+        subRgba[dOff + 3] = srcData[bestOff + 3];
       }
     }
   }
@@ -2417,6 +4115,17 @@ export function prepareCharacterCanvas(
     strippedPaper && opts?.enhanceInk !== false
       ? enhanceInkIllustrationRGBA(im.data, sw, sh)
       : false;
+
+  if (strippedPaper || isolatedPrimary || cleanedPockets > 0) {
+    const d = im.data;
+    for (let o = 0; o + 3 < d.length; o += 4) {
+      if (d[o + 3] === 0) {
+        d[o] = 0;
+        d[o + 1] = 0;
+        d[o + 2] = 0;
+      }
+    }
+  }
 
   const bounds = computeFastSubsampledBoundsRGBA(im.data, sw, sh);
   if (bounds.empty) {

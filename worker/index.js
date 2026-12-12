@@ -2562,6 +2562,43 @@ function sanitizeDirectedScreenplay(raw, actors, fallbackTitle) {
   };
 }
 
+const AI_SIDE_GUIDE_TIMEOUT_MS = 14_000;
+
+async function fetchWithBoundedTimeout(targetUrl, init, timeoutMs = AI_SIDE_GUIDE_TIMEOUT_MS) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timer = null;
+  try {
+    return await Promise.race([
+      fetch(targetUrl, ctrl ? { ...init, signal: ctrl.signal } : init),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          try {
+            ctrl?.abort();
+          } catch {
+            // ignore
+          }
+          const timeoutErr = new Error('AI_REQUEST_TIMEOUT');
+          timeoutErr.code = 'ai_timeout';
+          reject(timeoutErr);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function isAiTimeoutError(err) {
+  return (
+    err?.code === 'ai_timeout' ||
+    err?.name === 'AbortError' ||
+    err?.name === 'TimeoutError' ||
+    String(err?.message || '').includes('TIMEOUT')
+  );
+}
+
 async function handleAi(request, url, env) {
   const path = url.pathname;
 
@@ -2599,11 +2636,18 @@ async function handleAi(request, url, env) {
   // POST /api/ai/direct-film — Single-Command Multi-Actor 2.5D Film Director (0 pixels altered!)
   if (request.method === 'POST' && path === '/api/ai/direct-film') {
     const body = await readBoundedJson(request, 36_000);
+    const locale = body?.locale === 'en' ? 'en' : 'tr';
     const prompt = String(body?.prompt || '').trim().slice(0, 900);
     if (prompt.length < 3) {
-      return json({ ok: false, error: 'Lütfen kısa bir sahne fikri yaz.' }, 400);
+      return json(
+        {
+          ok: false,
+          code: 'invalid_prompt',
+          error: locale === 'en' ? 'Please write a short scene idea.' : 'Lütfen kısa bir sahne fikri yaz.',
+        },
+        400
+      );
     }
-    const locale = body?.locale === 'en' ? 'en' : 'tr';
     const rawActors = Array.isArray(body?.actors) ? body.actors.slice(0, 6) : [];
     const actors =
       rawActors.length > 0
@@ -2636,28 +2680,108 @@ Schema:
 
     // Optional BYOK path ($0 server cost, key is NEVER stored or logged!)
     if (byokKey.length >= 20) {
-      const gRes = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': byokKey,
-          'Api-Revision': '2026-05-20',
-        },
-        body: JSON.stringify({
-          model: 'gemini-3.8-flash-lite',
-          input: `${systemPrompt}\n\nUSER STORY:\n${prompt}`,
-        }),
-      });
-      if (!gRes.ok) {
-        return json({ ok: false, code: 'byok_error', error: 'Kişisel yapay zekâ anahtarı yanıt vermedi.' }, 502);
+      let gRes;
+      try {
+        gRes = await fetchWithBoundedTimeout(
+          'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': byokKey,
+            },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: 'user',
+                  parts: [{ text: `${systemPrompt}\n\nUSER STORY:\n${prompt}` }],
+                },
+              ],
+              generationConfig: {
+                responseMimeType: 'application/json',
+              },
+            }),
+          },
+          AI_SIDE_GUIDE_TIMEOUT_MS
+        );
+      } catch (byokErr) {
+        if (isAiTimeoutError(byokErr)) {
+          return json(
+            {
+              ok: false,
+              code: 'ai_timeout',
+              error:
+                locale === 'en'
+                  ? 'AI director request timed out. Please try again.'
+                  : 'AI yönetmen isteği zaman aşımına uğradı. Lütfen tekrar dene.',
+            },
+            504
+          );
+        }
+        return json(
+          {
+            ok: false,
+            code: 'byok_error',
+            error:
+              locale === 'en'
+                ? 'Personal AI key did not respond.'
+                : 'Kişisel yapay zekâ anahtarı yanıt vermedi.',
+          },
+          502
+        );
       }
-      const gJson = await gRes.json();
+      if (!gRes.ok) {
+        return json(
+          {
+            ok: false,
+            code: 'byok_error',
+            error:
+              locale === 'en'
+                ? 'Personal AI key did not respond.'
+                : 'Kişisel yapay zekâ anahtarı yanıt vermedi.',
+          },
+          502
+        );
+      }
+      let gJson = null;
+      try {
+        gJson = await gRes.json();
+      } catch {
+        return json(
+          {
+            ok: false,
+            code: 'parse_error',
+            error:
+              locale === 'en'
+                ? 'Screenplay could not be formatted.'
+                : 'Senaryo biçimlendirilemedi.',
+          },
+          502
+        );
+      }
+      const candidateParts = gJson?.candidates?.[0]?.content?.parts;
       const textOut =
+        (Array.isArray(candidateParts)
+          ? candidateParts
+              .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+              .filter(Boolean)
+              .join('\n')
+          : '') ||
         gJson?.outputs?.find((o) => typeof o?.text === 'string')?.text ||
         JSON.stringify(gJson);
       const parsed = extractFirstJsonObject(textOut);
       if (!parsed || !Array.isArray(parsed.shots) || parsed.shots.length === 0) {
-        return json({ ok: false, code: 'parse_error', error: 'Senaryo biçimlendirilemedi.' }, 502);
+        return json(
+          {
+            ok: false,
+            code: 'parse_error',
+            error:
+              locale === 'en'
+                ? 'Screenplay could not be formatted.'
+                : 'Senaryo biçimlendirilemedi.',
+          },
+          502
+        );
       }
       return json({
         ok: true,
@@ -2704,14 +2828,26 @@ Schema:
 
     let aiResp = null;
     try {
-      aiResp = await env.AI.run(AI_MODEL_DIRECTOR, {
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: prompt },
-        ],
-        max_tokens: 1400,
-        temperature: 0.45,
-      });
+      let aiTimer = null;
+      try {
+        aiResp = await Promise.race([
+          env.AI.run(AI_MODEL_DIRECTOR, {
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: prompt },
+            ],
+            max_tokens: 1400,
+            temperature: 0.45,
+          }),
+          new Promise((_, reject) => {
+            aiTimer = setTimeout(() => reject(new Error('AI_DIRECTOR_TIMEOUT')), 5_000);
+          }),
+        ]);
+      } finally {
+        if (aiTimer !== null) {
+          clearTimeout(aiTimer);
+        }
+      }
     } catch {
       return json(
         {
@@ -2772,9 +2908,20 @@ Schema:
   // POST /api/ai/side-guide — Strictly OPTIONAL Side/Back Guide (FLUX.2 Klein 9B + SHA-256 Cache + $19 Cap!)
   if (request.method === 'POST' && path === '/api/ai/side-guide') {
     const body = await readBoundedJson(request, 760_000);
+    const locale = body?.locale === 'en' ? 'en' : 'tr';
     const imgParsed = parseDataUrlBytes(body?.imageDataUrl);
     if (!imgParsed) {
-      return json({ ok: false, error: 'Geçerli bir karakter görseli gerekli.' }, 400);
+      return json(
+        {
+          ok: false,
+          code: 'invalid_image',
+          error:
+            locale === 'en'
+              ? 'A valid character image is required.'
+              : 'Geçerli bir karakter görseli gerekli.',
+        },
+        400
+      );
     }
     const creatureClass = String(body?.creatureClass || 'humanoid').slice(0, 28);
     const targetAngle = ['side', 'back', 'threeQuarter'].includes(String(body?.targetAngle))
@@ -2827,33 +2974,94 @@ Schema:
       const nanoPrompt = byokFullTurnaround
         ? `Create a 4-panel horizontal character turnaround sheet (Front, Three-Quarter Right, Right Side Profile, Back) of this EXACT hand-drawn character, preserving every line, color, and proportion identically on pure white background with matching head and foot alignment.`
         : guidePrompt;
-      const gRes = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': byokKey,
-          'Api-Revision': '2026-05-20',
-        },
-        body: JSON.stringify({
-          model: 'gemini-nano-banana-2.1',
-          input: [
-            { type: 'image', data: imgParsed.b64, mime_type: imgParsed.mime },
-            { type: 'text', text: nanoPrompt },
-          ],
-          response_format: {
-            type: 'image',
-            aspect_ratio: byokFullTurnaround ? '4:1' : '1:1',
-            image_size: byokFullTurnaround ? '2K' : '1K',
+      let gRes;
+      try {
+        gRes = await fetchWithBoundedTimeout(
+          'https://generativelanguage.googleapis.com/v1beta/interactions',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': byokKey,
+              'Api-Revision': '2026-05-20',
+            },
+            body: JSON.stringify({
+              model: 'gemini-nano-banana-2.1',
+              input: [
+                { type: 'image', data: imgParsed.b64, mime_type: imgParsed.mime },
+                { type: 'text', text: nanoPrompt },
+              ],
+              response_format: {
+                type: 'image',
+                aspect_ratio: byokFullTurnaround ? '4:1' : '1:1',
+                image_size: byokFullTurnaround ? '2K' : '1K',
+              },
+            }),
           },
-        }),
-      });
-      if (!gRes.ok) {
-        return json({ ok: false, code: 'byok_error', error: 'Kişisel yapay zekâ görsel anahtarı yanıt vermedi.' }, 502);
+          AI_SIDE_GUIDE_TIMEOUT_MS
+        );
+      } catch (byokErr) {
+        if (isAiTimeoutError(byokErr)) {
+          return json(
+            {
+              ok: false,
+              code: 'ai_timeout',
+              error:
+                locale === 'en'
+                  ? 'AI side-guide request timed out. Please try again.'
+                  : 'AI taslak isteği zaman aşımına uğradı. Lütfen tekrar dene.',
+            },
+            504
+          );
+        }
+        return json(
+          {
+            ok: false,
+            code: 'byok_error',
+            error:
+              locale === 'en'
+                ? 'Personal AI image key did not respond.'
+                : 'Kişisel yapay zekâ görsel anahtarı yanıt vermedi.',
+          },
+          502
+        );
       }
-      const gJson = await gRes.json();
+      if (!gRes.ok) {
+        return json(
+          {
+            ok: false,
+            code: 'byok_error',
+            error:
+              locale === 'en'
+                ? 'Personal AI image key did not respond.'
+                : 'Kişisel yapay zekâ görsel anahtarı yanıt vermedi.',
+          },
+          502
+        );
+      }
+      let gJson = null;
+      try {
+        gJson = await gRes.json();
+      } catch {
+        return json(
+          {
+            ok: false,
+            code: 'empty_image',
+            error: locale === 'en' ? 'Could not obtain draft image.' : 'Görsel taslak alınamadı.',
+          },
+          502
+        );
+      }
       const imgOut = (gJson?.outputs || []).find((o) => o?.type === 'image' && o?.data);
       if (!imgOut?.data) {
-        return json({ ok: false, code: 'empty_image', error: 'Görsel taslak alınamadı.' }, 502);
+        return json(
+          {
+            ok: false,
+            code: 'empty_image',
+            error: locale === 'en' ? 'Could not obtain draft image.' : 'Görsel taslak alınamadı.',
+          },
+          502
+        );
       }
       const safeByokMime =
         imgOut.mime_type === 'image/jpeg' || imgOut.mime_type === 'image/webp'
@@ -2868,8 +3076,18 @@ Schema:
       });
     }
 
-    if (!env.AI) {
-      return json({ ok: false, code: 'ai_unavailable', error: 'AI taslak servisi şu an çevrimdışı.' }, 503);
+    if (!env.AI || typeof env.AI.run !== 'function') {
+      return json(
+        {
+          ok: false,
+          code: 'ai_unavailable',
+          error:
+            locale === 'en'
+              ? 'AI side-guide service is currently offline.'
+              : 'AI taslak servisi şu an çevrimdışı.',
+        },
+        503
+      );
     }
 
     // 3) Secondary per-IP daily defence + atomic $19.00 circuit breaker reservation BEFORE env.AI.run!
@@ -2886,7 +3104,10 @@ Schema:
         {
           ok: false,
           code: 'daily_limit',
-          error: 'Günlük AI taslak hakkı doldu. Elle çizim, çoklu poz ve film motoru sınırsız açık!',
+          error:
+            locale === 'en'
+              ? 'Daily AI guide allowance reached. Hand drawing, multi-angle & film studio stay unlimited!'
+              : 'Günlük AI taslak hakkı doldu. Elle çizim, çoklu poz ve film motoru sınırsız açık!',
         },
         429
       );
@@ -2905,7 +3126,10 @@ Schema:
         {
           ok: false,
           code: guard.reason,
-          error: 'Günlük AI taslak hakkı doldu. Elle çizim, çoklu poz ve film motoru sınırsız açık!',
+          error:
+            locale === 'en'
+              ? 'Daily AI guide allowance reached. Hand drawing, multi-angle & film studio stay unlimited!'
+              : 'Günlük AI taslak hakkı doldu. Elle çizim, çoklu poz ve film motoru sınırsız açık!',
         },
         429
       );
@@ -2918,12 +3142,60 @@ Schema:
     form.append('width', '1024');
     form.append('height', '1024');
     const formRes = new Response(form);
-    const aiResp = await env.AI.run(AI_MODEL_SIDE_GUIDE, {
-      multipart: {
-        body: formRes.body,
-        contentType: formRes.headers.get('content-type'),
-      },
-    });
+    let aiResp = null;
+    let aiTimer = null;
+    try {
+      aiResp = await Promise.race([
+        (async () => {
+          const raw = await env.AI.run(AI_MODEL_SIDE_GUIDE, {
+            multipart: {
+              body: formRes.body,
+              contentType: formRes.headers.get('content-type'),
+            },
+          });
+          if (raw && typeof raw.getReader === 'function') {
+            return new Uint8Array(await new Response(raw).arrayBuffer());
+          }
+          return raw;
+        })(),
+        new Promise((_, reject) => {
+          aiTimer = setTimeout(() => {
+            const timeoutErr = new Error('AI_SIDE_GUIDE_TIMEOUT');
+            timeoutErr.code = 'ai_timeout';
+            reject(timeoutErr);
+          }, AI_SIDE_GUIDE_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (aiErr) {
+      if (isAiTimeoutError(aiErr)) {
+        return json(
+          {
+            ok: false,
+            code: 'ai_timeout',
+            error:
+              locale === 'en'
+                ? 'AI side-guide request timed out. Please try again.'
+                : 'AI taslak isteği zaman aşımına uğradı. Lütfen tekrar dene.',
+          },
+          504
+        );
+      }
+      return json(
+        {
+          ok: false,
+          code: 'ai_unavailable',
+          error:
+            locale === 'en'
+              ? 'AI side-guide service is temporarily unavailable.'
+              : 'AI taslak servisi şu an geçici olarak kullanılamıyor.',
+        },
+        503
+      );
+    } finally {
+      if (aiTimer !== null) {
+        clearTimeout(aiTimer);
+      }
+    }
 
     let outB64 = '';
     let outMime = 'image/png';
@@ -2934,14 +3206,18 @@ Schema:
       const u8 = aiResp instanceof Uint8Array ? aiResp : new Uint8Array(aiResp);
       outB64 = bytesToBase64(u8);
       outMime = u8[0] === 0xff && u8[1] === 0xd8 ? 'image/jpeg' : 'image/png';
-    } else if (aiResp && typeof aiResp.getReader === 'function') {
-      const buf = new Uint8Array(await new Response(aiResp).arrayBuffer());
-      outB64 = bytesToBase64(buf);
-      outMime = buf[0] === 0xff && buf[1] === 0xd8 ? 'image/jpeg' : 'image/png';
     }
 
     if (!outB64) {
-      return json({ ok: false, code: 'empty_image', error: 'AI taslak üretilemedi.' }, 502);
+      return json(
+        {
+          ok: false,
+          code: 'empty_image',
+          error:
+            locale === 'en' ? 'Could not generate AI draft image.' : 'AI taslak üretilemedi.',
+        },
+        502
+      );
     }
 
     // Cache compactly in D1 if <= 680 KB base64 (well under D1's 1 MB row limit!)
@@ -3146,6 +3422,634 @@ async function handleShare(request, url, env) {
   return json({ error: 'Bulunamadı' }, 404);
 }
 
+// ============================================================================
+// Faz 8: Hybrid Boost, Safari <26 Mux, R2 Artifact Vault & Queue Consumer
+// (Strict D1 <= 12 bind-parameter invariant on every statement)
+// ============================================================================
+
+const BOOST_RECIPE_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB Recipe-JSON ceiling
+const BOOST_ASSET_MAX_BYTES = 32 * 1024 * 1024; // 32 MiB asset / mux upload ceiling
+const BOOST_RUNPOD_MONTHLY_CAP_USD = 8.50;
+const BOOST_MODAL_MONTHLY_CAP_USD = 27.50;
+const BOOST_JOB_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+
+function normalizeBackendUrl(raw) {
+  return String(raw || '').trim().replace(/\/+$/, '');
+}
+
+function selectBoostProvider(env) {
+  if (!env?.BOOST_QUEUE || typeof env.BOOST_QUEUE.send !== 'function') {
+    return null;
+  }
+  if (normalizeBackendUrl(env?.HETZNER_TUNNEL_URL)) return 'hetzner';
+  if (normalizeBackendUrl(env?.MODAL_ENDPOINT_URL)) return 'modal';
+  if (normalizeBackendUrl(env?.RUNPOD_ENDPOINT_URL)) return 'runpod';
+  return null;
+}
+
+function resolveBoostEndpoint(env, provider) {
+  if (provider === 'hetzner') {
+    const base = normalizeBackendUrl(env?.HETZNER_TUNNEL_URL);
+    return base ? `${base}/api/v1/boost/render` : null;
+  }
+  if (provider === 'modal') {
+    return normalizeBackendUrl(env?.MODAL_ENDPOINT_URL) || null;
+  }
+  if (provider === 'runpod') {
+    return normalizeBackendUrl(env?.RUNPOD_ENDPOINT_URL) || null;
+  }
+  return null;
+}
+
+async function reserveBoostBudget(env, provider, estCostUsd, nowMs) {
+  if (!env?.DB || (provider !== 'runpod' && provider !== 'modal')) {
+    return { allowed: true, provider };
+  }
+
+  const { monthKey } = utcDayAndMonthKeys(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const ensured = await tryOptionalD1Query(
+    env.DB,
+    (db) =>
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO boost_monthly_budget
+           (month_key, runpod_spent_usd, runpod_cap_usd, modal_spent_usd, modal_soft_cap_usd, updated_at)
+           VALUES (?, 0, ?, 0, ?, ?)`
+        )
+        .bind(monthKey, BOOST_RUNPOD_MONTHLY_CAP_USD, BOOST_MODAL_MONTHLY_CAP_USD, nowIso)
+        .run(),
+    null
+  );
+
+  if (ensured === null) {
+    // Table absent in lightweight unit-test mock D1
+    return { allowed: true, provider };
+  }
+
+  const tryReserve = async (targetProvider) => {
+    const sql =
+      targetProvider === 'runpod'
+        ? `UPDATE boost_monthly_budget
+           SET runpod_spent_usd = runpod_spent_usd + ?, updated_at = ?
+           WHERE month_key = ? AND runpod_spent_usd + ? <= runpod_cap_usd`
+        : `UPDATE boost_monthly_budget
+           SET modal_spent_usd = modal_spent_usd + ?, updated_at = ?
+           WHERE month_key = ? AND modal_spent_usd + ? <= modal_soft_cap_usd`;
+    const res = await env.DB.prepare(sql)
+      .bind(estCostUsd, nowIso, monthKey, estCostUsd)
+      .run();
+    const changes = Number(res?.meta?.changes ?? res?.changes ?? 0);
+    return changes > 0;
+  };
+
+  if (await tryReserve(provider)) {
+    return { allowed: true, provider };
+  }
+
+  if (provider === 'runpod' && normalizeBackendUrl(env?.MODAL_ENDPOINT_URL)) {
+    if (await tryReserve('modal')) {
+      return { allowed: true, provider: 'modal' };
+    }
+  } else if (provider === 'modal' && normalizeBackendUrl(env?.RUNPOD_ENDPOINT_URL)) {
+    if (await tryReserve('runpod')) {
+      return { allowed: true, provider: 'runpod' };
+    }
+  }
+
+  return { allowed: false, reason: `${provider}_monthly_budget_exhausted` };
+}
+
+async function refundBoostBudget(env, provider, estCostUsd, nowMs = Date.now()) {
+  if (!env?.DB || (provider !== 'runpod' && provider !== 'modal')) return;
+  const amount = Number(estCostUsd);
+  if (!Number.isFinite(amount) || amount <= 0) return;
+
+  const { monthKey } = utcDayAndMonthKeys(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const sql =
+    provider === 'runpod'
+      ? `UPDATE boost_monthly_budget
+         SET runpod_spent_usd = MAX(0, runpod_spent_usd - ?), updated_at = ?
+         WHERE month_key = ?`
+      : `UPDATE boost_monthly_budget
+         SET modal_spent_usd = MAX(0, modal_spent_usd - ?), updated_at = ?
+         WHERE month_key = ?`;
+
+  await tryOptionalD1Query(
+    env.DB,
+    (db) => db.prepare(sql).bind(amount, nowIso, monthKey).run(),
+    null
+  );
+}
+
+function extractBoostJobId(pathname) {
+  if (pathname.startsWith('/api/boost/status/')) {
+    return decodeURIComponent(pathname.slice('/api/boost/status/'.length)).trim();
+  }
+  if (pathname.startsWith('/api/boost/jobs/')) {
+    return decodeURIComponent(pathname.slice('/api/boost/jobs/'.length)).trim();
+  }
+  return '';
+}
+
+async function handleBoost(request, url, env) {
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+
+  if (
+    request.method === 'POST' &&
+    (url.pathname === '/api/boost/submit' || url.pathname === '/api/boost/render')
+  ) {
+    if (!verifyShareOriginIfPresent(request, url)) {
+      return json({ error: 'Cross-site request rejected' }, 403);
+    }
+
+    const actor = await resolveAiActorIdentity(request, env);
+    const rate = await enforceEdgeRateLimit(env, `boost:submit:${actor.ipHash}`, 30, 10 * 60 * 1000, now);
+    if (!rate.allowed) {
+      return json({ ok: true, fallback: 'local-webcodecs', reason: 'rate_limited' }, 200);
+    }
+
+    const contentLen = Number.parseInt(request.headers.get('Content-Length') || '', 10);
+    if (Number.isFinite(contentLen) && contentLen > BOOST_RECIPE_MAX_BYTES) {
+      return json({ ok: false, error: 'RECIPE_TOO_LARGE', maxBytes: BOOST_RECIPE_MAX_BYTES }, 413);
+    }
+
+    const rawBuf = await request.arrayBuffer();
+    if (rawBuf.byteLength > BOOST_RECIPE_MAX_BYTES) {
+      return json(
+        {
+          ok: false,
+          error: 'RECIPE_TOO_LARGE',
+          byteLength: rawBuf.byteLength,
+          maxBytes: BOOST_RECIPE_MAX_BYTES,
+        },
+        413
+      );
+    }
+
+    const rawText = new TextDecoder().decode(rawBuf);
+    const recipeObj = parseSafeJsonObject(rawText);
+    if (!recipeObj) {
+      return json({ ok: false, error: 'INVALID_RECIPE_JSON' }, 400);
+    }
+
+    const initialProvider = selectBoostProvider(env);
+    if (!initialProvider) {
+      return json(
+        { ok: true, fallback: 'local-webcodecs', reason: 'no_boost_backend_configured' },
+        200
+      );
+    }
+
+    const estCostUsd = Math.max(
+      0.01,
+      Math.min(1.0, Number(env?.BOOST_JOB_ESTIMATE_USD) || 0.05)
+    );
+    const budget = await reserveBoostBudget(env, initialProvider, estCostUsd, now);
+    if (!budget.allowed) {
+      return json({ ok: true, fallback: 'local-webcodecs', reason: budget.reason }, 200);
+    }
+
+    const provider = budget.provider;
+    const jobId = bytesToBase64Url(randomBytes(12));
+    const safeActor = actor.actorKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const recipeR2Key = `boost-recipes/${safeActor}/${jobId}.json`;
+
+    if (env?.BOOST_R2 && typeof env.BOOST_R2.put === 'function') {
+      await env.BOOST_R2.put(recipeR2Key, rawText, {
+        httpMetadata: { contentType: 'application/json; charset=utf-8' },
+      });
+    }
+
+    if (env?.DB) {
+      await tryOptionalD1Query(
+        env.DB,
+        (db) =>
+          db
+            .prepare(
+              `INSERT INTO boost_jobs
+               (job_id, actor_key, status, provider, recipe_r2_key, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(jobId, actor.actorKey, 'queued', provider, recipeR2Key, nowIso, nowIso)
+            .run(),
+        null
+      );
+    }
+
+    await env.BOOST_QUEUE.send({
+      jobId,
+      actorKey: actor.actorKey,
+      provider,
+      recipeR2Key,
+      estCostUsd,
+      submittedAt: nowIso,
+    });
+
+    return json({ ok: true, jobId, status: 'queued', provider }, 202);
+  }
+
+  if (
+    request.method === 'POST' &&
+    (url.pathname === '/api/boost/upload' || url.pathname === '/api/boost/render-multipart')
+  ) {
+    if (!verifyShareOriginIfPresent(request, url)) {
+      return json({ error: 'Cross-site request rejected' }, 403);
+    }
+
+    const actor = await resolveAiActorIdentity(request, env);
+    const rate = await enforceEdgeRateLimit(env, `boost:upload:${actor.ipHash}`, 60, 10 * 60 * 1000, now);
+    if (!rate.allowed) {
+      return json({ error: 'Too many boost asset uploads' }, 429);
+    }
+
+    const contentLen = Number.parseInt(request.headers.get('Content-Length') || '', 10);
+    if (Number.isFinite(contentLen) && contentLen > BOOST_ASSET_MAX_BYTES) {
+      return json({ error: 'ASSET_TOO_LARGE', maxBytes: BOOST_ASSET_MAX_BYTES }, 413);
+    }
+
+    const contentType = (request.headers.get('Content-Type') || '').toLowerCase();
+    let payloadBuf;
+    let mimeType = 'application/octet-stream';
+
+    if (contentType.includes('multipart/form-data')) {
+      let formData;
+      try {
+        formData = await request.formData();
+      } catch {
+        return json({ error: 'Malformed multipart form data' }, 400);
+      }
+      let fileEntry =
+        formData.get('file') || formData.get('asset') || formData.get('audio') || null;
+      if (!fileEntry || typeof fileEntry === 'string') {
+        for (const [fieldKey, val] of formData.entries()) {
+          if (fieldKey !== 'recipe' && val && typeof val !== 'string' && typeof val.arrayBuffer === 'function') {
+            fileEntry = val;
+            break;
+          }
+        }
+      }
+      if (!fileEntry || typeof fileEntry === 'string') {
+        for (const val of formData.values()) {
+          if (val && typeof val !== 'string' && typeof val.arrayBuffer === 'function') {
+            fileEntry = val;
+            break;
+          }
+        }
+      }
+      if (!fileEntry || typeof fileEntry === 'string' || typeof fileEntry.arrayBuffer !== 'function') {
+        return json({ error: 'Missing binary file in multipart upload' }, 400);
+      }
+      payloadBuf = await fileEntry.arrayBuffer();
+      if (fileEntry.type) mimeType = fileEntry.type;
+    } else {
+      payloadBuf = await request.arrayBuffer();
+      if (contentType) mimeType = contentType.split(';')[0].trim() || 'application/octet-stream';
+    }
+
+    if (payloadBuf.byteLength > BOOST_ASSET_MAX_BYTES) {
+      return json(
+        { error: 'ASSET_TOO_LARGE', sizeBytes: payloadBuf.byteLength, maxBytes: BOOST_ASSET_MAX_BYTES },
+        413
+      );
+    }
+
+    const assetId =
+      typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : bytesToHex(randomBytes(16));
+    const safeActor = actor.actorKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const r2Key = `boost-assets/${safeActor}/${assetId}`;
+
+    if (env?.BOOST_R2 && typeof env.BOOST_R2.put === 'function') {
+      await env.BOOST_R2.put(r2Key, payloadBuf, {
+        httpMetadata: { contentType: mimeType },
+      });
+    }
+
+    if (env?.DB) {
+      await tryOptionalD1Query(
+        env.DB,
+        (db) =>
+          db
+            .prepare(
+              `INSERT INTO boost_assets (asset_id, actor_key, r2_key, content_type, size_bytes, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)`
+            )
+            .bind(assetId, actor.actorKey, r2Key, mimeType, payloadBuf.byteLength, nowIso)
+            .run(),
+        null
+      );
+    }
+
+    return json({ ok: true, assetId, r2Key, sizeBytes: payloadBuf.byteLength }, 200);
+  }
+
+  if (
+    request.method === 'GET' &&
+    (url.pathname.startsWith('/api/boost/status/') || url.pathname.startsWith('/api/boost/jobs/'))
+  ) {
+    const jobId = extractBoostJobId(url.pathname);
+    if (!BOOST_JOB_ID_RE.test(jobId)) {
+      return json({ error: 'Invalid jobId' }, 400);
+    }
+    if (!env?.DB) {
+      return json({ error: 'Job not found' }, 404);
+    }
+
+    const actor = await resolveAiActorIdentity(request, env);
+    const row = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `SELECT job_id, actor_key, status, provider, error_code
+             FROM boost_jobs
+             WHERE job_id = ?
+             LIMIT 1`
+          )
+          .bind(jobId)
+          .first(),
+      null
+    );
+
+    if (!row || row.actor_key !== actor.actorKey) {
+      return json({ error: 'Job not found' }, 404);
+    }
+
+    const status = String(row.status || 'queued');
+    return json({
+      jobId: String(row.job_id),
+      status,
+      provider: row.provider || null,
+      outputUrl: status === 'completed' ? `/api/boost/output/${row.job_id}` : null,
+      errorCode: row.error_code || null,
+    });
+  }
+
+  if (request.method === 'GET' && url.pathname.startsWith('/api/boost/output/')) {
+    const jobId = decodeURIComponent(url.pathname.slice('/api/boost/output/'.length)).trim();
+    if (!BOOST_JOB_ID_RE.test(jobId)) {
+      return json({ error: 'Invalid jobId' }, 400);
+    }
+    if (!env?.DB || !env?.BOOST_R2 || typeof env.BOOST_R2.get !== 'function') {
+      return json({ error: 'Output not found' }, 404);
+    }
+
+    const actor = await resolveAiActorIdentity(request, env);
+    const row = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(`SELECT actor_key, output_r2_key FROM boost_jobs WHERE job_id = ? LIMIT 1`)
+          .bind(jobId)
+          .first(),
+      null
+    );
+
+    if (!row || row.actor_key !== actor.actorKey) {
+      return json({ error: 'Output not found' }, 404);
+    }
+
+    const outputKey = row.output_r2_key ? String(row.output_r2_key) : `boost-outputs/${jobId}.mp4`;
+    const obj = await env.BOOST_R2.get(outputKey);
+    if (!obj) {
+      return json({ error: 'Output not found' }, 404);
+    }
+
+    return new Response(obj.body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Cache-Control': 'private, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  return json({ error: 'Not found' }, 404);
+}
+
+async function handleSafariMux(request, url, env) {
+  if (request.method !== 'POST') {
+    return json({ error: 'Method not allowed' }, 405);
+  }
+  if (!verifyShareOriginIfPresent(request, url)) {
+    return json({ error: 'Cross-site request rejected' }, 403);
+  }
+
+  const contentLen = Number.parseInt(request.headers.get('Content-Length') || '', 10);
+  if (Number.isFinite(contentLen) && contentLen > BOOST_ASSET_MAX_BYTES) {
+    return json({ error: 'MUX_PAYLOAD_TOO_LARGE', maxBytes: BOOST_ASSET_MAX_BYTES }, 413);
+  }
+
+  const bodyBuf = await request.arrayBuffer();
+  if (bodyBuf.byteLength > BOOST_ASSET_MAX_BYTES) {
+    return json(
+      { error: 'MUX_PAYLOAD_TOO_LARGE', sizeBytes: bodyBuf.byteLength, maxBytes: BOOST_ASSET_MAX_BYTES },
+      413
+    );
+  }
+
+  const hetznerBase = normalizeBackendUrl(env?.HETZNER_TUNNEL_URL);
+  if (!hetznerBase) {
+    return json(
+      { ok: false, fallback: 'local-mp4-mux', reason: 'no_server_mux_configured' },
+      200
+    );
+  }
+
+  const actor = await resolveAiActorIdentity(request, env);
+  const rate = await enforceEdgeRateLimit(env, `mux:safari:${actor.ipHash}`, 20, 10 * 60 * 1000, Date.now());
+  if (!rate.allowed) {
+    return json({ ok: false, fallback: 'local-mp4-mux', reason: 'rate_limited' }, 200);
+  }
+
+  try {
+    const headers = {};
+    const reqCt = request.headers.get('Content-Type');
+    if (reqCt) headers['Content-Type'] = reqCt;
+    if (env?.HETZNER_AUTH_TOKEN) {
+      headers['Authorization'] = `Bearer ${env.HETZNER_AUTH_TOKEN}`;
+    }
+
+    const upstream = await fetch(`${hetznerBase}/api/v1/mux/safari`, {
+      method: 'POST',
+      headers,
+      body: bodyBuf,
+    });
+
+    if (!upstream.ok) {
+      return json(
+        { ok: false, fallback: 'local-mp4-mux', reason: `upstream_http_${upstream.status}` },
+        200
+      );
+    }
+
+    return new Response(upstream.body, {
+      status: 200,
+      headers: {
+        'Content-Type': upstream.headers.get('Content-Type') || 'video/mp4',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  } catch {
+    return json(
+      { ok: false, fallback: 'local-mp4-mux', reason: 'server_mux_unreachable' },
+      200
+    );
+  }
+}
+
+async function updateBoostJobStatus(env, jobId, status, outputR2Key, errorCode) {
+  if (!env?.DB) return;
+  const nowIso = new Date().toISOString();
+  await tryOptionalD1Query(
+    env.DB,
+    (db) =>
+      db
+        .prepare(
+          `UPDATE boost_jobs
+           SET status = ?, output_r2_key = ?, error_code = ?, updated_at = ?
+           WHERE job_id = ?`
+        )
+        .bind(status, outputR2Key ?? null, errorCode ?? null, nowIso, jobId)
+        .run(),
+    null
+  );
+}
+
+async function processBoostQueueBatch(batch, env) {
+  for (const message of batch.messages || []) {
+    const body = message?.body && typeof message.body === 'object' ? message.body : {};
+    const jobId = typeof body.jobId === 'string' ? body.jobId : '';
+    if (!jobId) {
+      message.ack();
+      continue;
+    }
+
+    const provider = typeof body.provider === 'string' ? body.provider : selectBoostProvider(env);
+    const estCostUsd = Number(body.estCostUsd) || 0.05;
+    const endpoint = resolveBoostEndpoint(env, provider);
+    if (!endpoint) {
+      await updateBoostJobStatus(env, jobId, 'fallback', null, 'no_boost_backend_configured');
+      await refundBoostBudget(env, provider, estCostUsd);
+      message.ack();
+      continue;
+    }
+
+    await updateBoostJobStatus(env, jobId, 'processing', null, null);
+
+    try {
+      let recipeText = '{}';
+      if (body.recipeR2Key && env?.BOOST_R2 && typeof env.BOOST_R2.get === 'function') {
+        const recipeObj = await env.BOOST_R2.get(String(body.recipeR2Key));
+        if (recipeObj) {
+          recipeText = await recipeObj.text();
+        }
+      }
+
+      const headers = { 'Content-Type': 'application/json' };
+      if (provider === 'hetzner' && env?.HETZNER_AUTH_TOKEN) {
+        headers.Authorization = `Bearer ${env.HETZNER_AUTH_TOKEN}`;
+      } else if (provider === 'runpod' && env?.RUNPOD_API_KEY) {
+        headers.Authorization = `Bearer ${env.RUNPOD_API_KEY}`;
+      } else if (provider === 'modal' && env?.MODAL_AUTH_TOKEN) {
+        headers.Authorization = `Bearer ${env.MODAL_AUTH_TOKEN}`;
+      }
+
+      const recipeObj = parseSafeJsonObject(recipeText) ?? {};
+      const rawDuration = Number(recipeObj?.totalDurationSec ?? recipeObj?.durationSec);
+      const duration_sec = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 30;
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jobId, duration_sec, needs_gpu: true, recipe: recipeObj }),
+      });
+
+      if (res.status >= 500) {
+        if ((message.attempts ?? 1) < 3) {
+          message.retry();
+        } else {
+          await updateBoostJobStatus(env, jobId, 'fallback', null, `upstream_http_${res.status}`);
+          await refundBoostBudget(env, provider, estCostUsd);
+          message.ack();
+        }
+        continue;
+      }
+
+      const resCt = (res.headers.get('Content-Type') || '').toLowerCase();
+      if (res.ok && resCt.includes('video/')) {
+        const videoBuf = await res.arrayBuffer();
+        const outputKey = `boost-outputs/${jobId}.mp4`;
+        if (env?.BOOST_R2 && typeof env.BOOST_R2.put === 'function') {
+          await env.BOOST_R2.put(outputKey, videoBuf, {
+            httpMetadata: { contentType: 'video/mp4' },
+          });
+        }
+        await updateBoostJobStatus(env, jobId, 'completed', outputKey, null);
+        message.ack();
+        continue;
+      }
+
+      const jsonText = await res.text();
+      const parsed = parseSafeJsonObject(jsonText);
+      if (
+        parsed?.fallback === 'local-webcodecs' ||
+        parsed?.status === 'fallback' ||
+        (res.ok &&
+          (parsed?.status === 'planned' || parsed?.status === 'ready') &&
+          !parsed?.outputUrl)
+      ) {
+        await updateBoostJobStatus(
+          env,
+          jobId,
+          'fallback',
+          null,
+          typeof parsed.reason === 'string'
+            ? parsed.reason
+            : parsed?.status === 'planned' || parsed?.status === 'ready'
+              ? `backend_${parsed.status}_without_output`
+              : 'backend_fallback'
+        );
+        await refundBoostBudget(env, provider, estCostUsd);
+        message.ack();
+        continue;
+      }
+
+      if (res.ok && parsed?.status === 'completed') {
+        const outputKey =
+          typeof parsed.outputR2Key === 'string' && parsed.outputR2Key
+            ? parsed.outputR2Key
+            : `boost-outputs/${jobId}.mp4`;
+        await updateBoostJobStatus(env, jobId, 'completed', outputKey, null);
+        message.ack();
+        continue;
+      }
+
+      await updateBoostJobStatus(
+        env,
+        jobId,
+        'failed',
+        null,
+        typeof parsed?.error === 'string' ? parsed.error : `http_${res.status}`
+      );
+      await refundBoostBudget(env, provider, estCostUsd);
+      message.ack();
+    } catch {
+      if ((message.attempts ?? 1) < 3) {
+        message.retry();
+      } else {
+        await updateBoostJobStatus(env, jobId, 'fallback', null, 'queue_dispatch_error');
+        await refundBoostBudget(env, provider, estCostUsd);
+        message.ack();
+      }
+    }
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -3159,6 +4063,12 @@ export default {
       if (url.pathname.startsWith('/api/ai/')) {
         return await handleAi(request, url, env);
       }
+      if (url.pathname.startsWith('/api/boost/')) {
+        return await handleBoost(request, url, env);
+      }
+      if (url.pathname === '/api/mux/safari') {
+        return await handleSafariMux(request, url, env);
+      }
       if (url.pathname === '/api/share' || url.pathname.startsWith('/api/share/')) {
         return await handleShare(request, url, env);
       }
@@ -3171,5 +4081,12 @@ export default {
       console.error(JSON.stringify({ event: 'worker_unhandled_error', path: url.pathname, message }));
       return json({ error: 'Sunucu hatası oluştu, lütfen tekrar dene.' }, 500);
     }
+  },
+
+  async queue(batch, env, ctx) {
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(Promise.resolve());
+    }
+    return await processBoostQueueBatch(batch, env);
   },
 };

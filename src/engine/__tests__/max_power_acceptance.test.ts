@@ -28,6 +28,7 @@ import {
   evaluateAndRenderFilmSecondaryChains,
   evaluateCharacterPose25D,
 } from '../film25dEngine';
+import { createFacialActingState } from '../facialActingEngine';
 import { analyzePCMToLipSyncTrack, sampleVoiceLipSync } from '../filmMocapLipSync';
 import {
   createMeshPinsFromAutoRigReport,
@@ -964,7 +965,7 @@ describe('Max-Power Animation & Auto-Rigging Acceptance Suite (Stage 2 Gate)', (
     expect(Math.abs(microA.eyeDartX)).toBeLessThanOrEqual(0.08 + 1e-6);
     expect(microA.jawDip).toBeGreaterThan(0.05);
 
-    withMockDomCanvasEnv(({ makeCanvasFromRgba, getOps }) => {
+    withMockDomCanvasEnv(({ makeCanvasFromRgba, getOps, countOpaquePixels }) => {
       const q = makeNonHumanoidSilhouette('quadruped');
       const qAnat = analyzeDrawingAnatomyFromPixels(q.rgba, q.w, q.h);
       const qPack = buildRiggedCharacterPack(makeCanvasFromRgba(q.rgba, q.w, q.h), qAnat);
@@ -972,16 +973,29 @@ describe('Max-Power Animation & Auto-Rigging Acceptance Suite (Stage 2 Gate)', (
       const ctx = outCanvas.getContext('2d')!;
       const pose = evaluateCartoonRainWalkPose(0.3, qAnat, 24, 'natural', 0);
       pose.blink = 0.85;
-      renderMultiLayerRiggedCharacter(
+      const actingState = createFacialActingState();
+      const anchors = renderMultiLayerRiggedCharacter(
         ctx,
         qPack,
         pose,
         { x: 30, y: 30, w: 200, h: 200 },
-        { forceCpuRaster: true, emotion: 'happy', eyeLeadX: 0.3, timeSec: 0.3 }
+        {
+          forceCpuRaster: true,
+          emotion: 'happy',
+          eyeLeadX: 0.3,
+          timeSec: 0.3,
+          facialActingState: actingState,
+        }
       );
       const ops = getOps(outCanvas);
-      expect(ops).toContain('ellipse');
-      expect(ops).toContain('arc');
+      // FC-13: conforming creature meshes w/ facialProfile retire Canvas2D ellipse/arc sticker draws
+      // and execute CPU scanline facial acting (`putImageData` + FacialFrameBlock telemetry).
+      expect(ops).toContain('putImageData');
+      expect(ops.filter((op) => op === 'ellipse' || op === 'arc')).toHaveLength(0);
+      expect(countOpaquePixels(outCanvas)).toBeGreaterThan(0);
+      expect(Number.isFinite(anchors.headTopScreen.x)).toBe(true);
+      expect(actingState.quantizedFaceMorphHash).not.toBe(0);
+      expect(actingState.emoW3).toBeGreaterThan(0.5);
     });
 
     // (c) Lip-sync co-articulation envelope & bilabial M/B/P closure preservation

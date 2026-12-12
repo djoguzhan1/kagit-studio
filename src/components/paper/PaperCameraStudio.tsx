@@ -84,6 +84,36 @@ function cloneCorners(c: QuadCorners): QuadCorners {
   ];
 }
 
+export function samplePaperCornerColor(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  fallbackColor: string
+): string {
+  if (w <= 0 || h <= 0 || rgba.length < w * h * 4) return fallbackColor;
+  const corners: ReadonlyArray<[number, number]> = [
+    [0, 0],
+    [w - 1, 0],
+    [0, h - 1],
+    [w - 1, h - 1],
+  ];
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let count = 0;
+  for (const [cx, cy] of corners) {
+    const idx = (cy * w + cx) * 4;
+    if (rgba[idx + 3] >= 128) {
+      rSum += rgba[idx];
+      gSum += rgba[idx + 1];
+      bSum += rgba[idx + 2];
+      count++;
+    }
+  }
+  if (count === 0) return fallbackColor;
+  return `rgb(${Math.round(rSum / count)}, ${Math.round(gSum / count)}, ${Math.round(bSum / count)})`;
+}
+
 function isPaperWorkerAbortError(err: unknown): boolean {
   if (isMediaIntakeAbortError(err)) return true;
   if (err instanceof Error && err.name === 'AbortError') return true;
@@ -593,7 +623,7 @@ export default function PaperCameraStudio() {
         return previewUrl;
       });
       setCaptureCount((c) => c + 1);
-      notifyRef.current(tfRef.current('paperFrameCapturedToast', { num: captureCount + 1 }));
+      notifyRef.current(tfRef.current('paperFrameCapturedToast', { count: captureCount + 1 }));
     } catch (err) {
       if (isPaperWorkerAbortError(err)) return;
       if (mountedRef.current) {
@@ -661,8 +691,19 @@ export default function PaperCameraStudio() {
   useEffect(() => {
     if (tab !== 'camera' || !cameraActive) return;
     const onKey = (e: KeyboardEvent) => {
-      const targetEl = e.target as HTMLElement;
-      if (targetEl.tagName === 'INPUT' || targetEl.tagName === 'TEXTAREA') return;
+      if (typeof document !== 'undefined' && document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        return;
+      }
+      const targetEl = e.target as HTMLElement | null;
+      if (
+        targetEl &&
+        (targetEl.tagName === 'INPUT' ||
+          targetEl.tagName === 'TEXTAREA' ||
+          targetEl.tagName === 'SELECT' ||
+          targetEl.isContentEditable)
+      ) {
+        return;
+      }
       if (e.code === 'Space' && !e.repeat) {
         e.preventDefault();
         triggerCaptureRef.current();
@@ -1354,10 +1395,12 @@ export default function PaperCameraStudio() {
           }
 
           if (isGridMode) {
+            const slicingPrefix = locale === 'tr' ? 'A4 Izgara kesiliyor' : 'Slicing A4 Grid';
+            const slicingUnit = locale === 'tr' ? 'kare' : 'frames';
             setBatchProgress(
-              `A4 Izgara kesiliyor (${activeGrid.cols}×${activeGrid.rows} = ${
+              `${slicingPrefix} (${activeGrid.cols}×${activeGrid.rows} = ${
                 activeGrid.cols * activeGrid.rows
-              } kare)…`
+              } ${slicingUnit})…`
             );
             const [cleanedCells, origCells] = await Promise.all([
               runGridSlice(
@@ -1469,12 +1512,22 @@ export default function PaperCameraStudio() {
           let outC: HTMLCanvasElement | null = null;
           let tmp: HTMLCanvasElement | null = null;
           let origC: HTMLCanvasElement | null = null;
+          let origTmp: HTMLCanvasElement | null = null;
           let tc: HTMLCanvasElement | null = null;
           try {
             outC = document.createElement('canvas');
             outC.width = project.width;
             outC.height = project.height;
             const octx = outC.getContext('2d')!;
+            if (!transparentBg) {
+              octx.fillStyle = samplePaperCornerColor(
+                res.rgba,
+                res.width,
+                res.height,
+                project.paperColor
+              );
+              octx.fillRect(0, 0, outC.width, outC.height);
+            }
             tmp = document.createElement('canvas');
             tmp.width = res.width;
             tmp.height = res.height;
@@ -1490,15 +1543,29 @@ export default function PaperCameraStudio() {
             const blob = await canvasToPngBlob(outC);
 
             origC = document.createElement('canvas');
-            origC.width = res.width;
-            origC.height = res.height;
-            origC
+            origC.width = project.width;
+            origC.height = project.height;
+            const origCtx = origC.getContext('2d')!;
+            origCtx.fillStyle = samplePaperCornerColor(
+              res.warpedOriginalRgba,
+              res.width,
+              res.height,
+              project.paperColor
+            );
+            origCtx.fillRect(0, 0, origC.width, origC.height);
+            origTmp = document.createElement('canvas');
+            origTmp.width = res.width;
+            origTmp.height = res.height;
+            origTmp
               .getContext('2d')!
               .putImageData(
                 new ImageData(new Uint8ClampedArray(res.warpedOriginalRgba), res.width, res.height),
                 0,
                 0
               );
+            origCtx.drawImage(origTmp, shiftX, shiftY);
+            releaseCanvasMemory(origTmp);
+            origTmp = null;
             const paperOriginalBlob = await canvasToWebpOrJpegBlob(origC, 0.8);
             releaseCanvasMemory(origC);
             origC = null;
@@ -1524,6 +1591,7 @@ export default function PaperCameraStudio() {
             releaseCanvasMemory(outC);
             releaseCanvasMemory(tmp);
             releaseCanvasMemory(origC);
+            releaseCanvasMemory(origTmp);
             releaseCanvasMemory(tc);
           }
         } catch (pageErr) {

@@ -25,7 +25,7 @@ import {
   type StudioTheme,
   type VaultScope,
 } from '../types/studio';
-import type { FilmProjectGraph } from '../types/film';
+import type { FilmActor, FilmProjectGraph } from '../types/film';
 import type { CharacterMasterRig } from '../types/masterRig';
 import {
   canvasToPngBlob,
@@ -93,6 +93,14 @@ import {
   createStarterFlipbookShellProject,
   hydrateStarterFlipbookProject,
 } from '../engine/starterFlipbook';
+import {
+  isUntouchedStarterProject,
+  STARTER_NOTES_16,
+} from '../engine/starterFlipbookShell';
+import {
+  SAMPLE_HERO_NAME_EN,
+  SAMPLE_HERO_NAME_TR,
+} from '../engine/sampleHeroAsset';
 import { soundEngine } from '../engine/soundEngine';
 import {
   applyDocumentLocale,
@@ -127,9 +135,28 @@ export interface SignOutAccountOptions {
   checkUnsynced?: boolean;
 }
 
+export type PendingDeskSketchHandler = (
+  destination: 'draw' | 'paper' | 'puppet' | 'film'
+) => Promise<boolean> | boolean;
+
+export interface DeletedFrameEntry {
+  projectId: string;
+  sceneId: string;
+  index: number;
+  frame: CelFrame;
+}
+
 let registeredCanvasFlusher: (() => Promise<void>) | null = null;
 let inFlightCanvasFlush: Promise<void> | null = null;
 let registeredCanvasActivityProbe: (() => CanvasActivityState) | null = null;
+let registeredPendingDeskSketchHandler: PendingDeskSketchHandler | null = null;
+let _runningPendingDeskSketch = false;
+let _pendingDeskModeToken = 0;
+let _inFlightCloudSync: {
+  key: string;
+  promise: Promise<void>;
+  notifyRequested: boolean;
+} | null = null;
 let _exportReqToken = 0;
 let _activeBootRunId = 0;
 let _inExplicitAuthTransition = false;
@@ -141,6 +168,23 @@ const exportPrewarmBarriers = new Map<ExportPrewarmTarget, () => Promise<void>>(
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingPersistTicket: ScopeEpochTicket | null = null;
 let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Registers Desk InstantAliveStage pending-sketch handler so header/card mode switches auto-commit desk art */
+export function registerPendingDeskSketchHandler(fn: PendingDeskSketchHandler | null): void {
+  registeredPendingDeskSketchHandler = fn;
+}
+
+/** Returns true when a Desk sketch handler is currently registered */
+export function hasPendingDeskSketch(): boolean {
+  return registeredPendingDeskSketchHandler !== null;
+}
+
+function nextMonotonicIso(prevIso?: string): string {
+  const nowMs = Date.now();
+  const prevMs = prevIso ? Date.parse(prevIso) : NaN;
+  const targetMs = Number.isFinite(prevMs) && prevMs >= nowMs ? prevMs + 1 : nowMs;
+  return new Date(targetMs).toISOString();
+}
 
 /** Monotonic navigation epoch incremented on every mode/project/auth transition to guard async races */
 export function getNavigationEpoch(): number {
@@ -186,6 +230,49 @@ export function isCanvasDirtyOrDrawing(): CanvasActivityState {
   };
 }
 
+function collectMasterRigBlobKeys(
+  rig: CharacterMasterRig | null | undefined,
+  keysToWarm: Set<string>
+): void {
+  if (!rig) return;
+  const views = rig.views;
+  if (views) {
+    for (const angle of ['front', 'threeQuarter', 'side', 'back'] as const) {
+      const slot = views[angle];
+      if (slot?.blobKey) keysToWarm.add(slot.blobKey);
+    }
+  }
+  const mouthKeys = rig.faceSprites?.mouthBlobKeys;
+  if (mouthKeys) {
+    for (const k of Object.values(mouthKeys)) {
+      if (k) keysToWarm.add(k);
+    }
+  }
+  const eyeKeys = rig.faceSprites?.eyeBlobKeys;
+  if (eyeKeys) {
+    for (const k of Object.values(eyeKeys)) {
+      if (k) keysToWarm.add(k);
+    }
+  }
+}
+
+function collectFilmActorBlobKeys(
+  actor: FilmActor | null | undefined,
+  keysToWarm: Set<string>
+): void {
+  if (!actor) return;
+  if (actor.sourceBlobKey) keysToWarm.add(actor.sourceBlobKey);
+  collectMasterRigBlobKeys(actor.masterRig, keysToWarm);
+  const dec = actor.decomposed;
+  if (dec) {
+    if (dec.depthBlobKey) keysToWarm.add(dec.depthBlobKey);
+    if (dec.normalBlobKey) keysToWarm.add(dec.normalBlobKey);
+    for (const pt of dec.parts ?? []) {
+      if (pt?.blobKey) keysToWarm.add(pt.blobKey);
+    }
+  }
+}
+
 function prewarmProjectBitmapsInBackground(
   proj: StudioProject | undefined,
   target: ExportPrewarmTarget
@@ -200,6 +287,7 @@ function prewarmProjectBitmapsInBackground(
       }
     }
   } else if (target === 'puppet') {
+    collectMasterRigBlobKeys(proj.masterRig, keysToWarm);
     for (const mr of proj.meshRigs ?? []) {
       if (mr.sourceBlobKey) keysToWarm.add(mr.sourceBlobKey);
     }
@@ -209,12 +297,22 @@ function prewarmProjectBitmapsInBackground(
         if (pt.blobKey) keysToWarm.add(pt.blobKey);
       }
     }
-  } else if (target === 'film' && proj.filmGraph) {
-    if (proj.filmGraph.actor?.sourceBlobKey) keysToWarm.add(proj.filmGraph.actor.sourceBlobKey);
-    for (const a of proj.filmGraph.actors ?? []) {
-      if (a.sourceBlobKey) keysToWarm.add(a.sourceBlobKey);
+  } else if (target === 'film') {
+    collectMasterRigBlobKeys(proj.masterRig, keysToWarm);
+    if (proj.filmGraph) {
+      collectFilmActorBlobKeys(proj.filmGraph.actor, keysToWarm);
+      for (const a of proj.filmGraph.actors ?? []) {
+        collectFilmActorBlobKeys(a, keysToWarm);
+      }
+      const world = proj.filmGraph.world;
+      if (world) {
+        if (world.customBgBlobKey) keysToWarm.add(world.customBgBlobKey);
+        if (world.decomposedBg?.depthBlobKey) keysToWarm.add(world.decomposedBg.depthBlobKey);
+        for (const pl of world.decomposedBg?.planes ?? []) {
+          if (pl?.blobKey) keysToWarm.add(pl.blobKey);
+        }
+      }
     }
-    if (proj.filmGraph.world.customBgBlobKey) keysToWarm.add(proj.filmGraph.world.customBgBlobKey);
   }
   for (const k of keysToWarm) {
     void getBlobBitmap(k).catch(() => {});
@@ -259,12 +357,10 @@ export function registerCanvasFlusher(fn: (() => Promise<void>) | null): void {
   registeredCanvasFlusher = fn;
 }
 
-/**
- * Fault-isolated, non-poisoning active canvas flush bounded by a hard `2_500 ms` timeout (`VETO-S1-04`).
- * Never throws/rejects so callers (`void flushActiveCanvasNow()` or `await flushActiveCanvasNow()`)
- * can never stall transitions or emit `UnhandledRejection`.
- */
-export async function flushActiveCanvasNow(opts?: {
+let flushQueueTail: Promise<CanvasFlushResult> = Promise.resolve({ ok: true });
+let activeFlushQueueDepth = 0;
+
+async function executeSingleCanvasFlushNow(opts?: {
   timeoutMs?: number;
 }): Promise<CanvasFlushResult> {
   if (!registeredCanvasFlusher && !inFlightCanvasFlush) {
@@ -316,6 +412,125 @@ export async function flushActiveCanvasNow(opts?: {
   }
 }
 
+function enqueueCanvasFlushInternal(opts?: {
+  timeoutMs?: number;
+  ticket?: ScopeEpochTicket;
+  onSettled?: (res: CanvasFlushResult) => void;
+}): Promise<CanvasFlushResult> {
+  if (opts?.ticket && !opts.ticket.isCurrentScope()) {
+    const skipped: CanvasFlushResult = { ok: true };
+    if (opts.onSettled) {
+      try {
+        opts.onSettled(skipped);
+      } catch {
+        // Fault-isolated callback
+      }
+    }
+    return Promise.resolve(skipped);
+  }
+
+  const hadFlusherAtEnqueue = registeredCanvasFlusher !== null;
+  if (!hadFlusherAtEnqueue && !inFlightCanvasFlush && activeFlushQueueDepth === 0) {
+    const okRes: CanvasFlushResult = { ok: true };
+    if (opts?.onSettled) {
+      try {
+        opts.onSettled(okRes);
+      } catch {
+        // Fault-isolated callback
+      }
+    }
+    return Promise.resolve(okRes);
+  }
+
+  if (activeFlushQueueDepth === 0 && !inFlightCanvasFlush) {
+    activeFlushQueueDepth += 1;
+    let flushPromise: Promise<CanvasFlushResult>;
+    try {
+      flushPromise = executeSingleCanvasFlushNow({ timeoutMs: opts?.timeoutMs });
+    } catch (syncErr) {
+      flushPromise = Promise.resolve({ ok: false, error: syncErr });
+    }
+    const run = flushPromise
+      .then((res): CanvasFlushResult => {
+        try {
+          opts?.onSettled?.(res);
+        } catch {
+          // Fault-isolated callback
+        }
+        return res;
+      })
+      .finally(() => {
+        activeFlushQueueDepth = Math.max(0, activeFlushQueueDepth - 1);
+      });
+    flushQueueTail = run.catch((): CanvasFlushResult => ({ ok: false }));
+    return run;
+  }
+
+  activeFlushQueueDepth += 1;
+  const run = flushQueueTail
+    .catch((): CanvasFlushResult => ({ ok: false }))
+    .then(async (): Promise<CanvasFlushResult> => {
+      if (opts?.ticket && !opts.ticket.isCurrentScope()) {
+        const skipped: CanvasFlushResult = { ok: true };
+        try {
+          opts.onSettled?.(skipped);
+        } catch {
+          // Fault-isolated callback
+        }
+        return skipped;
+      }
+      if (!hadFlusherAtEnqueue && !inFlightCanvasFlush) {
+        const skipped: CanvasFlushResult = { ok: true };
+        try {
+          opts?.onSettled?.(skipped);
+        } catch {
+          // Fault-isolated callback
+        }
+        return skipped;
+      }
+      const res = await executeSingleCanvasFlushNow({ timeoutMs: opts?.timeoutMs });
+      try {
+        opts?.onSettled?.(res);
+      } catch {
+        // Fault-isolated callback
+      }
+      return res;
+    })
+    .finally(() => {
+      activeFlushQueueDepth = Math.max(0, activeFlushQueueDepth - 1);
+    });
+  flushQueueTail = run.catch((): CanvasFlushResult => ({ ok: false }));
+  return run;
+}
+
+/**
+ * Fault-isolated, non-poisoning active canvas flush bounded by a hard `2_500 ms` timeout (`VETO-S1-04`).
+ * Serialized on `flushQueueTail` and never throws/rejects so callers
+ * (`scheduleSerializedCanvasFlush()` or `await flushActiveCanvasNow()`)
+ * can never stall transitions or emit `UnhandledRejection`.
+ */
+export function flushActiveCanvasNow(opts?: {
+  timeoutMs?: number;
+}): Promise<CanvasFlushResult> {
+  return enqueueCanvasFlushInternal({ timeoutMs: opts?.timeoutMs });
+}
+
+export function enqueueSerializedCanvasFlush(opts?: {
+  timeoutMs?: number;
+  ticket?: ScopeEpochTicket;
+  onSettled?: (res: CanvasFlushResult) => void;
+}): Promise<CanvasFlushResult> {
+  return enqueueCanvasFlushInternal(opts);
+}
+
+export function scheduleSerializedCanvasFlush(opts?: {
+  timeoutMs?: number;
+  ticket?: ScopeEpochTicket;
+  onSettled?: (res: CanvasFlushResult) => void;
+}): void {
+  void enqueueSerializedCanvasFlush(opts).catch(() => {});
+}
+
 export function cancelPendingPersistenceTimers(): void {
   if (persistTimer !== null) {
     clearTimeout(persistTimer);
@@ -353,21 +568,46 @@ async function flushPendingPersistBeforeTransition(): Promise<void> {
   }
 }
 
-export async function flushScheduledPersistNow(): Promise<void> {
-  if (persistTimer !== null && pendingPersistTicket) {
-    await flushPendingPersistBeforeTransition();
-    return;
+export async function flushScheduledPersistNow(opts?: {
+  timeoutMs?: number;
+}): Promise<void> {
+  const timeoutMs = Math.max(50, opts?.timeoutMs ?? 1_200);
+  const runPersist = (): Promise<void> => {
+    if (persistTimer !== null && pendingPersistTicket) {
+      return flushPendingPersistBeforeTransition();
+    }
+    const scope = getActiveStorageScope();
+    const snap = scopeEpochGuard.getSnapshot();
+    return saveAllProjectsForScope(scope, useStudioStore.getState().projects, {
+      vaultGeneration: snap.vaultGeneration,
+    }).catch(() => {});
+  };
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      runPersist(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } catch {
+    // RAM mirror inside db.ts preserves unsaved projects on failure or timeout
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
   }
-  const scope = getActiveStorageScope();
-  const snap = scopeEpochGuard.getSnapshot();
-  await saveAllProjectsForScope(scope, useStudioStore.getState().projects, {
-    vaultGeneration: snap.vaultGeneration,
-  }).catch(() => {});
 }
 
 if (typeof window !== 'undefined') {
   const onPageLeave = () => {
-    void flushActiveCanvasNow({ timeoutMs: 800 }).then(() => flushScheduledPersistNow());
+    scheduleSerializedCanvasFlush({
+      timeoutMs: 800,
+      onSettled: () => {
+        void flushScheduledPersistNow();
+      },
+    });
   };
   window.addEventListener('pagehide', onPageLeave);
   if (typeof document !== 'undefined') {
@@ -672,6 +912,453 @@ function createBlankFrame(): CelFrame {
   };
 }
 
+function buildBlankProjectRecord(
+  name: string,
+  aspect: AspectPreset,
+  fps: StudioProject['fps'],
+  locale: StudioLocale
+): { project: StudioProject; inkLayerId: string } {
+  const dim = ASPECT_DIMENSIONS[aspect];
+  const now = new Date().toISOString();
+  const firstFrame = createBlankFrame();
+  const scId = makeId('scn');
+  const scene: StudioScene = {
+    id: scId,
+    name: 'Sahne 1',
+    frames: [firstFrame],
+    backgroundBlobKey: null,
+    backgroundParallax: 0.35,
+    cameraKeyframes: [],
+    atmosphere: 'none',
+  };
+  const defaultTitle = translate(locale, 'deskNewAnimationName');
+  const project: StudioProject = {
+    id: makeId('prj'),
+    name: name.trim() || defaultTitle,
+    aspect,
+    width: dim.w,
+    height: dim.h,
+    fps,
+    paperColor: '#F7F3E9',
+    paperStyle: 'bristol',
+    paperGrain: 0.32,
+    isUntouchedStarterDemo: false,
+    frames: [firstFrame],
+    scenes: [scene],
+    activeSceneId: scId,
+    backgroundBlobKey: null,
+    backgroundParallax: 0.35,
+    cameraKeyframes: [],
+    atmosphere: 'none',
+    rigs: [],
+    meshRigs: [],
+    audio: null,
+    references: [],
+    palette: [
+      '#1C1917',
+      '#E54D2E',
+      '#2563EB',
+      '#D99B26',
+      '#16A34A',
+      '#8B5E3C',
+      '#EFE6D5',
+    ],
+    recentColors: ['#1C1917', '#E54D2E', '#2563EB', '#D99B26'],
+    createdAt: now,
+    updatedAt: now,
+  };
+  const inkLayer =
+    firstFrame.layers.find((l) => l.role === 'ink') ?? firstFrame.layers[0];
+  return { project, inkLayerId: inkLayer.id };
+}
+
+export function isSampleHeroMeshRig(rig: MeshWarpRig | null | undefined): boolean {
+  if (!rig) return false;
+  const name = (rig.name || '').trim();
+  return (
+    name === `${SAMPLE_HERO_NAME_TR} (Hazır Kukla)` ||
+    name === `${SAMPLE_HERO_NAME_EN} (Preset Puppet)` ||
+    name === SAMPLE_HERO_NAME_TR ||
+    name === SAMPLE_HERO_NAME_EN
+  );
+}
+
+export function pickPreferredMeshRig(
+  rigs: MeshWarpRig[] | null | undefined
+): MeshWarpRig | null {
+  if (!rigs || rigs.length === 0) return null;
+  return rigs.find((r) => !isSampleHeroMeshRig(r)) ?? rigs[0] ?? null;
+}
+
+export function isStarterFrameSet(project: StudioProject | null | undefined): boolean {
+  if (!project) return false;
+  if (isUntouchedStarterProject(project)) return true;
+  if (project.starterPendingHydration) {
+    return (
+      !project.backgroundBlobKey &&
+      (project.scenes?.length ?? 1) <= 1 &&
+      !project.frames.some(
+        (f) =>
+          Boolean(f.paperOriginalBlobKey) ||
+          (f.cameraShake ?? 0) > 0 ||
+          f.layers.some((l) => Boolean(l.blobKey))
+      )
+    );
+  }
+  const isStarterName =
+    project.name === 'Kağıt Uçak & Rüzgar' || project.name === 'Paper Plane & Wind';
+  if (!isStarterName) return false;
+  if (project.backgroundBlobKey || (project.scenes?.length ?? 1) > 1) return false;
+  if (
+    project.createdAt &&
+    project.updatedAt &&
+    project.updatedAt !== project.createdAt
+  ) {
+    return false;
+  }
+  if (
+    project.frames.length !== STARTER_NOTES_16.length ||
+    !project.frames.every(
+      (f, idx) =>
+        f.hold === 1 &&
+        !f.paperOriginalBlobKey &&
+        !(f.cameraShake && f.cameraShake > 0) &&
+        (f.note ?? '') === STARTER_NOTES_16[idx]
+    )
+  ) {
+    return false;
+  }
+  const framesWithBlobs = project.frames.filter((f) =>
+    f.layers.some((l) => Boolean(l.blobKey))
+  ).length;
+  return framesWithBlobs === 0 || framesWithBlobs === STARTER_NOTES_16.length;
+}
+
+export function hasNonStarterUserFrames(project: StudioProject | null | undefined): boolean {
+  if (!project) return false;
+  if (isStarterFrameSet(project)) return false;
+  return project.frames.some((f) => f.layers.some((l) => Boolean(l.blobKey)));
+}
+
+/**
+ * Returns true iff the project (or explicit `frames` subset) contains drawable pixel content:
+ * at least one non-null layer `blobKey`, `paperOriginalBlobKey`, or scene/project `backgroundBlobKey`.
+ */
+export function hasProjectDrawableContent(
+  project: StudioProject | null | undefined,
+  frames?: StudioProject['frames']
+): boolean {
+  if (!project) return false;
+  if (project.backgroundBlobKey) return true;
+  if (!frames && (project.scenes ?? []).some((sc) => Boolean(sc?.backgroundBlobKey))) {
+    return true;
+  }
+  const checkedFrames =
+    frames ??
+    (project.scenes && project.scenes.length > 0
+      ? project.scenes.flatMap((sc) => (Array.isArray(sc?.frames) ? sc.frames : []))
+      : project.frames);
+  if (!Array.isArray(checkedFrames) || checkedFrames.length === 0) return false;
+  return checkedFrames.some((f) => {
+    if (!f) return false;
+    if ((f as { backgroundBlobKey?: string | null }).backgroundBlobKey) return true;
+    if (f.paperOriginalBlobKey) return true;
+    return Array.isArray(f.layers) && f.layers.some((l) => Boolean(l?.blobKey));
+  });
+}
+
+export function hasUserArtworkForStudio(project: StudioProject | null | undefined): boolean {
+  if (!project) return false;
+  if (hasNonStarterUserFrames(project)) return true;
+  if (project.filmGraph?.actor?.sourceBlobKey) return true;
+  if ((project.meshRigs ?? []).some((r) => Boolean(r.sourceBlobKey) && !isSampleHeroMeshRig(r))) {
+    return true;
+  }
+  return false;
+}
+
+function hasAnyUserCharacterForProject(project: StudioProject | null | undefined): boolean {
+  if (!project) return false;
+  if (project.masterRig) return true;
+  if (project.filmGraph?.actor?.sourceBlobKey) return true;
+  if ((project.meshRigs ?? []).some((r) => Boolean(r.sourceBlobKey) && !isSampleHeroMeshRig(r))) {
+    return true;
+  }
+  if ((project.rigs ?? []).length > 0) return true;
+  return hasNonStarterUserFrames(project);
+}
+
+async function buildSyncedMeshRigFromFilmActor(
+  actor: FilmActor,
+  fallbackTitle: string
+): Promise<MeshWarpRig | null> {
+  if (!actor.sourceBlobKey) return null;
+  const [
+    { createMeshPinsFromAutoRigReport, createPinTemplate, generateMeshPresetFrames },
+    { analyzeAutoRigRGBA },
+    { analyzeCanvasAnatomy },
+  ] = await Promise.all([
+    import('../engine/meshWarpEngine'),
+    import('../engine/autoRigSetupEngine'),
+    import('../engine/cartoonMotionEngine'),
+  ]);
+
+  const bmp = await getBlobBitmap(actor.sourceBlobKey).catch(() => null);
+  const totalFrames = 24;
+  if (bmp && typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    const cw = Math.max(32, bmp.width || actor.sourceW || 512);
+    const ch = Math.max(32, bmp.height || actor.sourceH || 512);
+    c.width = cw;
+    c.height = ch;
+    try {
+      const ctx = c.getContext('2d', { willReadFrequently: true }) ?? c.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(bmp, 0, 0, cw, ch);
+        const rgba = ctx.getImageData(0, 0, cw, ch).data;
+        const anatomy = analyzeCanvasAnatomy(c);
+        const report = analyzeAutoRigRGBA(rgba, cw, ch, {
+          anatomy,
+          creatureClass: actor.creatureClass,
+        });
+        const detectedClass = actor.creatureClass ?? report.quality.detectedCreatureClass;
+        const pins = createMeshPinsFromAutoRigReport(report, anatomy);
+        const frames = generateMeshPresetFrames(pins, totalFrames, 'breathe', detectedClass);
+        return {
+          id: makeId('mrg'),
+          name: actor.name || fallbackTitle,
+          sourceBlobKey: actor.sourceBlobKey,
+          sourceW: cw,
+          sourceH: ch,
+          pins,
+          frames,
+          totalFrames,
+          lineBoil: 0.35,
+          mouthPos: {
+            x: Number(anatomy.mouthX.toFixed(3)),
+            y: Number(anatomy.mouthY.toFixed(3)),
+            scale: Number(anatomy.mouthScale.toFixed(2)),
+          },
+          autoBlink: true,
+          creatureClass: detectedClass,
+          autoRigSummary: {
+            score: report.quality.overallScore,
+            secondaryChainCount: report.quality.secondaryChainCount,
+            rigidPropCount: report.quality.rigidPropCount,
+          },
+        };
+      }
+    } finally {
+      c.width = 0;
+      c.height = 0;
+    }
+  }
+
+  const detectedClass = actor.creatureClass ?? 'humanoid';
+  const tpl =
+    detectedClass === 'quadruped'
+      ? 'creature'
+      : detectedClass === 'amorphous_vehicle'
+        ? 'simple'
+        : 'humanoid';
+  const pins = createPinTemplate(tpl);
+  const frames = generateMeshPresetFrames(pins, totalFrames, 'breathe', detectedClass);
+  const mouthY = Number(Math.max(0.14, Math.min(0.45, (actor.rigidHeadEndY || 0.34) * 0.72)).toFixed(3));
+  return {
+    id: makeId('mrg'),
+    name: actor.name || fallbackTitle,
+    sourceBlobKey: actor.sourceBlobKey,
+    sourceW: actor.sourceW || 512,
+    sourceH: actor.sourceH || 512,
+    pins,
+    frames,
+    totalFrames,
+    lineBoil: 0.35,
+    mouthPos: { x: 0.5, y: mouthY, scale: 1 },
+    autoBlink: true,
+    creatureClass: detectedClass,
+  };
+}
+
+async function buildSyncedFilmGraphFromMeshRig(
+  rig: MeshWarpRig,
+  fallbackTitle: string,
+  existingGraph?: FilmProjectGraph
+): Promise<FilmProjectGraph | null> {
+  if (!rig.sourceBlobKey) return null;
+  const [
+    {
+      compileDirectorPromptToFilmGraph,
+      DEFAULT_STYLE_DNA,
+      DIRECTOR_PRESETS,
+      extractStyleDNAFromPixels,
+    },
+    { analyzeCanvasAnatomy },
+  ] = await Promise.all([
+    import('../engine/film25dEngine'),
+    import('../engine/cartoonMotionEngine'),
+  ]);
+
+  let styleDna = DEFAULT_STYLE_DNA;
+  let rigidHeadEndY = 0.32;
+  const headPin = rig.pins.find((p) => p.role === 'head');
+  if (headPin) {
+    rigidHeadEndY = Math.max(0.18, Math.min(0.55, headPin.y + 0.14));
+  }
+
+  const bmp = await getBlobBitmap(rig.sourceBlobKey).catch(() => null);
+  if (bmp && typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    const cw = Math.max(32, bmp.width || rig.sourceW || 512);
+    const ch = Math.max(32, bmp.height || rig.sourceH || 512);
+    c.width = cw;
+    c.height = ch;
+    try {
+      const ctx = c.getContext('2d', { willReadFrequently: true }) ?? c.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(bmp, 0, 0, cw, ch);
+        const rgba = ctx.getImageData(0, 0, cw, ch).data;
+        styleDna = extractStyleDNAFromPixels(rgba, cw, ch);
+        const anatomy = analyzeCanvasAnatomy(c);
+        rigidHeadEndY = anatomy.headEndV;
+      }
+    } finally {
+      c.width = 0;
+      c.height = 0;
+    }
+  }
+
+  const actor: FilmActor = {
+    id: existingGraph?.actor?.id ?? makeId('act'),
+    name: rig.name || fallbackTitle,
+    sourceBlobKey: rig.sourceBlobKey,
+    sourceW: rig.sourceW || 512,
+    sourceH: rig.sourceH || 512,
+    styleDna,
+    rigidHeadEndY,
+    secondaryPhysics: false,
+    creatureClass: rig.creatureClass,
+    decomposed: null,
+  };
+
+  if (existingGraph) {
+    const nextActors = existingGraph.actors
+      ? existingGraph.actors.map((a, idx) =>
+          idx === 0 || a.id === existingGraph.actor.id ? actor : a
+        )
+      : undefined;
+    return {
+      ...existingGraph,
+      actor,
+      ...(nextActors ? { actors: nextActors } : {}),
+    };
+  }
+
+  return compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt, actor);
+}
+
+const _inFlightMeshSeedByProj = new Map<string, Promise<void>>();
+const _inFlightFilmSeedByProj = new Map<string, Promise<void>>();
+
+async function seedMeshRigFromFilmActor(projectId: string): Promise<void> {
+  const existingJob = _inFlightMeshSeedByProj.get(projectId);
+  if (existingJob) return existingJob;
+
+  const job = (async () => {
+    try {
+      const ticket = scopeEpochGuard.issueTicket('nav');
+      const st = useStudioStore.getState();
+      const proj = st.projects.find((p) => p.id === projectId);
+      const actor = proj?.filmGraph?.actor;
+      if (!proj || !actor?.sourceBlobKey) return;
+      if ((proj.meshRigs ?? []).some((r) => !isSampleHeroMeshRig(r))) return;
+
+      const syncedRig = await buildSyncedMeshRigFromFilmActor(
+        actor,
+        translate(st.locale, 'storeMyLiveSketchName')
+      );
+      if (!syncedRig || !ticket.isCurrentScope() || !ticket.isCurrentNav()) return;
+
+      const latest = useStudioStore.getState().projects.find((p) => p.id === projectId);
+      if (!latest || !latest.filmGraph?.actor?.sourceBlobKey) return;
+      if ((latest.meshRigs ?? []).some((r) => !isSampleHeroMeshRig(r))) return;
+
+      markProjectDirtyInTab(projectId, ticket.activeScope);
+      const nextProjects = useStudioStore.getState().projects.map((p) =>
+        p.id === projectId
+          ? {
+              ...p,
+              isUntouchedStarterDemo: false,
+              meshRigs: [syncedRig, ...(p.meshRigs ?? []).filter((r) => !isSampleHeroMeshRig(r))],
+              updatedAt: new Date().toISOString(),
+            }
+          : p
+      );
+      schedulePersist(nextProjects);
+      useStudioStore.setState({ projects: nextProjects });
+    } catch {
+      // Non-fatal: stage stays usable
+    } finally {
+      _inFlightMeshSeedByProj.delete(projectId);
+    }
+  })();
+
+  _inFlightMeshSeedByProj.set(projectId, job);
+  return job;
+}
+
+async function seedFilmGraphFromMeshRig(
+  projectId: string,
+  preferredRig?: MeshWarpRig | null,
+  existingGraph?: FilmProjectGraph
+): Promise<void> {
+  const existingJob = _inFlightFilmSeedByProj.get(projectId);
+  if (existingJob) return existingJob;
+
+  const job = (async () => {
+    try {
+      const ticket = scopeEpochGuard.issueTicket('nav');
+      const st = useStudioStore.getState();
+      const proj = st.projects.find((p) => p.id === projectId);
+      if (!proj) return;
+      const rig = preferredRig ?? pickPreferredMeshRig(proj.meshRigs);
+      if (!rig?.sourceBlobKey) return;
+
+      const syncedGraph = await buildSyncedFilmGraphFromMeshRig(
+        rig,
+        translate(st.locale, 'storeMyLiveSketchName'),
+        existingGraph
+      );
+      if (!syncedGraph || !ticket.isCurrentScope() || !ticket.isCurrentNav()) return;
+
+      const latest = useStudioStore.getState().projects.find((p) => p.id === projectId);
+      if (!latest) return;
+      if (latest.filmGraph && latest.filmGraph.actor?.sourceBlobKey) return;
+
+      markProjectDirtyInTab(projectId, ticket.activeScope);
+      const nextProjects = useStudioStore.getState().projects.map((p) =>
+        p.id === projectId
+          ? {
+              ...p,
+              isUntouchedStarterDemo: false,
+              filmGraph: syncedGraph,
+              updatedAt: new Date().toISOString(),
+            }
+          : p
+      );
+      schedulePersist(nextProjects);
+      useStudioStore.setState({ projects: nextProjects });
+    } catch {
+      // Non-fatal: stage stays usable
+    } finally {
+      _inFlightFilmSeedByProj.delete(projectId);
+    }
+  })();
+
+  _inFlightFilmSeedByProj.set(projectId, job);
+  return job;
+}
+
 /** Ensures every loaded legacy or new project has a consistent scenes[] array & activeSceneId */
 function normalizeProject(p: StudioProject): StudioProject {
   if (p.scenes && p.scenes.length > 0) {
@@ -735,7 +1422,7 @@ function patchSceneById(
     backgroundParallax: active.backgroundParallax ?? 0.35,
     cameraKeyframes: active.cameraKeyframes ?? [],
     atmosphere: active.atmosphere ?? 'none',
-    updatedAt: new Date().toISOString(),
+    updatedAt: nextMonotonicIso(norm.updatedAt),
   };
 }
 
@@ -744,6 +1431,10 @@ function patchActiveScene(
   updater: (scene: StudioScene) => StudioScene
 ): StudioProject {
   return patchSceneById(proj, undefined, updater);
+}
+
+export function getThumbRenderSeqSizeForTests(): number {
+  return _thumbRenderSeq.size;
 }
 
 /**
@@ -758,7 +1449,11 @@ function scheduleFrameThumbRefresh(
 ): void {
   if (typeof document === 'undefined') return;
   const ticket = scopeEpochGuard.issueTicket('scope');
-  const nextSeq = (_thumbRenderSeq.get(frameId) ?? 0) + 1;
+  const prevSeq = _thumbRenderSeq.get(frameId) ?? 0;
+  if (_thumbRenderSeq.size > 256) {
+    _thumbRenderSeq.clear();
+  }
+  const nextSeq = prevSeq + 1;
   _thumbRenderSeq.set(frameId, nextSeq);
 
   void (async () => {
@@ -826,6 +1521,10 @@ function scheduleFrameThumbRefresh(
       }
     } catch {
       // Fault-isolated: thumbnail refresh errors never crash UI or produce UnhandledRejection
+    } finally {
+      if (_thumbRenderSeq.get(frameId) === nextSeq) {
+        _thumbRenderSeq.delete(frameId);
+      }
     }
   })();
 }
@@ -1033,7 +1732,7 @@ export interface StudioState {
   ) => Promise<void>;
   commitDeskSketchToStudio: (
     sketchCanvas: HTMLCanvasElement,
-    destination: 'draw' | 'puppet' | 'film',
+    destination: 'draw' | 'paper' | 'puppet' | 'film',
     title?: string
   ) => Promise<void>;
   updateFilmGraph: (filmGraph: FilmProjectGraph) => void;
@@ -1064,13 +1763,11 @@ export interface StudioState {
       paperOriginalBlob?: Blob | null;
     }[]
   ) => Promise<void>;
-  lastDeletedFrame: {
-    projectId: string;
-    sceneId?: string;
-    index: number;
-    frame: CelFrame;
-  } | null;
-  deleteFrame: (index: number) => void;
+  lastDeletedFrame: DeletedFrameEntry | null;
+  deleteFrame: (
+    index: number,
+    opts?: { cleanFrameSnapshot?: CelFrame }
+  ) => Promise<void> | void;
   undoDeleteFrame: () => void;
   setFrameHold: (index: number, hold: number) => void;
   updateFrameNote: (index: number, note: string) => void;
@@ -1127,7 +1824,40 @@ if (typeof document !== 'undefined') {
 let starterHydrationPromise: Promise<void> | null = null;
 let _suppressNextAuthBroadcast = false;
 
-export const useStudioStore = create<StudioState>((set, get) => ({
+export const useStudioStore = create<StudioState>((set, get) => {
+  const syncOrMaybeOpenSampleForMode = (
+    targetMode: StudioMode,
+    project: StudioProject | undefined
+  ): void => {
+    if (!project) return;
+    const hasActiveMaster = Boolean(get().activeMasterRig) || Boolean(project.masterRig);
+    if (targetMode === 'puppet') {
+      const hasUserMeshRig = (project.meshRigs ?? []).some((r) => !isSampleHeroMeshRig(r));
+      const hasAnyRig = (project.meshRigs?.length ?? 0) > 0 || (project.rigs?.length ?? 0) > 0;
+      if (!hasUserMeshRig && project.filmGraph?.actor?.sourceBlobKey) {
+        void seedMeshRigFromFilmActor(project.id);
+      } else if (!hasAnyRig && !hasAnyUserCharacterForProject(project) && !hasActiveMaster) {
+        void get().openSampleMeshPuppetDemo();
+      }
+    } else if (targetMode === 'film') {
+      const preferredRig = pickPreferredMeshRig(project.meshRigs);
+      if (!project.filmGraph) {
+        if (preferredRig?.sourceBlobKey) {
+          void seedFilmGraphFromMeshRig(project.id, preferredRig);
+        } else if (!hasAnyUserCharacterForProject(project) && !hasActiveMaster) {
+          void get().openFilmDirectorDemo();
+        }
+      } else if (
+        !project.filmGraph.actor?.sourceBlobKey &&
+        preferredRig?.sourceBlobKey &&
+        !isSampleHeroMeshRig(preferredRig)
+      ) {
+        void seedFilmGraphFromMeshRig(project.id, preferredRig, project.filmGraph);
+      }
+    }
+  };
+
+  return {
   ready: false,
   projects: [],
   activeProjectId: null,
@@ -1444,17 +2174,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         void get().ensureStarterProjectHydrated();
       }
 
-      if (bootStillCurrent && initialMode === 'puppet') {
-        const hasRig = (first?.meshRigs?.length ?? 0) > 0 || (first?.rigs?.length ?? 0) > 0;
-        if (!hasRig) void get().openSampleMeshPuppetDemo();
-      } else if (bootStillCurrent && initialMode === 'film') {
-        if (!first?.filmGraph) void get().openFilmDirectorDemo();
+      if (bootStillCurrent && (initialMode === 'puppet' || initialMode === 'film')) {
+        syncOrMaybeOpenSampleForMode(initialMode, first);
       }
+
+      const bootAuthTicket = scopeEpochGuard.issueTicket('scope');
 
       // Google OAuth Branch-C Link Prompt (`/?auth=link_prompt`)
       if (authStatusParam === 'link_prompt') {
         void fetchGoogleOAuthLinkStatus()
           .then((promptState) => {
+            if (myBootRunId !== _activeBootRunId || !bootAuthTicket.isCurrentScope()) return;
             if (promptState.pending) {
               set({
                 oauthLinkPrompt: promptState,
@@ -1471,6 +2201,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         preserveOAuthLinkChallenge: authStatusParam === 'link_prompt',
       })
         .then(async (res) => {
+          if (myBootRunId !== _activeBootRunId || !bootAuthTicket.isCurrentScope()) return;
           set({
             googleAuthEnabled: res.googleEnabled,
             cloudApiAvailable: res.apiAvailable,
@@ -1490,6 +2221,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           if (res.user) {
             const authEpochBefore = scopeEpochGuard.getSnapshot().authEpoch;
             await get().completeCloudSignIn(res.user, res.googleEnabled);
+            if (myBootRunId !== _activeBootRunId) return;
             const authAdvances = scopeEpochGuard.getSnapshot().authEpoch - authEpochBefore;
             if (authAdvances > 0) {
               expectedNavEpoch += authAdvances;
@@ -1790,93 +2522,194 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   syncCloudNow: async (silent = false) => {
-    try {
-      const user = get().cloudUser;
-      if (!user) return;
-      const ticket = scopeEpochGuard.issueTicket('scope');
-      if (ticket.activeScope !== user.id) return;
+    const user = get().cloudUser;
+    if (!user) return;
+    const ticket = scopeEpochGuard.issueTicket('scope');
+    if (ticket.activeScope !== user.id) return;
 
-      await flushActiveCanvasNow();
-      await flushPendingPersistBeforeTransition();
-      if (!ticket.isCurrentScope()) return;
+    const flightKey = `${user.id}:${ticket.authEpoch}`;
+    if (_inFlightCloudSync && _inFlightCloudSync.key === flightKey) {
+      if (!silent) _inFlightCloudSync.notifyRequested = true;
+      await _inFlightCloudSync.promise;
+      return;
+    }
 
-      set({
-        cloudSyncStatus: 'syncing',
-        cloudSyncErrorKey: null,
-        cloudSyncErrorMessage: null,
-      });
+    const flightState = {
+      key: flightKey,
+      notifyRequested: !silent,
+      promise: Promise.resolve(),
+    };
 
-      const current = get().projects;
-      const syncRes = await syncUserVault(user.id, current, {
-        signal: ticket.signal,
-        locale: get().locale,
-      });
+    const runSync = (async () => {
+      try {
+        await flushActiveCanvasNow();
+        await flushPendingPersistBeforeTransition();
+        if (!ticket.isCurrentScope() || get().cloudUser?.id !== user.id) return;
 
-      if (!ticket.isCurrentScope() || get().cloudUser?.id !== user.id) return;
-
-      if (!syncRes.ok) {
-        const loc = get().locale;
-        const errKey: TranslationKey = syncRes.errorKey ?? 'storeVaultSyncFailedToast';
-        const errMsg = translate(loc, errKey);
         set({
-          cloudSyncStatus: syncRes.status,
-          cloudSyncErrorKey: errKey,
+          cloudSyncStatus: 'syncing',
+          cloudSyncErrorKey: null,
+          cloudSyncErrorMessage: null,
+        });
+
+        const preSyncProjects = get().projects;
+        const preById = new Map(preSyncProjects.map((p) => [p.id, p]));
+        const preDigestById = new Map(
+          preSyncProjects.map((p) => [p.id, computeProjectsDigest([p])])
+        );
+
+        const syncRes = await syncUserVault(user.id, preSyncProjects, {
+          signal: ticket.signal,
+          locale: get().locale,
+        });
+
+        if (!ticket.isCurrentScope() || get().cloudUser?.id !== user.id) return;
+
+        const liveProjects = get().projects;
+        const liveById = new Map(liveProjects.map((p) => [p.id, p]));
+        const mergedNormalized = syncRes.mergedProjects.map(normalizeProject);
+        const mergedIds = new Set<string>();
+        const mergedFinal: StudioProject[] = [];
+        let midSyncLocalMutation = false;
+
+        for (const mp of mergedNormalized) {
+          if (preById.has(mp.id) && !liveById.has(mp.id)) {
+            // Deleted locally while network sync was in flight -> do not resurrect
+            midSyncLocalMutation = true;
+            continue;
+          }
+          const live = liveById.get(mp.id);
+          const pre = preById.get(mp.id);
+          const liveChangedDuringSync = Boolean(
+            live &&
+              pre &&
+              live !== pre &&
+              (live.updatedAt !== pre.updatedAt ||
+                computeProjectsDigest([live]) !== preDigestById.get(mp.id))
+          );
+          if (liveChangedDuringSync && live) {
+            markProjectDirtyInTab(live.id, user.id);
+            midSyncLocalMutation = true;
+            mergedIds.add(live.id);
+            mergedFinal.push(normalizeProject(live));
+          } else {
+            if (!pre && !live && syncRes.forkedOfflineCopies > 0) {
+              markProjectDirtyInTab(mp.id, user.id);
+            }
+            mergedIds.add(mp.id);
+            mergedFinal.push(mp);
+          }
+        }
+
+        const newlyCreatedLive: StudioProject[] = [];
+        for (const live of liveProjects) {
+          if (!preById.has(live.id) && !mergedIds.has(live.id)) {
+            markProjectDirtyInTab(live.id, user.id);
+            midSyncLocalMutation = true;
+            newlyCreatedLive.push(normalizeProject(live));
+          }
+        }
+
+        const finalProjects = [...newlyCreatedLive, ...mergedFinal];
+
+        if (syncRes.changedLocally || midSyncLocalMutation) {
+          await saveAllProjectsForScope(user.id, finalProjects, {
+            vaultGeneration: ticket.vaultGeneration,
+          });
+          if (!ticket.isCurrentScope() || get().cloudUser?.id !== user.id) return;
+          _lastSyncedTabDigest = computeProjectsDigest(finalProjects);
+          broadcastProjectsUpdatedIfChanged(user.id, finalProjects);
+
+          const curState = get();
+          const curActive = curState.activeProjectId;
+          const resolvedActive =
+            finalProjects.find((p) => p.id === curActive) ?? finalProjects[0] ?? null;
+          const clampedFrameIdx = resolvedActive
+            ? Math.max(0, Math.min(resolvedActive.frames.length - 1, curState.activeFrameIndex))
+            : 0;
+          const activeFrame = resolvedActive?.frames[clampedFrameIdx];
+          const layerStillValid = Boolean(
+            curState.activeLayerId &&
+              activeFrame?.layers.some((l) => l.id === curState.activeLayerId)
+          );
+          const fallbackLayer =
+            activeFrame?.layers.find((l) => l.role === 'ink') ??
+            activeFrame?.layers[0] ??
+            null;
+          set({
+            projects: finalProjects,
+            activeProjectId: resolvedActive?.id ?? null,
+            activeFrameIndex: resolvedActive?.id === curActive ? clampedFrameIdx : 0,
+            activeLayerId: layerStillValid ? curState.activeLayerId : fallbackLayer?.id ?? null,
+          });
+        }
+
+        if (!syncRes.ok) {
+          const loc = get().locale;
+          const errKey: TranslationKey = syncRes.errorKey ?? 'storeVaultSyncFailedToast';
+          const errMsg = translate(loc, errKey);
+          set({
+            cloudSyncStatus: syncRes.status,
+            cloudSyncErrorKey: errKey,
+            cloudSyncErrorMessage: errMsg,
+            ...(syncRes.totalBlobBytes > 0 ? { cloudBlobBytes: syncRes.totalBlobBytes } : {}),
+          });
+          if (flightState.notifyRequested) {
+            if (syncRes.forkedOfflineCopies > 0 && syncRes.changedLocally) {
+              get().notify(translate(loc, 'cloudStatusConflictRecovered'), 'info');
+            } else {
+              get().notify(errMsg, 'error');
+            }
+          }
+          return;
+        }
+
+        if (midSyncLocalMutation) {
+          set({
+            cloudSyncStatus: 'offline-pending',
+            cloudSyncErrorKey: null,
+            cloudSyncErrorMessage: null,
+            cloudBlobBytes: syncRes.totalBlobBytes,
+          });
+          scheduleCloudPush(ticket);
+        } else {
+          set({
+            cloudSyncStatus: syncRes.status,
+            cloudSyncErrorKey: null,
+            cloudSyncErrorMessage: null,
+            cloudLastSyncedAt: Date.now(),
+            cloudBlobBytes: syncRes.totalBlobBytes,
+          });
+        }
+        if (flightState.notifyRequested) {
+          const msgKey: TranslationKey =
+            syncRes.forkedOfflineCopies > 0
+              ? 'cloudStatusConflictRecovered'
+              : 'storeVaultSyncedToast';
+          get().notify(translate(get().locale, msgKey), 'ok');
+        }
+      } catch {
+        if (!ticket.isCurrentScope() || get().cloudUser?.id !== user.id) return;
+        const loc = get().locale;
+        const errMsg = translate(loc, 'cloudErrNetworkOffline');
+        set({
+          cloudSyncStatus: 'offline-pending',
+          cloudSyncErrorKey: 'cloudErrNetworkOffline',
           cloudSyncErrorMessage: errMsg,
         });
-        if (!silent) {
+        if (flightState.notifyRequested) {
           get().notify(errMsg, 'error');
         }
-        return;
+      } finally {
+        if (_inFlightCloudSync === flightState) {
+          _inFlightCloudSync = null;
+        }
       }
+    })();
 
-      if (syncRes.changedLocally) {
-        const normalized = syncRes.mergedProjects.map(normalizeProject);
-        await saveAllProjectsForScope(user.id, normalized, {
-          vaultGeneration: ticket.vaultGeneration,
-        });
-        if (!ticket.isCurrentScope()) return;
-        _lastSyncedTabDigest = computeProjectsDigest(normalized);
-        broadcastProjectsUpdatedIfChanged(user.id, normalized);
-
-        const curActive = get().activeProjectId;
-        const stillExists = normalized.find((p) => p.id === curActive) ?? normalized[0] ?? null;
-        const inkLayer =
-          stillExists?.frames[0]?.layers.find((l) => l.role === 'ink') ??
-          stillExists?.frames[0]?.layers[0] ??
-          null;
-        set({
-          projects: normalized,
-          activeProjectId: stillExists?.id ?? null,
-          activeLayerId: get().activeLayerId ?? inkLayer?.id ?? null,
-        });
-      }
-
-      set({
-        cloudSyncStatus: syncRes.status,
-        cloudSyncErrorKey: null,
-        cloudSyncErrorMessage: null,
-        cloudLastSyncedAt: Date.now(),
-        cloudBlobBytes: syncRes.totalBlobBytes,
-      });
-      if (!silent) {
-        const msgKey: TranslationKey =
-          syncRes.forkedOfflineCopies > 0
-            ? 'cloudStatusConflictRecovered'
-            : 'storeVaultSyncedToast';
-        get().notify(translate(get().locale, msgKey), 'ok');
-      }
-    } catch {
-      const loc = get().locale;
-      const errMsg = translate(loc, 'cloudErrNetworkOffline');
-      set({
-        cloudSyncStatus: 'offline-pending',
-        cloudSyncErrorKey: 'cloudErrNetworkOffline',
-        cloudSyncErrorMessage: errMsg,
-      });
-      if (!silent) {
-        get().notify(errMsg, 'error');
-      }
-    }
+    flightState.promise = runSync;
+    _inFlightCloudSync = flightState;
+    await runSync;
   },
 
   importGuestProjectsToAccount: async () => {
@@ -1937,6 +2770,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   signOutAccount: async (opts) => {
     try {
+      ++_activeBootRunId;
       const user = get().cloudUser;
       if (!user) {
         set({ signOutGuardOpen: false });
@@ -2187,14 +3021,45 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setRightRailTab: (tab) => set({ rightRailTab: tab }),
 
   setMode: (mode) => {
+    const prevMode = get().mode;
     scopeEpochGuard.advanceNavigation();
     ++_exportReqToken;
-    if (get().mode === 'draw' && mode !== 'draw') {
-      void flushActiveCanvasNow();
+    const modeToken = ++_pendingDeskModeToken;
+    if (prevMode === 'draw' && mode !== 'draw') {
+      scheduleSerializedCanvasFlush();
     }
     triggerIdleWebGLTrimFor2DMode(mode);
+
+    let pendingCommitPromise: Promise<boolean> | null = null;
+    let syncCommitted = false;
+
+    if (
+      prevMode === 'desk' &&
+      mode !== 'desk' &&
+      !_runningPendingDeskSketch &&
+      registeredPendingDeskSketchHandler
+    ) {
+      const deskHandler = registeredPendingDeskSketchHandler;
+      _runningPendingDeskSketch = true;
+      try {
+        const maybePromise = deskHandler(mode);
+        if (
+          maybePromise &&
+          typeof (maybePromise as Promise<boolean>).then === 'function'
+        ) {
+          pendingCommitPromise = (maybePromise as Promise<boolean>).catch(() => false);
+        } else {
+          syncCommitted = Boolean(maybePromise);
+        }
+      } catch {
+        syncCommitted = false;
+      } finally {
+        _runningPendingDeskSketch = false;
+      }
+    }
+
     const active = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
-    if (mode !== 'desk' && active?.starterPendingHydration) {
+    if (mode !== 'desk' && !pendingCommitPromise && !syncCommitted && active?.starterPendingHydration) {
       void get().ensureStarterProjectHydrated();
     }
     set({
@@ -2207,16 +3072,28 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       puppetExportOpen: false,
       zenMode: mode === 'draw' ? get().zenMode : false,
     });
-    if (mode === 'puppet') {
-      const hasAnyRig = (active?.meshRigs?.length ?? 0) > 0 || (active?.rigs?.length ?? 0) > 0;
-      if (!hasAnyRig) {
-        void get().openSampleMeshPuppetDemo();
-      }
-    } else if (mode === 'film') {
-      if (!active?.filmGraph) {
-        void get().openFilmDirectorDemo();
-      }
+
+    if (pendingCommitPromise) {
+      const entryAuthEpoch = scopeEpochGuard.getSnapshot().authEpoch;
+      void pendingCommitPromise.then((committed) => {
+        if (
+          _pendingDeskModeToken !== modeToken ||
+          scopeEpochGuard.getSnapshot().authEpoch !== entryAuthEpoch ||
+          get().mode !== mode
+        ) {
+          return;
+        }
+        const latestActive =
+          get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+        if (!committed && mode !== 'desk' && latestActive?.starterPendingHydration) {
+          void get().ensureStarterProjectHydrated();
+        }
+        syncOrMaybeOpenSampleForMode(mode, latestActive);
+      });
+      return;
     }
+
+    syncOrMaybeOpenSampleForMode(mode, active);
   },
 
   setExportOpen: (open) => {
@@ -2338,11 +3215,37 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (dest === 'desk') {
         if (get().mode !== 'desk') get().setMode('desk');
       } else if (dest === 'puppet') {
-        await get().openSampleMeshPuppetDemo();
-        if (get().mode !== 'puppet') return;
+        const cur = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+        const hasUserRig =
+          (cur?.meshRigs ?? []).some((r) => !isSampleHeroMeshRig(r)) ||
+          (cur?.rigs?.length ?? 0) > 0;
+        if (hasUserRig || (cur?.meshRigs?.length ?? 0) > 0) {
+          if (get().mode !== 'puppet') get().setMode('puppet');
+        } else if (cur?.filmGraph?.actor?.sourceBlobKey) {
+          if (get().mode !== 'puppet') get().setMode('puppet');
+          await seedMeshRigFromFilmActor(cur.id);
+          if (get().mode !== 'puppet') return;
+        } else if (hasNonStarterUserFrames(cur)) {
+          if (get().mode !== 'puppet') get().setMode('puppet');
+        } else {
+          await get().openSampleMeshPuppetDemo();
+          if (get().mode !== 'puppet') return;
+        }
       } else if (dest === 'film') {
-        await get().openFilmDirectorDemo();
-        if (get().mode !== 'film') return;
+        const cur = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
+        const preferredRig = pickPreferredMeshRig(cur?.meshRigs);
+        if (cur?.filmGraph?.actor?.sourceBlobKey) {
+          if (get().mode !== 'film') get().setMode('film');
+        } else if (preferredRig?.sourceBlobKey && !isSampleHeroMeshRig(preferredRig)) {
+          if (get().mode !== 'film') get().setMode('film');
+          await seedFilmGraphFromMeshRig(cur.id, preferredRig, cur?.filmGraph ?? undefined);
+          if (get().mode !== 'film') return;
+        } else if (cur?.filmGraph || hasNonStarterUserFrames(cur)) {
+          if (get().mode !== 'film') get().setMode('film');
+        } else {
+          await get().openFilmDirectorDemo();
+          if (get().mode !== 'film') return;
+        }
       } else if (dest === 'paper') {
         const cur = get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
         if (cur) {
@@ -2500,7 +3403,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setPlaying: (playing) => {
     if (playing) {
-      void flushActiveCanvasNow();
+      scheduleSerializedCanvasFlush();
       set({ isPlaying: true, playbackFrameIndex: get().activeFrameIndex });
     } else {
       set({ isPlaying: false, playbackFrameIndex: null });
@@ -2512,67 +3415,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   createProject: (name, aspect, fps) => {
     scopeEpochGuard.advanceNavigation();
-    void flushActiveCanvasNow();
-    const dim = ASPECT_DIMENSIONS[aspect];
-    const now = new Date().toISOString();
-    const firstFrame = createBlankFrame();
-    const scId = makeId('scn');
-    const scene: StudioScene = {
-      id: scId,
-      name: 'Sahne 1',
-      frames: [firstFrame],
-      backgroundBlobKey: null,
-      backgroundParallax: 0.35,
-      cameraKeyframes: [],
-      atmosphere: 'none',
-    };
-    const defaultTitle = translate(get().locale, 'deskNewAnimationName');
-    const project: StudioProject = {
-      id: makeId('prj'),
-      name: name.trim() || defaultTitle,
+    scheduleSerializedCanvasFlush();
+    const { project, inkLayerId } = buildBlankProjectRecord(
+      name,
       aspect,
-      width: dim.w,
-      height: dim.h,
       fps,
-      paperColor: '#F7F3E9',
-      paperStyle: 'bristol',
-      paperGrain: 0.32,
-      isUntouchedStarterDemo: false,
-      frames: [firstFrame],
-      scenes: [scene],
-      activeSceneId: scId,
-      backgroundBlobKey: null,
-      backgroundParallax: 0.35,
-      cameraKeyframes: [],
-      atmosphere: 'none',
-      rigs: [],
-      meshRigs: [],
-      audio: null,
-      references: [],
-      palette: [
-        '#1C1917',
-        '#E54D2E',
-        '#2563EB',
-        '#D99B26',
-        '#16A34A',
-        '#8B5E3C',
-        '#EFE6D5',
-      ],
-      recentColors: ['#1C1917', '#E54D2E', '#2563EB', '#D99B26'],
-      createdAt: now,
-      updatedAt: now,
-    };
+      get().locale
+    );
 
     markProjectDirtyInTab(project.id);
     const next = [project, ...get().projects];
     schedulePersist(next);
     timelapseRecorder.setProject(project.id);
-    const ink = firstFrame.layers.find((l) => l.role === 'ink') ?? firstFrame.layers[0];
     set({
       projects: next,
       activeProjectId: project.id,
       activeFrameIndex: 0,
-      activeLayerId: ink.id,
+      activeLayerId: inkLayerId,
       autoSwitchedLayer: null,
       loopRange: null,
       mode: 'draw',
@@ -2612,7 +3471,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   openProject: (id, targetMode = 'draw') => {
     if (get().activeProjectId !== id) {
-      void flushActiveCanvasNow();
+      scheduleSerializedCanvasFlush();
     }
     const p = get().projects.find((x) => x.id === id);
     if (!p) return;
@@ -2630,12 +3489,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       isPlaying: false,
       playbackFrameIndex: null,
     });
+    if (targetMode === 'puppet' || targetMode === 'film') {
+      syncOrMaybeOpenSampleForMode(targetMode, p);
+    }
   },
 
   importProject: (project) => {
     scopeEpochGuard.advanceNavigation();
     triggerIdleWebGLTrimFor2DMode('draw');
-    void flushActiveCanvasNow();
+    scheduleSerializedCanvasFlush();
     const norm = { ...normalizeProject(project), isUntouchedStarterDemo: false };
     markProjectDirtyInTab(norm.id);
     const next = [norm, ...get().projects.filter((p) => p.id !== norm.id)];
@@ -3092,11 +3954,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const locale = get().locale;
       const defaultTitle = title?.trim() || translate(locale, 'storeMyLiveSketchName');
+      const curMaster = get().activeMasterRig;
 
       scopeEpochGuard.advanceNavigation();
       const ticket = scopeEpochGuard.issueTicket('nav');
 
-      if (destination === 'draw') {
+      if (destination === 'draw' || destination === 'paper') {
         const dim = ASPECT_DIMENSIONS['16:9'];
         await withTransientBlobLease(
           async (lease) => {
@@ -3140,38 +4003,44 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             }
 
             lease.commit();
-            const proj = get().createProject(defaultTitle, '16:9', 12);
-            const frame = proj.frames[0];
-            const inkLayer =
-              frame.layers.find((l) => l.role === 'ink') ?? frame.layers[frame.layers.length - 1];
-
-            const nextProjects = get().projects.map((p) =>
-              p.id === proj.id
-                ? patchActiveScene(p, (sc) => ({
-                    ...sc,
-                    frames: sc.frames.map((f, idx) =>
-                      idx !== 0
-                        ? f
-                        : {
-                            ...f,
-                            thumbKey,
-                            layers: f.layers.map((l) =>
-                              l.id === inkLayer.id ? { ...l, blobKey: inkKey } : l
-                            ),
-                          }
-                    ),
-                  }))
-                : p
+            const { project: blankProj, inkLayerId } = buildBlankProjectRecord(
+              defaultTitle,
+              '16:9',
+              12,
+              locale
             );
+            const patchedProject: StudioProject = {
+              ...patchActiveScene(blankProj, (sc) => ({
+                ...sc,
+                frames: sc.frames.map((f, idx) =>
+                  idx !== 0
+                    ? f
+                    : {
+                        ...f,
+                        thumbKey,
+                        layers: f.layers.map((l) =>
+                          l.id === inkLayerId ? { ...l, blobKey: inkKey } : l
+                        ),
+                      }
+                ),
+              })),
+              ...(curMaster ? { masterRig: curMaster } : {}),
+            };
+            markProjectDirtyInTab(patchedProject.id, ticket.activeScope);
+            const nextProjects = [patchedProject, ...get().projects];
+            timelapseRecorder.setProject(patchedProject.id);
             schedulePersist(nextProjects);
-            triggerIdleWebGLTrimFor2DMode('draw');
+            triggerIdleWebGLTrimFor2DMode(destination);
             set({
               projects: nextProjects,
-              activeProjectId: proj.id,
+              activeProjectId: patchedProject.id,
               activeFrameIndex: 0,
-              activeLayerId: inkLayer.id,
-              mode: 'draw',
+              activeLayerId: inkLayerId,
+              autoSwitchedLayer: null,
+              loopRange: null,
+              mode: destination,
               isPlaying: false,
+              playbackFrameIndex: null,
             });
             get().notify(translate(locale, 'storeOpenedDrawToast'));
           },
@@ -3211,99 +4080,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             );
           }
 
-          if (destination === 'puppet') {
-            const [{ createMeshPinsFromAutoRigReport, generateMeshPresetFrames }, { analyzeAutoRigRGBA }] =
-              await Promise.all([
-                import('../engine/meshWarpEngine'),
-                import('../engine/autoRigSetupEngine'),
-              ]);
-            if (!ticket.isCurrentNav()) {
-              cropped.width = 0;
-              cropped.height = 0;
-              throw new StaleScopeEpochError(
-                ticket.activeScope,
-                ticket.authEpoch,
-                scopeEpochGuard.getSnapshot().activeScope,
-                scopeEpochGuard.getSnapshot().authEpoch
-              );
-            }
-
-            const cw = cropped.width;
-            const ch = cropped.height;
-            const cctx = cropped.getContext('2d', { willReadFrequently: true }) ?? cropped.getContext('2d');
-            const rgba = cctx ? cctx.getImageData(0, 0, cw, ch).data : new Uint8ClampedArray(cw * ch * 4);
-            const report = analyzeAutoRigRGBA(rgba, cw, ch, { anatomy });
-            const detectedClass = report.quality.detectedCreatureClass;
-            const pins = createMeshPinsFromAutoRigReport(report, anatomy);
-            const totalFrames = 24;
-            const frames = generateMeshPresetFrames(pins, totalFrames, 'dance', detectedClass);
-            const rig: MeshWarpRig = {
-              id: makeId('mrg'),
-              name: defaultTitle,
-              sourceBlobKey: blobKey,
-              sourceW: cw,
-              sourceH: ch,
-              pins,
-              frames,
-              totalFrames,
-              lineBoil: 0.35,
-              mouthPos: {
-                x: Number(anatomy.mouthX.toFixed(3)),
-                y: Number(anatomy.mouthY.toFixed(3)),
-                scale: Number(anatomy.mouthScale.toFixed(2)),
-              },
-              autoBlink: true,
-              creatureClass: detectedClass,
-              autoRigSummary: {
-                score: report.quality.overallScore,
-                secondaryChainCount: report.quality.secondaryChainCount,
-                rigidPropCount: report.quality.rigidPropCount,
-              },
-            };
-            cropped.width = 0;
-            cropped.height = 0;
-
-            if (!ticket.isCurrentNav()) {
-              throw new StaleScopeEpochError(
-                ticket.activeScope,
-                ticket.authEpoch,
-                scopeEpochGuard.getSnapshot().activeScope,
-                scopeEpochGuard.getSnapshot().authEpoch
-              );
-            }
-
-            let target =
-              get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
-            if (!target) {
-              target = get().createProject(defaultTitle, '16:9', 12);
-            }
-            lease.commit();
-            markProjectDirtyInTab(target.id, ticket.activeScope);
-
-            const nextProjects = get().projects.map((p) =>
-              p.id === target!.id
-                ? {
-                    ...p,
-                    isUntouchedStarterDemo: false,
-                    meshRigs: [rig, ...(p.meshRigs ?? [])],
-                    updatedAt: new Date().toISOString(),
-                  }
-                : p
-            );
-            schedulePersist(nextProjects);
-            set({
-              projects: nextProjects,
-              activeProjectId: target.id,
-              mode: 'puppet',
-              isPlaying: false,
-            });
-            get().notify(translate(locale, 'storeOpenedPuppetToast'));
-            return;
-          }
-
-          // destination === 'film'
-          const { compileDirectorPromptToFilmGraph, DIRECTOR_PRESETS, extractStyleDNAFromPixels } =
-            await import('../engine/film25dEngine');
+          const [
+            { createMeshPinsFromAutoRigReport, generateMeshPresetFrames },
+            { analyzeAutoRigRGBA },
+            { compileDirectorPromptToFilmGraph, DIRECTOR_PRESETS, extractStyleDNAFromPixels },
+          ] = await Promise.all([
+            import('../engine/meshWarpEngine'),
+            import('../engine/autoRigSetupEngine'),
+            import('../engine/film25dEngine'),
+          ]);
           if (!ticket.isCurrentNav()) {
             cropped.width = 0;
             cropped.height = 0;
@@ -3315,15 +4100,49 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             );
           }
 
-          const cctx = cropped.getContext('2d')!;
-          const rgba = cctx.getImageData(0, 0, cropped.width, cropped.height).data;
-          const styleDna = extractStyleDNAFromPixels(rgba, cropped.width, cropped.height);
           const cw = cropped.width;
           const ch = cropped.height;
-          cropped.width = 0;
-          cropped.height = 0;
+          const cctx =
+            cropped.getContext('2d', { willReadFrequently: true }) ?? cropped.getContext('2d');
+          const rgba = cctx
+            ? cctx.getImageData(0, 0, cw, ch).data
+            : new Uint8ClampedArray(cw * ch * 4);
+          const report = analyzeAutoRigRGBA(rgba, cw, ch, { anatomy });
+          const detectedClass = report.quality.detectedCreatureClass;
+          const pins = createMeshPinsFromAutoRigReport(report, anatomy);
+          const totalFrames = 24;
+          const rigFrames = generateMeshPresetFrames(
+            pins,
+            totalFrames,
+            destination === 'puppet' ? 'dance' : 'breathe',
+            detectedClass
+          );
+          const syncedRig: MeshWarpRig = {
+            id: makeId('mrg'),
+            name: defaultTitle,
+            sourceBlobKey: blobKey,
+            sourceW: cw,
+            sourceH: ch,
+            pins,
+            frames: rigFrames,
+            totalFrames,
+            lineBoil: 0.35,
+            mouthPos: {
+              x: Number(anatomy.mouthX.toFixed(3)),
+              y: Number(anatomy.mouthY.toFixed(3)),
+              scale: Number(anatomy.mouthScale.toFixed(2)),
+            },
+            autoBlink: true,
+            creatureClass: detectedClass,
+            autoRigSummary: {
+              score: report.quality.overallScore,
+              secondaryChainCount: report.quality.secondaryChainCount,
+              rigidPropCount: report.quality.rigidPropCount,
+            },
+          };
 
-          const baseGraph = compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt, {
+          const styleDna = extractStyleDNAFromPixels(rgba, cw, ch);
+          const syncedActor: FilmActor = {
             id: makeId('act'),
             name: defaultTitle,
             sourceBlobKey: blobKey,
@@ -3332,8 +4151,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             styleDna,
             rigidHeadEndY: anatomy.headEndV,
             secondaryPhysics: false,
+            creatureClass: detectedClass,
             decomposed: null,
-          });
+            ...(curMaster ? { masterRig: curMaster } : {}),
+          };
+          const baseGraph = compileDirectorPromptToFilmGraph(
+            DIRECTOR_PRESETS[0].prompt,
+            syncedActor
+          );
+          cropped.width = 0;
+          cropped.height = 0;
 
           if (!ticket.isCurrentNav()) {
             throw new StaleScopeEpochError(
@@ -3344,32 +4171,98 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             );
           }
 
-          let target =
+          const existingTarget =
             get().projects.find((p) => p.id === get().activeProjectId) ?? get().projects[0];
-          if (!target) {
-            target = get().createProject(defaultTitle, '16:9', 12);
-          }
-          lease.commit();
-          markProjectDirtyInTab(target.id, ticket.activeScope);
+          const shouldCreateFresh =
+            !existingTarget ||
+            isUntouchedStarterProject(existingTarget) ||
+            existingTarget.isUntouchedStarterDemo !== false ||
+            isStarterFrameSet(existingTarget);
 
-          const nextProjects = get().projects.map((p) =>
-            p.id === target!.id
-              ? {
-                  ...p,
-                  isUntouchedStarterDemo: false,
-                  filmGraph: baseGraph,
-                  updatedAt: new Date().toISOString(),
-                }
-              : p
+          lease.commit();
+
+          if (shouldCreateFresh) {
+            const { project: fresh, inkLayerId } = buildBlankProjectRecord(
+              defaultTitle,
+              '16:9',
+              12,
+              locale
+            );
+            const populated: StudioProject = {
+              ...fresh,
+              isUntouchedStarterDemo: false,
+              meshRigs: [syncedRig],
+              filmGraph: baseGraph,
+              ...(curMaster ? { masterRig: curMaster } : {}),
+            };
+            markProjectDirtyInTab(populated.id, ticket.activeScope);
+            const nextProjects = [populated, ...get().projects];
+            schedulePersist(nextProjects);
+            timelapseRecorder.setProject(populated.id);
+            set({
+              projects: nextProjects,
+              activeProjectId: populated.id,
+              activeFrameIndex: 0,
+              activeLayerId: inkLayerId,
+              autoSwitchedLayer: null,
+              loopRange: null,
+              mode: destination,
+              isPlaying: false,
+              playbackFrameIndex: null,
+            });
+          } else {
+            markProjectDirtyInTab(existingTarget.id, ticket.activeScope);
+            const nextProjects = get().projects.map((p) => {
+              if (p.id !== existingTarget.id) return p;
+              const nonSampleRigs = (p.meshRigs ?? []).filter((r) => !isSampleHeroMeshRig(r));
+              let nextFilmGraph: FilmProjectGraph = baseGraph;
+              if (
+                p.filmGraph &&
+                (destination === 'puppet' ||
+                  (destination === 'film' &&
+                    ((p.filmGraph.shots?.length ?? 0) > 0 || Boolean(p.filmGraph.world))))
+              ) {
+                const keptMaster = curMaster ?? p.filmGraph.actor?.masterRig;
+                const keptActor: FilmActor = {
+                  ...syncedActor,
+                  id: p.filmGraph.actor.id,
+                  ...(keptMaster ? { masterRig: keptMaster } : {}),
+                };
+                const nextActors = p.filmGraph.actors
+                  ? p.filmGraph.actors.map((a, idx) =>
+                      idx === 0 || a.id === p.filmGraph!.actor.id ? keptActor : a
+                    )
+                  : undefined;
+                nextFilmGraph = {
+                  ...p.filmGraph,
+                  actor: keptActor,
+                  ...(nextActors ? { actors: nextActors } : {}),
+                };
+              }
+              return {
+                ...p,
+                isUntouchedStarterDemo: false,
+                meshRigs: [syncedRig, ...nonSampleRigs],
+                filmGraph: nextFilmGraph,
+                ...(curMaster ? { masterRig: curMaster } : {}),
+                updatedAt: nextMonotonicIso(p.updatedAt),
+              };
+            });
+            schedulePersist(nextProjects);
+            set({
+              projects: nextProjects,
+              activeProjectId: existingTarget.id,
+              mode: destination,
+              isPlaying: false,
+            });
+          }
+          get().notify(
+            translate(
+              locale,
+              destination === 'puppet' ? 'storeOpenedPuppetToast' : 'storeOpenedFilmToast'
+            )
           );
-          schedulePersist(nextProjects);
-          set({
-            projects: nextProjects,
-            activeProjectId: target.id,
-            mode: 'film',
-            isPlaying: false,
-          });
-          get().notify(translate(locale, 'storeOpenedFilmToast'));
+          return;
         },
         { scope: ticket.activeScope, rollbackOnError: true }
       );
@@ -3380,7 +4273,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   addScene: (name) => {
     scopeEpochGuard.advanceScene();
-    void flushActiveCanvasNow();
+    scheduleSerializedCanvasFlush();
     const pid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === pid);
     if (!p || !pid) return;
@@ -3428,7 +4321,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   selectScene: (sceneId) => {
     scopeEpochGuard.advanceScene();
-    void flushActiveCanvasNow();
+    scheduleSerializedCanvasFlush();
     const pid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === pid);
     if (!p) return;
@@ -3464,14 +4357,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   deleteScene: (sceneId) => {
-    scopeEpochGuard.advanceScene();
-    void flushActiveCanvasNow();
     const pid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === pid);
     if (!p || !pid) return;
     const norm = normalizeProject(p);
     const scList = norm.scenes ?? [];
-    if (scList.length <= 1) return;
+    if (scList.length <= 1 || !scList.some((s) => s.id === sceneId)) return;
+
+    const deletingActiveScene = norm.activeSceneId === sceneId;
+    if (deletingActiveScene) {
+      scopeEpochGuard.advanceScene();
+      scheduleSerializedCanvasFlush();
+    }
+
     markProjectDirtyInTab(pid);
     const remaining = scList.filter((s) => s.id !== sceneId);
     const active = remaining.find((s) => s.id === norm.activeSceneId) ?? remaining[0];
@@ -3487,11 +4385,26 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             backgroundParallax: active.backgroundParallax ?? 0.35,
             cameraKeyframes: active.cameraKeyframes ?? [],
             atmosphere: active.atmosphere ?? 'none',
-            updatedAt: new Date().toISOString(),
+            updatedAt: nextMonotonicIso(norm.updatedAt),
           }
         : proj
     );
     schedulePersist(nextProjects);
+
+    const curLastDeleted = get().lastDeletedFrame;
+    const clearedLastDeleted =
+      curLastDeleted && curLastDeleted.projectId === pid && curLastDeleted.sceneId === sceneId
+        ? { lastDeletedFrame: null }
+        : {};
+
+    if (!deletingActiveScene) {
+      set({
+        projects: nextProjects,
+        ...clearedLastDeleted,
+      });
+      return;
+    }
+
     const nextInk =
       active.frames[0]?.layers.find((l) => l.role === 'ink') ?? active.frames[0]?.layers[0] ?? null;
     set({
@@ -3502,6 +4415,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       loopRange: null,
       isPlaying: false,
       playbackFrameIndex: null,
+      ...clearedLastDeleted,
     });
   },
 
@@ -3616,7 +4530,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (!p || p.frames.length === 0) return;
     const clamped = Math.max(0, Math.min(p.frames.length - 1, index));
     if (clamped !== curState.activeFrameIndex) {
-      void flushActiveCanvasNow();
+      scheduleSerializedCanvasFlush();
     }
     const currentLayerId = curState.activeLayerId;
     const prevFrame = p.frames[curState.activeFrameIndex];
@@ -3909,64 +4823,157 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
-  deleteFrame: (index) => {
-    void flushActiveCanvasNow();
+  deleteFrame: (index, opts) => {
+    const adjustLoopRangeOnDelete = (
+      range: { start: number; end: number } | null,
+      deletedIndex: number,
+      nextFrameCount: number
+    ): { start: number; end: number } | null => {
+      if (!range || nextFrameCount <= 1) return null;
+      const s = Math.min(range.start, range.end);
+      const e = Math.max(range.start, range.end);
+      if (deletedIndex === s && deletedIndex === e) return null;
+      let nextStart = s;
+      let nextEnd = e;
+      if (deletedIndex < s) {
+        nextStart = s - 1;
+        nextEnd = e - 1;
+      } else if (deletedIndex >= s && deletedIndex <= e) {
+        nextEnd = e - 1;
+      }
+      nextStart = Math.max(0, Math.min(nextFrameCount - 1, nextStart));
+      nextEnd = Math.max(0, Math.min(nextFrameCount - 1, nextEnd));
+      return nextEnd < nextStart ? null : { start: nextStart, end: nextEnd };
+    };
+
+    const executeDelete = (
+      targetPid: string,
+      targetSceneId: string,
+      targetFrameId: string | null,
+      cleanSnapshot?: CelFrame
+    ) => {
+      const liveProj = get().projects.find((x) => x.id === targetPid);
+      if (!liveProj) return;
+      const norm = normalizeProject(liveProj);
+      if (norm.activeSceneId !== targetSceneId) return;
+      const resolvedIdx =
+        targetFrameId !== null ? norm.frames.findIndex((f) => f.id === targetFrameId) : index;
+      const finalIdx = resolvedIdx >= 0 ? resolvedIdx : index;
+      if (norm.frames.length <= 1 || finalIdx < 0 || finalIdx >= norm.frames.length) return;
+
+      markProjectDirtyInTab(targetPid);
+      const deletedFrame = cleanSnapshot ?? norm.frames[finalIdx];
+      const curActiveIdx = Math.max(0, Math.min(norm.frames.length - 1, get().activeFrameIndex));
+      const prevFrame = norm.frames[curActiveIdx];
+      const prevRole = prevFrame?.layers.find((l) => l.id === get().activeLayerId)?.role ?? 'ink';
+
+      const nextFrames = norm.frames.filter((_, i) => i !== finalIdx);
+      let nextIdx = curActiveIdx;
+      if (curActiveIdx === finalIdx) {
+        nextIdx = Math.min(finalIdx, nextFrames.length - 1);
+      } else if (curActiveIdx > finalIdx) {
+        nextIdx = curActiveIdx - 1;
+      }
+      nextIdx = Math.max(0, Math.min(nextFrames.length - 1, nextIdx));
+
+      const nextProjects = get().projects.map((proj) =>
+        proj.id === targetPid
+          ? patchSceneById(proj, targetSceneId, (sc) => ({
+              ...sc,
+              frames: nextFrames,
+              cameraKeyframes: shiftCameraKeyframesOnDelete(sc.cameraKeyframes, finalIdx),
+            }))
+          : proj
+      );
+      schedulePersist(nextProjects);
+      const matched =
+        nextFrames[nextIdx].layers.find((l) => l.role === prevRole) ??
+        nextFrames[nextIdx].layers.find((l) => l.role === 'ink') ??
+        nextFrames[nextIdx].layers[0];
+      set({
+        projects: nextProjects,
+        activeFrameIndex: nextIdx,
+        activeLayerId: matched.id,
+        autoSwitchedLayer: null,
+        loopRange: adjustLoopRangeOnDelete(get().loopRange, finalIdx, nextFrames.length),
+        lastDeletedFrame: {
+          projectId: norm.id,
+          sceneId: norm.activeSceneId!,
+          index: finalIdx,
+          frame: deletedFrame,
+        },
+      });
+    };
+
     const pid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === pid);
-    if (!p || !pid || p.frames.length <= 1 || index < 0 || index >= p.frames.length) return;
-    markProjectDirtyInTab(pid);
+    if (!p || !pid) return;
+    const normEntry = normalizeProject(p);
+    if (normEntry.frames.length <= 1 || index < 0 || index >= normEntry.frames.length) return;
+    const targetSceneId = normEntry.activeSceneId!;
+    const targetFrameId = normEntry.frames[index]?.id ?? null;
 
-    const deletedFrame = p.frames[index];
-    const prevFrame = p.frames[get().activeFrameIndex];
-    const prevRole = prevFrame?.layers.find((l) => l.id === get().activeLayerId)?.role ?? 'ink';
+    if (opts?.cleanFrameSnapshot || (!registeredCanvasFlusher && !inFlightCanvasFlush)) {
+      executeDelete(pid, targetSceneId, targetFrameId, opts?.cleanFrameSnapshot);
+      return;
+    }
 
-    const nextFrames = p.frames.filter((_, i) => i !== index);
-    const nextIdx = Math.min(index, nextFrames.length - 1);
-    const nextProjects = get().projects.map((proj) =>
-      proj.id === pid
-        ? patchActiveScene(proj, (sc) => ({
-            ...sc,
-            frames: nextFrames,
-            cameraKeyframes: shiftCameraKeyframesOnDelete(sc.cameraKeyframes, index),
-          }))
-        : proj
-    );
-    schedulePersist(nextProjects);
-    const matched =
-      nextFrames[nextIdx].layers.find((l) => l.role === prevRole) ??
-      nextFrames[nextIdx].layers.find((l) => l.role === 'ink') ??
-      nextFrames[nextIdx].layers[0];
-    set({
-      projects: nextProjects,
-      activeFrameIndex: nextIdx,
-      activeLayerId: matched.id,
-      autoSwitchedLayer: null,
-      lastDeletedFrame: {
-        projectId: p.id,
-        sceneId: p.activeSceneId,
-        index,
-        frame: deletedFrame,
-      },
-    });
+    const ticket = scopeEpochGuard.issueTicket('scene');
+    return flushActiveCanvasNow()
+      .catch(() => ({ ok: false }))
+      .then(() => {
+        if (!ticket.isCurrentScene()) return;
+        executeDelete(pid, targetSceneId, targetFrameId);
+      });
   },
 
   undoDeleteFrame: () => {
     const entry = get().lastDeletedFrame;
     if (!entry) return;
+    const curPid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === entry.projectId);
     if (!p) {
       set({ lastDeletedFrame: null });
       return;
     }
-    void flushActiveCanvasNow();
+    const norm = normalizeProject(p);
+    const targetScene = (norm.scenes ?? []).find((sc) => sc.id === entry.sceneId);
+    if (!targetScene) {
+      // Target scene no longer exists -> abort honestly without mutating another scene or claiming restore!
+      set({ lastDeletedFrame: null });
+      return;
+    }
+    if (curPid !== entry.projectId) {
+      return;
+    }
+
+    const switchingScenes = norm.activeSceneId !== entry.sceneId;
+    if (switchingScenes) {
+      scopeEpochGuard.advanceScene();
+    }
+    scheduleSerializedCanvasFlush();
     markProjectDirtyInTab(entry.projectId);
-    const prevFrame = p.frames[get().activeFrameIndex];
+
+    const prevFrame = switchingScenes
+      ? targetScene.frames[0]
+      : norm.frames[get().activeFrameIndex];
     const prevRole = prevFrame?.layers.find((l) => l.id === get().activeLayerId)?.role ?? 'ink';
 
     let restoredIndex = 0;
     const nextProjects = get().projects.map((proj) => {
       if (proj.id !== entry.projectId) return proj;
-      return patchSceneById(proj, entry.sceneId, (sc) => {
+      const baseProj = switchingScenes
+        ? {
+            ...norm,
+            activeSceneId: targetScene.id,
+            frames: targetScene.frames,
+            backgroundBlobKey: targetScene.backgroundBlobKey ?? null,
+            backgroundParallax: targetScene.backgroundParallax ?? 0.35,
+            cameraKeyframes: targetScene.cameraKeyframes ?? [],
+            atmosphere: targetScene.atmosphere ?? 'none',
+          }
+        : norm;
+      return patchSceneById(baseProj, entry.sceneId, (sc) => {
         const insertAt = Math.max(0, Math.min(sc.frames.length, entry.index));
         restoredIndex = insertAt;
         const frames = [...sc.frames];
@@ -3981,21 +4988,29 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
     schedulePersist(nextProjects);
     const updatedProj = nextProjects.find((x) => x.id === entry.projectId);
-    const restoredFrame = updatedProj?.frames[restoredIndex] ?? entry.frame;
+    const restoredScene = updatedProj?.scenes?.find((s) => s.id === entry.sceneId);
+    const restoredFrame = restoredScene?.frames[restoredIndex] ?? entry.frame;
     const matched =
       restoredFrame.layers.find((l) => l.role === prevRole) ??
       restoredFrame.layers.find((l) => l.role === 'ink') ??
       restoredFrame.layers[0];
+    const curLoop = get().loopRange;
+    const nextLoop = switchingScenes
+      ? null
+      : curLoop && restoredIndex <= Math.max(curLoop.start, curLoop.end)
+        ? {
+            start: restoredIndex <= curLoop.start ? curLoop.start + 1 : curLoop.start,
+            end: curLoop.end + 1,
+          }
+        : curLoop;
     set({
       projects: nextProjects,
-      ...(get().activeProjectId === entry.projectId
-        ? {
-            activeFrameIndex: restoredIndex,
-            activeLayerId: matched?.id ?? null,
-            autoSwitchedLayer: null,
-          }
-        : {}),
+      activeFrameIndex: restoredIndex,
+      activeLayerId: matched?.id ?? null,
+      autoSwitchedLayer: null,
+      loopRange: nextLoop,
       lastDeletedFrame: null,
+      ...(switchingScenes ? { isPlaying: false, playbackFrameIndex: null } : {}),
     });
     get().notify(translate(get().locale, 'xsheetFrameRestoredToast'), 'info');
   },
@@ -4032,7 +5047,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   moveFrame: (fromIndex, toIndex) => {
-    void flushActiveCanvasNow();
+    scheduleSerializedCanvasFlush();
     const pid = get().activeProjectId;
     const p = get().projects.find((x) => x.id === pid);
     if (!p || !pid || fromIndex === toIndex) return;
@@ -4105,7 +5120,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         isUntouchedStarterDemo: false,
         scenes,
         frames: active.frames,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nextMonotonicIso(norm.updatedAt),
       };
     });
     schedulePersist(nextProjects);
@@ -4672,7 +5687,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     schedulePersist(nextProjects);
     set({ projects: nextProjects });
   },
-}));
+  };
+});
 
 registerStudioLocaleHook(() => useStudioStore((s) => s.locale));
 
@@ -4691,6 +5707,7 @@ subscribeStorageHealth((snapshot) => {
 
 // Purge transient Store / GPU / runtime caches whenever `clearSessionSecretsOnly` or `clearAllLocalStudioData` fires
 scopeEpochGuard.registerSessionPurgeHook((prevScope, nextScope) => {
+  _thumbRenderSeq.clear();
   cancelPendingPersistenceTimers();
   timelapseRecorder.setProject(null);
 
@@ -4742,6 +5759,10 @@ scopeEpochGuard.registerSessionPurgeHook((prevScope, nextScope) => {
       lastDeletedFrame: null,
     });
   }
+});
+
+scopeEpochGuard.registerCanvasPurgeHook(() => {
+  _thumbRenderSeq.clear();
 });
 
 // Register cross-tab flush responder (`REQUEST_TABS_FLUSH` -> `TAB_FLUSH_ACK`, `VETO-S1-07`)

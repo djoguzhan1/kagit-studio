@@ -1,9 +1,9 @@
 import type { AudioTrackData, MeshFrameOffsets, MeshPin, MeshWarpRig } from '../types/studio';
+import type { VisemeId } from '../types/film';
 import { getBlobBitmap, makeId } from './db';
 import { localizePinOrPartLabel, type StudioLocale } from '../i18n/translations';
-import { getVoiceEffectRate, rmsToMouthViseme, type MouthViseme } from './audioEngine';
+import { getVoiceEffectRate, rmsToMouthViseme } from './audioEngine';
 import {
-  drawCartoonMouth,
   drawCharacterFacialActing,
   easeOutCubic,
   evalWilliamsHipBounce,
@@ -13,6 +13,14 @@ import {
   type ArticulatedCartoonPose,
   type DrawingAnatomy,
 } from './cartoonMotionEngine';
+import { buildFaceBlendshapeBank, type FaceBlendshapeBank } from './faceBlendshapeEngine';
+import {
+  createFacialActingState,
+  dispatchLegacyPuppetMouthActing,
+  evaluateFaceRuntimeStateZeroGC,
+  FACIAL_FRAME_BLOCK_FLOATS,
+  type FacialActingState,
+} from './facialActingEngine';
 import {
   getOrBuildCachedRigPack,
   prepareCharacterCanvas,
@@ -24,7 +32,8 @@ import type { AutoRigReport, AutoSecondaryChainSpec } from './autoRigSetupEngine
 import { evaluateDeterministicVerletRibbon, type VerletCapsule } from './verletPhysics';
 import { solveGeodesicArapMesh } from './arapSolver';
 import { sanitizeMeshFrameOffsets, sanitizePinOffset } from './pinLayoutUtils';
-import { renderConformingMeshAuto } from './webglSkinnedRenderer';
+import type { FaceRuntimeCpuParams } from './cpuRasterizer';
+import { renderConformingMeshAuto, type RenderSkinnedMeshOptions } from './webglSkinnedRenderer';
 
 export type MeshPresetId = 'breathe' | 'bounce' | 'walk' | 'wave' | 'dance' | 'stretch';
 export type PinTemplateId = 'humanoid' | 'creature' | 'simple';
@@ -619,88 +628,14 @@ function drawTexturedTriangle(
   ctx.restore();
 }
 
-/** Draws expressive cartoon lip-sync mouth shapes cleanly over the deformed head position */
-function drawCartoonMouthViseme(
-  ctx: CanvasRenderingContext2D,
-  cx: number,
-  cy: number,
-  size: number,
-  viseme: MouthViseme,
-  opts?: {
-    maskUnderlayColor?: string;
-    hasDrawnMouth?: boolean;
-    customMouths?: Partial<Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>>;
-  }
-): void {
-  const customKey: 'closed' | 'A' | 'E' | 'O' =
-    viseme === 'closed' ? 'closed' : viseme === 'half' ? 'E' : viseme === 'round' ? 'O' : 'A';
-  const customSprite = opts?.customMouths?.[customKey];
-
-  ctx.save();
-  ctx.translate(cx, cy);
-
-  if (opts?.hasDrawnMouth && viseme !== 'closed') {
-    ctx.save();
-    ctx.fillStyle = opts.maskUnderlayColor || '#FAF3E4';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, size * 0.62, size * 0.44, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  if (customSprite) {
-    const sw = size * 1.35;
-    const sh = size * 1.1;
-    ctx.drawImage(customSprite, -sw * 0.5, -sh * 0.5, sw, sh);
-    ctx.restore();
-    return;
-  }
-
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = '#1C1917';
-  ctx.lineWidth = Math.max(2.2, size * 0.12);
-
-  if (viseme === 'closed') {
-    if (!opts?.hasDrawnMouth) {
-      ctx.beginPath();
-      ctx.moveTo(-size * 0.45, 0);
-      ctx.quadraticCurveTo(0, size * 0.16, size * 0.45, 0);
-      ctx.stroke();
-    }
-  } else if (viseme === 'half') {
-    ctx.fillStyle = '#B83324';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, size * 0.46, size * 0.22, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = '#FAF6EE';
-    ctx.fillRect(-size * 0.24, -size * 0.18, size * 0.48, size * 0.1);
-  } else if (viseme === 'round') {
-    ctx.fillStyle = '#8F2418';
-    ctx.beginPath();
-    ctx.ellipse(0, size * 0.04, size * 0.28, size * 0.34, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  } else {
-    ctx.fillStyle = '#8F2418';
-    ctx.beginPath();
-    ctx.moveTo(-size * 0.52, -size * 0.15);
-    ctx.quadraticCurveTo(0, -size * 0.24, size * 0.52, -size * 0.15);
-    ctx.quadraticCurveTo(size * 0.45, size * 0.48, 0, size * 0.48);
-    ctx.quadraticCurveTo(-size * 0.45, size * 0.48, -size * 0.52, -size * 0.15);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#E55A47';
-    ctx.beginPath();
-    ctx.ellipse(0, size * 0.32, size * 0.28, size * 0.14, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#FAF6EE';
-    ctx.fillRect(-size * 0.34, -size * 0.15, size * 0.68, size * 0.14);
-    ctx.stroke();
-  }
-  ctx.restore();
-}
+const _warpFaceBankCache = new WeakMap<ConformingSkinnedMesh, FaceBlendshapeBank>();
+const _warpFaceStateCache = new WeakMap<object, FacialActingState>();
+const _warpFaceFrameF32 = new Float32Array(FACIAL_FRAME_BLOCK_FLOATS);
+const _warpFaceFrameU32 = new Uint32Array(
+  _warpFaceFrameF32.buffer,
+  _warpFaceFrameF32.byteOffset,
+  FACIAL_FRAME_BLOCK_FLOATS
+);
 
 /**
  * Evaluates and renders detected `pack.autoRigReport.secondaryChains` (hair, cape, scarf, tail, ear, ribbon)
@@ -1060,6 +995,20 @@ export async function renderMeshWarpFrame(
   const stageTimeSec = safeIdx / Math.max(8, options?.fps ?? 12);
   const stageFloorY = layout.drawY + anatomy.groundV * layout.drawH;
   const stageWindX = 0.24 + Math.sin(stageTimeSec * 1.9) * 0.16 + sinYaw * 0.35;
+  const hasAudio = Boolean(audio && !audio.muted && audio.rmsPerFrame.length > 0);
+  const activeFormantViseme: VisemeId | null =
+    hasAudio && audio?.visemesPerFrame && audio.visemesPerFrame.length > 0
+      ? audio.visemesPerFrame[audioIdx % audio.visemesPerFrame.length]
+      : null;
+  const activeViseme: VisemeId = activeFormantViseme
+    ? activeFormantViseme
+    : hasAudio
+      ? (() => {
+          const mv = rmsToMouthViseme(rms, prevRms);
+          return mv === 'closed' ? 'closed' : mv === 'half' ? 'EE' : mv === 'round' ? 'OO' : 'AA';
+        })()
+      : 'closed';
+  const activeMouthOpen = hasAudio ? (activeViseme === 'closed' ? 0 : Math.max(0.35, rms * 1.2)) : 0;
 
   if (useStudioIK && rootPin && headPin && handLPin && handRPin && footLPin && footRPin) {
     const rootOff = effectiveOffsets[rootPin.id] ?? { dx: 0, dy: 0 };
@@ -1113,8 +1062,8 @@ export async function renderMeshWarpFrame(
       rightFootLift: 0,
       footContact: false,
       contactSide: 0,
-      mouthOpen: rms,
-      viseme: 'closed',
+      mouthOpen: activeMouthOpen,
+      viseme: activeViseme,
       blink: blinkVal,
       facing: 1,
       viewYawRad: yawRad,
@@ -1266,6 +1215,71 @@ export async function renderMeshWarpFrame(
       }
     }
 
+    const silHasFacePipeline = Boolean(
+      pack.useGpuFacePipeline || pack.hasGpuFaceMorphs || silMesh.facialProfile
+    );
+    let silFaceOpts: Partial<RenderSkinnedMeshOptions> & {
+      faceRuntime?: FaceRuntimeCpuParams | null;
+    } = {};
+    if (silHasFacePipeline && silMesh.facialProfile) {
+      let bank = pack.faceMorphBank ?? null;
+      if (!bank && (silMesh.headVertexCount ?? 0) > 0) {
+        bank = _warpFaceBankCache.get(silMesh) ?? null;
+        if (!bank) {
+          bank = buildFaceBlendshapeBank(silMesh, {
+            facialProfile: silMesh.facialProfile,
+            drawW: layout.drawW,
+            drawH: layout.drawH,
+          });
+          _warpFaceBankCache.set(silMesh, bank);
+        }
+      }
+      let actingState = pack.facialActingState ?? _warpFaceStateCache.get(pack) ?? null;
+      if (!actingState) {
+        actingState = createFacialActingState();
+        _warpFaceStateCache.set(pack, actingState);
+      }
+      evaluateFaceRuntimeStateZeroGC(
+        actingState,
+        {
+          profile: silMesh.facialProfile,
+          auxAtlas: silMesh.faceAuxAtlas ?? null,
+          timeSec: stageTimeSec,
+          emotion,
+          viseme: activeViseme,
+          mouthOpen: activeMouthOpen,
+          isBilabialClosed: activeViseme === 'closed' || activeMouthOpen < 0.06,
+          headYawRad: yawRad,
+          collarU: anatomy.neckX,
+          collarV: bank?.collarV ?? anatomy.headEndV,
+          headCenterV: anatomy.headCenterY,
+          headRadiusV: Math.max(0.08, Math.abs(anatomy.headEndV - anatomy.headCenterY)),
+          psiEffRad: yawRad,
+          rowsPerChannel: bank?.rowsPerChannel ?? 1,
+          isSideProfile: Math.abs(yawDeg) >= 65,
+        },
+        _warpFaceFrameF32,
+        _warpFaceFrameU32
+      );
+      silFaceOpts = {
+        faceMorphBank: bank,
+        faceAuxAtlas: silMesh.faceAuxAtlas ?? null,
+        facialFrameData: _warpFaceFrameF32,
+        faceRuntime: {
+          morphWeights: _warpFaceFrameF32.subarray(0, 32),
+          faceMorphBank: bank,
+          cpuBasisTable: bank?.cpuBasisTable ?? null,
+          faceAuxAtlas: silMesh.faceAuxAtlas ?? null,
+          facialFrameBlockF32: _warpFaceFrameF32,
+          facialFrameBlockU32: _warpFaceFrameU32,
+          isRigidMechanical: Boolean(
+            silMesh.isRigidMechanical || silMesh.facialProfile.isRigidMechanical
+          ),
+          isTransparentLineart: Boolean(silMesh.facialProfile.isTransparentLineart),
+        },
+      };
+    }
+
     renderConformingMeshAuto(ctx, pack.filledCanvas, silMesh, pos, {
       nightHalo: false,
       klausLight:
@@ -1283,6 +1297,7 @@ export async function renderMeshWarpFrame(
               shadowStrength: backdrop === 'night' ? 0.32 : 0.16,
             }
           : undefined,
+      ...silFaceOpts,
     });
 
     if (options?.showMeshGrid) {
@@ -1320,15 +1335,17 @@ export async function renderMeshWarpFrame(
     const defEyeR = evalHeadUV(eyeRRef.x, eyeRRef.y);
     liveHeadRot = Math.atan2(defEyeR.y - defEyeL.y, Math.max(1e-3, defEyeR.x - defEyeL.x));
 
-    drawCharacterFacialActing(ctx, pack, {
-      blink: blinkVal,
-      emotion,
-      headMap: evalHeadUV,
-      actorW: layout.drawW,
-      headRot: liveHeadRot,
-      mouthOpen: rms,
-      suppressCheekBlush: true,
-    });
+    if (!silHasFacePipeline) {
+      drawCharacterFacialActing(ctx, pack, {
+        blink: blinkVal,
+        emotion,
+        headMap: evalHeadUV,
+        actorW: layout.drawW,
+        headRot: liveHeadRot,
+        mouthOpen: rms,
+        suppressCheekBlush: true,
+      });
+    }
 
     liveHeadTop = evalHeadUV(anatomy.headCenterX, headTopRestV);
 
@@ -1430,15 +1447,17 @@ export async function renderMeshWarpFrame(
     const gEyeR = evalGridUV(Math.min(0.95, anatomy.headCenterX + 0.06), anatomy.headCenterY);
     liveHeadRot = Math.atan2(gEyeR.y - gEyeL.y, Math.max(1e-3, gEyeR.x - gEyeL.x));
 
-    drawCharacterFacialActing(ctx, pack, {
-      blink: blinkVal,
-      emotion,
-      headMap: evalGridUV,
-      actorW: layout.drawW,
-      headRot: liveHeadRot,
-      mouthOpen: rms,
-      suppressCheekBlush: true,
-    });
+    if (!(pack.useGpuFacePipeline || pack.hasGpuFaceMorphs || pack.skinnedMesh?.facialProfile)) {
+      drawCharacterFacialActing(ctx, pack, {
+        blink: blinkVal,
+        emotion,
+        headMap: evalGridUV,
+        actorW: layout.drawW,
+        headRot: liveHeadRot,
+        mouthOpen: rms,
+        suppressCheekBlush: true,
+      });
+    }
 
     liveHeadTop = evalGridUV(anatomy.headCenterX, headTopRestV);
     if (rig.mouthPos) {
@@ -1469,52 +1488,36 @@ export async function renderMeshWarpFrame(
     ctx.restore();
   }
 
-  // Genuine Preston Blair 6-Viseme Auto Lip-Sync Mouth (honors customMouths + masks drawn mouth!)
+  // Legacy cutout/grid lip-sync mouth fallback (0 sticker calls when conforming mesh / GPU face pipeline is active!)
+  const hasConformingFacePipeline = Boolean(
+    pack.useGpuFacePipeline ||
+      pack.hasGpuFaceMorphs ||
+      (useStudioIK && pack.skinnedMesh) ||
+      (!useStudioIK && pack.silhouetteMesh && pack.silhouetteMesh.facialProfile)
+  );
   if (rig.mouthPos) {
     const mSize = Math.max(16, (rig.mouthPos.scale || 1) * layout.drawW * 0.095);
-    const hasAudio = Boolean(audio && !audio.muted && audio.rmsPerFrame.length > 0);
-    const mouthRenderOpts = {
-      maskUnderlayColor: pack.faceFillColor,
-      hasDrawnMouth: pack.hasDrawnMouth,
-      customMouths,
-    };
-    if (hasAudio && audio) {
-      const formantViseme =
-        audio.visemesPerFrame && audio.visemesPerFrame.length > 0
-          ? audio.visemesPerFrame[audioIdx % audio.visemesPerFrame.length]
-          : null;
-      if (formantViseme) {
-        const mouthScale = Math.max(0.65, Math.min(1.65, (rig.mouthPos.scale || 1) * (layout.drawW / 245)));
-        if (formantViseme !== 'closed' || customMouths?.closed) {
-          drawCartoonMouth(
-            ctx,
-            liveMouthX,
-            liveMouthY,
-            mouthScale,
-            formantViseme,
-            formantViseme === 'closed' ? 0 : Math.max(0.4, rms * 1.2),
-            liveHeadRot,
-            mouthRenderOpts
-          );
-        } else {
-          drawCartoonMouthViseme(ctx, liveMouthX, liveMouthY, mSize, 'closed', mouthRenderOpts);
-        }
-      } else {
-        const viseme = rmsToMouthViseme(rms, prevRms);
-        drawCartoonMouthViseme(ctx, liveMouthX, liveMouthY, mSize, viseme, mouthRenderOpts);
-      }
-    } else if (customMouths?.closed) {
+    if (!hasConformingFacePipeline && (hasAudio || customMouths?.closed)) {
       const mouthScale = Math.max(0.65, Math.min(1.65, (rig.mouthPos.scale || 1) * (layout.drawW / 245)));
-      drawCartoonMouth(ctx, liveMouthX, liveMouthY, mouthScale, 'closed', 0, liveHeadRot, mouthRenderOpts);
+      if (activeViseme !== 'closed' || customMouths?.closed) {
+        dispatchLegacyPuppetMouthActing(ctx, {
+          x: liveMouthX,
+          y: liveMouthY,
+          scale: mouthScale,
+          viseme: activeViseme,
+          mouthOpen: activeMouthOpen,
+          tiltRad: liveHeadRot,
+          maskUnderlayColor: pack.faceFillColor,
+          hasDrawnMouth: pack.hasDrawnMouth,
+          customMouths,
+          inkColor: pack.inkColor,
+          emotion,
+        });
+      }
     }
 
     if (options?.showMouthMarker) {
       ctx.save();
-      if (!audio || audio.muted) {
-        ctx.globalAlpha = 0.72;
-        drawCartoonMouthViseme(ctx, liveMouthX, liveMouthY, mSize, 'half', mouthRenderOpts);
-        ctx.globalAlpha = 1;
-      }
       ctx.strokeStyle = '#D99B26';
       ctx.lineWidth = 2.2;
       ctx.setLineDash([5, 4]);

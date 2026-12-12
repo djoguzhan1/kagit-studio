@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import {
   flushActiveCanvasNow,
@@ -63,7 +63,87 @@ const AccountModal = lazyWithRetry(
 
 interface SwUpdateWindow extends Window {
   __inktropeSwUpdateReady?: boolean;
-  __inktropeApplySwUpdate?: () => void;
+  __inktropeApplySwUpdate?: () => void | Promise<void>;
+  __inktropeSwReloaded?: boolean;
+}
+
+export interface GentleSwReloadDeps {
+  flushCanvas: (opts?: { timeoutMs?: number }) => Promise<unknown>;
+  flushPersist: () => Promise<unknown>;
+  applySwUpdate?: () => void | Promise<void>;
+  reloadPage: () => void;
+  addControllerChangeListener?: (cb: () => void) => () => void;
+  flushTimeoutMs?: number;
+  controllerFallbackMs?: number;
+}
+
+export async function performGentleSwReload(deps: GentleSwReloadDeps): Promise<void> {
+  const flushCeilingMs = Math.min(1_500, Math.max(20, deps.flushTimeoutMs ?? 1_400));
+  const fallbackMs = Math.min(600, Math.max(10, deps.controllerFallbackMs ?? 400));
+
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const flushWork = (async () => {
+      await deps.flushCanvas({ timeoutMs: Math.min(1_200, flushCeilingMs) });
+      await deps.flushPersist();
+    })();
+    flushWork.catch(() => undefined);
+
+    await Promise.race([
+      flushWork,
+      new Promise<void>((resolve) => {
+        flushTimer = setTimeout(resolve, flushCeilingMs);
+      }),
+    ]);
+  } catch {
+    // ignore flush error before user-requested refresh
+  } finally {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  }
+
+  await new Promise<void>((resolve) => {
+    let reloaded = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let detachControllerListener: (() => void) | undefined;
+
+    const triggerReloadOnce = () => {
+      if (reloaded) return;
+      reloaded = true;
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      try {
+        detachControllerListener?.();
+      } catch {
+        // ignore
+      }
+      try {
+        deps.reloadPage();
+      } finally {
+        resolve();
+      }
+    };
+
+    try {
+      if (deps.addControllerChangeListener) {
+        detachControllerListener = deps.addControllerChangeListener(triggerReloadOnce);
+      }
+    } catch {
+      // ignore restricted SW container
+    }
+
+    fallbackTimer = setTimeout(triggerReloadOnce, fallbackMs);
+
+    try {
+      void Promise.resolve(deps.applySwUpdate?.()).catch(() => undefined);
+    } catch {
+      // ignore SW postMessage failure; fallback timer still completes reload
+    }
+  });
 }
 
 function StudioModuleLoader({ label }: { label: string }) {
@@ -125,6 +205,7 @@ export default function App() {
     return Boolean((window as SwUpdateWindow).__inktropeSwUpdateReady);
   });
   const [swReloading, setSwReloading] = useState(false);
+  const swReloadingRef = useRef(false);
 
   useEffect(() => {
     let initialAuthParam: string | null = null;
@@ -201,20 +282,43 @@ export default function App() {
   }, [retryStoragePersistNow]);
 
   const handleGentleSwReload = useCallback(async () => {
-    if (swReloading) return;
+    if (swReloadingRef.current) return;
+    swReloadingRef.current = true;
     setSwReloading(true);
-    try {
-      await flushActiveCanvasNow({ timeoutMs: 1_500 });
-      await flushScheduledPersistNow();
-      const swWin = window as SwUpdateWindow;
-      swWin.__inktropeApplySwUpdate?.();
-    } catch {
-      // ignore flush error before user-requested refresh
-    }
-    if (typeof window !== 'undefined') {
-      window.location.reload();
-    }
-  }, [swReloading]);
+    const swWin = (typeof window !== 'undefined' ? window : undefined) as
+      | SwUpdateWindow
+      | undefined;
+
+    await performGentleSwReload({
+      flushCanvas: flushActiveCanvasNow,
+      flushPersist: flushScheduledPersistNow,
+      applySwUpdate: () => swWin?.__inktropeApplySwUpdate?.(),
+      reloadPage: () => {
+        if (!swWin || swWin.__inktropeSwReloaded) return;
+        swWin.__inktropeSwReloaded = true;
+        swWin.location.reload();
+      },
+      addControllerChangeListener: (cb) => {
+        try {
+          const sw =
+            typeof navigator !== 'undefined' && 'serviceWorker' in navigator
+              ? navigator.serviceWorker
+              : undefined;
+          if (!sw || typeof sw.addEventListener !== 'function') return () => {};
+          sw.addEventListener('controllerchange', cb, { once: true });
+          return () => {
+            try {
+              sw.removeEventListener('controllerchange', cb);
+            } catch {
+              // ignore
+            }
+          };
+        } catch {
+          return () => {};
+        }
+      },
+    });
+  }, []);
 
   const showStorageBanner =
     !storageBannerDismissed ||
@@ -269,7 +373,7 @@ export default function App() {
           >
             <Suspense
               fallback={
-                <div className="h-14 shrink-0 border-b border-desk-border/85 bg-desk-surface/88" />
+                <div className="h-14 shrink-0 border-b border-desk-border/85 bg-desk-surface/95" />
               }
             >
               <TopConsoleBar />

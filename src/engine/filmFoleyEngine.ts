@@ -1,8 +1,16 @@
-import type { FilmProjectGraph, WeatherKind, WorldSetId } from '../types/film';
+import type { FilmEmotionId, FilmProjectGraph, WeatherKind, WorldSetId } from '../types/film';
 import { loadBlob } from './db';
 import { evaluateCharacterPose25D } from './film25dEngine';
 import { decodeAudioBlobToMonoPCM } from './filmMocapLipSync';
 import type { PcmBufferLike } from './audioEngine';
+import {
+  mixScoreStems,
+  resolveMixModeStemGains,
+  resolveScoreMusicalProfile,
+  SCORE_STEM_IDS,
+  synthesizeFiveStemScore,
+  type ScoreStemId,
+} from './scoreEngine';
 
 export type ExtendedWorldSetId =
   | WorldSetId
@@ -311,13 +319,423 @@ export function buildSeamlessAmbienceMonoPCM(
   return out;
 }
 
+export const DIALOGUE_DUCK_DB = -9.5;
+export const DIALOGUE_DUCK_FLOOR = Math.pow(10, DIALOGUE_DUCK_DB / 20);
+
+export const VOCAL_PRESENCE_NOTCH_LOW_HZ = 1500;
+export const VOCAL_PRESENCE_NOTCH_HIGH_HZ = 2800;
+
+export const TARGET_INTEGRATED_LUFS = -16;
+export const TRUE_PEAK_CEILING_DBTP = -1.5;
+
+/**
+ * Applies a biquad peaking cut filter centered in 1.5-2.8 kHz (~2050 Hz, -5.5 dB, Q=1.6)
+ * to music/ambience so dialogue speech remains crisp when `activeMask` is active.
+ */
+export function applyVocalPresenceNotch(
+  samples: Float32Array,
+  sampleRate: number,
+  activeMask?: Uint8Array | null,
+  maskSampleRateHz?: number
+): Float32Array {
+  const n = samples.length;
+  const out = new Float32Array(n);
+  if (n === 0) return out;
+
+  const sr = Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 48000;
+  const centerHz = Math.min(
+    sr * 0.45,
+    Math.sqrt(VOCAL_PRESENCE_NOTCH_LOW_HZ * VOCAL_PRESENCE_NOTCH_HIGH_HZ)
+  );
+  const q = 1.6;
+  const gainDb = -5.5;
+  const A = Math.pow(10, gainDb / 40);
+  const w0 = (2 * Math.PI * centerHz) / sr;
+  const cosW0 = Math.cos(w0);
+  const alpha = Math.sin(w0) / (2 * q);
+
+  const a0 = 1 + alpha / A;
+  const b0 = (1 + alpha * A) / a0;
+  const b1 = (-2 * cosW0) / a0;
+  const b2 = (1 - alpha * A) / a0;
+  const a1 = (-2 * cosW0) / a0;
+  const a2 = (1 - alpha / A) / a0;
+
+  const hasMask = Boolean(activeMask && activeMask.length > 0);
+  const maskRate =
+    maskSampleRateHz && Number.isFinite(maskSampleRateHz) && maskSampleRateHz > 0
+      ? maskSampleRateHz
+      : sr;
+  const attackAlpha = 1 - Math.exp(-1 / Math.max(1, sr * 0.025));
+  const releaseAlpha = 1 - Math.exp(-1 / Math.max(1, sr * 0.08));
+
+  let x1 = 0;
+  let x2 = 0;
+  let y1 = 0;
+  let y2 = 0;
+  let gate = hasMask ? 0 : 1;
+
+  for (let i = 0; i < n; i++) {
+    const raw = samples[i];
+    const x0 = Number.isFinite(raw) ? raw : 0;
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1;
+    x1 = x0;
+    y2 = y1;
+    y1 = Number.isFinite(y0) ? y0 : 0;
+
+    if (hasMask && activeMask) {
+      const mIdx = Math.min(activeMask.length - 1, Math.max(0, Math.floor((i / sr) * maskRate)));
+      const target = activeMask[mIdx] > 0 ? 1 : 0;
+      const coeff = target > gate ? attackAlpha : releaseAlpha;
+      gate += (target - gate) * coeff;
+    }
+
+    const mixed = x0 * (1 - gate) + y1 * gate;
+    out[i] = Number.isFinite(mixed) ? mixed : 0;
+  }
+
+  return out;
+}
+
+function applyBiquadFilter(
+  samples: Float32Array,
+  b0: number,
+  b1: number,
+  b2: number,
+  a1: number,
+  a2: number
+): Float32Array {
+  const out = new Float32Array(samples.length);
+  let x1 = 0;
+  let x2 = 0;
+  let y1 = 0;
+  let y2 = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const raw = samples[i];
+    const x0 = Number.isFinite(raw) ? raw : 0;
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1;
+    x1 = x0;
+    y2 = y1;
+    y1 = Number.isFinite(y0) ? y0 : 0;
+    out[i] = y1;
+  }
+  return out;
+}
+
+function applyKWeighting(samples: Float32Array, sampleRate: number): Float32Array {
+  const sr = Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 48000;
+
+  // Stage 1: ITU-R BS.1770-4 pre-filter high-shelf (+4 dB above ~1682 Hz)
+  const db = 3.999843853973347;
+  const f0Shelf = 1681.974450955533;
+  const qShelf = 0.7071752369554196;
+  const K1 = Math.tan((Math.PI * Math.min(f0Shelf, sr * 0.45)) / sr);
+  const Vh = Math.pow(10, db / 20);
+  const Vb = Math.pow(Vh, 0.4996667741545416);
+  const a0s = 1 + K1 / qShelf + K1 * K1;
+  const s1b0 = (Vh + (Vb * K1) / qShelf + K1 * K1) / a0s;
+  const s1b1 = (2 * (K1 * K1 - Vh)) / a0s;
+  const s1b2 = (Vh - (Vb * K1) / qShelf + K1 * K1) / a0s;
+  const s1a1 = (2 * (K1 * K1 - 1)) / a0s;
+  const s1a2 = (1 - K1 / qShelf + K1 * K1) / a0s;
+
+  const stage1 = applyBiquadFilter(samples, s1b0, s1b1, s1b2, s1a1, s1a2);
+
+  // Stage 2: ITU-R BS.1770-4 RLB high-pass (~38.14 Hz)
+  const f0Hp = 38.13547087602444;
+  const qHp = 0.5003270373238773;
+  const K2 = Math.tan((Math.PI * Math.min(f0Hp, sr * 0.45)) / sr);
+  const a0h = 1 + K2 / qHp + K2 * K2;
+  const s2b0 = 1 / a0h;
+  const s2b1 = -2 / a0h;
+  const s2b2 = 1 / a0h;
+  const s2a1 = (2 * (K2 * K2 - 1)) / a0h;
+  const s2a2 = (1 - K2 / qHp + K2 * K2) / a0h;
+
+  return applyBiquadFilter(stage1, s2b0, s2b1, s2b2, s2a1, s2a2);
+}
+
+/**
+ * Estimates BS.1770-style K-weighted integrated loudness in LUFS.
+ * Returns `-Infinity` on silence or empty buffers.
+ */
+export function measureIntegratedLufs(samples: Float32Array, sampleRate: number): number {
+  const n = samples.length;
+  if (n === 0) return -Infinity;
+
+  const sr = Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 48000;
+  const kw = applyKWeighting(samples, sr);
+
+  const blockSamples = Math.max(1, Math.round(sr * 0.4));
+  const hopSamples = Math.max(1, Math.round(sr * 0.1));
+
+  const blockEnergies: number[] = [];
+  if (n < blockSamples) {
+    let sumSq = 0;
+    for (let i = 0; i < n; i++) {
+      sumSq += kw[i] * kw[i];
+    }
+    blockEnergies.push(sumSq / n);
+  } else {
+    for (let start = 0; start + blockSamples <= n; start += hopSamples) {
+      let sumSq = 0;
+      for (let i = 0; i < blockSamples; i++) {
+        const v = kw[start + i];
+        sumSq += v * v;
+      }
+      blockEnergies.push(sumSq / blockSamples);
+    }
+  }
+
+  // Absolute gate (-70 LUFS)
+  const absGateLinear = Math.pow(10, (-70 + 0.691) / 10);
+  let absSum = 0;
+  let absCount = 0;
+  for (let i = 0; i < blockEnergies.length; i++) {
+    if (blockEnergies[i] > absGateLinear && blockEnergies[i] > 1e-12) {
+      absSum += blockEnergies[i];
+      absCount++;
+    }
+  }
+  if (absCount === 0) return -Infinity;
+
+  const absMean = absSum / absCount;
+  // Relative gate (-10 LU below absolute-gated mean)
+  const relGateLinear = absMean * Math.pow(10, -10 / 10);
+  let relSum = 0;
+  let relCount = 0;
+  for (let i = 0; i < blockEnergies.length; i++) {
+    if (blockEnergies[i] > relGateLinear && blockEnergies[i] > absGateLinear) {
+      relSum += blockEnergies[i];
+      relCount++;
+    }
+  }
+  if (relCount === 0) return -Infinity;
+
+  const meanEnergy = relSum / relCount;
+  if (!(meanEnergy > 1e-12)) return -Infinity;
+  return -0.691 + 10 * Math.log10(meanEnergy);
+}
+
+/**
+ * Estimates BS.1770-style K-weighted integrated loudness in LUFS for a stereo pair
+ * by averaging K-weighted channel power `0.5 * (kwL^2 + kwR^2)` so anti-phase stereo
+ * signals do not cancel out. Returns `-Infinity` on silence or empty buffers.
+ */
+export function measureIntegratedLufsStereo(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number
+): number {
+  const n = Math.min(left.length, right.length);
+  if (n === 0) return -Infinity;
+
+  const sr = Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 48000;
+  const kwL = applyKWeighting(left.length === n ? left : left.subarray(0, n), sr);
+  const kwR = applyKWeighting(right.length === n ? right : right.subarray(0, n), sr);
+
+  const blockSamples = Math.max(1, Math.round(sr * 0.4));
+  const hopSamples = Math.max(1, Math.round(sr * 0.1));
+
+  const blockEnergies: number[] = [];
+  if (n < blockSamples) {
+    let sumSq = 0;
+    for (let i = 0; i < n; i++) {
+      sumSq += 0.5 * (kwL[i] * kwL[i] + kwR[i] * kwR[i]);
+    }
+    blockEnergies.push(sumSq / n);
+  } else {
+    for (let start = 0; start + blockSamples <= n; start += hopSamples) {
+      let sumSq = 0;
+      for (let i = 0; i < blockSamples; i++) {
+        const l = kwL[start + i];
+        const r = kwR[start + i];
+        sumSq += 0.5 * (l * l + r * r);
+      }
+      blockEnergies.push(sumSq / blockSamples);
+    }
+  }
+
+  // Absolute gate (-70 LUFS)
+  const absGateLinear = Math.pow(10, (-70 + 0.691) / 10);
+  let absSum = 0;
+  let absCount = 0;
+  for (let i = 0; i < blockEnergies.length; i++) {
+    if (blockEnergies[i] > absGateLinear && blockEnergies[i] > 1e-12) {
+      absSum += blockEnergies[i];
+      absCount++;
+    }
+  }
+  if (absCount === 0) return -Infinity;
+
+  const absMean = absSum / absCount;
+  // Relative gate (-10 LU below absolute-gated mean)
+  const relGateLinear = absMean * Math.pow(10, -10 / 10);
+  let relSum = 0;
+  let relCount = 0;
+  for (let i = 0; i < blockEnergies.length; i++) {
+    if (blockEnergies[i] > relGateLinear && blockEnergies[i] > absGateLinear) {
+      relSum += blockEnergies[i];
+      relCount++;
+    }
+  }
+  if (relCount === 0) return -Infinity;
+
+  const meanEnergy = relSum / relCount;
+  if (!(meanEnergy > 1e-12)) return -Infinity;
+  return -0.691 + 10 * Math.log10(meanEnergy);
+}
+
+/**
+ * Normalizes a buffer to `targetLufs` (default -16 LUFS) for non-silent mixes, with zero NaN/Inf.
+ */
+export function normalizeToTargetLufs(
+  samples: Float32Array,
+  sampleRate: number,
+  targetLufs: number = TARGET_INTEGRATED_LUFS
+): Float32Array {
+  const n = samples.length;
+  const out = new Float32Array(n);
+  if (n === 0) return out;
+
+  const currentLufs = measureIntegratedLufs(samples, sampleRate);
+  if (!Number.isFinite(currentLufs) || currentLufs <= -70) {
+    for (let i = 0; i < n; i++) {
+      out[i] = Number.isFinite(samples[i]) ? samples[i] : 0;
+    }
+    return out;
+  }
+
+  const safeTarget = Number.isFinite(targetLufs) ? targetLufs : TARGET_INTEGRATED_LUFS;
+  const gainDb = Math.max(-36, Math.min(36, safeTarget - currentLufs));
+  const gain = Math.pow(10, gainDb / 20);
+
+  for (let i = 0; i < n; i++) {
+    const v = samples[i];
+    out[i] = Number.isFinite(v) ? v * gain : 0;
+  }
+  return out;
+}
+
+/**
+ * True-peak limiter with 4x Catmull-Rom oversampled peak detection and smooth gain reduction,
+ * guaranteeing `max |sample| <= 10^(ceilingDbTp / 20)` (default -1.5 dBTP).
+ */
+function sampleTruePeak4x(
+  samples: Float32Array,
+  i: number,
+  n: number
+): { s0: number; truePeak: number } {
+  const s0 = Number.isFinite(samples[i]) ? samples[i] : 0;
+  const sm1 = i > 0 && Number.isFinite(samples[i - 1]) ? samples[i - 1] : s0;
+  const s1 = i + 1 < n && Number.isFinite(samples[i + 1]) ? samples[i + 1] : s0;
+  const s2 = i + 2 < n && Number.isFinite(samples[i + 2]) ? samples[i + 2] : s1;
+
+  // 4x oversampled Catmull-Rom true-peak check
+  let truePeak = Math.abs(s0);
+  for (let k = 1; k <= 3; k++) {
+    const t = k * 0.25;
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const interp =
+      0.5 *
+      (2 * s0 +
+        (-sm1 + s1) * t +
+        (2 * sm1 - 5 * s0 + 4 * s1 - s2) * t2 +
+        (-sm1 + 3 * s0 - 3 * s1 + s2) * t3);
+    const absInterp = Math.abs(interp);
+    if (absInterp > truePeak) truePeak = absInterp;
+  }
+
+  return { s0, truePeak };
+}
+
+export function applyTruePeakLimiter(
+  samples: Float32Array,
+  ceilingDbTp: number = TRUE_PEAK_CEILING_DBTP
+): Float32Array {
+  const n = samples.length;
+  const out = new Float32Array(n);
+  if (n === 0) return out;
+
+  const safeDb = Number.isFinite(ceilingDbTp) ? Math.min(0, ceilingDbTp) : TRUE_PEAK_CEILING_DBTP;
+  const ceiling = Math.pow(10, safeDb / 20);
+
+  const attackAlpha = 0.35; // fast attack
+  const releaseAlpha = 0.0025; // smooth ~400-sample release
+  let gain = 1.0;
+
+  for (let i = 0; i < n; i++) {
+    const { s0, truePeak } = sampleTruePeak4x(samples, i, n);
+
+    const desiredGain = truePeak > ceiling ? ceiling / truePeak : 1.0;
+    const alpha = desiredGain < gain ? attackAlpha : releaseAlpha;
+    gain += (desiredGain - gain) * alpha;
+    if (desiredGain < gain) gain = desiredGain;
+
+    let limited = s0 * gain;
+    if (limited > ceiling) limited = ceiling;
+    else if (limited < -ceiling) limited = -ceiling;
+    out[i] = Number.isFinite(limited) ? limited : 0;
+  }
+
+  return out;
+}
+
+/**
+ * Stereo-linked true-peak limiter computing shared gain reduction from `max(|L|, |R|)`
+ * across both channels so stereo imaging stays balanced when one channel hits `ceilingDbTp` first.
+ */
+export function applyTruePeakLimiterStereo(
+  left: Float32Array,
+  right: Float32Array,
+  ceilingDbTp: number = TRUE_PEAK_CEILING_DBTP
+): { left: Float32Array; right: Float32Array } {
+  const n = Math.min(left.length, right.length);
+  const outLeft = new Float32Array(n);
+  const outRight = new Float32Array(n);
+  if (n === 0) return { left: outLeft, right: outRight };
+
+  const safeDb = Number.isFinite(ceilingDbTp) ? Math.min(0, ceilingDbTp) : TRUE_PEAK_CEILING_DBTP;
+  const ceiling = Math.pow(10, safeDb / 20);
+
+  const attackAlpha = 0.35; // fast attack
+  const releaseAlpha = 0.0025; // smooth ~400-sample release
+  let gain = 1.0;
+
+  for (let i = 0; i < n; i++) {
+    const { s0: s0L, truePeak: tpL } = sampleTruePeak4x(left, i, n);
+    const { s0: s0R, truePeak: tpR } = sampleTruePeak4x(right, i, n);
+    const truePeak = Math.max(tpL, tpR);
+
+    const desiredGain = truePeak > ceiling ? ceiling / truePeak : 1.0;
+    const alpha = desiredGain < gain ? attackAlpha : releaseAlpha;
+    gain += (desiredGain - gain) * alpha;
+    if (desiredGain < gain) gain = desiredGain;
+
+    let limitedL = s0L * gain;
+    if (limitedL > ceiling) limitedL = ceiling;
+    else if (limitedL < -ceiling) limitedL = -ceiling;
+    outLeft[i] = Number.isFinite(limitedL) ? limitedL : 0;
+
+    let limitedR = s0R * gain;
+    if (limitedR > ceiling) limitedR = ceiling;
+    else if (limitedR < -ceiling) limitedR = -ceiling;
+    outRight[i] = Number.isFinite(limitedR) ? limitedR : 0;
+  }
+
+  return { left: outLeft, right: outRight };
+}
+
 /**
  * Pure Web Audio API Cinema Soundstage & Procedural Foley Engine.
  * Zero external audio assets — synthesizes synchronized:
  * - 8s equal-power crossfaded weather ambience + individual rain droplets & wind hush
  * - 6-world surface-aware Foot-Contact Foley with ±14% pitch & filter cutoff randomization
  * - Delayed dramatic Thunder rolls on lightning flashes & transition cloth whooshes
- * - World-aware 4-chord cinematic pad (`Dm9 -> Bbmaj7 -> Gm9 -> Asus4`) + soft arpeggio + `-8 dB` dialogue ducking
+ * - World-aware 4-chord cinematic pad (`Dm9 -> Bbmaj7 -> Gm9 -> Asus4`) + soft arpeggio + `-9.5 dB` dialogue ducking
  */
 export class FilmFoleyEngine {
   private ctx: AudioContext | null = null;
@@ -589,12 +1007,20 @@ export class FilmFoleyEngine {
     }
   }
 
-  /** Auto-ducks cinema music by -8 dB (0.398x) whenever character dialogue plays */
+  /** Auto-ducks cinema music & ambience by -9.5 dB (0.335x) whenever character dialogue plays */
   public setDialogueDucking(speaking: boolean): void {
-    if (!this.ctx || !this.musicGain) return;
-    // -8 dB = 10^(-8/20) ≈ 0.3981 -> 0.038 * 0.3981 ≈ 0.0151
-    const target = speaking ? 0.0151 : 0.038;
-    this.musicGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.12);
+    if (!this.ctx) return;
+    if (this.musicGain) {
+      const target = speaking ? 0.038 * DIALOGUE_DUCK_FLOOR : 0.038;
+      this.musicGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.12);
+    }
+    if (this.ambientGain) {
+      const prof = getWorldSoundProfile(this.activeWorldSet);
+      const baseAmb =
+        (this.ambientWeather === 'rain' ? 0.11 : 0.075) * prof.ambience.gainMul;
+      const targetAmb = speaking ? baseAmb * DIALOGUE_DUCK_FLOOR : baseAmb;
+      this.ambientGain.gain.setTargetAtTime(targetAmb, this.ctx.currentTime, 0.12);
+    }
   }
 
   /** Exact-frame Foot-Contact Foley sound adapted to all 6 worlds with ±14% pitch & cutoff randomization! */
@@ -862,23 +1288,53 @@ export interface RenderFilmSoundtrackOfflineOptions {
   loadVoiceBlob?: (blobKey: string) => Promise<Blob | null>;
 }
 
+export interface SoundtrackRenderMetadata {
+  integratedLufs: number;
+  truePeakDbTp: number;
+  dialogueDuckDb: number;
+  vocalPresenceNotchHz: [number, number];
+  scoreBpm?: number;
+  scoreKeyRootHz?: number;
+  scoreStemsUsed?: readonly ScoreStemId[];
+  mixMode: FilmAudioMixMode;
+}
+
+export interface SoundtrackRenderResult extends AudioBuffer {
+  integratedLufs?: number;
+  truePeakDbTp?: number;
+  soundtrackMetadata?: SoundtrackRenderMetadata;
+}
+
 /**
  * Sample-accurate offline stereo soundstage renderer (`48 kHz` default):
  * Mixes all shots' dialogue voices, exact `evaluateCharacterPose25D` `footContact` surface footsteps
  * (with ±14% pitch/cutoff variation), transition whooshes, lightning thunder rolls, 8s seamless
- * weather ambience, `-8 dB` (`0.398x`) dialogue auto-ducking, and the 4-chord cinematic progression
- * into a single stereo `AudioBuffer` for WebCodecs H.264 MP4 encoding!
+ * weather ambience, `-9.5 dB` (`0.335x`) dialogue auto-ducking, `1.5–2.8 kHz` vocal presence notch,
+ * 5-stem adaptive `scoreEngine` bed, and `-16 LUFS` / `-1.5 dBTP` mastering into a single stereo
+ * `AudioBuffer` for WebCodecs H.264 MP4 encoding!
  */
 export async function renderFilmSoundtrackOffline(
   opts: RenderFilmSoundtrackOfflineOptions
-): Promise<AudioBuffer | null> {
+): Promise<SoundtrackRenderResult | null> {
   const mixMode: FilmAudioMixMode = opts.audioMixMode ?? 'full';
   if (mixMode === 'muted') return null;
 
   const { graph } = opts;
-  const sr = Math.max(16_000, Math.round(opts.sampleRate ?? 48_000));
+  const sr = Math.max(
+    16_000,
+    Math.round(
+      typeof opts.sampleRate === 'number' && Number.isFinite(opts.sampleRate)
+        ? opts.sampleRate
+        : 48_000
+    )
+  );
   const computedDur = graph.shots.reduce((s, sh) => s + Math.max(0.5, sh.durationSec), 0);
-  const totalSec = Math.max(0.5, opts.totalDuration ?? computedDur);
+  const totalSec = Math.max(
+    0.5,
+    typeof opts.totalDuration === 'number' && Number.isFinite(opts.totalDuration)
+      ? opts.totalDuration
+      : computedDur
+  );
   const totalFrames = Math.max(1, Math.ceil(totalSec * sr));
 
   const left = new Float32Array(totalFrames);
@@ -1056,12 +1512,12 @@ export async function renderFilmSoundtrackOffline(
     shotOffsetSec += shDur;
   }
 
-  // 2. Smooth `-8 dB` (0.3981x) dialogue ducking envelope (80ms attack, 180ms release)
+  // 2. Smooth `-9.5 dB` (0.334965x) dialogue ducking envelope (80ms attack, 180ms release)
   const duckEnv = new Float32Array(totalFrames);
   let curDuck = 1.0;
   const attackAlpha = 1 - Math.exp(-1 / (0.08 * sr));
   const releaseAlpha = 1 - Math.exp(-1 / (0.18 * sr));
-  const duckFloor = 0.3981; // exact -8.0 dB!
+  const duckFloor = DIALOGUE_DUCK_FLOOR;
   for (let i = 0; i < totalFrames; i++) {
     const target = speakingGate[i] ? duckFloor : 1.0;
     const alpha = target < curDuck ? attackAlpha : releaseAlpha;
@@ -1069,105 +1525,122 @@ export async function renderFilmSoundtrackOffline(
     duckEnv[i] = curDuck;
   }
 
-  // 3. Mix 8s seamless weather ambience + world-aware 4-chord progression + soft arpeggio (in 'full' mode)
-  if (mixMode === 'full') {
-    if (graph.world.weather !== 'none' && graph.world.weatherIntensity > 0.05) {
-      const ambLoop = buildSeamlessAmbienceMonoPCM(sr, graph.world.weather);
-      const baseAmbGain =
-        (graph.world.weather === 'rain' ? 0.095 : 0.065) *
-        Math.max(0.25, graph.world.weatherIntensity) *
-        worldProf.ambience.gainMul;
-      const loopLen = ambLoop.length;
-      const stereoOffset = Math.floor(loopLen * 0.37);
-      for (let i = 0; i < totalFrames; i++) {
-        const duckAmb = 0.72 + 0.28 * duckEnv[i];
-        left[i] += ambLoop[i % loopLen] * baseAmbGain * duckAmb;
-        right[i] += ambLoop[(i + stereoOffset) % loopLen] * baseAmbGain * duckAmb;
-      }
-    }
+  // 3. Mix 8s seamless weather ambience + 5-stem adaptive scoreEngine bed with vocal presence notch
+  const musicAmbL = new Float32Array(totalFrames);
+  const musicAmbR = new Float32Array(totalFrames);
+  let scoreBpm: number | undefined;
+  let scoreKeyRootHz: number | undefined;
+  let scoreStemsUsed: readonly ScoreStemId[] | undefined;
 
-    const wantMusic = opts.includeMusic ?? graph.musicBedEnabled;
-    if (wantMusic) {
-      const chordDurSec = 2.4;
-      const xfadeSec = 0.28;
-      const phasesA = [0, 0, 0, 0];
-      const phasesB = [0, 0, 0, 0];
-      let prevChordIdx = 0;
-
-      // Schedule gentle arpeggio bell notes every 1.2s
-      const arpInterval = 1.2;
-      const arpCount = Math.floor(totalSec / arpInterval);
-      for (let a = 0; a < arpCount; a++) {
-        const startS = Math.floor((a * arpInterval + 0.12) * sr);
-        const chordIdx = Math.floor((a * arpInterval) / chordDurSec) % 4;
-        const noteHz = worldProf.arpeggioHz[(chordIdx + (a % 2)) % 4];
-        const bellLen = Math.floor(0.85 * sr);
-        let ph = 0;
-        const panRight = a % 2 === 0 ? 1.12 : 0.88;
-        const panLeft = a % 2 === 0 ? 0.88 : 1.12;
-        for (let k = 0; k < bellLen && startS + k < totalFrames; k++) {
-          const tB = k / sr;
-          ph += (2 * Math.PI * noteHz) / sr;
-          const env = Math.min(1, tB / 0.025) * Math.exp(-tB * 4.2) * 0.016 * duckEnv[startS + k];
-          const sVal = Math.sin(ph) * env;
-          left[startS + k] += sVal * panLeft;
-          right[startS + k] += sVal * panRight;
-        }
-      }
-
-      // Continuous 4-chord warm pad with equal-power chord transitions & -8dB dialogue ducking
-      for (let i = 0; i < totalFrames; i++) {
-        const t = i / sr;
-        const posInProg = t / chordDurSec;
-        const chordIdx = Math.floor(posInProg) % 4;
-        const frac = posInProg - Math.floor(posInProg);
-        const timeIntoChord = frac * chordDurSec;
-
-        if (chordIdx !== prevChordIdx) {
-          for (let v = 0; v < 4; v++) phasesB[v] = phasesA[v];
-          prevChordIdx = chordIdx;
-        }
-
-        const curChord = worldProf.chords[chordIdx];
-        const prevChord = worldProf.chords[(chordIdx + 3) % 4];
-
-        let padL = 0;
-        let padR = 0;
-        for (let v = 0; v < 4; v++) {
-          const detuneL = 1 + (v - 1.5) * 0.0018;
-          const detuneR = 1 - (v - 1.5) * 0.0018;
-          phasesA[v] += (2 * Math.PI * curChord[v] * detuneL) / sr;
-          phasesB[v] += (2 * Math.PI * prevChord[v] * detuneR) / sr;
-
-          let voiceSig = Math.sin(phasesA[v]);
-          if (timeIntoChord < xfadeSec && t >= chordDurSec) {
-            const u = timeIntoChord / xfadeSec;
-            voiceSig =
-              Math.sin(phasesA[v]) * Math.sin(u * Math.PI * 0.5) +
-              Math.sin(phasesB[v]) * Math.cos(u * Math.PI * 0.5);
-          }
-          if (v % 2 === 0) {
-            padL += voiceSig * 1.08;
-            padR += voiceSig * 0.92;
-          } else {
-            padL += voiceSig * 0.92;
-            padR += voiceSig * 1.08;
-          }
-        }
-
-        // Smooth fade-in over first 0.4s + dialogue ducking
-        const masterPadEnv = Math.min(1, t / 0.4) * 0.0145 * duckEnv[i];
-        left[i] += padL * masterPadEnv;
-        right[i] += padR * masterPadEnv;
-      }
+  if (mixMode === 'full' && graph.world.weather !== 'none' && graph.world.weatherIntensity > 0.05) {
+    const ambLoop = buildSeamlessAmbienceMonoPCM(sr, graph.world.weather);
+    const baseAmbGain =
+      (graph.world.weather === 'rain' ? 0.095 : 0.065) *
+      Math.max(0.25, graph.world.weatherIntensity) *
+      worldProf.ambience.gainMul;
+    const loopLen = ambLoop.length;
+    const stereoOffset = Math.floor(loopLen * 0.37);
+    for (let i = 0; i < totalFrames; i++) {
+      const duckAmb = duckEnv[i];
+      musicAmbL[i] += ambLoop[i % loopLen] * baseAmbGain * duckAmb;
+      musicAmbR[i] += ambLoop[(i + stereoOffset) % loopLen] * baseAmbGain * duckAmb;
     }
   }
 
-  // Soft ceiling limiter preventing clipping when thunder + dialogue + footsteps coincide
+  const wantMusic = opts.includeMusic ?? graph.musicBedEnabled;
+  if (wantMusic && (mixMode === 'full' || mixMode === 'voice-only')) {
+    const dominantEmotion: FilmEmotionId =
+      graph.shots.find((sh) => sh.emotion && sh.emotion !== 'neutral')?.emotion ??
+      graph.shots[0]?.emotion ??
+      'neutral';
+    const scoreProfile = resolveScoreMusicalProfile(graph.world.setId, dominantEmotion);
+    const modeGains = resolveMixModeStemGains(mixMode);
+    const combinedStemGains: Record<ScoreStemId, number> = {
+      pad: scoreProfile.stemGains.pad * modeGains.pad,
+      bass: scoreProfile.stemGains.bass * modeGains.bass,
+      melody: scoreProfile.stemGains.melody * modeGains.melody,
+      percussion: scoreProfile.stemGains.percussion * modeGains.percussion,
+      accent: scoreProfile.stemGains.accent * modeGains.accent,
+    };
+
+    const scoreBuffers = synthesizeFiveStemScore({
+      durationSec: totalSec,
+      sampleRate: sr,
+      worldSetId: graph.world.setId,
+      emotion: dominantEmotion,
+      stemGains: combinedStemGains,
+      dialogueActiveMask: speakingGate,
+      maskSampleRateHz: sr,
+    });
+    const scoreMix = mixScoreStems(scoreBuffers, combinedStemGains);
+    scoreBpm = scoreBuffers.bpm;
+    scoreKeyRootHz = scoreBuffers.keyRootHz;
+    scoreStemsUsed = SCORE_STEM_IDS.filter((id) => combinedStemGains[id] > 0);
+
+    const scoreMasterGain = mixMode === 'voice-only' ? 0.16 : 0.28;
+    const scoreLen = Math.min(totalFrames, scoreMix.length);
+    for (let i = 0; i < scoreLen; i++) {
+      const duck = duckEnv[i];
+      const sL = scoreMix[i] * scoreMasterGain * duck;
+      const sR = scoreMix[i > 0 ? i - 1 : 0] * scoreMasterGain * duck;
+      musicAmbL[i] += sL;
+      musicAmbR[i] += sR;
+    }
+  }
+
+  // Apply 1.5–2.8 kHz vocal presence notch to music + ambience during active dialogue
+  const notchedMusicAmbL = applyVocalPresenceNotch(musicAmbL, sr, speakingGate, sr);
+  const notchedMusicAmbR = applyVocalPresenceNotch(musicAmbR, sr, speakingGate, sr);
   for (let i = 0; i < totalFrames; i++) {
-    left[i] = Math.tanh(left[i]);
-    right[i] = Math.tanh(right[i]);
+    left[i] += notchedMusicAmbL[i];
+    right[i] += notchedMusicAmbR[i];
   }
+
+  // 4. Stereo-linked -16 LUFS loudness normalization & -1.5 dBTP true-peak limiting
+  const currentLufs = measureIntegratedLufsStereo(left, right, sr);
+  if (Number.isFinite(currentLufs) && currentLufs > -70) {
+    const gainDb = Math.max(-36, Math.min(36, TARGET_INTEGRATED_LUFS - currentLufs));
+    const lufsGain = Math.pow(10, gainDb / 20);
+    if (lufsGain !== 1.0 && Number.isFinite(lufsGain)) {
+      for (let i = 0; i < totalFrames; i++) {
+        left[i] *= lufsGain;
+        right[i] *= lufsGain;
+      }
+    }
+  }
+
+  const { left: finalLeft, right: finalRight } = applyTruePeakLimiterStereo(
+    left,
+    right,
+    TRUE_PEAK_CEILING_DBTP
+  );
+
+  let maxPeak = 0;
+  for (let i = 0; i < totalFrames; i++) {
+    const pL = Math.abs(finalLeft[i]);
+    const pR = Math.abs(finalRight[i]);
+    if (pL > maxPeak) maxPeak = pL;
+    if (pR > maxPeak) maxPeak = pR;
+  }
+  const integratedLufs = measureIntegratedLufsStereo(finalLeft, finalRight, sr);
+  const truePeakDbTp = maxPeak > 1e-12 ? 20 * Math.log10(maxPeak) : -Infinity;
+  const soundtrackMetadata: SoundtrackRenderMetadata = {
+    integratedLufs,
+    truePeakDbTp,
+    dialogueDuckDb: DIALOGUE_DUCK_DB,
+    vocalPresenceNotchHz: [VOCAL_PRESENCE_NOTCH_LOW_HZ, VOCAL_PRESENCE_NOTCH_HIGH_HZ],
+    scoreBpm,
+    scoreKeyRootHz,
+    scoreStemsUsed,
+    mixMode,
+  };
+
+  const attachMetadata = (buf: SoundtrackRenderResult): SoundtrackRenderResult => {
+    buf.integratedLufs = integratedLufs;
+    buf.truePeakDbTp = truePeakDbTp;
+    buf.soundtrackMetadata = soundtrackMetadata;
+    return buf;
+  };
 
   const OfflineAC =
     typeof OfflineAudioContext !== 'undefined'
@@ -1180,10 +1653,10 @@ export async function renderFilmSoundtrackOffline(
   if (OfflineAC) {
     try {
       const octx = new OfflineAC(2, totalFrames, sr);
-      const buf = octx.createBuffer(2, totalFrames, sr);
-      buf.getChannelData(0).set(left);
-      buf.getChannelData(1).set(right);
-      return buf;
+      const buf = octx.createBuffer(2, totalFrames, sr) as SoundtrackRenderResult;
+      buf.getChannelData(0).set(finalLeft);
+      buf.getChannelData(1).set(finalRight);
+      return attachMetadata(buf);
     } catch {
       // Fall back to PcmBufferLike in headless environments
     }
@@ -1194,7 +1667,7 @@ export async function renderFilmSoundtrackOffline(
     length: totalFrames,
     duration: totalFrames / sr,
     numberOfChannels: 2,
-    getChannelData: (ch: number) => (ch === 0 ? left : right),
+    getChannelData: (ch: number) => (ch === 0 ? finalLeft : finalRight),
   };
-  return synthetic as unknown as AudioBuffer;
+  return attachMetadata(synthetic as unknown as SoundtrackRenderResult);
 }

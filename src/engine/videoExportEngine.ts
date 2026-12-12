@@ -1,3 +1,9 @@
+import {
+  OpfsStreamingWriter,
+  OPFS_MEMORY_CEILING_BYTES,
+  type OpfsAccessHandleLike,
+} from './opfsWriterWorker';
+
 /**
  * INKTROPE Universal Frame-Accurate Video Export Engine ($0, 100% Client-Side, F2-06 Cancellable Hardening)
  *
@@ -159,9 +165,11 @@ export function detectVideoExportSupport(): VideoExportSupport {
 
 /** Ensures H.264 even dimensions (multiple of 2) required by all hardware & software AVC encoders */
 export function ensureEvenDimensions(w: number, h: number): { width: number; height: number } {
+  const safeW = Number.isFinite(w) ? w : 1280;
+  const safeH = Number.isFinite(h) ? h : 720;
   return {
-    width: Math.max(64, Math.floor(w / 2) * 2),
-    height: Math.max(64, Math.floor(h / 2) * 2),
+    width: Math.max(64, Math.floor(safeW / 2) * 2),
+    height: Math.max(64, Math.floor(safeH / 2) * 2),
   };
 }
 
@@ -244,22 +252,53 @@ async function waitForEncoderDrain(
   encoder: VideoEncoder,
   maxQueue = 6,
   signal?: AbortSignal,
-  shouldAbort?: () => boolean
+  shouldAbort?: () => boolean,
+  getEncoderError?: () => Error | null
 ): Promise<void> {
-  while (encoder.state === 'configured' && encoder.encodeQueueSize > maxQueue) {
+  while (
+    encoder.state === 'configured' &&
+    encoder.encodeQueueSize > maxQueue &&
+    !getEncoderError?.()
+  ) {
     throwIfAborted(signal, shouldAbort);
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let attachedEventListener = false;
+      let attachedOnDequeue = false;
+      const prevOnDequeue = encoder.ondequeue;
+
       const cleanup = (): void => {
-        try {
-          encoder.removeEventListener('dequeue', onReady);
-        } catch {
-          // ignore
+        if (attachedEventListener) {
+          try {
+            encoder.removeEventListener('dequeue', onReady);
+          } catch {
+            // ignore
+          }
+          attachedEventListener = false;
+        }
+        if (attachedOnDequeue) {
+          try {
+            if (encoder.ondequeue === onReady) {
+              encoder.ondequeue = prevOnDequeue ?? null;
+            }
+          } catch {
+            // ignore
+          }
+          attachedOnDequeue = false;
         }
         if (signal) {
           signal.removeEventListener('abort', onAbort);
         }
-        clearTimeout(timer);
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (fallbackTimer !== null) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
       };
       const onReady = (): void => {
         if (settled) return;
@@ -273,7 +312,8 @@ async function waitForEncoderDrain(
         cleanup();
         reject(new ExportCancelledError());
       };
-      const timer = setTimeout(onReady, 40);
+
+      timer = setTimeout(onReady, 25);
       if (signal) {
         if (signal.aborted) {
           onAbort();
@@ -281,11 +321,24 @@ async function waitForEncoderDrain(
         }
         signal.addEventListener('abort', onAbort, { once: true });
       }
-      try {
-        encoder.addEventListener('dequeue', onReady, { once: true });
-      } catch {
-        cleanup();
-        setTimeout(resolve, 4);
+      if (typeof encoder.addEventListener === 'function') {
+        try {
+          encoder.addEventListener('dequeue', onReady, { once: true });
+          attachedEventListener = true;
+        } catch {
+          attachedEventListener = false;
+        }
+      }
+      if (!attachedEventListener) {
+        try {
+          encoder.ondequeue = onReady;
+          attachedOnDequeue = true;
+        } catch {
+          attachedOnDequeue = false;
+        }
+        if (!attachedOnDequeue) {
+          fallbackTimer = setTimeout(onReady, 4);
+        }
       }
     });
   }
@@ -503,6 +556,106 @@ export async function encodeFramesToMp4WebCodecs(opts: {
   const { ArrayBufferTarget, Muxer } = await import('mp4-muxer');
   throwIfAborted(opts.signal, opts.shouldAbort);
 
+  // Encode audio FIRST (into buffered chunks) before configuring Muxer so ANY AudioEncoder
+  // constructor/configure/runtime/flush failure cleanly degrades to a valid silent MP4!
+  let bufferedAudioChunks: Parameters<InstanceType<typeof Muxer>['addAudioChunk']>[] = [];
+  if (muxAudioCodec && audioConfig) {
+    let preAudioEncoder: AudioEncoder | null = null;
+    let preOpenAudioData: AudioData | null = null;
+    let audioEncodeFailed = false;
+    try {
+      const totalSec = totalEncodedFrames / fps;
+      const sr = audioConfig.sampleRate;
+      const ch = audioConfig.numberOfChannels;
+      const maxAvailableSec = opts.audioBuffer!.duration;
+      const encodeSec = Math.min(maxAvailableSec, totalSec);
+      const totalSamples = Math.max(0, Math.round(encodeSec * sr));
+
+      if (totalSamples > 0) {
+        preAudioEncoder = new AudioEncoder({
+          output: (chunk, meta) => {
+            if (isAbortTriggered(opts.signal, opts.shouldAbort) || audioEncodeFailed) return;
+            bufferedAudioChunks.push([chunk, meta]);
+          },
+          error: () => {
+            audioEncodeFailed = true;
+          },
+        });
+        preAudioEncoder.configure(audioConfig);
+
+        const chBuffers: Float32Array[] = [];
+        for (let c = 0; c < ch; c++) {
+          chBuffers.push(
+            extractChannelWithGainAndSampleRate(opts.audioBuffer!, c, sr, totalSamples, audioGain)
+          );
+        }
+        const chunkSamples = muxAudioCodec === 'opus' ? 960 : 4096;
+        for (let offset = 0; offset < totalSamples; offset += chunkSamples) {
+          throwIfAborted(opts.signal, opts.shouldAbort);
+          if (audioEncodeFailed) break;
+          const count = Math.min(chunkSamples, totalSamples - offset);
+          const planar = new Float32Array(count * ch);
+          for (let c = 0; c < ch; c++) {
+            planar.set(chBuffers[c].subarray(offset, offset + count), c * count);
+          }
+          const audioData = new AudioData({
+            format: 'f32-planar',
+            sampleRate: sr,
+            numberOfFrames: count,
+            numberOfChannels: ch,
+            timestamp: Math.round((offset / sr) * 1_000_000),
+            data: planar,
+          });
+          preOpenAudioData = audioData;
+          try {
+            preAudioEncoder.encode(audioData);
+          } finally {
+            audioData.close();
+            preOpenAudioData = null;
+          }
+        }
+        if (!audioEncodeFailed) {
+          await flushEncoderWithTimeout(
+            preAudioEncoder,
+            'AudioEncoder',
+            ENCODER_FLUSH_TIMEOUT_MS,
+            opts.signal,
+            opts.shouldAbort
+          );
+        }
+      }
+      if (audioEncodeFailed || bufferedAudioChunks.length === 0) {
+        muxAudioCodec = null;
+        audioConfig = null;
+        bufferedAudioChunks = [];
+      }
+    } catch (audioErr) {
+      if (isExportCancelledError(audioErr) || isAbortTriggered(opts.signal, opts.shouldAbort)) {
+        throw isExportCancelledError(audioErr) ? audioErr : new ExportCancelledError();
+      }
+      // Degrade cleanly to silent MP4 if AudioEncoder fails or lacks runtime support
+      muxAudioCodec = null;
+      audioConfig = null;
+      bufferedAudioChunks = [];
+    } finally {
+      if (preOpenAudioData) {
+        try {
+          preOpenAudioData.close();
+        } catch {
+          // ignore
+        }
+        preOpenAudioData = null;
+      }
+      if (preAudioEncoder) {
+        try {
+          if (preAudioEncoder.state !== 'closed') preAudioEncoder.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
     target,
@@ -537,20 +690,6 @@ export async function encodeFramesToMp4WebCodecs(opts: {
   });
   videoEncoder.configure(chosenVideoConfig);
 
-  let audioEncoder: AudioEncoder | null = null;
-  if (muxAudioCodec && audioConfig) {
-    audioEncoder = new AudioEncoder({
-      output: (chunk, meta) => {
-        if (isAbortTriggered(opts.signal, opts.shouldAbort)) return;
-        muxer.addAudioChunk(chunk, meta);
-      },
-      error: () => {
-        // Non-fatal: keep video intact if audio encoder fails on quirky hardware
-      },
-    });
-    audioEncoder.configure(audioConfig);
-  }
-
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -561,11 +700,6 @@ export async function encodeFramesToMp4WebCodecs(opts: {
     } catch {
       // ignore
     }
-    try {
-      if (audioEncoder && audioEncoder.state !== 'closed') audioEncoder.close();
-    } catch {
-      // ignore
-    }
     canvas.width = 0;
     canvas.height = 0;
     throw new Error('Failed to acquire 2D canvas context for MP4 WebCodecs export.');
@@ -573,7 +707,6 @@ export async function encodeFramesToMp4WebCodecs(opts: {
 
   const keyFrameInterval = Math.max(12, fps * 2);
   let openVideoFrame: VideoFrame | null = null;
-  let openAudioData: AudioData | null = null;
 
   try {
     for (let i = 0; i < totalEncodedFrames; i++) {
@@ -604,12 +737,18 @@ export async function encodeFramesToMp4WebCodecs(opts: {
       }
 
       if (videoEncoder.encodeQueueSize > 6) {
-        await waitForEncoderDrain(videoEncoder, 6, opts.signal, opts.shouldAbort);
+        await waitForEncoderDrain(
+          videoEncoder,
+          6,
+          opts.signal,
+          opts.shouldAbort,
+          () => encoderError
+        );
       }
 
       throwIfAborted(opts.signal, opts.shouldAbort);
       opts.onProgress?.(i + 1, totalEncodedFrames);
-      if (i % 8 === 0) {
+      if (i > 0 && i % 8 === 0) {
         await new Promise<void>((r) => setTimeout(r, 0));
       }
     }
@@ -617,53 +756,8 @@ export async function encodeFramesToMp4WebCodecs(opts: {
     throwIfAborted(opts.signal, opts.shouldAbort);
     if (encoderError) throw encoderError;
 
-    if (audioEncoder && opts.audioBuffer && audioConfig) {
-      const totalSec = totalEncodedFrames / fps;
-      const sr = audioConfig.sampleRate;
-      const ch = audioConfig.numberOfChannels;
-      const maxAvailableSec = opts.audioBuffer.duration;
-      const encodeSec = Math.min(maxAvailableSec, totalSec);
-      const totalSamples = Math.max(0, Math.round(encodeSec * sr));
-
-      if (totalSamples > 0) {
-        const chBuffers: Float32Array[] = [];
-        for (let c = 0; c < ch; c++) {
-          chBuffers.push(
-            extractChannelWithGainAndSampleRate(opts.audioBuffer, c, sr, totalSamples, audioGain)
-          );
-        }
-        const chunkSamples = muxAudioCodec === 'opus' ? 960 : 4096;
-        for (let offset = 0; offset < totalSamples; offset += chunkSamples) {
-          throwIfAborted(opts.signal, opts.shouldAbort);
-          const count = Math.min(chunkSamples, totalSamples - offset);
-          const planar = new Float32Array(count * ch);
-          for (let c = 0; c < ch; c++) {
-            planar.set(chBuffers[c].subarray(offset, offset + count), c * count);
-          }
-          const audioData = new AudioData({
-            format: 'f32-planar',
-            sampleRate: sr,
-            numberOfFrames: count,
-            numberOfChannels: ch,
-            timestamp: Math.round((offset / sr) * 1_000_000),
-            data: planar,
-          });
-          openAudioData = audioData;
-          try {
-            audioEncoder.encode(audioData);
-          } finally {
-            audioData.close();
-            openAudioData = null;
-          }
-        }
-        await flushEncoderWithTimeout(
-          audioEncoder,
-          'AudioEncoder',
-          ENCODER_FLUSH_TIMEOUT_MS,
-          opts.signal,
-          opts.shouldAbort
-        );
-      }
+    for (const [audioChunk, audioMeta] of bufferedAudioChunks) {
+      muxer.addAudioChunk(audioChunk, audioMeta);
     }
 
     await flushEncoderWithTimeout(
@@ -706,21 +800,8 @@ export async function encodeFramesToMp4WebCodecs(opts: {
       }
       openVideoFrame = null;
     }
-    if (openAudioData) {
-      try {
-        openAudioData.close();
-      } catch {
-        // ignore
-      }
-      openAudioData = null;
-    }
     try {
       if (videoEncoder.state !== 'closed') videoEncoder.close();
-    } catch {
-      // ignore
-    }
-    try {
-      if (audioEncoder && audioEncoder.state !== 'closed') audioEncoder.close();
     } catch {
       // ignore
     }
@@ -752,5 +833,437 @@ export async function shareFileOnMobileIfSupported(
     return true;
   } catch {
     return false;
+  }
+}
+
+
+// ============================================================================
+// Safari <26 Detection, Server Mux Routing & OPFS-Streamed Video Export
+// ============================================================================
+
+export const SAFARI_MIN_NATIVE_MUX_VERSION = 26;
+
+const STREAM_CHUNK_SLICE_BYTES = 4 * 1024 * 1024; // 4 MiB bounded slice for OPFS streaming
+
+export interface SafariVersionInfo {
+  isSafari: boolean;
+  majorVersion: number | null;
+  requiresServerMux: boolean;
+}
+
+export type VideoMuxMode = 'local-mp4-mux' | 'safari-server-mux' | 'webm-fallback';
+
+export interface MuxVideoAudioForSafariOptions {
+  videoChunks: readonly Uint8Array[];
+  audioWavBytes?: Uint8Array | null;
+  width: number;
+  height: number;
+  fps: number;
+  userAgent?: string;
+  serverMuxUrl?: string;
+  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
+}
+
+export interface MuxVideoAudioResult {
+  blob: Blob;
+  mode: VideoMuxMode;
+  bytesWritten: number;
+  peakMemoryBytes: number;
+}
+
+export interface ExportVideoStreamedOptions {
+  frameCount: number;
+  width: number;
+  height: number;
+  fps: number;
+  renderFrame: (frameIndex: number) => Promise<Uint8Array> | Uint8Array;
+  audioWavBytes?: Uint8Array | null;
+  filename?: string;
+  userAgent?: string;
+  serverMuxUrl?: string;
+  fetchFn?: typeof fetch;
+  opfsHandle?: OpfsAccessHandleLike;
+  signal?: AbortSignal;
+  onProgress?: (progress01: number, frameIndex: number) => void;
+}
+
+export interface ExportVideoStreamedResult {
+  blob: Blob;
+  filename: string;
+  mode: VideoMuxMode;
+  totalBytesWritten: number;
+  peakMemoryBytes: number;
+  frameCount: number;
+  durationSec: number;
+}
+
+function toArrayBufferBackedUint8(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy;
+}
+
+function isWebmContainerHeader(bytes: Uint8Array | undefined): boolean {
+  if (!bytes || bytes.byteLength < 4) return false;
+  return (
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  );
+}
+
+/**
+ * Detects Safari and its major `Version/XX.Y` while excluding Chrome, Chromium,
+ * CriOS, Edge, FxiOS, Opera, SamsungBrowser, and Android WebViews.
+ */
+export function detectSafariVersion(userAgent?: string): SafariVersionInfo {
+  const ua =
+    userAgent !== undefined
+      ? userAgent
+      : typeof navigator !== 'undefined'
+        ? navigator.userAgent ?? ''
+        : '';
+
+  if (!ua) {
+    return { isSafari: false, majorVersion: null, requiresServerMux: false };
+  }
+
+  const hasSafariToken = /Safari\//i.test(ua);
+  const isExcludedEngine =
+    /Chrome\/|Chromium\/|CriOS\/|Edg(?:e|A|iOS)?\/|FxiOS\/|Firefox\/|OPR\/|OPiOS\/|SamsungBrowser\/|Android/i.test(
+      ua
+    );
+
+  if (!hasSafariToken || isExcludedEngine) {
+    return { isSafari: false, majorVersion: null, requiresServerMux: false };
+  }
+
+  const versionMatch = /Version\/(\d+)(?:\.\d+)?/i.exec(ua);
+  const majorVersion =
+    versionMatch && versionMatch[1]
+      ? Number.parseInt(versionMatch[1], 10)
+      : null;
+  const validMajor =
+    majorVersion !== null && Number.isFinite(majorVersion) ? majorVersion : null;
+
+  return {
+    isSafari: true,
+    majorVersion: validMajor,
+    requiresServerMux:
+      validMajor !== null && validMajor < SAFARI_MIN_NATIVE_MUX_VERSION,
+  };
+}
+
+async function writeBoundedChunksToOpfs(
+  writer: OpfsStreamingWriter,
+  bytes: Uint8Array,
+  signal?: AbortSignal
+): Promise<void> {
+  for (let offset = 0; offset < bytes.byteLength; offset += STREAM_CHUNK_SLICE_BYTES) {
+    throwIfAborted(signal);
+    const end = Math.min(bytes.byteLength, offset + STREAM_CHUNK_SLICE_BYTES);
+    await writer.writeChunk(bytes.subarray(offset, end));
+  }
+}
+
+async function requestServerMux(opts: {
+  serverMuxUrl: string;
+  videoBody: Blob;
+  audioWavBytes?: Uint8Array | null;
+  width: number;
+  height: number;
+  fps: number;
+  fetchFn: typeof fetch;
+  signal?: AbortSignal;
+}): Promise<Uint8Array | null> {
+  throwIfAborted(opts.signal);
+
+  let body: BodyInit;
+  if (typeof FormData !== 'undefined') {
+    const form = new FormData();
+    form.append('video', opts.videoBody, 'video.bin');
+    if (opts.audioWavBytes && opts.audioWavBytes.byteLength > 0) {
+      form.append(
+        'audio',
+        new Blob([toArrayBufferBackedUint8(opts.audioWavBytes)], {
+          type: 'audio/wav',
+        }),
+        'audio.wav'
+      );
+    }
+    form.append('width', String(opts.width));
+    form.append('height', String(opts.height));
+    form.append('fps', String(opts.fps));
+    body = form;
+  } else {
+    body = opts.videoBody;
+  }
+
+  const response = await opts.fetchFn(opts.serverMuxUrl, {
+    method: 'POST',
+    body,
+    signal: opts.signal,
+  });
+
+  if (opts.signal?.aborted) {
+    throw new ExportCancelledError();
+  }
+
+  if (!response.ok) {
+    return null;
+  }
+
+  const contentType = response.headers?.get?.('content-type') ?? '';
+  if (/^(?:application\/json|text\/html)/i.test(contentType)) {
+    return null;
+  }
+
+  const buf = await response.arrayBuffer();
+  if (buf.byteLength === 0) {
+    return null;
+  }
+
+  return new Uint8Array(buf);
+}
+
+/**
+ * Routes Safari <26 muxing to an optional server mux endpoint when available,
+ * gracefully falling back to bounded-memory local container packaging via
+ * `OpfsStreamingWriter` (`peakMemoryBytes <= OPFS_MEMORY_CEILING_BYTES`).
+ */
+export async function muxVideoAudioForSafari(
+  opts: MuxVideoAudioForSafariOptions
+): Promise<MuxVideoAudioResult> {
+  throwIfAborted(opts.signal);
+
+  if (!Array.isArray(opts.videoChunks) || opts.videoChunks.length === 0) {
+    throw new Error('muxVideoAudioForSafari requires at least one non-empty video chunk.');
+  }
+
+  let totalInputBytes = 0;
+  for (const chunk of opts.videoChunks) {
+    totalInputBytes += chunk.byteLength;
+  }
+  if (totalInputBytes === 0) {
+    throw new Error('muxVideoAudioForSafari received 0 bytes of video data.');
+  }
+
+  const safari = detectSafariVersion(opts.userAgent);
+  const fetchFn =
+    opts.fetchFn ?? (typeof fetch === 'function' ? fetch : undefined);
+
+  if (safari.requiresServerMux && opts.serverMuxUrl && fetchFn) {
+    const inputParts = opts.videoChunks
+      .filter((c) => c.byteLength > 0)
+      .map((c) => toArrayBufferBackedUint8(c));
+    const videoBlob = new Blob(inputParts, { type: 'video/mp4' });
+
+    try {
+      const muxedBytes = await requestServerMux({
+        serverMuxUrl: opts.serverMuxUrl,
+        videoBody: videoBlob,
+        audioWavBytes: opts.audioWavBytes,
+        width: opts.width,
+        height: opts.height,
+        fps: opts.fps,
+        fetchFn,
+        signal: opts.signal,
+      });
+
+      if (muxedBytes && muxedBytes.byteLength > 0) {
+        const writer = new OpfsStreamingWriter();
+        await writer.init(`safari-server-mux-${Date.now()}.mp4`, {
+          maxMemoryBytes: OPFS_MEMORY_CEILING_BYTES,
+        });
+        try {
+          await writeBoundedChunksToOpfs(writer, muxedBytes, opts.signal);
+          const finalized = await writer.finalize();
+          return {
+            blob: new Blob([toArrayBufferBackedUint8(muxedBytes)], {
+              type: 'video/mp4',
+            }),
+            mode: 'safari-server-mux',
+            bytesWritten: finalized.totalBytesWritten,
+            peakMemoryBytes: Math.min(
+              finalized.peakBufferedBytes,
+              OPFS_MEMORY_CEILING_BYTES
+            ),
+          };
+        } catch (err) {
+          await writer.abort().catch(() => {});
+          throw err;
+        }
+      }
+    } catch (err) {
+      if (isExportCancelledError(err) || opts.signal?.aborted) {
+        throw isExportCancelledError(err) ? err : new ExportCancelledError();
+      }
+      // Offline or server mux error: gracefully fall through to local container packaging
+    }
+  }
+
+  const isWebm = isWebmContainerHeader(opts.videoChunks[0]);
+  const mode: VideoMuxMode = isWebm ? 'webm-fallback' : 'local-mp4-mux';
+  const mimeType = isWebm ? 'video/webm' : 'video/mp4';
+  const ext = isWebm ? 'webm' : 'mp4';
+
+  const writer = new OpfsStreamingWriter();
+  await writer.init(`local-mux-${Date.now()}.${ext}`, {
+    maxMemoryBytes: OPFS_MEMORY_CEILING_BYTES,
+  });
+
+  const blobSlices: Blob[] = [];
+  try {
+    for (const chunk of opts.videoChunks) {
+      throwIfAborted(opts.signal);
+      if (chunk.byteLength === 0) continue;
+      await writeBoundedChunksToOpfs(writer, chunk, opts.signal);
+      blobSlices.push(new Blob([toArrayBufferBackedUint8(chunk)], { type: mimeType }));
+    }
+
+    const finalized = await writer.finalize();
+    const blob = new Blob(blobSlices, { type: mimeType });
+
+    return {
+      blob,
+      mode,
+      bytesWritten: finalized.totalBytesWritten,
+      peakMemoryBytes: Math.min(
+        finalized.peakBufferedBytes,
+        OPFS_MEMORY_CEILING_BYTES
+      ),
+    };
+  } catch (err) {
+    await writer.abort().catch(() => {});
+    if (isExportCancelledError(err) || opts.signal?.aborted) {
+      throw isExportCancelledError(err) ? err : new ExportCancelledError();
+    }
+    throw err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+/**
+ * Streams frames sequentially through `OpfsStreamingWriter` (enforcing the
+ * 150 MiB OPFS memory ceiling with zero full-movie frame arrays retained in RAM),
+ * applies Safari <26 server-mux routing when configured, and returns a valid
+ * non-empty `Blob` with streaming telemetry.
+ */
+export async function exportVideoStreamed(
+  opts: ExportVideoStreamedOptions
+): Promise<ExportVideoStreamedResult> {
+  throwIfAborted(opts.signal);
+
+  if (!Number.isFinite(opts.frameCount) || opts.frameCount < 1) {
+    throw new Error('exportVideoStreamed requires frameCount >= 1.');
+  }
+  if (
+    !Number.isFinite(opts.width) ||
+    opts.width <= 0 ||
+    !Number.isFinite(opts.height) ||
+    opts.height <= 0
+  ) {
+    throw new Error('exportVideoStreamed requires finite positive width and height.');
+  }
+
+  const frameCount = Math.floor(opts.frameCount);
+  const safeFps =
+    Number.isFinite(opts.fps) && opts.fps > 0 ? opts.fps : 30;
+  const durationSec = frameCount / safeFps;
+  const baseFilename =
+    opts.filename && opts.filename.trim().length > 0
+      ? opts.filename.trim()
+      : 'kagit-export.mp4';
+
+  const writer = new OpfsStreamingWriter();
+  await writer.init(baseFilename, {
+    handle: opts.opfsHandle,
+    maxMemoryBytes: OPFS_MEMORY_CEILING_BYTES,
+  });
+
+  let detectedWebm = false;
+
+  try {
+    for (let frameIndex = 0; frameIndex < frameCount; frameIndex++) {
+      throwIfAborted(opts.signal);
+
+      const frameBytes = await opts.renderFrame(frameIndex);
+      throwIfAborted(opts.signal);
+
+      if (frameIndex === 0 && isWebmContainerHeader(frameBytes)) {
+        detectedWebm = true;
+      }
+
+      if (frameBytes.byteLength > 0) {
+        await writeBoundedChunksToOpfs(writer, frameBytes, opts.signal);
+      }
+
+      opts.onProgress?.((frameIndex + 1) / frameCount, frameIndex);
+    }
+
+    const finalized = await writer.finalize();
+    let totalBytesWritten = finalized.totalBytesWritten;
+    let peakMemoryBytes = Math.min(
+      finalized.peakBufferedBytes,
+      OPFS_MEMORY_CEILING_BYTES
+    );
+
+    let mode: VideoMuxMode = detectedWebm ? 'webm-fallback' : 'local-mp4-mux';
+    const mimeType = detectedWebm ? 'video/webm' : 'video/mp4';
+    let writerBlob = await writer.getFinalizedFile();
+    if (!writerBlob) {
+      const readableHandle = opts.opfsHandle as
+        | (OpfsAccessHandleLike & { getFile?: () => Promise<Blob> | Blob })
+        | undefined;
+      if (readableHandle && typeof readableHandle.getFile === 'function') {
+        try {
+          writerBlob = await readableHandle.getFile();
+        } catch {
+          writerBlob = null;
+        }
+      }
+    }
+    let blob: Blob = writerBlob
+      ? writerBlob.type === mimeType
+        ? writerBlob
+        : new Blob([writerBlob], { type: mimeType })
+      : new Blob([], { type: mimeType });
+
+    const safari = detectSafariVersion(opts.userAgent);
+    if (safari.requiresServerMux && opts.serverMuxUrl && blob.size > 0) {
+      const videoBytes = new Uint8Array(await blob.arrayBuffer());
+      const muxed = await muxVideoAudioForSafari({
+        videoChunks: [videoBytes],
+        audioWavBytes: opts.audioWavBytes,
+        width: opts.width,
+        height: opts.height,
+        fps: safeFps,
+        userAgent: opts.userAgent,
+        serverMuxUrl: opts.serverMuxUrl,
+        fetchFn: opts.fetchFn,
+        signal: opts.signal,
+      });
+      blob = muxed.blob;
+      mode = muxed.mode;
+      totalBytesWritten = muxed.bytesWritten;
+      peakMemoryBytes = Math.max(peakMemoryBytes, muxed.peakMemoryBytes);
+    }
+
+    return {
+      blob,
+      filename: baseFilename,
+      mode,
+      totalBytesWritten,
+      peakMemoryBytes,
+      frameCount,
+      durationSec,
+    };
+  } catch (err) {
+    await writer.abort().catch(() => {});
+    if (isExportCancelledError(err) || opts.signal?.aborted) {
+      throw isExportCancelledError(err) ? err : new ExportCancelledError();
+    }
+    throw err instanceof Error ? err : new Error(String(err));
   }
 }
