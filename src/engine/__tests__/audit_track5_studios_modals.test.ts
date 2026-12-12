@@ -103,7 +103,7 @@ const TRACK5_OWNED_FILES = [
 ] as const;
 
 function readOwnedSource(rel: (typeof TRACK5_OWNED_FILES)[number]): string {
-  return fsMod.readFileSync(pathMod.join(SRC_ROOT, rel), 'utf8');
+  return fsMod.readFileSync(pathMod.join(SRC_ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
 }
 
 function makeMockRgbaCanvas(
