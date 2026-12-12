@@ -87,7 +87,7 @@ export default function TopConsoleBar() {
   };
 
   return (
-    <header className="h-14 px-2 sm:px-3 border-b border-desk-border bg-desk-surface flex items-center justify-between gap-1.5 sm:gap-2 shrink-0 select-none z-30">
+    <header className="h-14 px-2 sm:px-3 border-b border-desk-border bg-desk-surface flex items-center justify-between gap-1.5 sm:gap-2 shrink-0 select-none z-40">
       {/* Zone 1: Back to Desk + Project Title (strictly shrink-0 on Back button so nav NEVER overlaps it!) */}
       <div className="flex items-center gap-2 shrink-0">
         <button
@@ -322,7 +322,7 @@ export default function TopConsoleBar() {
                 role="dialog"
                 aria-modal="false"
                 aria-label={t('studioQuickMenuTitle')}
-                className="toast-pop-in fixed left-3 right-3 sm:left-auto sm:right-3 sm:w-80 top-[60px] max-h-[calc(100dvh-72px)] overflow-y-auto overscroll-contain z-[80] rounded-2xl bg-desk-surface/98 backdrop-blur-md border border-ink-brass/55 shadow-2xl p-3.5 space-y-3"
+                className="toast-pop-in fixed left-3 right-3 sm:left-auto sm:right-3 sm:w-80 top-[60px] max-h-[calc(100dvh-72px)] overflow-y-auto overscroll-contain z-[80] rounded-2xl bg-desk-panel border border-ink-brass/55 shadow-2xl p-3.5 space-y-3"
               >
                 <div className="flex items-center justify-between gap-2 pb-2 border-b border-desk-border">
                   <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-ink-brass">

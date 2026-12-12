@@ -2,6 +2,7 @@ import type { CharacterViewAngle, RigViewSlot, ViewAnchors, ViewSourceKind } fro
 import { defaultViewAnchors } from '../types/masterRig';
 import {
   cleanClosedBodyPaperPocketsRGBA,
+  sampleLocalPaperCeiling,
   stripPaperBackgroundBfsRGBA,
   type LocalPaperMap,
 } from './characterIntakeEngine';
@@ -29,13 +30,23 @@ import {
  *    original drawing color palette, ink darkness, and subtle paper tooth (zero plastic AI gloss).
  */
 
+export interface ViewAnchorsExtended extends ViewAnchors {
+  facingSign?: -1 | 0 | 1;
+  refScaleRatio?: number;
+  /** 12 normalized (u, v) facial landmarks (24 floats) for B18 turnaround correspondence */
+  faceLandmarks?: Float32Array;
+}
+
 export interface SlicedPoseRGBA {
   angle: CharacterViewAngle;
   rgba: Uint8ClampedArray;
   width: number;
   height: number;
-  anchors: ViewAnchors;
+  anchors: ViewAnchorsExtended;
   bbox: { x: number; y: number; w: number; h: number };
+  facingSign?: -1 | 0 | 1;
+  refScaleRatio?: number;
+  faceLandmarks?: Float32Array;
 }
 
 export interface MultiPoseSliceResult {
@@ -44,19 +55,120 @@ export interface MultiPoseSliceResult {
   layout: 'horizontal' | 'grid2x2' | 'single';
 }
 
+interface HorizontalRun {
+  start: number;
+  end: number;
+}
+
 /**
- * Extracts the 5 horizontal calibration lines (headTopV, eyeLineV, shoulderV, hipV, soleV)
- * and horizontal center of mass (centerU) from a transparent-background character RGBA buffer.
+ * Extracts horizontal opaque runs on row `y`, bridging 1-px AA/sketch gaps
+ * while splitting strictly on gaps >= 2 px (`gapPx >= 2`).
+ */
+function extractRowRunsRGBA(
+  rgba: Uint8ClampedArray,
+  w: number,
+  y: number,
+  minX: number,
+  maxX: number,
+  alphaThresh = 36
+): HorizontalRun[] {
+  const runs: HorizontalRun[] = [];
+  const rowOff = y * w;
+  let inRun = false;
+  let runStart = 0;
+  let lastOpaque = -1;
+
+  for (let x = minX; x <= maxX; x++) {
+    if (rgba[(rowOff + x) * 4 + 3] > alphaThresh) {
+      if (!inRun) {
+        inRun = true;
+        runStart = x;
+      }
+      lastOpaque = x;
+    } else if (inRun && x - lastOpaque >= 2) {
+      runs.push({ start: runStart, end: lastOpaque });
+      inRun = false;
+    }
+  }
+  if (inRun) {
+    runs.push({ start: runStart, end: lastOpaque });
+  }
+  return runs;
+}
+
+function findCentralRun(runs: HorizontalRun[], targetX: number): HorizontalRun | null {
+  if (runs.length === 0) return null;
+  let best = runs[0];
+  let bestDist = Infinity;
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    if (targetX >= r.start && targetX <= r.end) return r;
+    const dist = targetX < r.start ? r.start - targetX : targetX - r.end;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = r;
+    }
+  }
+  return best;
+}
+
+function buildDefaultFaceLandmarks(anchors: ViewAnchors): Float32Array {
+  const lm = new Float32Array(24);
+  const cu = anchors.centerU;
+  const crownV = anchors.headTopV;
+  const eyeV = anchors.eyeLineV;
+  const chinV = Math.min(anchors.shoulderV, crownV + Math.max(0.06, (eyeV - crownV) * 2.0));
+  const hw = 0.08;
+  const browV = crownV + (eyeV - crownV) * 0.68;
+  const noseV = eyeV + (chinV - eyeV) * 0.42;
+  const mouthV = eyeV + (chinV - eyeV) * 0.68;
+  const notchV = eyeV + (chinV - eyeV) * 0.78;
+  const jawV = eyeV + (chinV - eyeV) * 0.55;
+  const pts: Array<[number, number]> = [
+    [cu, crownV],
+    [cu - hw * 0.38, browV],
+    [cu + hw * 0.38, browV],
+    [cu - hw * 0.38, eyeV],
+    [cu + hw * 0.38, eyeV],
+    [cu, noseV],
+    [cu - hw * 0.26, mouthV],
+    [cu, mouthV],
+    [cu + hw * 0.26, mouthV],
+    [cu, notchV],
+    [cu, chinV],
+    [cu + hw * 0.75, jawV],
+  ];
+  for (let i = 0; i < 12; i++) {
+    lm[i * 2] = Math.max(0, Math.min(1, pts[i][0]));
+    lm[i * 2 + 1] = Math.max(0, Math.min(1, pts[i][1]));
+  }
+  return lm;
+}
+
+/**
+ * Extracts the 5 horizontal calibration lines (headTopV, eyeLineV, shoulderV, hipV, soleV),
+ * medial spine centerU, facingSign, refScaleRatio, and 12-point faceLandmarks
+ * from a transparent-background character RGBA buffer.
  */
 export function extractViewAnchorsRGBA(
   rgba: Uint8ClampedArray,
   w: number,
   h: number
-): ViewAnchors {
-  if (w < 8 || h < 8) return defaultViewAnchors();
+): ViewAnchorsExtended {
+  if (w < 8 || h < 8 || rgba.length < w * h * 4) {
+    const def = defaultViewAnchors();
+    return {
+      ...def,
+      facingSign: 0,
+      refScaleRatio: 1,
+      faceLandmarks: buildDefaultFaceLandmarks(def),
+    };
+  }
 
   let minY = h;
   let maxY = -1;
+  let minX = w;
+  let maxX = -1;
   let sumX = 0;
   let opaqueCount = 0;
   const rowWidth = new Float32Array(h);
@@ -71,6 +183,8 @@ export function extractViewAnchorsRGBA(
       if (rgba[(rowOff + x) * 4 + 3] > 36) {
         if (y < minY) minY = y;
         if (y > maxY) maxY = y;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
         if (x < rMin) rMin = x;
         if (x > rMax) rMax = x;
         sumX += x;
@@ -84,42 +198,253 @@ export function extractViewAnchorsRGBA(
     }
   }
 
-  if (opaqueCount < 16 || maxY <= minY + 4) return defaultViewAnchors();
+  if (opaqueCount < 16 || maxY <= minY + 4 || maxX < minX) {
+    const def = defaultViewAnchors();
+    return {
+      ...def,
+      facingSign: 0,
+      refScaleRatio: 1,
+      faceLandmarks: buildDefaultFaceLandmarks(def),
+    };
+  }
 
   const bodyH = Math.max(1, maxY - minY);
+  const bodyW = Math.max(1, maxX - minX + 1);
   const headTopV = minY / h;
   const soleV = maxY / h;
-  const centerU = Math.max(0.12, Math.min(0.88, sumX / (opaqueCount * w)));
+  const globalCenterX = sumX / opaqueCount;
 
-  // Neck pinch / shoulder expansion detection in 16%..44% of body height
+  // 1) Neck pinch detection (16%..38%, extending up to 46% for big-headed chibi if no lower widening yet)
   let neckRow = Math.round(minY + bodyH * 0.25);
   let minNeckW = Infinity;
+  let neckMidX = globalCenterX;
   const neckStart = Math.max(minY + 1, Math.round(minY + bodyH * 0.16));
-  const neckEnd = Math.min(maxY - 1, Math.round(minY + bodyH * 0.36));
-  for (let y = neckStart; y <= neckEnd; y++) {
-    if (rowWidth[y] > 0 && rowWidth[y] < minNeckW) {
-      minNeckW = rowWidth[y];
-      neckRow = y;
+  const neckEndBase = Math.min(maxY - 1, Math.round(minY + bodyH * 0.38));
+  const neckEndExt = Math.min(maxY - 1, Math.round(minY + bodyH * 0.46));
+
+  const scanNeckBand = (yFrom: number, yTo: number) => {
+    for (let y = yFrom; y <= yTo; y++) {
+      if (rowMaxX[y] < rowMinX[y]) continue;
+      const runs = extractRowRunsRGBA(rgba, w, y, rowMinX[y], rowMaxX[y], 36);
+      const central = findCentralRun(runs, globalCenterX);
+      if (!central) continue;
+      const runW = central.end - central.start + 1;
+      if (runW > 0 && runW < minNeckW) {
+        minNeckW = runW;
+        neckRow = y;
+        neckMidX = (central.start + central.end) * 0.5;
+      }
+    }
+  };
+  scanNeckBand(neckStart, neckEndBase);
+  if (neckRow >= neckEndBase - 1 && neckEndExt > neckEndBase) {
+    scanNeckBand(neckEndBase + 1, neckEndExt);
+  }
+  const neckWidth = Number.isFinite(minNeckW) ? Math.max(2, minNeckW) : Math.max(2, bodyW * 0.25);
+
+  // 2) Crotch-split hipV: scan [minY + 0.45*bodyH .. minY + 0.78*bodyH] for first sustained
+  // transition from single-run torso to 2-run split legs (gapPx >= 2 inside middle [28%..72%] of row span).
+  // Fall back to 0.59 only for unsplit / robed silhouettes.
+  const hipScanStart = Math.max(neckRow + 2, Math.round(minY + bodyH * 0.45));
+  const hipScanEnd = Math.min(maxY - 2, Math.round(minY + bodyH * 0.78));
+  const minSustainRows = Math.max(2, Math.min(3, Math.round(bodyH * 0.02)));
+
+  let sawUnsplitTorsoAbove = false;
+  const preCheckStart = Math.max(neckRow + 1, Math.round(minY + bodyH * 0.36));
+  for (let y = preCheckStart; y < hipScanStart; y++) {
+    if (rowMaxX[y] < rowMinX[y]) continue;
+    const rSpan = rowMaxX[y] - rowMinX[y] + 1;
+    const midL = rowMinX[y] + rSpan * 0.28;
+    const midR = rowMinX[y] + rSpan * 0.72;
+    const runs = extractRowRunsRGBA(rgba, w, y, rowMinX[y], rowMaxX[y], 36);
+    let hasCentralGap = false;
+    for (let i = 0; i + 1 < runs.length; i++) {
+      const gStart = runs[i].end + 1;
+      const gEnd = runs[i + 1].start - 1;
+      const gMid = (gStart + gEnd) * 0.5;
+      if (gEnd - gStart + 1 >= 2 && gMid >= midL && gMid <= midR && Math.abs(gMid - neckMidX) <= bodyW * 0.28) {
+        hasCentralGap = true;
+        break;
+      }
+    }
+    if (!hasCentralGap) {
+      sawUnsplitTorsoAbove = true;
+      break;
     }
   }
 
-  // Shoulder sits just below the neck pinch where width widens out
+  let hipRow = Math.round(minY + bodyH * 0.59);
+  let splitStreak = 0;
+  let splitCandidateStart = -1;
+  for (let y = hipScanStart; y <= hipScanEnd; y++) {
+    if (rowMaxX[y] < rowMinX[y]) {
+      splitStreak = 0;
+      splitCandidateStart = -1;
+      continue;
+    }
+    const rSpan = rowMaxX[y] - rowMinX[y] + 1;
+    const midL = rowMinX[y] + rSpan * 0.28;
+    const midR = rowMinX[y] + rSpan * 0.72;
+    const runs = extractRowRunsRGBA(rgba, w, y, rowMinX[y], rowMaxX[y], 36);
+
+    let hasLegSplit = false;
+    for (let i = 0; i + 1 < runs.length; i++) {
+      const r0 = runs[i];
+      const r1 = runs[i + 1];
+      const gStart = r0.end + 1;
+      const gEnd = r1.start - 1;
+      const gapPx = gEnd - gStart + 1;
+      const gMid = (gStart + gEnd) * 0.5;
+      const minLegW = bodyW >= 24 ? 2 : 1;
+      if (
+        gapPx >= 2 &&
+        gMid >= midL &&
+        gMid <= midR &&
+        Math.abs(gMid - neckMidX) <= bodyW * 0.28 &&
+        r0.end - r0.start + 1 >= minLegW &&
+        r1.end - r1.start + 1 >= minLegW
+      ) {
+        hasLegSplit = true;
+        break;
+      }
+    }
+
+    if (hasLegSplit) {
+      if (sawUnsplitTorsoAbove) {
+        if (splitStreak === 0) splitCandidateStart = y;
+        splitStreak++;
+        if (splitStreak >= minSustainRows) {
+          hipRow = splitCandidateStart;
+          break;
+        }
+      }
+    } else {
+      sawUnsplitTorsoAbove = true;
+      splitStreak = 0;
+      splitCandidateStart = -1;
+    }
+  }
+  const hipV = hipRow / h;
+
+  // 3) Medial spine centerU: weighted horizontal centroid of the torso/neck core column
+  // (y in [neckRow .. hipRow] within ±0.28 * bodyW of neck midpoint, immune to noses/capes/canes/backpacks).
+  const coreHalfW = Math.min(0.28 * bodyW, Math.max(neckWidth * 0.95, bodyH * 0.09, 4));
+  const coreX0 = Math.max(0, Math.floor(neckMidX - coreHalfW));
+  const coreX1 = Math.min(w - 1, Math.ceil(neckMidX + coreHalfW));
+  const coreY0 = Math.max(minY, neckRow);
+  const coreY1 = Math.min(maxY, Math.max(coreY0 + 1, hipRow));
+
+  let coreWeightedX = 0;
+  let coreWeightSum = 0;
+  for (let y = coreY0; y <= coreY1; y++) {
+    const rowOff = y * w;
+    for (let x = coreX0; x <= coreX1; x++) {
+      if (rgba[(rowOff + x) * 4 + 3] > 36) {
+        const prox = 1 - 0.35 * Math.min(1, Math.abs(x - neckMidX) / Math.max(1, coreHalfW));
+        coreWeightedX += x * prox;
+        coreWeightSum += prox;
+      }
+    }
+  }
+  const rawCenterU =
+    coreWeightSum >= 4 ? coreWeightedX / (coreWeightSum * w) : sumX / (opaqueCount * w);
+  const centerU = Math.max(0.12, Math.min(0.88, rawCenterU));
+  const spinePx = centerU * w;
+
+  // 4) Shoulder row: contiguous central torso run width around centerU
+  // (ignoring outstretched arms beyond 1.65 * neckWidth).
   let shoulderRow = Math.min(maxY, Math.round(neckRow + bodyH * 0.08));
   let maxShoulderW = 0;
-  const shEnd = Math.min(maxY - 1, Math.round(minY + bodyH * 0.44));
+  const shEnd = Math.min(maxY - 1, Math.max(neckRow + 1, Math.min(hipRow, Math.round(minY + bodyH * 0.44))));
+  const maxArmReach = 1.65 * neckWidth;
   for (let y = neckRow; y <= shEnd; y++) {
-    if (rowWidth[y] > maxShoulderW) {
-      maxShoulderW = rowWidth[y];
+    if (rowMaxX[y] < rowMinX[y]) continue;
+    const runs = extractRowRunsRGBA(rgba, w, y, rowMinX[y], rowMaxX[y], 36);
+    const central = findCentralRun(runs, spinePx);
+    if (!central) continue;
+    const clampedL = Math.max(central.start, Math.round(spinePx - maxArmReach));
+    const clampedR = Math.min(central.end, Math.round(spinePx + maxArmReach));
+    const coreW = clampedR >= clampedL ? clampedR - clampedL + 1 : 0;
+    if (coreW > maxShoulderW) {
+      maxShoulderW = coreW;
       shoulderRow = y;
     }
   }
-  const shoulderV = Math.max(headTopV + 0.14 * (bodyH / h), Math.min(headTopV + 0.44 * (bodyH / h), shoulderRow / h));
+  const shoulderV = Math.max(
+    headTopV + 0.14 * (bodyH / h),
+    Math.min(headTopV + 0.44 * (bodyH / h), shoulderRow / h)
+  );
 
   // Eye line sits roughly midway between crown and neck pinch
   const eyeLineV = Math.max(headTopV + 0.05 * (bodyH / h), (minY + (neckRow - minY) * 0.52) / h);
 
-  // Hip/waist line around 55%..66% of body height
-  const hipV = (minY + bodyH * 0.59) / h;
+  // 5) Head width, facingSign (-1 | 0 | +1) & 12-point faceLandmarks
+  let headW = 0;
+  const headY0 = minY;
+  const headY1 = Math.max(minY + 1, neckRow - 1);
+  for (let y = headY0; y <= headY1; y++) {
+    if (rowMaxX[y] >= rowMinX[y]) {
+      const rw = rowMaxX[y] - rowMinX[y] + 1;
+      if (rw > headW) headW = rw;
+    }
+  }
+  if (headW < 4) headW = Math.max(4, neckWidth * 1.4);
+
+  let asymSignedSum = 0;
+  let asymSpanSum = 0;
+  const faceBandY0 = Math.max(minY, Math.round(minY + 0.18 * (neckRow - minY)));
+  const faceBandY1 = Math.max(faceBandY0, neckRow - 1);
+  const footBandY0 = Math.max(minY, Math.round(minY + bodyH * 0.82));
+  for (const [b0, b1] of [
+    [faceBandY0, faceBandY1],
+    [footBandY0, maxY],
+  ] as Array<[number, number]>) {
+    for (let y = b0; y <= b1; y++) {
+      if (rowMaxX[y] < rowMinX[y]) continue;
+      const extL = Math.max(0, spinePx - rowMinX[y]);
+      const extR = Math.max(0, rowMaxX[y] - spinePx);
+      asymSignedSum += extR - extL;
+      asymSpanSum += extR + extL;
+    }
+  }
+  const signedAsym = asymSpanSum > 0 ? asymSignedSum / asymSpanSum : 0;
+  const facingSign: -1 | 0 | 1 =
+    Math.abs(signedAsym) < 0.08 ? 0 : signedAsym > 0 ? 1 : -1;
+
+  const faceLandmarks = new Float32Array(24);
+  const crownV = headTopV;
+  const chinV = neckRow / h;
+  const eyeV = eyeLineV;
+  const headHalfU = Math.max(0.03, (headW / w) * 0.5);
+  const shift = facingSign * headHalfU * 0.35;
+  const eyeSpan = facingSign === 0 ? headHalfU * 0.38 : headHalfU * 0.24;
+  const mouthSpan = facingSign === 0 ? headHalfU * 0.26 : headHalfU * 0.16;
+  const browV = crownV + (eyeV - crownV) * 0.68;
+  const noseV = eyeV + (chinV - eyeV) * 0.42;
+  const mouthV = eyeV + (chinV - eyeV) * 0.68;
+  const notchV = eyeV + (chinV - eyeV) * 0.78;
+  const jawV = eyeV + (chinV - eyeV) * 0.55;
+  const noseU = centerU + facingSign * headHalfU * 0.72;
+  const earU = facingSign === 0 ? centerU + headHalfU * 0.75 : centerU - facingSign * headHalfU * 0.68;
+
+  const pts: Array<[number, number]> = [
+    [centerU, crownV],
+    [centerU + shift - eyeSpan, browV],
+    [centerU + shift + eyeSpan, browV],
+    [centerU + shift - eyeSpan, eyeV],
+    [centerU + shift + eyeSpan, eyeV],
+    [noseU, noseV],
+    [centerU + shift - mouthSpan, mouthV],
+    [centerU + shift, mouthV],
+    [centerU + shift + mouthSpan, mouthV],
+    [centerU + shift, notchV],
+    [centerU + shift * 0.5, chinV],
+    [earU, jawV],
+  ];
+  for (let i = 0; i < 12; i++) {
+    faceLandmarks[i * 2] = Math.max(0, Math.min(1, pts[i][0]));
+    faceLandmarks[i * 2 + 1] = Math.max(0, Math.min(1, pts[i][1]));
+  }
 
   return {
     headTopV,
@@ -129,6 +454,9 @@ export function extractViewAnchorsRGBA(
     soleV,
     centerU,
     heightFrac: Math.max(0.1, (maxY - minY) / h),
+    facingSign,
+    refScaleRatio: 1,
+    faceLandmarks,
   };
 }
 
@@ -190,7 +518,7 @@ export function alignViewToReferenceRGBA(
   refAnchors: ViewAnchors,
   outW = srcW,
   outH = srcH
-): { rgba: Uint8ClampedArray; width: number; height: number; anchors: ViewAnchors } {
+): { rgba: Uint8ClampedArray; width: number; height: number; anchors: ViewAnchorsExtended } {
   const safeOutW = Math.max(8, Math.round(outW));
   const safeOutH = Math.max(8, Math.round(outH));
   if (srcW < 1 || srcH < 1 || srcRgba.length < srcW * srcH * 4) {
@@ -198,7 +526,12 @@ export function alignViewToReferenceRGBA(
       rgba: new Uint8ClampedArray(safeOutW * safeOutH * 4),
       width: safeOutW,
       height: safeOutH,
-      anchors: refAnchors,
+      anchors: {
+        ...refAnchors,
+        facingSign: 0,
+        refScaleRatio: 1,
+        faceLandmarks: buildDefaultFaceLandmarks(refAnchors),
+      },
     };
   }
 
@@ -335,11 +668,13 @@ export function alignViewToReferenceRGBA(
     }
   }
 
+  const outAnchors = extractViewAnchorsRGBA(out, finalOutW, safeOutH);
+  outAnchors.refScaleRatio = finalOutW / Math.max(1, safeOutW);
   return {
     rgba: out,
     width: finalOutW,
     height: safeOutH,
-    anchors: extractViewAnchorsRGBA(out, finalOutW, safeOutH),
+    anchors: outAnchors,
   };
 }
 
@@ -468,11 +803,49 @@ export function classifyTurnaroundPoseAngleRGBA(
   }
   const protrusionAsym = asymRows > 0 ? asymAccum / asymRows : 0;
 
-  // 3) Interior upper-head facial ink/eye contrast (high in Front / 3-4, near-zero on solid/plain Back)
-  const fx0 = Math.max(0, Math.round(cx - bw * 0.18));
-  const fx1 = Math.min(w - 1, Math.round(cx + bw * 0.18));
-  const fy0 = Math.max(0, Math.round(minY + bh * 0.06));
-  const fy1 = Math.min(h - 1, Math.round(minY + bh * 0.23));
+  // 3) Interior upper-head facial ink/eye contrast anchored to crownTop / neckRow (headEndV) / spineX
+  const crownTop = minY;
+  let headEndRow = Math.round(minY + bh * 0.25);
+  let minHeadNeckW = Infinity;
+  const neckScan0 = Math.max(minY + 1, Math.round(minY + bh * 0.16));
+  const neckScan1 = Math.min(maxY - 1, Math.round(minY + bh * 0.38));
+  const neckScanExt = Math.min(maxY - 1, Math.round(minY + bh * 0.46));
+  for (let y = neckScan0; y <= neckScan1; y++) {
+    if (rowMax[y] >= rowMin[y]) {
+      const rw = rowMax[y] - rowMin[y] + 1;
+      if (rw < minHeadNeckW) {
+        minHeadNeckW = rw;
+        headEndRow = y;
+      }
+    }
+  }
+  if (headEndRow >= neckScan1 - 1 && neckScanExt > neckScan1) {
+    for (let y = neckScan1 + 1; y <= neckScanExt; y++) {
+      if (rowMax[y] >= rowMin[y]) {
+        const rw = rowMax[y] - rowMin[y] + 1;
+        if (rw < minHeadNeckW) {
+          minHeadNeckW = rw;
+          headEndRow = y;
+        }
+      }
+    }
+  }
+  let headW = 0;
+  for (let y = crownTop; y <= Math.max(crownTop + 1, headEndRow - 1); y++) {
+    if (rowMax[y] >= rowMin[y]) {
+      const rw = rowMax[y] - rowMin[y] + 1;
+      if (rw > headW) headW = rw;
+    }
+  }
+  if (headW < 4) headW = Math.max(4, bw * 0.5);
+
+  const fx0 = Math.max(0, Math.round(spineX - 0.22 * headW));
+  const fx1 = Math.min(w - 1, Math.round(spineX + 0.22 * headW));
+  const fy0 = Math.max(0, Math.round(crownTop + 0.18 * (headEndRow - crownTop)));
+  const fy1 = Math.min(
+    h - 1,
+    Math.max(fy0 + 2, Math.min(headEndRow - 2, Math.round(crownTop + 0.84 * (headEndRow - crownTop))))
+  );
   let faceCount = 0;
   let lumSum = 0;
   let lumSqSum = 0;
@@ -554,6 +927,48 @@ function permuteAngles(arr: CharacterViewAngle[]): CharacterViewAngle[][] {
   return out;
 }
 
+function choosePermutationsOfSize(pool: CharacterViewAngle[], k: number): CharacterViewAngle[][] {
+  if (k <= 0) return [[]];
+  if (k >= pool.length) return permuteAngles(pool);
+  const out: CharacterViewAngle[][] = [];
+  for (let i = 0; i < pool.length; i++) {
+    const rest = [...pool.slice(0, i), ...pool.slice(i + 1)];
+    for (const sub of choosePermutationsOfSize(rest, k - 1)) {
+      out.push([pool[i], ...sub]);
+    }
+  }
+  return out;
+}
+
+function sliceLocalPaperMapForCrop(
+  fullMap: LocalPaperMap,
+  x0: number,
+  y0: number,
+  cw: number,
+  ch: number
+): LocalPaperMap {
+  const gw = Math.max(4, Math.min(fullMap.gw, Math.round((cw / Math.max(1, fullMap.w)) * fullMap.gw) + 2));
+  const gh = Math.max(4, Math.min(fullMap.gh, Math.round((ch / Math.max(1, fullMap.h)) * fullMap.gh) + 2));
+  const values = new Float32Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    const sy = y0 + (gy / Math.max(1, gh - 1)) * Math.max(0, ch - 1);
+    for (let gx = 0; gx < gw; gx++) {
+      const sx = x0 + (gx / Math.max(1, gw - 1)) * Math.max(0, cw - 1);
+      values[gy * gw + gx] = sampleLocalPaperCeiling(fullMap, sx, sy);
+    }
+  }
+  return {
+    gw,
+    gh,
+    w: cw,
+    h: ch,
+    values,
+    borderMedianLum: fullMap.borderMedianLum,
+    borderP10Lum: fullMap.borderP10Lum,
+    borderSat: fullMap.borderSat,
+  };
+}
+
 export function splitMultiPoseSheetRGBA(
   sheetRgba: Uint8ClampedArray,
   w: number,
@@ -598,29 +1013,96 @@ export function splitMultiPoseSheetRGBA(
     }
   }
 
-  // Detect empty vertical gutter columns so horizontal dilation never merges adjacent wide poses
-  const colOcc = new Uint8Array(gw);
-  for (let x = 0; x < gw; x++) {
-    for (let y = 0; y < gh; y++) {
-      if (occ[y * gw + x]) {
-        colOcc[x] = 1;
-        break;
+  // Detect horizontal split gutter (e.g. 2×2 grid sheet) so `colOcc` is computed
+  // independently per horizontal band and upper-row poses NEVER merge lower-row gutters.
+  const rowOccCount = new Int32Array(gh);
+  let fgMinY = gh;
+  let fgMaxY = -1;
+  let totalOccCells = 0;
+  for (let y = 0; y < gh; y++) {
+    let cnt = 0;
+    const ro = y * gw;
+    for (let x = 0; x < gw; x++) {
+      if (occ[ro + x]) cnt++;
+    }
+    rowOccCount[y] = cnt;
+    if (cnt > 0) {
+      if (y < fgMinY) fgMinY = y;
+      if (y > fgMaxY) fgMaxY = y;
+      totalOccCells += cnt;
+    }
+  }
+
+  let splitY = -1;
+  if (fgMaxY > fgMinY + 6 && totalOccCells > 0) {
+    const fgSpanY = fgMaxY - fgMinY;
+    const midY0 = fgMinY + Math.floor(fgSpanY * 0.25);
+    const midY1 = fgMinY + Math.ceil(fgSpanY * 0.75);
+    let bestGapLen = 0;
+    let bestGapMid = -1;
+    let curGapStart = -1;
+    for (let y = midY0; y <= midY1; y++) {
+      if (rowOccCount[y] === 0) {
+        if (curGapStart === -1) curGapStart = y;
+      } else if (curGapStart !== -1) {
+        const len = y - curGapStart;
+        if (len > bestGapLen) {
+          bestGapLen = len;
+          bestGapMid = Math.floor((curGapStart + y - 1) * 0.5);
+        }
+        curGapStart = -1;
+      }
+    }
+    if (curGapStart !== -1) {
+      const len = midY1 + 1 - curGapStart;
+      if (len > bestGapLen) {
+        bestGapLen = len;
+        bestGapMid = Math.floor((curGapStart + midY1) * 0.5);
+      }
+    }
+    if (bestGapLen >= 2 && bestGapMid > fgMinY && bestGapMid < fgMaxY) {
+      let topMass = 0;
+      let botMass = 0;
+      for (let y = 0; y < bestGapMid; y++) topMass += rowOccCount[y];
+      for (let y = bestGapMid + 1; y < gh; y++) botMass += rowOccCount[y];
+      if (topMass >= totalOccCells * 0.15 && botMass >= totalOccCells * 0.15) {
+        splitY = bestGapMid;
       }
     }
   }
 
-  // Dilate vertically (`dy in -1..1`) so hats/antennas stay attached to their own pose,
-  // and horizontally ONLY into columns that already carry foreground ink (`colOcc[nx] === 1`).
   const dil = new Uint8Array(gw * gh);
-  for (let y = 0; y < gh; y++) {
+  const bands: Array<[number, number]> =
+    splitY !== -1
+      ? [
+          [0, splitY - 1],
+          [splitY + 1, gh - 1],
+        ]
+      : [[0, gh - 1]];
+
+  for (const [bY0, bY1] of bands) {
+    if (bY1 < bY0) continue;
+    const bandColOcc = new Uint8Array(gw);
     for (let x = 0; x < gw; x++) {
-      if (!occ[y * gw + x]) continue;
-      for (let dy = -1; dy <= 1; dy++) {
-        const ny = y + dy;
-        if (ny < 0 || ny >= gh) continue;
-        dil[ny * gw + x] = 1;
-        if (x > 0 && colOcc[x - 1]) dil[ny * gw + (x - 1)] = 1;
-        if (x + 1 < gw && colOcc[x + 1]) dil[ny * gw + (x + 1)] = 1;
+      for (let y = bY0; y <= bY1; y++) {
+        if (occ[y * gw + x]) {
+          bandColOcc[x] = 1;
+          break;
+        }
+      }
+    }
+    // Dilate vertically within the band (`dy in -1..1`) so hats/antennas stay attached,
+    // and horizontally ONLY into columns that already carry foreground ink in this band.
+    for (let y = bY0; y <= bY1; y++) {
+      for (let x = 0; x < gw; x++) {
+        if (!occ[y * gw + x]) continue;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = y + dy;
+          if (ny < bY0 || ny > bY1) continue;
+          dil[ny * gw + x] = 1;
+          if (x > 0 && bandColOcc[x - 1]) dil[ny * gw + (x - 1)] = 1;
+          if (x + 1 < gw && bandColOcc[x + 1]) dil[ny * gw + (x + 1)] = 1;
+        }
       }
     }
   }
@@ -756,7 +1238,12 @@ export function splitMultiPoseSheetRGBA(
     }
 
     if (!options?.alreadyTransparent && cw >= 24 && ch >= 24) {
-      cleanClosedBodyPaperPocketsRGBA(crop, cw, ch, null);
+      const cropPaperMap = paperHolder.map
+        ? x0 === 0 && y0 === 0 && cw === w && ch === h
+          ? paperHolder.map
+          : sliceLocalPaperMapForCrop(paperHolder.map, x0, y0, cw, ch)
+        : null;
+      cleanClosedBodyPaperPocketsRGBA(crop, cw, ch, cropPaperMap);
     }
 
     rawSlots.push({
@@ -770,7 +1257,12 @@ export function splitMultiPoseSheetRGBA(
 
   // Auto-classify each sliced pose's view angle via silhouette symmetry, nose/foot protrusion & face ink detail
   // whenever the sheet poses exhibit genuine visual view variation (preserving sheet reading order on identical silhouettes).
-  if (rawSlots.length >= 2) {
+  if (rawSlots.length === 1) {
+    const c0 = classifyTurnaroundPoseAngleRGBA(rawSlots[0].rgba, rawSlots[0].w, rawSlots[0].h);
+    if (c0.symmetry < 0.64 && c0.protrusionAsym > 0.24 && c0.aspectRatio < 0.48 && c0.scores.side > c0.scores.front + 0.14) {
+      rawSlots[0].angle = 'side';
+    }
+  } else if (rawSlots.length >= 2) {
     const cls = rawSlots.map((s) => classifyTurnaroundPoseAngleRGBA(s.rgba, s.w, s.h));
     const syms = cls.map((c) => c.symmetry);
     const faces = cls.map((c) => c.faceDetail);
@@ -783,19 +1275,50 @@ export function splitMultiPoseSheetRGBA(
       Math.max(...prots) - Math.min(...prots) > 0.10;
 
     if (hasVisualDifferentiation) {
-      const perms = permuteAngles(angleMapping);
+      const perms =
+        rawSlots.length === 3
+          ? choosePermutationsOfSize(['front', 'threeQuarter', 'side', 'back'], 3)
+          : permuteAngles(angleMapping);
       let bestPerm = angleMapping;
       let bestTotal = -Infinity;
       for (const perm of perms) {
         let total = 0;
         for (let i = 0; i < perm.length; i++) {
-          total += cls[i].scores[perm[i]] + (perm[i] === angleMapping[i] ? 0.06 : 0);
+          total += cls[i].scores[perm[i]] + (perm[i] === angleMapping[i] ? 0.04 : 0);
         }
         if (total > bestTotal) {
           bestTotal = total;
           bestPerm = perm;
         }
       }
+
+      // If no front pose is detected (every pose favors threeQuarter/side/back over front,
+      // and the sheet is not just featureless symmetric silhouettes where front vs back is indistinguishable),
+      // don't clobber side/back/threeQuarter slots onto 'front'.
+      const allNonFrontWinners = cls.every((c) => c.angle !== 'front');
+      const isAmbiguousFeaturelessPair =
+        cls.some((c) => c.symmetry >= 0.80 && c.faceDetail < 0.06) &&
+        cls.every((c) => c.faceDetail < 0.08);
+      if (rawSlots.length < 4 && allNonFrontWinners && !isAmbiguousFeaturelessPair) {
+        const nonFrontPool: CharacterViewAngle[] = ['threeQuarter', 'side', 'back'];
+        const nfPerms = permuteAngles(nonFrontPool).map((p) => p.slice(0, rawSlots.length));
+        let bestNfPerm: CharacterViewAngle[] | null = null;
+        let bestNfTotal = -Infinity;
+        for (const perm of nfPerms) {
+          let total = 0;
+          for (let i = 0; i < perm.length; i++) {
+            total += cls[i].scores[perm[i]];
+          }
+          if (total > bestNfTotal) {
+            bestNfTotal = total;
+            bestNfPerm = perm;
+          }
+        }
+        if (bestNfPerm && bestNfTotal >= bestTotal - 0.06) {
+          bestPerm = bestNfPerm;
+        }
+      }
+
       for (let i = 0; i < rawSlots.length; i++) {
         rawSlots[i].angle = bestPerm[i];
       }
@@ -827,16 +1350,21 @@ export function splitMultiPoseSheetRGBA(
     targetSize
   );
 
+  const frontWidth = Math.max(1, frontAligned.width);
   const poses: SlicedPoseRGBA[] = [];
   for (let i = 0; i < rawSlots.length; i++) {
     if (i === frontIdx) {
+      const anchors: ViewAnchorsExtended = { ...frontAligned.anchors, refScaleRatio: 1 };
       poses.push({
         angle: rawSlots[i].angle,
         rgba: frontAligned.rgba,
         width: frontAligned.width,
         height: frontAligned.height,
-        anchors: frontAligned.anchors,
+        anchors,
         bbox: rawSlots[i].bbox,
+        facingSign: anchors.facingSign,
+        refScaleRatio: 1,
+        faceLandmarks: anchors.faceLandmarks,
       });
     } else {
       const aligned = alignViewToReferenceRGBA(
@@ -847,13 +1375,18 @@ export function splitMultiPoseSheetRGBA(
         targetSize,
         targetSize
       );
+      const refScaleRatio = aligned.width / frontWidth;
+      const anchors: ViewAnchorsExtended = { ...aligned.anchors, refScaleRatio };
       poses.push({
         angle: rawSlots[i].angle,
         rgba: aligned.rgba,
         width: aligned.width,
         height: aligned.height,
-        anchors: aligned.anchors,
+        anchors,
         bbox: rawSlots[i].bbox,
+        facingSign: anchors.facingSign,
+        refScaleRatio,
+        faceLandmarks: anchors.faceLandmarks,
       });
     }
   }
@@ -865,10 +1398,134 @@ export function splitMultiPoseSheetRGBA(
   };
 }
 
+const SRGB_TO_LINEAR_LUT = (() => {
+  const lut = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const c = i / 255;
+    lut[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+  return lut;
+})();
+
+function labForwardF(t: number): number {
+  return t > 0.008856451679035631 ? Math.cbrt(t) : 7.787037037037037 * t + 16 / 116;
+}
+
+function labInverseF(t: number): number {
+  return t > 0.20689655172413793 ? t * t * t : (t - 16 / 116) / 7.787037037037037;
+}
+
+function srgbToLabD65(rByte: number, gByte: number, bByte: number): [number, number, number] {
+  const r = SRGB_TO_LINEAR_LUT[rByte];
+  const g = SRGB_TO_LINEAR_LUT[gByte];
+  const b = SRGB_TO_LINEAR_LUT[bByte];
+  const X = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
+  const Y = 0.2126729 * r + 0.7151522 * g + 0.072175 * b;
+  const Z = (0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883;
+  const fx = labForwardF(X);
+  const fy = labForwardF(Y);
+  const fz = labForwardF(Z);
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
+
+function labD65ToSrgb(L: number, a: number, b: number): [number, number, number] {
+  const fy = (L + 16) / 116;
+  const fx = fy + a / 500;
+  const fz = fy - b / 200;
+  const X = 0.95047 * labInverseF(fx);
+  const Y = labInverseF(fy);
+  const Z = 1.08883 * labInverseF(fz);
+
+  const rLin = Math.max(0, Math.min(1, 3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z));
+  const gLin = Math.max(0, Math.min(1, -0.969266 * X + 1.8760108 * Y + 0.041556 * Z));
+  const bLin = Math.max(0, Math.min(1, 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z));
+
+  const toByte = (lin: number) => {
+    const s = lin <= 0.0031308 ? 12.92 * lin : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055;
+    return Math.max(0, Math.min(255, Math.round(s * 255)));
+  };
+  return [toByte(rLin), toByte(gLin), toByte(bLin)];
+}
+
+const LAB_QUANTILE_BINS = 64;
+
+interface ChannelHistogram64 {
+  cdf: Float64Array;
+  minVal: Float64Array;
+  maxVal: Float64Array;
+  quantiles: Float64Array;
+  domMin: number;
+  domMax: number;
+}
+
+function buildChannelHistogram64(values: Float32Array, count: number, domMin: number, domMax: number): ChannelHistogram64 {
+  const bins = LAB_QUANTILE_BINS;
+  const counts = new Int32Array(bins);
+  const minVal = new Float64Array(bins).fill(Infinity);
+  const maxVal = new Float64Array(bins).fill(-Infinity);
+  const invSpan = bins / Math.max(1e-6, domMax - domMin);
+
+  for (let i = 0; i < count; i++) {
+    const v = values[i];
+    const b = Math.max(0, Math.min(bins - 1, Math.floor((v - domMin) * invSpan)));
+    counts[b]++;
+    if (v < minVal[b]) minVal[b] = v;
+    if (v > maxVal[b]) maxVal[b] = v;
+  }
+
+  const cdf = new Float64Array(bins);
+  let running = 0;
+  const denom = Math.max(1, count);
+  for (let b = 0; b < bins; b++) {
+    running += counts[b];
+    cdf[b] = running / denom;
+    if (counts[b] === 0) {
+      const center = domMin + ((b + 0.5) / bins) * (domMax - domMin);
+      minVal[b] = center;
+      maxVal[b] = center;
+    }
+  }
+
+  const quantiles = new Float64Array(bins);
+  let bPtr = 0;
+  for (let q = 0; q < bins; q++) {
+    const p = (q + 0.5) / bins;
+    while (bPtr < bins - 1 && cdf[bPtr] < p) bPtr++;
+    while (bPtr > 0 && counts[bPtr] === 0) bPtr--;
+    const cdfPrev = bPtr === 0 ? 0 : cdf[bPtr - 1];
+    const span = cdf[bPtr] - cdfPrev;
+    const t = span > 1e-9 ? Math.max(0, Math.min(1, (p - cdfPrev) / span)) : 0.5;
+    quantiles[q] = minVal[bPtr] + (maxVal[bPtr] - minVal[bPtr]) * t;
+  }
+
+  return { cdf, minVal, maxVal, quantiles, domMin, domMax };
+}
+
+function matchValueQuantile64(val: number, srcHist: ChannelHistogram64, refHist: ChannelHistogram64): number {
+  const bins = LAB_QUANTILE_BINS;
+  const invSpan = bins / Math.max(1e-6, srcHist.domMax - srcHist.domMin);
+  const fIdx = Math.max(0, Math.min(bins - 1e-6, (val - srcHist.domMin) * invSpan));
+  const b = Math.floor(fIdx);
+  const frac = fIdx - b;
+  const cdfPrev = b === 0 ? 0 : srcHist.cdf[b - 1];
+  const cdfCurr = srcHist.cdf[b];
+  // Map uniform spike inside a single bin to its median quantile 0.5
+  const p =
+    cdfPrev === 0 && cdfCurr >= 1 - 1e-9
+      ? 0.5
+      : Math.max(0, Math.min(1, cdfPrev + (cdfCurr - cdfPrev) * frac));
+
+  const qPos = p * (bins - 1);
+  const q0 = Math.floor(qPos);
+  const q1 = Math.min(bins - 1, q0 + 1);
+  const qt = qPos - q0;
+  return refHist.quantiles[q0] + (refHist.quantiles[q1] - refHist.quantiles[q0]) * qt;
+}
+
 /**
- * Style-Lock Filter: Quantizes and harmonizes an optional AI-generated side guide
- * strictly to the artist's original drawing palette, ink darkness, and subtle paper grain
- * so it NEVER looks like glossy synthetic AI art beside the real hand-drawn front view.
+ * Style-Lock Filter: Performs 64-bin CIELAB (L*, a*, b*) quantile CDF matching between
+ * `aiRgba` opaque foreground pixels and `refRgba` (sRGB <-> XYZ <-> CIELAB D65),
+ * blended by `strength` in [0, 1] with zero synthetic hash noise.
  */
 export function applyStyleLockFilterRGBA(
   aiRgba: Uint8ClampedArray,
@@ -879,89 +1536,98 @@ export function applyStyleLockFilterRGBA(
   refH: number,
   strength = 0.78
 ): Uint8ClampedArray {
-  const buckets = new Map<number, { r: number; g: number; b: number; n: number }>();
-  let darkestLuma = 255;
-  let darkestR = 24;
-  let darkestG = 24;
-  let darkestB = 26;
-  const refStep = Math.max(1, Math.floor((refW * refH) / 6000));
-
-  for (let i = 0; i < refW * refH; i += refStep) {
-    const o = i * 4;
-    if (refRgba[o + 3] < 80) continue;
-    const r = refRgba[o];
-    const g = refRgba[o + 1];
-    const b = refRgba[o + 2];
-    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (luma < darkestLuma) {
-      darkestLuma = luma;
-      darkestR = r;
-      darkestG = g;
-      darkestB = b;
-    }
-    const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
-    const cur = buckets.get(key);
-    if (cur) {
-      cur.r += r;
-      cur.g += g;
-      cur.b += b;
-      cur.n++;
-    } else {
-      buckets.set(key, { r, g, b, n: 1 });
-    }
-  }
-
-  const palette = Array.from(buckets.values())
-    .sort((a, b) => b.n - a.n)
-    .slice(0, 28)
-    .map((c) => ({
-      r: c.r / c.n,
-      g: c.g / c.n,
-      b: c.b / c.n,
-    }));
-
-  if (palette.length === 0) {
+  const refTotal = refW * refH;
+  const aiTotal = aiW * aiH;
+  if (refTotal < 1 || aiTotal < 1 || refRgba.length < refTotal * 4 || aiRgba.length < aiTotal * 4) {
     return new Uint8ClampedArray(aiRgba);
   }
 
-  palette.push({ r: darkestR, g: darkestG, b: darkestB });
+  const refStep = Math.max(1, Math.floor(refTotal / 16000));
+  const maxRefSamples = Math.ceil(refTotal / refStep);
+  const refL = new Float32Array(maxRefSamples);
+  const refA = new Float32Array(maxRefSamples);
+  const refB = new Float32Array(maxRefSamples);
+  let refCount = 0;
+
+  for (let i = 0; i < refTotal; i += refStep) {
+    const o = i * 4;
+    if (refRgba[o + 3] < 80) continue;
+    const [L, a, b] = srgbToLabD65(refRgba[o], refRgba[o + 1], refRgba[o + 2]);
+    refL[refCount] = L;
+    refA[refCount] = a;
+    refB[refCount] = b;
+    refCount++;
+  }
+
+  if (refCount === 0) {
+    for (let i = 0; i < refTotal; i += refStep) {
+      const o = i * 4;
+      if (refRgba[o + 3] < 16) continue;
+      const [L, a, b] = srgbToLabD65(refRgba[o], refRgba[o + 1], refRgba[o + 2]);
+      refL[refCount] = L;
+      refA[refCount] = a;
+      refB[refCount] = b;
+      refCount++;
+    }
+  }
+
+  if (refCount === 0) {
+    return new Uint8ClampedArray(aiRgba);
+  }
+
+  const aiIndices = new Int32Array(aiTotal);
+  const aiL = new Float32Array(aiTotal);
+  const aiA = new Float32Array(aiTotal);
+  const aiB = new Float32Array(aiTotal);
+  let aiCount = 0;
+
+  for (let i = 0; i < aiTotal; i++) {
+    const o = i * 4;
+    if (aiRgba[o + 3] < 16) continue;
+    const [L, a, b] = srgbToLabD65(aiRgba[o], aiRgba[o + 1], aiRgba[o + 2]);
+    aiIndices[aiCount] = i;
+    aiL[aiCount] = L;
+    aiA[aiCount] = a;
+    aiB[aiCount] = b;
+    aiCount++;
+  }
+
+  if (aiCount === 0) {
+    return new Uint8ClampedArray(aiRgba);
+  }
+
+  const refHistL = buildChannelHistogram64(refL, refCount, 0, 100);
+  const refHistA = buildChannelHistogram64(refA, refCount, -128, 127);
+  const refHistB = buildChannelHistogram64(refB, refCount, -128, 127);
+
+  const srcHistL = buildChannelHistogram64(aiL, aiCount, 0, 100);
+  const srcHistA = buildChannelHistogram64(aiA, aiCount, -128, 127);
+  const srcHistB = buildChannelHistogram64(aiB, aiCount, -128, 127);
 
   const out = new Uint8ClampedArray(aiRgba.length);
   const blend = Math.max(0, Math.min(1, strength));
   const keep = 1 - blend;
 
-  for (let y = 0; y < aiH; y++) {
-    const row = y * aiW;
-    for (let x = 0; x < aiW; x++) {
-      const o = (row + x) * 4;
-      const a = aiRgba[o + 3];
-      if (a < 16) continue;
-      const r = aiRgba[o];
-      const g = aiRgba[o + 1];
-      const b = aiRgba[o + 2];
+  for (let k = 0; k < aiCount; k++) {
+    const idx = aiIndices[k];
+    const o = idx * 4;
+    const L0 = aiL[k];
+    const a0 = aiA[k];
+    const b0 = aiB[k];
 
-      let bestIdx = 0;
-      let bestDist = Infinity;
-      for (let p = 0; p < palette.length; p++) {
-        const dr = r - palette[p].r;
-        const dg = g - palette[p].g;
-        const db = b - palette[p].b;
-        const d = dr * dr * 0.30 + dg * dg * 0.59 + db * db * 0.11;
-        if (d < bestDist) {
-          bestDist = d;
-          bestIdx = p;
-        }
-      }
+    const Lm = matchValueQuantile64(L0, srcHistL, refHistL);
+    const am = matchValueQuantile64(a0, srcHistA, refHistA);
+    const bm = matchValueQuantile64(b0, srcHistB, refHistB);
 
-      const target = palette[bestIdx];
-      const hash = (((x * 374761393 + y * 668265263) ^ 0x5bf03635) >>> 0) % 256;
-      const grain = (hash / 255 - 0.5) * 7.0;
+    const LOut = L0 * keep + Lm * blend;
+    const aOut = a0 * keep + am * blend;
+    const bOut = b0 * keep + bm * blend;
 
-      out[o] = Math.max(0, Math.min(255, Math.round(r * keep + target.r * blend + grain)));
-      out[o + 1] = Math.max(0, Math.min(255, Math.round(g * keep + target.g * blend + grain)));
-      out[o + 2] = Math.max(0, Math.min(255, Math.round(b * keep + target.b * blend + grain)));
-      out[o + 3] = a;
-    }
+    const [rOut, gOut, bOutRgb] = labD65ToSrgb(LOut, aOut, bOut);
+    out[o] = rOut;
+    out[o + 1] = gOut;
+    out[o + 2] = bOutRgb;
+    out[o + 3] = aiRgba[o + 3];
   }
 
   return out;
@@ -1093,7 +1759,10 @@ export function alignViewCanvasToReference(
     width: aligned.width,
     height: aligned.height,
     createdAt: Date.now(),
-  };
+    ...(aligned.anchors.facingSign !== undefined ? { facingSign: aligned.anchors.facingSign } : {}),
+    ...(aligned.anchors.refScaleRatio !== undefined ? { refScaleRatio: aligned.anchors.refScaleRatio } : {}),
+    ...(aligned.anchors.faceLandmarks !== undefined ? { faceLandmarks: aligned.anchors.faceLandmarks } : {}),
+  } as RigViewSlot;
 }
 
 export function applyStyleLockToCanvas(
@@ -1143,7 +1812,10 @@ export function splitMultiPoseSheetCanvas(
       width: p.width,
       height: p.height,
       createdAt: now,
-    };
+      ...(p.facingSign !== undefined ? { facingSign: p.facingSign } : {}),
+      ...(p.refScaleRatio !== undefined ? { refScaleRatio: p.refScaleRatio } : {}),
+      ...(p.faceLandmarks !== undefined ? { faceLandmarks: p.faceLandmarks } : {}),
+    } as RigViewSlot;
   });
   return { slots, layout: res.layout };
 }
@@ -1192,11 +1864,11 @@ function normalizeTrFileHint(name: string): string {
     .toLowerCase();
 }
 
-function detectAngleHintFromName(name?: string): CharacterViewAngle | null {
+export function detectAngleHintFromName(name?: string): CharacterViewAngle | null {
   if (!name) return null;
   const stem = normalizeTrFileHint(name);
   if (
-    /(^|[^a-z0-9])(3-4|3_4|34|three|quarter|uc_ceyrek|uc-ceyrek|ucceyrek|capraz|45deg|45)([^a-z0-9]|$)/.test(
+    /(^|[^a-z0-9])(3-4|3_4|34|three|quarter|threequarter|three-quarter|three_quarter|uc_ceyrek|uc-ceyrek|ucceyrek|ucdort|uc-dort|uc_dort|capraz|45deg|45)([^a-z0-9]|$)/.test(
       stem
     )
   ) {
@@ -1214,15 +1886,27 @@ function detectAngleHintFromName(name?: string): CharacterViewAngle | null {
   return null;
 }
 
+function detectLateralSignFromName(name?: string): -1 | 0 | 1 {
+  if (!name) return 0;
+  const stem = normalizeTrFileHint(name);
+  const isLeft = /(^|[^a-z0-9])(sol|left)([^a-z0-9]|$)/.test(stem);
+  const isRight = /(^|[^a-z0-9])(sag|right)([^a-z0-9]|$)/.test(stem);
+  if (isLeft && !isRight) return -1;
+  if (isRight && !isLeft) return 1;
+  return 0;
+}
+
 /**
  * Maps 1..4 user-selected image files to canonical 2.5D character angles
  * (front / side / back / threeQuarter) using Turkish/English filename hints first,
  * then filling remaining open slots cleanly in natural selection order.
+ * Lateral pairs (`sol|left` + `sag|sağ|right`) both stay paired on `side` (`facingSign: -1 / +1`),
+ * never spilling onto `back` or `front`.
  */
 export function assignItemsToViewAngles<T extends { name?: string }>(
   items: T[],
   options?: { requireFront?: boolean; preferEmptyAngles?: CharacterViewAngle[] }
-): Array<{ angle: CharacterViewAngle; item: T }> {
+): Array<{ angle: CharacterViewAngle; item: T; facingSign?: -1 | 0 | 1 }> {
   const capped = items.slice(0, 4);
   if (capped.length === 0) return [];
   const requireFront = options?.requireFront ?? true;
@@ -1234,13 +1918,29 @@ export function assignItemsToViewAngles<T extends { name?: string }>(
         ]
       : CANONICAL_ANGLE_ORDER;
 
-  const assigned = new Map<CharacterViewAngle, T>();
+  const assigned = new Map<CharacterViewAngle, Array<{ item: T; facingSign?: -1 | 0 | 1 }>>();
+  const explicitAngles = new Set<CharacterViewAngle>();
   const leftovers: T[] = [];
 
   for (const item of capped) {
     const hint = detectAngleHintFromName(item.name);
-    if (hint && !assigned.has(hint)) {
-      assigned.set(hint, item);
+    if (hint) {
+      const lateral = hint === 'side' ? detectLateralSignFromName(item.name) : 0;
+      const existing = assigned.get(hint);
+      if (!existing) {
+        assigned.set(hint, [
+          lateral !== 0 ? { item, facingSign: lateral } : { item },
+        ]);
+        explicitAngles.add(hint);
+      } else if (
+        hint === 'side' &&
+        lateral !== 0 &&
+        existing.every((e) => e.facingSign !== lateral)
+      ) {
+        existing.push({ item, facingSign: lateral });
+      } else {
+        leftovers.push(item);
+      }
     } else {
       leftovers.push(item);
     }
@@ -1248,20 +1948,31 @@ export function assignItemsToViewAngles<T extends { name?: string }>(
 
   for (const item of leftovers) {
     const nextAngle = fallbackOrder.find((a) => !assigned.has(a));
-    if (nextAngle) assigned.set(nextAngle, item);
+    if (nextAngle) assigned.set(nextAngle, [{ item }]);
   }
 
   if (requireFront && !assigned.has('front') && assigned.size > 0) {
-    const firstKey = Array.from(assigned.keys())[0];
-    const firstItem = assigned.get(firstKey)!;
-    assigned.delete(firstKey);
-    assigned.set('front', firstItem);
+    // Only promote an unnamed leftover to 'front'; NEVER clobber explicit 'side'/'back'/'threeQuarter' slots!
+    const leftoverKey = Array.from(assigned.keys()).find((k) => !explicitAngles.has(k));
+    if (leftoverKey) {
+      const leftoverEntries = assigned.get(leftoverKey)!;
+      assigned.delete(leftoverKey);
+      assigned.set('front', leftoverEntries);
+    }
   }
 
-  const out: Array<{ angle: CharacterViewAngle; item: T }> = [];
+  const out: Array<{ angle: CharacterViewAngle; item: T; facingSign?: -1 | 0 | 1 }> = [];
   for (const angle of CANONICAL_ANGLE_ORDER) {
-    const item = assigned.get(angle);
-    if (item) out.push({ angle, item });
+    const entries = assigned.get(angle);
+    if (entries) {
+      for (const entry of entries) {
+        out.push(
+          entry.facingSign !== undefined
+            ? { angle, item: entry.item, facingSign: entry.facingSign }
+            : { angle, item: entry.item }
+        );
+      }
+    }
   }
   return out;
 }

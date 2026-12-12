@@ -24,7 +24,7 @@ from .mp4_transcoder import find_ffmpeg_binary
 
 TTS_TIMEOUT_SEC = 15.0
 MAX_TTS_TEXT_CHARS = 4000
-MAX_SPOKEN_CHARS = 600
+MAX_SPOKEN_CHARS = 2400
 MAX_WAV_BYTES = 25 * 1024 * 1024
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
@@ -35,6 +35,15 @@ VOICE_PRESETS = {
     "Charon": "Derin Sinematik (Erkek · TR)",
     "Kore": "Yumuşak Duygusal (Kadın · TR)",
     "Fenrir": "Kararlı & Güçlü (Erkek · TR)",
+    # Canonical 8-voice TR/EN roster
+    "baron_tr_deep": "Baron · Derin & Karizmatik (TR)",
+    "hero_tr_youth": "Genç Kahraman · Dinamik (TR)",
+    "narrator_tr_warm": "Sıcak Anlatıcı (TR)",
+    "kid_tr_bright": "Neşeli Çocuk Sesi (TR)",
+    "hero_en_youth": "Youth Hero · Dynamic (EN)",
+    "narrator_en_warm": "Warm Storyteller (EN)",
+    "villain_en_gravel": "Gravel Villain · Deep (EN)",
+    "kid_en_bright": "Bright Kid Voice (EN)",
 }
 
 # Emotion-calibrated prosody for free Neural Turkish/English acting via edge-tts
@@ -44,6 +53,26 @@ EDGE_VOICE_MAP = {
     "Charon": ("tr-TR-AhmetNeural", "en-US-GuyNeural", "-12Hz", "-8%"),
     "Kore": ("tr-TR-EmelNeural", "en-US-JennyNeural", "+8Hz", "-4%"),
     "Fenrir": ("tr-TR-AhmetNeural", "en-US-EricNeural", "-6Hz", "+2%"),
+    # Canonical 8-voice TR/EN roster mappings
+    "baron_tr_deep": ("tr-TR-AhmetNeural", "en-US-GuyNeural", "-12Hz", "-6%"),
+    "hero_tr_youth": ("tr-TR-AhmetNeural", "en-US-ChristopherNeural", "+6Hz", "+4%"),
+    "narrator_tr_warm": ("tr-TR-EmelNeural", "en-US-AriaNeural", "+2Hz", "+0%"),
+    "kid_tr_bright": ("tr-TR-EmelNeural", "en-US-AnaNeural", "+14Hz", "+6%"),
+    "hero_en_youth": ("en-US-ChristopherNeural", "en-US-ChristopherNeural", "+4Hz", "+4%"),
+    "narrator_en_warm": ("en-US-AriaNeural", "en-US-AriaNeural", "+0Hz", "-2%"),
+    "villain_en_gravel": ("en-US-GuyNeural", "en-US-GuyNeural", "-14Hz", "-8%"),
+    "kid_en_bright": ("en-US-AnaNeural", "en-US-AnaNeural", "+14Hz", "+6%"),
+}
+
+_GEMINI_VOICE_MAP = {
+    "baron_tr_deep": "Charon",
+    "hero_tr_youth": "Puck",
+    "narrator_tr_warm": "Aoede",
+    "kid_tr_bright": "Kore",
+    "hero_en_youth": "Puck",
+    "narrator_en_warm": "Aoede",
+    "villain_en_gravel": "Fenrir",
+    "kid_en_bright": "Kore",
 }
 
 EMOTION_DIRECTIONS = {
@@ -97,10 +126,13 @@ def validate_wav_audio_bytes(wav_bytes: bytes) -> bytes:
     if raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
         raise ValueError("Invalid RIFF WAVE header")
 
-    # Inspect fmt chunk directly to catch IEEE float (format_tag == 3) NaN/Inf before wave.open
+    # Inspect fmt and data chunks regardless of RIFF chunk order (e.g. data before fmt)
     offset = 12
     fmt_tag = 1
+    sample_rate = 24000
     bits_per_sample = 16
+    found_fmt = False
+    found_data = False
     data_payload = b""
     while offset + 8 <= len(raw):
         chunk_id = raw[offset : offset + 4]
@@ -113,16 +145,21 @@ def validate_wav_audio_bytes(wav_bytes: bytes) -> bytes:
             )
             if sample_rate < 4000 or sample_rate > 96000:
                 raise ValueError("Unsupported WAV sample rate")
+            found_fmt = True
         elif chunk_id == b"data":
             data_payload = raw[chunk_start:chunk_end]
+            found_data = True
+        if found_fmt and found_data:
             break
         offset = chunk_start + chunk_size + (chunk_size & 1)
 
+    if not found_fmt:
+        raise ValueError("WAV fmt chunk is missing")
     if len(data_payload) < 4:
         raise ValueError("WAV data chunk is empty")
 
     if fmt_tag == 3:
-        # IEEE float WAV: reject NaN/Inf and convert to clean 16-bit PCM
+        # IEEE float WAV: reject NaN/Inf and convert to clean 16-bit PCM preserving parsed sample_rate
         elem_fmt = "f" if bits_per_sample == 32 else ("d" if bits_per_sample == 64 else "")
         if not elem_fmt:
             raise ValueError("Unsupported float WAV bit depth")
@@ -141,7 +178,7 @@ def validate_wav_audio_bytes(wav_bytes: bytes) -> bytes:
             pcm16.append(int(round(clamped * 32767.0)))
         if peak < 1e-4:
             raise ValueError("WAV audio buffer is completely silent")
-        return _wrap_pcm16_to_wav(pcm16.tobytes(), sample_rate=24000)
+        return _wrap_pcm16_to_wav(pcm16.tobytes(), sample_rate=sample_rate)
 
     if fmt_tag != 1 or bits_per_sample != 16:
         try:
@@ -211,7 +248,12 @@ def _synthesize_edge_neural_wav(text: str, emotion: str, voice_name: str) -> tup
     tr_voice, en_voice, base_pitch, base_rate = EDGE_VOICE_MAP.get(
         voice_name, EDGE_VOICE_MAP["Puck"]
     )
-    neural_voice = en_voice if _looks_english(text) else tr_voice
+    if voice_name.endswith("_en_youth") or voice_name.endswith("_en_warm") or voice_name.endswith("_en_gravel") or voice_name.endswith("_en_bright"):
+        neural_voice = en_voice
+    elif voice_name.endswith("_tr_deep") or voice_name.endswith("_tr_youth") or voice_name.endswith("_tr_warm") or voice_name.endswith("_tr_bright"):
+        neural_voice = tr_voice
+    else:
+        neural_voice = en_voice if _looks_english(text) else tr_voice
     em_rate, em_pitch = EMOTION_RATE_PITCH.get(emotion, ("+0%", "+0Hz"))
     rate = _combine_prosody(base_rate, em_rate, "%", -30, 30)
     pitch = _combine_prosody(base_pitch, em_pitch, "Hz", -24, 24)
@@ -292,15 +334,25 @@ def _fallback_formant_wav(text: str) -> bytes:
     """Deterministic syllable-formant WAV fallback if completely offline."""
     sr = 24000
     safe_in = _CONTROL_CHARS_RE.sub("", text if isinstance(text, str) else "")
-    clean = [ch.lower() for ch in safe_in.strip() if ch.isalnum() or ch == " "]
-    if not clean or not any(ch != " " for ch in clean):
+    clean = [
+        ch.lower()
+        for ch in safe_in.strip()[:MAX_SPOKEN_CHARS]
+        if ch.isalnum() or ch in " .,!?;:"
+    ]
+    if not clean or not any(ch.isalnum() for ch in clean):
         clean = list("merhaba")
-    syl_dur = 0.085
+    syl_dur = 0.048
+    n_syl = int(sr * syl_dur)
     samples: list[int] = []
-    for idx, ch in enumerate(clean[:42]):
-        n = int(sr * syl_dur)
+    max_total_samples = int(sr * 60)  # Cap safely inside MAX_WAV_BYTES
+    for idx, ch in enumerate(clean):
+        if len(samples) >= max_total_samples:
+            break
         if ch == " ":
-            samples.extend([0] * (n // 2))
+            samples.extend([0] * (n_syl // 2))
+            continue
+        if ch in ".,!?;:":
+            samples.extend([0] * (n_syl * 3))
             continue
         if ch in "aâ":
             f1, f2, amp = 740.0, 1240.0, 0.55
@@ -315,9 +367,9 @@ def _fallback_formant_wav(text: str) -> bytes:
         else:
             f1, f2, amp = 580.0, 1480.0, 0.34
         base_pitch = 195.0 + 18.0 * math.sin(idx * 0.6)
-        for i in range(n):
+        for i in range(n_syl):
             t = i / sr
-            env = math.sin(math.pi * i / max(1, n))
+            env = math.sin(math.pi * i / max(1, n_syl))
             sig = (
                 0.45 * math.sin(2 * math.pi * base_pitch * t)
                 + 0.35 * math.sin(2 * math.pi * f1 * t)
@@ -340,6 +392,7 @@ def synthesize_character_voice(
     spoken_text = validated_text[:MAX_SPOKEN_CHARS]
 
     chosen_voice = voice_name if voice_name in VOICE_PRESETS else "Puck"
+    gemini_voice = _GEMINI_VOICE_MAP.get(chosen_voice, chosen_voice)
     direction = EMOTION_DIRECTIONS.get(emotion, EMOTION_DIRECTIONS["neutral"])
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
 
@@ -370,15 +423,19 @@ def synthesize_character_voice(
                         speech_config=types.SpeechConfig(
                             voice_config=types.VoiceConfig(
                                 prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                    voice_name=chosen_voice
+                                    voice_name=gemini_voice
                                 )
                             )
                         ),
                     ),
                 )
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                resp: Any = pool.submit(_call_gemini_tts).result(timeout=TTS_TIMEOUT_SEC)
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            fut = pool.submit(_call_gemini_tts)
+            try:
+                resp: Any = fut.result(timeout=TTS_TIMEOUT_SEC)
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
             for part in getattr(resp, "parts", None) or []:
                 if part.inline_data and part.inline_data.data:

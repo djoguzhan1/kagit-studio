@@ -1,4 +1,4 @@
-import type { CharacterMasterRig, CharacterViewAngle, CustomMouthKey, ViewAnchors } from '../types/masterRig';
+import type { CharacterMasterRig, CharacterViewAngle, CustomMouthKey, RigViewSlot, ViewAnchors } from '../types/masterRig';
 import { getAvailableRigAngles } from '../types/masterRig';
 import type { FilmEmotionId } from '../types/film';
 import type { LimbPartId, RiggedCharacterPack, Vec2 } from './skeletonSkinEngine';
@@ -6,7 +6,6 @@ import { buildRiggedCharacterPackAsync } from './skeletonSkinEngine';
 import { cancelRigChannel } from './rigWorkerClient';
 import {
   analyzeDrawingAnatomyFromPixels,
-  drawCartoonMouth,
   renderMultiLayerRiggedCharacter,
   type ArticulatedCartoonPose,
   type CharacterLiveAnchors,
@@ -14,12 +13,28 @@ import {
 } from './cartoonMotionEngine';
 import { disposeCharacterIntakeCaches } from './characterIntakeEngine';
 import type { KlausLightConfig } from './cpuRasterizer';
+import { loadBlob } from './db';
+import type { FaceAuxAtlasData } from './eyeLayerInpaint';
+import {
+  buildFaceBlendshapeBank,
+  FACE_MORPH_CHANNELS,
+  type FaceBlendshapeBank,
+} from './faceBlendshapeEngine';
+import {
+  createFacialActingState,
+  evaluateFaceRuntimeStateZeroGC,
+  FACIAL_FRAME_BLOCK_FLOATS,
+  type FacialActingState,
+  type FacialStepFps,
+  type FacialVoiceFrameSample,
+} from './facialActingEngine';
 import {
   DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
   DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
   releaseCanvasMemory,
   sniffCanonicalMediaMime,
 } from './mediaIntakeGate';
+import { div255Exact, type GpuBoneTransform2D } from './renderParitySpec';
 import { scopeEpochGuard } from './scopeEpochGuard';
 import type { UniversalActionId } from './universalCreatureRig';
 
@@ -215,18 +230,26 @@ export function resolve25DViewBlend(
 
   const fallbackFront: CharacterViewAngle = hasFront
     ? 'front'
-    : availableAngles[0] ?? 'front';
+    : has34
+      ? 'threeQuarter'
+      : hasSide
+        ? 'side'
+        : hasBack
+          ? 'back'
+          : 'front';
 
   const makeLayer = (
     angle: CharacterViewAngle,
     canonicalAbsYaw: number,
     opacity: number,
-    mirrorX: boolean
+    mirrorX: boolean,
+    skewDamp = 1,
+    explicitMirSign?: number
   ): ViewBlendLayer => {
     const deltaRad = ((absYaw - canonicalAbsYaw) * Math.PI) / 180;
     const squashX = clamp(0.80 + 0.20 * Math.cos(deltaRad * 1.15), 0.78, 1.0);
-    const mirSign = mirrorX ? -1 : sign;
-    const skewY = clamp(Math.sin(deltaRad) * mirSign * 0.032, -0.055, 0.055);
+    const mirSign = explicitMirSign ?? (mirrorX ? -1 : sign);
+    const skewY = clamp(Math.sin(deltaRad) * mirSign * 0.032 * skewDamp, -0.055, 0.055);
     return {
       angle,
       mirrorX,
@@ -242,7 +265,8 @@ export function resolve25DViewBlend(
     canMirror: boolean;
   }
   const singleViewCanMirror = fallbackFront === 'side' || fallbackFront === 'threeQuarter';
-  const nodes: AngleNode[] = [{ deg: 0, angle: fallbackFront, canMirror: singleViewCanMirror }];
+  const frontNodeDeg = canonicalAbsDegForAngle(fallbackFront);
+  const nodes: AngleNode[] = [{ deg: frontNodeDeg, angle: fallbackFront, canMirror: singleViewCanMirror }];
   if (has34 && fallbackFront !== 'threeQuarter') {
     nodes.push({ deg: 45, angle: 'threeQuarter', canMirror: true });
   }
@@ -253,7 +277,42 @@ export function resolve25DViewBlend(
     nodes.push({ deg: 180, angle: 'back', canMirror: false });
   }
 
+  // Fast [-6°, +6°] polarity flip across yaw = 0° when 'front' is absent and the frontmost view is mirrorable
+  // (e.g. ['side'], ['threeQuarter'], ['side', 'back'], ['threeQuarter', 'side']), preventing both a 180° flip
+  // at -0.01 <-> +0.01 AND the wide 44° Janus double-nose ghosting artifact; outside ±6°, single-view ellipsoidal
+  // wrap (FC-11) extrapolates smoothly with zero pop.
+  if (!hasFront && nodes[0].canMirror && absYaw < 6) {
+    const rightWeight = smoothstep(-6, 6, yaw);
+    const leftWeight = 1 - rightWeight;
+    const zeroDamp = smoothstep(0, 6, absYaw);
+    if (rightWeight > 0.02 && leftWeight > 0.02) {
+      return {
+        normalizedYawDeg: yaw,
+        primary: makeLayer(nodes[0].angle, nodes[0].deg, rightWeight, false, zeroDamp, 1),
+        secondary: makeLayer(nodes[0].angle, nodes[0].deg, leftWeight, true, zeroDamp, -1),
+        lightShiftX,
+        isBackFacing: absYaw > 115,
+        activeSector: nodes[0].angle,
+      };
+    }
+  }
+
   if (nodes.length === 1) {
+    if (!hasBack && singleViewCanMirror && absYaw > 158) {
+      const seamHalf = smoothstep(158, 180, absYaw) * 0.5;
+      const rightWeight = sign >= 0 ? 1 - seamHalf : seamHalf;
+      const leftWeight = 1 - rightWeight;
+      if (rightWeight > 0.02 && leftWeight > 0.02) {
+        return {
+          normalizedYawDeg: yaw,
+          primary: makeLayer(fallbackFront, nodes[0].deg, rightWeight, false, 1, 1),
+          secondary: makeLayer(fallbackFront, nodes[0].deg, leftWeight, true, 1, -1),
+          lightShiftX,
+          isBackFacing: absYaw > 115,
+          activeSector: fallbackFront,
+        };
+      }
+    }
     const mirror = singleViewCanMirror ? yaw < 0 : false;
     const squash = clamp(0.80 + 0.20 * Math.abs(Math.cos(yawRad)), 0.78, 1.0);
     const skew = clamp(Math.sin(yawRad) * 0.035, -0.055, 0.055);
@@ -289,8 +348,8 @@ export function resolve25DViewBlend(
       if (rightWeight > 0.02 && leftWeight > 0.02) {
         return {
           normalizedYawDeg: yaw,
-          primary: makeLayer(hiNode.angle, hiNode.deg, rightWeight, false),
-          secondary: makeLayer(hiNode.angle, hiNode.deg, leftWeight, true),
+          primary: makeLayer(hiNode.angle, hiNode.deg, rightWeight, false, 1, 1),
+          secondary: makeLayer(hiNode.angle, hiNode.deg, leftWeight, true, 1, -1),
           lightShiftX,
           isBackFacing: absYaw > 115,
           activeSector: hiNode.angle,
@@ -582,20 +641,46 @@ interface CachedAngleRig {
   lastUsed: number;
 }
 
+const ALL_CUSTOM_MOUTH_KEYS: readonly CustomMouthKey[] = ['closed', 'A', 'E', 'O', 'U', 'smile'];
+
+function getSlotCacheKey(slot: RigViewSlot | undefined | null): string {
+  if (!slot) return '';
+  if (slot.dataUrl) return slot.dataUrl;
+  if (slot.blobKey) return `blobKey:${slot.blobKey}`;
+  return '';
+}
+
 function hashShortStr(s: string | undefined): string {
   if (!s) return '0';
-  let h = 2166136261 >>> 0;
-  const step = Math.max(1, Math.floor(s.length / 64));
-  for (let i = 0; i < s.length; i += step) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
+  let h1 = 2166136261 >>> 0;
+  let h2 = (2166136261 ^ 0x9e3779b9) >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 16777619) >>> 0;
+    h2 ^= (c + i) & 0xffff;
+    h2 = Math.imul(h2, 16777619) >>> 0;
   }
-  return `${s.length}_${h.toString(36)}`;
+  return `${s.length}_${h1.toString(36)}_${h2.toString(36)}`;
+}
+
+function hashViewSlotSig(slot: RigViewSlot | undefined): string {
+  if (!slot) return 'none';
+  const a = slot.anchors;
+  const ancSig = a
+    ? `${a.headTopV.toFixed(4)},${a.eyeLineV.toFixed(4)},${a.shoulderV.toFixed(4)},${a.hipV.toFixed(4)},${a.soleV.toFixed(4)},${a.centerU.toFixed(4)},${a.heightFrac.toFixed(4)}`
+    : '';
+  const lmSig = slot.faceLandmarks
+    ? Array.from(slot.faceLandmarks, (v) => v.toFixed(4)).join(',')
+    : '';
+  return `${hashShortStr(slot.dataUrl)}:${slot.blobKey ?? ''}:${slot.facingSign ?? 0}:${slot.refScaleRatio ?? 1}:${ancSig}:${hashShortStr(lmSig)}`;
 }
 
 function computeMasterRigKey(rig: CharacterMasterRig): string {
   const slitsSig = rig.customSlitLines
-    ? rig.customSlitLines.map((s) => `${s.x0},${s.y0},${s.x1},${s.y1}`).join(';')
+    ? rig.customSlitLines
+        .map((s) => `${s.angle ?? 'front'}:${s.x0},${s.y0},${s.x1},${s.y1}`)
+        .join(';')
     : '';
   const strokesSig = rig.weightStrokes
     ? rig.weightStrokes.map((w) => `${w.region}:${w.x},${w.y},${w.radius},${w.strength}`).join(';')
@@ -606,17 +691,27 @@ function computeMasterRigKey(rig: CharacterMasterRig): string {
         .map(([k, v]) => `${k}:${v.x},${v.y}`)
         .join(';')
     : '';
-  const vF = hashShortStr(rig.views.front?.dataUrl);
-  const v34 = hashShortStr(rig.views.threeQuarter?.dataUrl);
-  const vS = hashShortStr(rig.views.side?.dataUrl);
-  const vB = hashShortStr(rig.views.back?.dataUrl);
+  const vF = hashViewSlotSig(rig.views.front);
+  const v34 = hashViewSlotSig(rig.views.threeQuarter);
+  const vS = hashViewSlotSig(rig.views.side);
+  const vB = hashViewSlotSig(rig.views.back);
   return `${rig.id}|${rig.creatureClass}|s:${hashShortStr(slitsSig)}|w:${hashShortStr(strokesSig)}|j:${hashShortStr(jointsSig)}|v:${vF}_${v34}_${vS}_${vB}`;
 }
 
 function computeMasterMouthSig(rig: CharacterMasterRig): string {
-  const m = rig.faceSprites?.mouths;
-  if (!m) return '';
-  return `${Boolean(rig.faceSprites?.autoInkStyle)}|${hashShortStr(m.closed)}|${hashShortStr(m.A)}|${hashShortStr(m.E)}|${hashShortStr(m.O)}`;
+  const fs = rig.faceSprites;
+  const mouths = fs?.mouths;
+  const mouthBlobs = fs?.mouthBlobKeys;
+  if (!mouths && !mouthBlobs) return '';
+  let hasAny = false;
+  const parts: string[] = [String(Boolean(fs?.autoInkStyle ?? true))];
+  for (const k of ALL_CUSTOM_MOUTH_KEYS) {
+    const url = mouths?.[k];
+    const bKey = mouthBlobs?.[k] ?? '';
+    if (url || bKey) hasAny = true;
+    parts.push(`${k}:${hashShortStr(url)}:${bKey}`);
+  }
+  return hasAny ? parts.join('|') : '';
 }
 
 interface PrewarmedBankRecord {
@@ -712,6 +807,134 @@ function isPackStillReferenced(target: RiggedCharacterPack): boolean {
   return false;
 }
 
+async function decodeBlobToCanvasAsync(
+  blob: Blob,
+  fallbackW = 512,
+  fallbackH = 512
+): Promise<HTMLCanvasElement | null> {
+  if (typeof document === 'undefined') return null;
+
+  // Validate binary image magic header & pixel-bomb bounds BEFORE decoding
+  try {
+    const slice = typeof blob.slice === 'function' ? blob.slice(0, 65_536) : blob;
+    if (typeof slice.arrayBuffer === 'function') {
+      const ab = await slice.arrayBuffer();
+      const head = new Uint8Array(ab);
+      if (head.byteLength > 0) {
+        const sniff = sniffCanonicalMediaMime(head, blob.type || undefined, {
+          allowLocalVideo: false,
+          maxDimension: DEFAULT_MAX_INTAKE_IMAGE_DIMENSION,
+          maxPixels: DEFAULT_MAX_INTAKE_IMAGE_PIXELS,
+        });
+        if (!sniff.ok || sniff.kind !== 'image') {
+          return null;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(blob);
+      try {
+        const rawW = bmp.width || fallbackW || 512;
+        const rawH = bmp.height || fallbackH || 512;
+        if (
+          rawW <= 0 ||
+          rawH <= 0 ||
+          rawW > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+          rawH > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+          rawW * rawH > DEFAULT_MAX_INTAKE_IMAGE_PIXELS
+        ) {
+          return null;
+        }
+        const scale = Math.min(1, MAX_RIG_VIEW_CANVAS_DIM / Math.max(1, rawW, rawH));
+        const c = document.createElement('canvas');
+        c.width = Math.max(16, Math.round(rawW * scale));
+        c.height = Math.max(16, Math.round(rawH * scale));
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        if (!ctx) {
+          zeroCanvasBuffer(c);
+          return null;
+        }
+        ctx.drawImage(bmp, 0, 0, c.width, c.height);
+        return c;
+      } finally {
+        try {
+          bmp.close();
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // Fall through to ObjectURL + Image fallback
+    }
+  }
+
+  if (typeof Image !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      return await new Promise<HTMLCanvasElement | null>((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          const rawW = img.naturalWidth || fallbackW || 512;
+          const rawH = img.naturalHeight || fallbackH || 512;
+          if (
+            rawW <= 0 ||
+            rawH <= 0 ||
+            rawW > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+            rawH > DEFAULT_MAX_INTAKE_IMAGE_DIMENSION ||
+            rawW * rawH > DEFAULT_MAX_INTAKE_IMAGE_PIXELS
+          ) {
+            resolve(null);
+            return;
+          }
+          const scale = Math.min(1, MAX_RIG_VIEW_CANVAS_DIM / Math.max(1, rawW, rawH));
+          const c = document.createElement('canvas');
+          c.width = Math.max(16, Math.round(rawW * scale));
+          c.height = Math.max(16, Math.round(rawH * scale));
+          const ctx = c.getContext('2d', { willReadFrequently: true });
+          if (!ctx) {
+            zeroCanvasBuffer(c);
+            resolve(null);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, c.width, c.height);
+          resolve(c);
+        };
+        img.onerror = () => resolve(null);
+        img.src = objUrl;
+      });
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  // Headless DOM-less canvas mock fallback
+  const safeW = Math.max(16, Math.min(MAX_RIG_VIEW_CANVAS_DIM, fallbackW || 512));
+  const safeH = Math.max(16, Math.min(MAX_RIG_VIEW_CANVAS_DIM, fallbackH || 512));
+  const c = document.createElement('canvas');
+  c.width = safeW;
+  c.height = safeH;
+  return c;
+}
+
+async function decodeSlotToCanvasAsync(slot: RigViewSlot): Promise<HTMLCanvasElement | null> {
+  const fw = slot.width || 512;
+  const fh = slot.height || 512;
+  if (slot.dataUrl) {
+    return decodeDataUrlToCanvasAsync(slot.dataUrl, fw, fh);
+  }
+  if (slot.blobKey) {
+    const blob = await loadBlob(slot.blobKey);
+    if (!blob) return null;
+    return decodeBlobToCanvasAsync(blob, fw, fh);
+  }
+  return null;
+}
+
 function decodeDataUrlToCanvasAsync(
   dataUrl: string,
   fallbackW = 512,
@@ -760,32 +983,69 @@ function decodeDataUrlToCanvasAsync(
   });
 }
 
+async function loadAndHarmonizeMouthSlotAsync(
+  url: string | undefined,
+  blobKey: string | undefined,
+  refInkColor: string,
+  autoInk: boolean
+): Promise<CanvasImageSource | null> {
+  if (typeof document === 'undefined') return null;
+  if (url) {
+    if (!isSafeRigImageSourceUrl(url) || typeof Image === 'undefined') return null;
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve(harmonizeMouthSpriteToInk(img, refInkColor, autoInk));
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+  }
+  if (blobKey) {
+    const blob = await loadBlob(blobKey);
+    if (!blob) return null;
+    const canvas = await decodeBlobToCanvasAsync(blob, 96, 96);
+    if (!canvas) return null;
+    if (typeof Image !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      // Harmonize via Image/Canvas directly
+      const objUrl = URL.createObjectURL(blob);
+      try {
+        const harmonized = await new Promise<HTMLCanvasElement | null>((resolve) => {
+          const img = new Image();
+          img.onload = () => resolve(harmonizeMouthSpriteToInk(img, refInkColor, autoInk));
+          img.onerror = () => resolve(null);
+          img.src = objUrl;
+        });
+        if (harmonized) {
+          zeroCanvasBuffer(canvas);
+          return harmonized;
+        }
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    }
+    return canvas;
+  }
+  return null;
+}
+
 function decodeMouthSpritesAsync(
   rig: CharacterMasterRig,
   refInkColor: string
 ): Promise<Partial<Record<CustomMouthKey, CanvasImageSource>>> {
   const mouths = rig.faceSprites?.mouths;
-  if (!mouths || typeof Image === 'undefined' || typeof document === 'undefined') {
+  const mouthBlobs = rig.faceSprites?.mouthBlobKeys;
+  if ((!mouths && !mouthBlobs) || typeof document === 'undefined') {
     return Promise.resolve({});
   }
   const autoInk = rig.faceSprites?.autoInkStyle ?? true;
-  const keys: CustomMouthKey[] = ['closed', 'A', 'E', 'O'];
-  const tasks = keys.map(
-    (key) =>
-      new Promise<[CustomMouthKey, CanvasImageSource | null]>((resolve) => {
-        const url = mouths[key];
-        if (!url || !isSafeRigImageSourceUrl(url)) {
-          resolve([key, null]);
-          return;
-        }
-        const img = new Image();
-        img.onload = () => {
-          resolve([key, harmonizeMouthSpriteToInk(img, refInkColor, autoInk)]);
-        };
-        img.onerror = () => resolve([key, null]);
-        img.src = url;
-      })
-  );
+  const tasks = ALL_CUSTOM_MOUTH_KEYS.map(async (key): Promise<[CustomMouthKey, CanvasImageSource | null]> => {
+    const sprite = await loadAndHarmonizeMouthSlotAsync(
+      mouths?.[key],
+      mouthBlobs?.[key],
+      refInkColor,
+      autoInk
+    );
+    return [key, sprite];
+  });
   return Promise.all(tasks).then((entries) => {
     const out: Partial<Record<CustomMouthKey, CanvasImageSource>> = {};
     for (const [k, v] of entries) {
@@ -793,6 +1053,248 @@ function decodeMouthSpritesAsync(
     }
     return out;
   });
+}
+
+// ============================================================================
+// CUSTOM MOUTH (ALL 6 KEYS) u_faceAuxAtlas PACKER & TURNAROUND MORPH BANK
+// ============================================================================
+
+const _packCustomMouthAuxState = new WeakMap<
+  RiggedCharacterPack,
+  {
+    mouthsRef: Partial<Record<CustomMouthKey, CanvasImageSource>>;
+    baseAux: FaceAuxAtlasData;
+    rects: Partial<Record<CustomMouthKey, Float32Array>>;
+  }
+>();
+
+const _packTurnaroundBankCache = new WeakMap<
+  RiggedCharacterPack,
+  {
+    sig: string;
+    bank: FaceBlendshapeBank | null;
+  }
+>();
+
+function extractSourceRgbaForAtlas(
+  src: CanvasImageSource
+): { rgba: Uint8ClampedArray; w: number; h: number } | null {
+  if (typeof document === 'undefined') return null;
+  const maybeCanvas = src as HTMLCanvasElement;
+  const rawW = Number(
+    (src as HTMLCanvasElement).width ??
+      (src as HTMLImageElement).naturalWidth ??
+      (src as ImageBitmap).width ??
+      0
+  );
+  const rawH = Number(
+    (src as HTMLCanvasElement).height ??
+      (src as HTMLImageElement).naturalHeight ??
+      (src as ImageBitmap).height ??
+      0
+  );
+  if (rawW <= 0 || rawH <= 0) return null;
+  const w = Math.min(96, rawW);
+  const h = Math.min(96, rawH);
+
+  if (typeof maybeCanvas.getContext === 'function' && rawW === w && rawH === h) {
+    try {
+      const ctx = maybeCanvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        const im = ctx.getImageData(0, 0, w, h);
+        return { rgba: im.data, w, h };
+      }
+    } catch {
+      // Fall through to scratch canvas blit
+    }
+  }
+
+  const tmp = document.createElement('canvas');
+  tmp.width = w;
+  tmp.height = h;
+  try {
+    const tctx = tmp.getContext('2d', { willReadFrequently: true });
+    if (!tctx) return null;
+    tctx.drawImage(src, 0, 0, w, h);
+    const im = tctx.getImageData(0, 0, w, h);
+    return { rgba: new Uint8ClampedArray(im.data), w, h };
+  } catch {
+    return null;
+  } finally {
+    releaseCanvasMemory(tmp);
+  }
+}
+
+function packCustomMouthTilePremul(
+  straightRgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  atlas: Uint8Array,
+  atlasW: number,
+  atlasH: number,
+  ax: number,
+  ay: number,
+  dstW: number,
+  dstH: number
+): Float32Array {
+  const gutter = 4;
+  const extrude = 2;
+  if (
+    dstW <= 0 ||
+    dstH <= 0 ||
+    ax < gutter ||
+    ay < gutter ||
+    ax + dstW + gutter > atlasW ||
+    ay + dstH + gutter > atlasH
+  ) {
+    return new Float32Array([0, 0, 0, 0]);
+  }
+  for (let dy = -extrude; dy < dstH + extrude; dy++) {
+    const cy = dy < 0 ? 0 : dy >= dstH ? dstH - 1 : dy;
+    const sy = Math.min(srcH - 1, Math.floor((cy * srcH) / dstH));
+    const dstRow = (ay + dy) * atlasW;
+    const srcRow = sy * srcW;
+    for (let dx = -extrude; dx < dstW + extrude; dx++) {
+      const cx = dx < 0 ? 0 : dx >= dstW ? dstW - 1 : dx;
+      const sx = Math.min(srcW - 1, Math.floor((cx * srcW) / dstW));
+      const soff = (srcRow + sx) * 4;
+      const doff = (dstRow + ax + dx) * 4;
+      const a = straightRgba[soff + 3];
+      if (a === 0) {
+        atlas[doff] = 0;
+        atlas[doff + 1] = 0;
+        atlas[doff + 2] = 0;
+        atlas[doff + 3] = 0;
+      } else if (a === 255) {
+        atlas[doff] = straightRgba[soff];
+        atlas[doff + 1] = straightRgba[soff + 1];
+        atlas[doff + 2] = straightRgba[soff + 2];
+        atlas[doff + 3] = 255;
+      } else {
+        atlas[doff] = div255Exact(straightRgba[soff] * a);
+        atlas[doff + 1] = div255Exact(straightRgba[soff + 1] * a);
+        atlas[doff + 2] = div255Exact(straightRgba[soff + 2] * a);
+        atlas[doff + 3] = a;
+      }
+    }
+  }
+  return new Float32Array([ax / atlasW, ay / atlasH, dstW / atlasW, dstH / atlasH]);
+}
+
+function syncCustomMouthsIntoAuxAtlas(
+  pack: RiggedCharacterPack,
+  mouths: Partial<Record<CustomMouthKey, CanvasImageSource>> | undefined
+): Partial<Record<CustomMouthKey, Float32Array>> | null {
+  if (!mouths || !pack.skinnedMesh?.faceAuxAtlas) return null;
+  const activeKeys = ALL_CUSTOM_MOUTH_KEYS.filter((k) => Boolean(mouths[k]));
+  if (activeKeys.length === 0) return null;
+
+  const cached = _packCustomMouthAuxState.get(pack);
+  if (cached && cached.mouthsRef === mouths) {
+    return cached.rects;
+  }
+
+  const baseAux = cached?.baseAux ?? pack.skinnedMesh.faceAuxAtlas;
+  const atlasW: 512 = 512;
+  const atlasH: 256 = 256;
+  const nextAtlas = new Uint8Array(atlasW * atlasH * 4);
+
+  // Copy existing eye/cavity atlas top-left block into 512x256
+  const copyW = Math.min(baseAux.atlasW, atlasW);
+  const copyH = Math.min(baseAux.atlasH, atlasH);
+  for (let y = 0; y < copyH; y++) {
+    const srcOff = y * baseAux.atlasW * 4;
+    const dstOff = y * atlasW * 4;
+    nextAtlas.set(baseAux.atlasPremulRgba.subarray(srcOff, srcOff + copyW * 4), dstOff);
+  }
+
+  const scaleU = baseAux.atlasW / atlasW;
+  const scaleV = baseAux.atlasH / atlasH;
+  const scaleRect = (r: Float32Array): Float32Array =>
+    new Float32Array([r[0] * scaleU, r[1] * scaleV, r[2] * scaleU, r[3] * scaleV]);
+
+  const eyeIrisAtlasRect: [Float32Array, Float32Array, Float32Array, Float32Array] = [
+    scaleRect(baseAux.eyeIrisAtlasRect[0]),
+    scaleRect(baseAux.eyeIrisAtlasRect[1]),
+    scaleRect(baseAux.eyeIrisAtlasRect[2]),
+    scaleRect(baseAux.eyeIrisAtlasRect[3]),
+  ];
+  const eyeScleraAtlasRect: [Float32Array, Float32Array, Float32Array, Float32Array] = [
+    scaleRect(baseAux.eyeScleraAtlasRect[0]),
+    scaleRect(baseAux.eyeScleraAtlasRect[1]),
+    scaleRect(baseAux.eyeScleraAtlasRect[2]),
+    scaleRect(baseAux.eyeScleraAtlasRect[3]),
+  ];
+
+  // Determine vertical start below existing eye tiles (leaving 4px gutter)
+  let maxEyeBottomPx = baseAux.atlasH === 128 ? 128 : 0;
+  for (let k = 0; k < 4; k++) {
+    const ir = baseAux.eyeIrisAtlasRect[k];
+    const sr = baseAux.eyeScleraAtlasRect[k];
+    if (ir[3] > 0) maxEyeBottomPx = Math.max(maxEyeBottomPx, Math.ceil((ir[1] + ir[3]) * baseAux.atlasH));
+    if (sr[3] > 0) maxEyeBottomPx = Math.max(maxEyeBottomPx, Math.ceil((sr[1] + sr[3]) * baseAux.atlasH));
+  }
+  const startY = Math.min(188, Math.max(4, maxEyeBottomPx + 8));
+  const availH = atlasH - startY - 4;
+  const twoRows = availH >= 64 && activeKeys.length > 3 ? false : activeKeys.length > 3;
+  const tileW = twoRows ? 120 : 76;
+  const tileH = twoRows ? Math.max(16, Math.floor((availH - 12) / 2)) : Math.min(56, Math.max(16, availH - 4));
+
+  const rects: Partial<Record<CustomMouthKey, Float32Array>> = {};
+  let sx = 4;
+  let sy = startY;
+  for (const key of activeKeys) {
+    const src = mouths[key];
+    if (!src) continue;
+    const pixels = extractSourceRgbaForAtlas(src);
+    if (!pixels) continue;
+    if (sx + tileW + 4 > atlasW) {
+      sx = 4;
+      sy += tileH + 8;
+    }
+    if (sy + tileH + 4 > atlasH) break;
+    rects[key] = packCustomMouthTilePremul(
+      pixels.rgba,
+      pixels.w,
+      pixels.h,
+      nextAtlas,
+      atlasW,
+      atlasH,
+      sx,
+      sy,
+      tileW,
+      tileH
+    );
+    sx += tileW + 8;
+  }
+
+  const defaultRect =
+    rects.A ??
+    rects.closed ??
+    rects.O ??
+    rects.E ??
+    rects.U ??
+    rects.smile ??
+    scaleRect(baseAux.mouthCavAtlasRect);
+
+  const updatedAux: FaceAuxAtlasData = {
+    atlasPremulRgba: nextAtlas,
+    atlasW,
+    atlasH,
+    eyeIrisAtlasRect,
+    eyeScleraAtlasRect,
+    mouthCavAtlasRect: defaultRect,
+    eyeBoxL: baseAux.eyeBoxL,
+    eyeBoxR: baseAux.eyeBoxR,
+    mouthBoxRest: baseAux.mouthBoxRest,
+    maxGazeShiftUV: baseAux.maxGazeShiftUV,
+    hasScleraTiles: baseAux.hasScleraTiles,
+    hasMouthCavityTile: Object.keys(rects).length > 0 || baseAux.hasMouthCavityTile,
+  };
+
+  pack.skinnedMesh.faceAuxAtlas = updatedAux;
+  _packCustomMouthAuxState.set(pack, { mouthsRef: mouths, baseAux, rects });
+  return rects;
 }
 
 export class MasterRigRuntimeCache {
@@ -835,8 +1337,8 @@ export class MasterRigRuntimeCache {
     const now = performance.now();
     bank.lastUsed = now;
     for (const [angle, entry] of bank.angles.entries()) {
-      const slotUrl = rig.views[angle]?.dataUrl;
-      if (slotUrl && entry.dataUrl === slotUrl) {
+      const slotKey = getSlotCacheKey(rig.views[angle]);
+      if (slotKey && entry.dataUrl === slotKey) {
         this.cache.set(angle, { dataUrl: entry.dataUrl, pack: entry.pack, lastUsed: now });
       }
     }
@@ -845,7 +1347,10 @@ export class MasterRigRuntimeCache {
       this.customMouthSig = mouthSig;
       this.customMouths = { ...bank.mouths };
       for (const entry of this.cache.values()) {
-        entry.pack.customMouthBitmaps = this.customMouths;
+        entry.pack.customMouthBitmaps = this.customMouths as Partial<
+          Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>
+        >;
+        syncCustomMouthsIntoAuxAtlas(entry.pack, this.customMouths);
       }
     }
   }
@@ -863,7 +1368,8 @@ export class MasterRigRuntimeCache {
     const prevMouths = this.customMouths;
     this.customMouthSig = nextSig;
     const mouths = rig.faceSprites?.mouths;
-    if (!mouths || typeof Image === 'undefined' || typeof document === 'undefined') {
+    const mouthBlobs = rig.faceSprites?.mouthBlobKeys;
+    if ((!mouths && !mouthBlobs) || typeof document === 'undefined') {
       this.customMouths = {};
       for (const oldSrc of Object.values(prevMouths)) {
         if (oldSrc && typeof (oldSrc as HTMLCanvasElement).width === 'number') {
@@ -874,24 +1380,28 @@ export class MasterRigRuntimeCache {
     }
     const autoInk = rig.faceSprites?.autoInkStyle ?? true;
     const nextMap: Partial<Record<CustomMouthKey, CanvasImageSource>> = {};
-    const keys: CustomMouthKey[] = ['closed', 'A', 'E', 'O'];
     const purgeSnap = _cachePurgeEpoch;
-    for (const key of keys) {
-      const url = mouths[key];
-      if (!url || !isSafeRigImageSourceUrl(url)) continue;
-      const img = new Image();
-      img.onload = () => {
-        if (this.customMouthSig !== nextSig || _cachePurgeEpoch !== purgeSnap) return;
-        const refInk = this.cache.get('front')?.pack.inkColor ?? '#1C1917';
-        const sprite = harmonizeMouthSpriteToInk(img, refInk, autoInk);
-        if (!sprite) return;
+    for (const key of ALL_CUSTOM_MOUTH_KEYS) {
+      const url = mouths?.[key];
+      const bKey = mouthBlobs?.[key];
+      if (!url && !bKey) continue;
+      const refInk = this.cache.get('front')?.pack.inkColor ?? '#1C1917';
+      void loadAndHarmonizeMouthSlotAsync(url, bKey, refInk, autoInk).then((sprite) => {
+        if (!sprite || this.customMouthSig !== nextSig || _cachePurgeEpoch !== purgeSnap) {
+          if (sprite && typeof (sprite as HTMLCanvasElement).width === 'number') {
+            zeroCanvasBuffer(sprite as HTMLCanvasElement);
+          }
+          return;
+        }
         nextMap[key] = sprite;
         this.customMouths = { ...nextMap };
         for (const entry of this.cache.values()) {
-          entry.pack.customMouthBitmaps = this.customMouths;
+          entry.pack.customMouthBitmaps = this.customMouths as Partial<
+            Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>
+          >;
+          syncCustomMouthsIntoAuxAtlas(entry.pack, this.customMouths);
         }
-      };
-      img.src = url;
+      });
     }
   }
 
@@ -931,38 +1441,102 @@ export class MasterRigRuntimeCache {
     return this.rig.views[angle]?.anchors ?? null;
   }
 
+  public getViewRefScaleRatio(angle: CharacterViewAngle): number {
+    const r = this.rig.views[angle]?.refScaleRatio;
+    return typeof r === 'number' && Number.isFinite(r) && r > 0 ? r : 1;
+  }
+
+  public getViewLandmarks(angle: CharacterViewAngle): Float32Array | null {
+    return this.rig.views[angle]?.faceLandmarks ?? null;
+  }
+
+  public getTurnaroundMorphBank(
+    angle: CharacterViewAngle,
+    pack: RiggedCharacterPack
+  ): FaceBlendshapeBank | null {
+    const mesh = pack.skinnedMesh;
+    if (!mesh || !mesh.facialProfile || (mesh.headVertexCount ?? 0) <= 0) return null;
+
+    const avail: CharacterViewAngle[] = this.getAvailableAngles().filter((a) => a !== 'back');
+    const ordered: CharacterViewAngle[] = (['front', 'threeQuarter', 'side'] as CharacterViewAngle[]).filter(
+      (a) => avail.includes(a)
+    );
+    const idx = ordered.indexOf(angle);
+    const prevAng = idx > 0 ? ordered[idx - 1] : null;
+    const nextAng = idx >= 0 && idx < ordered.length - 1 ? ordered[idx + 1] : null;
+
+    const curLm = this.rig.views[angle]?.faceLandmarks;
+    const prevLm = prevAng ? this.rig.views[prevAng]?.faceLandmarks : undefined;
+    const nextLm = nextAng ? this.rig.views[nextAng]?.faceLandmarks : undefined;
+    const lmSig = `${this.rigKey}|${angle}|${prevLm ? prevLm.length : 0}|${nextLm ? nextLm.length : 0}`;
+
+    const cached = _packTurnaroundBankCache.get(pack);
+    if (cached && cached.sig === lmSig) {
+      return cached.bank;
+    }
+
+    let prevDelta: Float32Array | undefined;
+    let nextDelta: Float32Array | undefined;
+    if (curLm && curLm.length >= 24 && prevLm && prevLm.length >= 24) {
+      prevDelta = new Float32Array(24);
+      for (let i = 0; i < 24; i++) prevDelta[i] = prevLm[i] - curLm[i];
+    }
+    if (curLm && curLm.length >= 24 && nextLm && nextLm.length >= 24) {
+      nextDelta = new Float32Array(24);
+      for (let i = 0; i < 24; i++) nextDelta[i] = nextLm[i] - curLm[i];
+    }
+
+    const bank = buildFaceBlendshapeBank(mesh, {
+      facialProfile: mesh.facialProfile,
+      viewAngle: angle,
+      anchors: this.rig.views[angle]?.anchors ?? null,
+      sideNotchProfile: angle === 'side',
+      turnaroundDeltas: prevDelta || nextDelta ? { prev: prevDelta, next: nextDelta } : undefined,
+      turnaroundLandmarkCentersUV: curLm && curLm.length >= 24 ? curLm : undefined,
+    });
+    _packTurnaroundBankCache.set(pack, { sig: lmSig, bank });
+    return bank;
+  }
+
   public getCustomMouths(): Partial<Record<CustomMouthKey, CanvasImageSource>> {
     return this.customMouths;
   }
 
   public getPack(angle: CharacterViewAngle): RiggedCharacterPack | null {
     const slot = this.rig.views[angle];
-    if (!slot?.dataUrl) return null;
+    const slotKey = getSlotCacheKey(slot);
+    if (!slot || !slotKey) return null;
 
     const existing = this.cache.get(angle);
-    if (existing && existing.dataUrl === slot.dataUrl) {
+    if (existing && existing.dataUrl === slotKey) {
       existing.lastUsed = performance.now();
-      existing.pack.customMouthBitmaps = this.customMouths;
+      existing.pack.customMouthBitmaps = this.customMouths as Partial<
+        Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>
+      >;
+      syncCustomMouthsIntoAuxAtlas(existing.pack, this.customMouths);
       return existing.pack;
     }
 
     const bankRec = _sharedPrewarmedBank.get(this.rigKey);
     const bankEntry = bankRec?.angles.get(angle);
-    if (bankRec && bankEntry && bankEntry.dataUrl === slot.dataUrl) {
+    if (bankRec && bankEntry && bankEntry.dataUrl === slotKey) {
       bankRec.lastUsed = performance.now();
-      bankEntry.pack.customMouthBitmaps = this.customMouths;
-      this.put(angle, slot.dataUrl, bankEntry.pack);
+      bankEntry.pack.customMouthBitmaps = this.customMouths as Partial<
+        Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>
+      >;
+      syncCustomMouthsIntoAuxAtlas(bankEntry.pack, this.customMouths);
+      this.put(angle, slotKey, bankEntry.pack);
       return bankEntry.pack;
     }
 
     // Trigger non-blocking off-main-thread Worker rig construction (`buildRiggedCharacterPackAsync`)
-    if (!this.loading.has(angle) && typeof Image !== 'undefined' && typeof document !== 'undefined') {
+    if (!this.loading.has(angle) && typeof document !== 'undefined') {
       this.loading.add(angle);
-      const url = slot.dataUrl;
       const keySnap = this.rigKey;
       const rigSnap = this.rig;
+      const slotSnap = slot;
       const purgeSnap = _cachePurgeEpoch;
-      void decodeDataUrlToCanvasAsync(url, slot.width || 512, slot.height || 512)
+      void decodeSlotToCanvasAsync(slotSnap)
         .then((c) => {
           if (!c || this.rigKey !== keySnap || _cachePurgeEpoch !== purgeSnap) {
             zeroCanvasBuffer(c);
@@ -980,7 +1554,9 @@ export class MasterRigRuntimeCache {
           return buildRiggedCharacterPackAsync(c, anatomy, {
             creatureClass: rigSnap.creatureClass,
             meshOptions: {
-              customSlitLines: rigSnap.customSlitLines,
+              customSlitLines: rigSnap.customSlitLines?.filter(
+                (l) => (l.angle ?? 'front') === angle
+              ),
               jointOverrides: angle === 'front' ? rigSnap.jointOverrides : undefined,
               weightStrokes: angle === 'front' ? rigSnap.weightStrokes : undefined,
             },
@@ -994,8 +1570,11 @@ export class MasterRigRuntimeCache {
             if (!isPackStillReferenced(pack)) releaseRiggedCharacterPackCanvases(pack);
             return;
           }
-          pack.customMouthBitmaps = this.customMouths;
-          this.put(angle, url, pack);
+          pack.customMouthBitmaps = this.customMouths as Partial<
+            Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>
+          >;
+          syncCustomMouthsIntoAuxAtlas(pack, this.customMouths);
+          this.put(angle, slotKey, pack);
         })
         .catch(() => {
           this.loading.delete(angle);
@@ -1006,7 +1585,10 @@ export class MasterRigRuntimeCache {
   }
 
   public prewarmAngle(angle: CharacterViewAngle, pack: RiggedCharacterPack, dataUrl: string): void {
-    pack.customMouthBitmaps = this.customMouths;
+    pack.customMouthBitmaps = this.customMouths as Partial<
+      Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>
+    >;
+    syncCustomMouthsIntoAuxAtlas(pack, this.customMouths);
     this.put(angle, dataUrl, pack);
     const bank = getOrCreatePrewarmedBankRecord(this.rigId, this.rigKey);
     if (this.customMouthSig) {
@@ -1023,7 +1605,10 @@ export class MasterRigRuntimeCache {
     this.customMouthSig = mouthSig;
     this.customMouths = { ...mouths };
     for (const entry of this.cache.values()) {
-      entry.pack.customMouthBitmaps = this.customMouths;
+      entry.pack.customMouthBitmaps = this.customMouths as Partial<
+        Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>
+      >;
+      syncCustomMouthsIntoAuxAtlas(entry.pack, this.customMouths);
     }
   }
 
@@ -1106,15 +1691,12 @@ export async function prewarmMasterRigViewsAsync(
       await Promise.all(
         angles.map(async (angle) => {
           const slot = rig.views[angle];
-          if (!slot?.dataUrl) return;
+          const slotKey = getSlotCacheKey(slot);
+          if (!slot || !slotKey) return;
           const existing = bank!.angles.get(angle);
-          if (existing && existing.dataUrl === slot.dataUrl) return;
+          if (existing && existing.dataUrl === slotKey) return;
 
-          const canvas = await decodeDataUrlToCanvasAsync(
-            slot.dataUrl,
-            slot.width || 512,
-            slot.height || 512
-          );
+          const canvas = await decodeSlotToCanvasAsync(slot);
           if (!canvas) return;
           if (_cachePurgeEpoch !== purgeSnap) {
             zeroCanvasBuffer(canvas);
@@ -1130,7 +1712,9 @@ export async function prewarmMasterRigViewsAsync(
           const pack = await buildRiggedCharacterPackAsync(canvas, anatomy, {
             creatureClass: rig.creatureClass,
             meshOptions: {
-              customSlitLines: rig.customSlitLines,
+              customSlitLines: rig.customSlitLines?.filter(
+                (l) => (l.angle ?? 'front') === angle
+              ),
               jointOverrides: angle === 'front' ? rig.jointOverrides : undefined,
               weightStrokes: angle === 'front' ? rig.weightStrokes : undefined,
             },
@@ -1142,7 +1726,7 @@ export async function prewarmMasterRigViewsAsync(
             return;
           }
           bank!.angles.set(angle, {
-            dataUrl: slot.dataUrl,
+            dataUrl: slotKey,
             pack,
             lastUsed: performance.now(),
           });
@@ -1167,7 +1751,10 @@ export async function prewarmMasterRigViewsAsync(
         bank.mouthSig = mouthSig;
       }
       for (const entry of bank.angles.values()) {
-        entry.pack.customMouthBitmaps = bank.mouths;
+        entry.pack.customMouthBitmaps = bank.mouths as Partial<
+          Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>
+        >;
+        syncCustomMouthsIntoAuxAtlas(entry.pack, bank.mouths);
       }
     })();
 
@@ -1348,6 +1935,62 @@ scopeEpochGuard.registerSessionPurgeHook(() => {
   disposeMasterRigRuntimeCache();
 });
 
+export interface Root25DTransform {
+  pivotX: number;
+  pivotY: number;
+  squashX: number;
+  skewY: number;
+  scaleY: number;
+}
+
+/**
+ * Applies root 2.5D turnaround foreshortening/alignment (`effectiveSquashX`, `skewY`, `alignScaleY`)
+ * directly into `gpuBones` in actor-local space before skinning while keeping `u_bounds.z` unsquashed.
+ */
+export function applyRoot25DTransformToGpuBones(
+  gpuBones: readonly GpuBoneTransform2D[],
+  bounds: { x: number; y: number },
+  root: Root25DTransform
+): void {
+  const px = root.pivotX - bounds.x;
+  const py = root.pivotY - bounds.y;
+  const sx = root.squashX;
+  const ky = root.skewY;
+  const sy = root.scaleY;
+  for (let i = 0; i < gpuBones.length; i++) {
+    const b = gpuBones[i] as {
+      m00: number;
+      m01: number;
+      tx: number;
+      m10: number;
+      m11: number;
+      ty: number;
+      sx?: number;
+      sy?: number;
+      pxx?: number;
+      pxy?: number;
+      pyy?: number;
+    };
+    const m00 = b.m00;
+    const m01 = b.m01;
+    const m10 = b.m10;
+    const m11 = b.m11;
+    b.m00 = sx * m00;
+    b.m01 = sx * m01;
+    b.m10 = ky * m00 + sy * m10;
+    b.m11 = ky * m01 + sy * m11;
+    const tx = b.tx;
+    const ty = b.ty;
+    b.tx = px + (tx - px) * sx;
+    b.ty = py + (tx - px) * ky + (ty - py) * sy;
+    b.sx = undefined;
+    b.sy = undefined;
+    b.pxx = undefined;
+    b.pxy = undefined;
+    b.pyy = undefined;
+  }
+}
+
 export interface RenderMasterRigOptions {
   boilTick?: number;
   timeSec?: number;
@@ -1362,7 +2005,21 @@ export interface RenderMasterRigOptions {
   universalAction?: UniversalActionId;
   customMouths?: Partial<Record<CustomMouthKey, CanvasImageSource>>;
   yawDeg: number;
+  stepFps?: FacialStepFps;
+  lookAtX?: number;
+  lookAtY?: number;
+  gazeLockMode?: 'free' | 'target-locked';
+  voiceFrames?: ReadonlyArray<FacialVoiceFrameSample> | null;
+  useGpuFacePipeline?: boolean;
+  layerFilter?: 'all' | 'arm_back' | 'body_no_arms' | 'arm_front';
+  backArmRegion?: 2 | 3;
 }
+
+const _actingStateByKey = new WeakMap<object, FacialActingState>();
+const _sharedFacialFrameF32 = new Float32Array(FACIAL_FRAME_BLOCK_FLOATS);
+const _sharedFacialFrameU32 = new Uint32Array(_sharedFacialFrameF32.buffer);
+const _sharedMorphWeightsLo = new Float32Array(FACE_MORPH_CHANNELS);
+const _sharedMorphWeightsHi = new Float32Array(FACE_MORPH_CHANNELS);
 
 function transformAnchorPoint(
   pt: Vec2,
@@ -1442,12 +2099,18 @@ export function renderMasterRigCharacter(
   const available = cache ? cache.getAvailableAngles() : (['front'] as CharacterViewAngle[]);
   const blend = resolve25DViewBlend(opts.yawDeg, available);
   const yawRad = (blend.normalizedYawDeg * Math.PI) / 180;
+  const absYaw = Math.abs(blend.normalizedYawDeg);
+  const hasFront = available.includes('front');
   const isSingleView25D = available.length <= 1;
   const effectiveCustomMouths =
     opts.customMouths ?? cache?.getCustomMouths() ?? fallbackFrontPack.customMouthBitmaps;
 
   // Compute order-independent continuous target registration anchor `(targetCenterU, targetSoleV)`
   const hasTwoLayers = Boolean(blend.secondary && blend.secondary.opacity > 0.001);
+  const isCrossAngle = Boolean(
+    hasTwoLayers && blend.secondary && blend.primary.angle !== blend.secondary.angle
+  );
+  const crossBlendT = isCrossAngle && blend.secondary ? clamp(blend.secondary.opacity, 0, 1) : 0;
   const priAnchorsRef = cache?.getViewAnchors(blend.primary.angle) ?? null;
   const secAnchorsRef =
     hasTwoLayers && blend.secondary ? cache?.getViewAnchors(blend.secondary.angle) ?? null : null;
@@ -1480,20 +2143,84 @@ export function renderMasterRigCharacter(
     ? computeSingleViewChestShoulderParallax(blend.normalizedYawDeg)
     : null;
 
+  // Evaluate shared M=32 facial acting state ONCE per frame across lo & hi (0 double-mouth ghosting!)
+  const primaryPack = (cache ? cache.getPack(blend.primary.angle) : null) ?? fallbackFrontPack;
+  const secondaryPack =
+    hasTwoLayers && blend.secondary
+      ? (cache ? cache.getPack(blend.secondary.angle) : null) ?? fallbackFrontPack
+      : null;
+  const primaryCustomRects = syncCustomMouthsIntoAuxAtlas(primaryPack, effectiveCustomMouths);
+  if (secondaryPack && secondaryPack !== primaryPack) {
+    syncCustomMouthsIntoAuxAtlas(secondaryPack, effectiveCustomMouths);
+  }
+
+  const stateOwner: object = cache ?? fallbackFrontPack;
+  let actingState = _actingStateByKey.get(stateOwner);
+  if (!actingState) {
+    actingState = createFacialActingState();
+    _actingStateByKey.set(stateOwner, actingState);
+  }
+
+  const sharedProfile = primaryPack.skinnedMesh?.facialProfile ?? null;
+  const hasSharedFacialBlock = Boolean(sharedProfile);
+  if (sharedProfile && primaryPack.skinnedMesh) {
+    const timeSec = opts.timeSec ?? pose.timeSec ?? (opts.boilTick ?? 0) * 0.165;
+    evaluateFaceRuntimeStateZeroGC(
+      actingState,
+      {
+        profile: sharedProfile,
+        auxAtlas: primaryPack.skinnedMesh.faceAuxAtlas ?? null,
+        timeSec,
+        stepFps: opts.stepFps,
+        emotion: opts.emotion ?? 'neutral',
+        viseme: pose.viseme,
+        mouthOpen: pose.mouthOpen,
+        headYawRad: yawRad,
+        lookAtX: opts.lookAtX ?? opts.eyeLeadX ?? 0,
+        lookAtY: opts.lookAtY ?? 0,
+        gazeLockMode: opts.gazeLockMode ?? 'free',
+        hasMirror: blend.primary.mirrorX,
+        actorSquashY: pose.squashY,
+        voiceFrames: opts.voiceFrames ?? null,
+        customMouthAtlasRects: primaryCustomRects,
+        viewCorrPrev: 0,
+        viewCorrNext: crossBlendT,
+      },
+      _sharedFacialFrameF32,
+      _sharedFacialFrameU32
+    );
+    for (let m = 0; m < 30; m++) {
+      _sharedMorphWeightsLo[m] = _sharedFacialFrameF32[m];
+      _sharedMorphWeightsHi[m] = _sharedFacialFrameF32[m];
+    }
+  } else {
+    _sharedMorphWeightsLo.fill(0);
+    _sharedMorphWeightsHi.fill(0);
+  }
+  // Turnaround facial alignment weights across [12.6..32.4°], [35..55°], [57.6..77.4°]
+  _sharedMorphWeightsLo[30] = 0;
+  _sharedMorphWeightsLo[31] = isCrossAngle ? crossBlendT : 0;
+  _sharedMorphWeightsHi[30] = isCrossAngle ? 1 - crossBlendT : 0;
+  _sharedMorphWeightsHi[31] = 0;
+
   const drawSingleLayer = (
     targetCtx: CanvasRenderingContext2D,
     layer: ViewBlendLayer,
     offsetX: number,
     offsetY: number,
-    applyLayerAlpha: boolean
+    applyLayerAlpha: boolean,
+    isSecondaryLayer: boolean
   ): CharacterLiveAnchors => {
-    const pack = (cache ? cache.getPack(layer.angle) : null) ?? fallbackFrontPack;
+    const pack =
+      (isSecondaryLayer ? secondaryPack : primaryPack) ??
+      (cache ? cache.getPack(layer.angle) : null) ??
+      fallbackFrontPack;
     const facing: 1 | -1 = layer.mirrorX ? -1 : 1;
     const hideFrontFace = layer.angle === 'back' || (isSingleView25D && blend.isBackFacing);
 
     const syntheticHeadTurn = isSingleView25D
-      ? clamp(pose.headTurnX + Math.sin(yawRad) * 0.92 * facing, -1, 1)
-      : clamp(pose.headTurnX + blend.lightShiftX * 0.28 * facing, -1, 1);
+      ? clamp(pose.headTurnX + Math.sin(yawRad) * 0.92, -1, 1)
+      : clamp(pose.headTurnX + blend.lightShiftX * 0.28, -1, 1);
 
     const canonicalDeg = canonicalAbsDegForAngle(layer.angle);
     const signYaw = blend.normalizedYawDeg < 0 ? -1 : 1;
@@ -1510,7 +2237,7 @@ export function renderMasterRigCharacter(
       headTurnX: syntheticHeadTurn,
       viewYawRad: internalViewYawRad,
       chestCounterRad: singleViewChestParallax
-        ? clamp(pose.chestCounterRad + singleViewChestParallax.chestCounterRad * facing, -0.35, 0.35)
+        ? clamp(pose.chestCounterRad + singleViewChestParallax.chestCounterRad, -0.35, 0.35)
         : pose.chestCounterRad,
       shoulderShrugL: singleViewChestParallax
         ? (pose.shoulderShrugL ?? 0) + singleViewChestParallax.shoulderShrugL * facing
@@ -1545,6 +2272,11 @@ export function renderMasterRigCharacter(
     let alignScaleY = 1;
     let pivotU = 0.5;
     let pivotV = 1.0;
+    const blendWeight =
+      hasTwoLayers && blend.secondary
+        ? Math.min(blend.primary.opacity, blend.secondary.opacity) * 2
+        : 0;
+    const alignBlend = smoothstep(0, 0.25, blendWeight);
     if (
       cache &&
       targetCenterU !== null &&
@@ -1566,46 +2298,116 @@ export function renderMasterRigCharacter(
         );
         regDx = align.regDx;
         regDy = align.regDy;
-        alignScaleX = hasTwoLayers ? align.scaleX : 1;
-        alignScaleY = hasTwoLayers ? align.scaleY : 1;
+        alignScaleX = 1 + (align.scaleX - 1) * alignBlend;
+        alignScaleY = 1 + (align.scaleY - 1) * alignBlend;
         pivotU = align.pivotU;
         pivotV = align.pivotV;
       }
     }
 
-    const effectiveSquashX = (isSingleView25D
-      ? clamp(0.86 + 0.14 * Math.abs(Math.cos(yawRad)), 0.86, 1.0)
-      : layer.squashX) * alignScaleX;
-    const depthReliefShiftPx = isSingleView25D && singleViewChestParallax
-      ? ((projectSingleView25DDepthUV(0.5, 0.5, 0.32, blend.normalizedYawDeg).u - 0.5) * 0.65 +
-          singleViewChestParallax.chestDepthShiftU * 0.35) *
-        bounds.w
-      : 0;
+    const effectiveSquashX =
+      (isSingleView25D
+        ? clamp(0.86 + 0.14 * Math.abs(Math.cos(yawRad)), 0.86, 1.0)
+        : layer.squashX) * alignScaleX;
+    const depthReliefShiftPx =
+      isSingleView25D && singleViewChestParallax
+        ? ((projectSingleView25DDepthUV(0.5, 0.5, 0.32, blend.normalizedYawDeg).u - 0.5) * 0.65 +
+            singleViewChestParallax.chestDepthShiftU * 0.35) *
+          bounds.w
+        : 0;
 
     const worldPivotX = bounds.x + bounds.w * pivotU;
     const worldPivotY = bounds.y + bounds.h * pivotV;
     const localPivotX = worldPivotX - offsetX;
     const localPivotY = worldPivotY - offsetY;
+    const slotRefScale = cache?.getViewRefScaleRatio?.(layer.angle) ?? 1;
+    const safeRefScale =
+      typeof slotRefScale === 'number' && Number.isFinite(slotRefScale) && slotRefScale > 0
+        ? slotRefScale
+        : 1;
     const layerBounds = {
       x: bounds.x - offsetX + regDx + depthReliefShiftPx,
       y: bounds.y - offsetY + regDy,
-      w: bounds.w,
+      w: bounds.w * safeRefScale,
       h: bounds.h,
     };
 
-    // Avoid double horizontal foreshortening: `ctx.transform(effectiveSquashX)` already applies canvas foreshortening,
-    // so non-humanoid universal creature rigs receive `yawDeg: 0` while humanoids use residual/single-view yaw.
     const innerYawDeg = pack.creatureClass === 'humanoid' ? residualYawDeg : 0;
+    const hasConformingMesh = Boolean(
+      (pack.useMultiPart && pack.skinnedMesh) ||
+        (!pack.useMultiPart &&
+          pack.skinnedMesh &&
+          pack.skinnedMesh.creatureClass &&
+          pack.skinnedMesh.creatureClass !== 'humanoid' &&
+          pack.skinnedMesh.bones.length >= 6) ||
+        (!pack.useMultiPart && pack.silhouetteMesh)
+    );
+    const rootTransform: Root25DTransform = {
+      pivotX: localPivotX,
+      pivotY: localPivotY,
+      squashX: effectiveSquashX,
+      skewY: layer.skewY,
+      scaleY: alignScaleY,
+    };
+
+    const safeInvSqX = Math.max(0.1, effectiveSquashX);
+    const safeInvScY = Math.max(0.1, alignScaleY);
+    const invIkPoint = (pt: Vec2 | null | undefined): Vec2 | null | undefined => {
+      if (!pt) return pt;
+      const dx = pt.x - worldPivotX;
+      const dy = pt.y - worldPivotY;
+      const lx = dx / safeInvSqX;
+      const ly = (dy - lx * layer.skewY) / safeInvScY;
+      return {
+        x: localPivotX + lx,
+        y: localPivotY + ly,
+      };
+    };
+    const invIkDelta = (d: Vec2 | null | undefined): Vec2 | null | undefined => {
+      if (!d) return d;
+      const dx = d.x / safeInvSqX;
+      const dy = (d.y - dx * layer.skewY) / safeInvScY;
+      return { x: dx, y: dy };
+    };
+    const invIkOverrides: RiggedIKOverrides | null | undefined = opts.ikOverrides
+      ? {
+          handLeft: invIkPoint(opts.ikOverrides.handLeft),
+          handRight: invIkPoint(opts.ikOverrides.handRight),
+          footLeft: invIkPoint(opts.ikOverrides.footLeft),
+          footRight: invIkPoint(opts.ikOverrides.footRight),
+          headOffset: invIkDelta(opts.ikOverrides.headOffset),
+        }
+      : opts.ikOverrides;
+
+    const layerMorphWeights = isSecondaryLayer ? _sharedMorphWeightsHi : _sharedMorphWeightsLo;
+    const viewCorrPrev = layerMorphWeights[30];
+    const viewCorrNext = layerMorphWeights[31];
+    const useSingleViewWrap = isSingleView25D || (!hasFront && absYaw >= 6);
+    const psiEffRad = useSingleViewWrap ? clamp(internalViewYawRad * 0.45, -0.52, 0.52) : 0;
+    const layerMorphBank = cache?.getTurnaroundMorphBank?.(layer.angle, pack) ?? null;
 
     targetCtx.save();
     if (applyLayerAlpha) {
       targetCtx.globalAlpha *= layer.opacity;
     }
-    targetCtx.translate(localPivotX, localPivotY);
-    targetCtx.transform(effectiveSquashX, layer.skewY, 0, alignScaleY, 0, 0);
-    targetCtx.translate(-localPivotX, -localPivotY);
+    if (!hasConformingMesh) {
+      targetCtx.translate(localPivotX, localPivotY);
+      targetCtx.transform(effectiveSquashX, layer.skewY, 0, alignScaleY, 0, 0);
+      targetCtx.translate(-localPivotX, -localPivotY);
+    }
 
-    const rawAnchors = renderMultiLayerRiggedCharacter(targetCtx, pack, layerPose, layerBounds, {
+    type ExtendedRenderOpts = NonNullable<Parameters<typeof renderMultiLayerRiggedCharacter>[4]> & {
+      rootTransform?: Root25DTransform;
+      morphWeights?: Float32Array;
+      faceRuntimeBlock?: Float32Array;
+      viewCorrPrev?: number;
+      viewCorrNext?: number;
+      hasSingleViewWrap?: boolean;
+      psiEffRad?: number;
+      customMouthAtlasRects?: Partial<Record<CustomMouthKey, Float32Array>> | null;
+    };
+
+    const renderOpts: ExtendedRenderOpts = {
       boilTick: opts.boilTick,
       timeSec: opts.timeSec,
       nightLampPos: opts.nightLampPos
@@ -1615,60 +2417,30 @@ export function renderMasterRigCharacter(
       isReflection: opts.isReflection,
       emotion: hideFrontFace ? 'neutral' : opts.emotion,
       eyeLeadX: opts.eyeLeadX,
-      ikOverrides: opts.ikOverrides
-        ? {
-            handLeft: opts.ikOverrides.handLeft
-              ? { x: opts.ikOverrides.handLeft.x - offsetX, y: opts.ikOverrides.handLeft.y - offsetY }
-              : opts.ikOverrides.handLeft,
-            handRight: opts.ikOverrides.handRight
-              ? { x: opts.ikOverrides.handRight.x - offsetX, y: opts.ikOverrides.handRight.y - offsetY }
-              : opts.ikOverrides.handRight,
-            footLeft: opts.ikOverrides.footLeft
-              ? { x: opts.ikOverrides.footLeft.x - offsetX, y: opts.ikOverrides.footLeft.y - offsetY }
-              : opts.ikOverrides.footLeft,
-            footRight: opts.ikOverrides.footRight
-              ? { x: opts.ikOverrides.footRight.x - offsetX, y: opts.ikOverrides.footRight.y - offsetY }
-              : opts.ikOverrides.footRight,
-            headOffset: opts.ikOverrides.headOffset,
-          }
-        : opts.ikOverrides,
+      ikOverrides: invIkOverrides,
       klausLight: shiftedLight,
       forceCpuRaster: opts.forceCpuRaster,
       universalAction: opts.universalAction,
       customMouths: effectiveCustomMouths,
       suppressCheekBlush: true,
       yawDeg: innerYawDeg,
-    });
+      useGpuFacePipeline: opts.useGpuFacePipeline ?? hasConformingMesh,
+      hasGpuFaceMorphs: Boolean(layerMorphBank && layerMorphBank.headVertexCount > 0),
+      faceMorphBank: layerMorphBank,
+      facialActingState: actingState,
+      rootTransform: hasConformingMesh ? rootTransform : undefined,
+      morphWeights: layerMorphWeights,
+      faceRuntimeBlock: hasSharedFacialBlock ? _sharedFacialFrameF32 : undefined,
+      viewCorrPrev,
+      viewCorrNext,
+      hasSingleViewWrap: useSingleViewWrap,
+      psiEffRad,
+      customMouthAtlasRects: _packCustomMouthAuxState.get(pack)?.rects ?? primaryCustomRects,
+      layerFilter: opts.layerFilter,
+      backArmRegion: opts.backArmRegion,
+    };
 
-    const hasUploadedMouths = Boolean(
-      effectiveCustomMouths &&
-        (effectiveCustomMouths.closed ||
-          effectiveCustomMouths.A ||
-          effectiveCustomMouths.E ||
-          effectiveCustomMouths.O)
-    );
-    if (
-      !hideFrontFace &&
-      !opts.isReflection &&
-      (hasUploadedMouths || (layerPose.viseme !== 'closed' && layerPose.mouthOpen > 0.08))
-    ) {
-      const mScale = clamp(bounds.w / 245, 0.6, 1.6);
-      const mRot = layerPose.headTiltRad + layerPose.torsoLeanRad * 0.42;
-      drawCartoonMouth(
-        targetCtx,
-        rawAnchors.mouthScreen.x,
-        rawAnchors.mouthScreen.y,
-        mScale,
-        layerPose.viseme,
-        layerPose.mouthOpen,
-        mRot,
-        {
-          maskUnderlayColor: pack.faceFillColor,
-          hasDrawnMouth: pack.hasDrawnMouth,
-          customMouths: effectiveCustomMouths,
-        }
-      );
-    }
+    const rawAnchors = renderMultiLayerRiggedCharacter(targetCtx, pack, layerPose, layerBounds, renderOpts);
 
     targetCtx.restore();
 
@@ -1686,17 +2458,19 @@ export function renderMasterRigCharacter(
   };
 
   if (!hasTwoLayers || !blend.secondary) {
-    const anchors = drawSingleLayer(ctx, blend.primary, 0, 0, true);
+    const anchors = drawSingleLayer(ctx, blend.primary, 0, 0, true, false);
     return { anchors, blend };
   }
 
-  // Tight ROI around character bounds with generous margin for raised arms / props / foot stride
-  const marginX = Math.max(48, Math.ceil(bounds.w * 0.45));
-  const marginY = Math.max(48, Math.ceil(bounds.h * 0.35));
-  const roiX = Math.floor(bounds.x - marginX);
-  const roiY = Math.floor(bounds.y - marginY);
-  const roiW = Math.max(32, Math.min(2048, Math.ceil(bounds.w + marginX * 2)));
-  const roiH = Math.max(32, Math.min(2048, Math.ceil(bounds.h + marginY * 2)));
+  // Dynamic WebGL FBO / scratch ROI around character bounds (no 2048px clamp!)
+  const safeBoundsW = Number.isFinite(bounds.w) ? Math.max(1, bounds.w) : 256;
+  const safeBoundsH = Number.isFinite(bounds.h) ? Math.max(1, bounds.h) : 256;
+  const marginX = Math.max(48, Math.ceil(safeBoundsW * 0.45));
+  const marginY = Math.max(48, Math.ceil(safeBoundsH * 0.35));
+  const roiX = Math.floor((Number.isFinite(bounds.x) ? bounds.x : 0) - marginX);
+  const roiY = Math.floor((Number.isFinite(bounds.y) ? bounds.y : 0) - marginY);
+  const roiW = Math.max(32, Math.ceil(safeBoundsW + marginX * 2));
+  const roiH = Math.max(32, Math.ceil(safeBoundsH + marginY * 2));
 
   const loSurf = ensureScratchCanvas(_blendCanvasLo, roiW, roiH);
   const hiSurf = ensureScratchCanvas(_blendCanvasHi, roiW, roiH);
@@ -1712,8 +2486,8 @@ export function renderMasterRigCharacter(
     compSurf.ctx.clearRect(0, 0, roiW, roiH);
 
     // Render both layers at FULL alpha = 1.0 into isolated scratch buffers
-    const loAnchors = drawSingleLayer(loSurf.ctx, blend.primary, roiX, roiY, false);
-    const hiAnchors = drawSingleLayer(hiSurf.ctx, blend.secondary, roiX, roiY, false);
+    const loAnchors = drawSingleLayer(loSurf.ctx, blend.primary, roiX, roiY, false, false);
+    const hiAnchors = drawSingleLayer(hiSurf.ctx, blend.secondary, roiX, roiY, false, true);
 
     const wLo = blend.primary.opacity;
     const wHi = blend.secondary.opacity;
@@ -1745,8 +2519,8 @@ export function renderMasterRigCharacter(
   }
 
   // Headless spy-only fallback when no DOM/Canvas pixel buffer exists
-  const loAnchors = drawSingleLayer(ctx, blend.primary, 0, 0, true);
-  const hiAnchors = drawSingleLayer(ctx, blend.secondary, 0, 0, true);
+  const loAnchors = drawSingleLayer(ctx, blend.primary, 0, 0, true, false);
+  const hiAnchors = drawSingleLayer(ctx, blend.secondary, 0, 0, true, true);
   return {
     anchors: blendLiveAnchors(loAnchors, hiAnchors, blend.primary.opacity, blend.secondary.opacity),
     blend,

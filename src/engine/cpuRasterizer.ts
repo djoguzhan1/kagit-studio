@@ -17,19 +17,34 @@ import {
   dequantizeParityShadeByte,
   div255Exact,
   evaluatePolarCoRPoint2D,
+  evaluateStage3UnifiedPoint2D,
   quantizeParityShadeByte,
   resolveDistalHingePivotUV,
   resolveKlausLightParams,
   transformNormalCofactor2D,
+  unwrapAngleNear,
   type FlexibleKlausLightInput,
   type GpuBoneTransform2D,
   type ResolvedKlausLightParams,
+  type Stage3UnifiedPointParams,
+  type Stage3UnifiedPointResult,
 } from './renderParitySpec';
 import {
   getOrComputeCharacterSourcePixels,
   getOrComputeMiniAtlasPremulBytes,
 } from './webglResourcePool';
+import {
+  FACE_ARCHETYPE_FLAG_HAS_MOUTH_CAVITY_TILE,
+  FACE_ARCHETYPE_FLAG_HAS_SCLERA_TILES,
+  FACE_ARCHETYPE_FLAG_IS_LED_VISOR,
+  FACE_ARCHETYPE_FLAG_IS_RIGID_MECHANICAL,
+  FACE_ARCHETYPE_FLAG_IS_SUNGLASSES,
+  FACE_ARCHETYPE_FLAG_IS_TRANSPARENT_LINEART,
+  LID_MEET_Y_80_20,
+} from './facialActingEngine';
 import type { ConformingSkinnedMesh } from './conformingMeshEngine';
+import type { FaceAuxAtlasData } from './eyeLayerInpaint';
+import type { FaceBlendshapeBank } from './faceBlendshapeEngine';
 
 export interface KlausLightConfig {
   /** Normalized horizontal light direction (-1 = left, +1 = right) */
@@ -53,6 +68,39 @@ export interface KlausLightConfig {
   shadowTint?: readonly [number, number, number] | readonly [number, number, number, number];
 }
 
+export interface FaceRuntimeCpuParams {
+  morphWeights?: Float32Array | ArrayLike<number> | null;
+  faceMorphBank?: FaceBlendshapeBank | null;
+  cpuBasisTable?: Float32Array | null;
+  gazeShiftUV?: ArrayLike<number> | null;
+  auxAtlas?: FaceAuxAtlasData | null;
+  faceAuxAtlas?: FaceAuxAtlasData | null;
+  eyeIrisAtlasRect?: readonly (ArrayLike<number> | null | undefined)[] | null;
+  eyeScleraAtlasRect?: readonly (ArrayLike<number> | null | undefined)[] | null;
+  mouthCavAtlasRect?: ArrayLike<number> | null;
+  eyeBoxL?: ArrayLike<number> | null;
+  eyeBoxR?: ArrayLike<number> | null;
+  mouthBoxRest?: ArrayLike<number> | null;
+  cranialSquash?: ArrayLike<number> | null;
+  headCenterV?: number;
+  headRadiusV?: number;
+  headTurnState?: ArrayLike<number> | null;
+  wrapRadiusV?: number;
+  wrapDepthScale?: number;
+  visorBox?: ArrayLike<number> | null;
+  faceFxParams?: ArrayLike<number> | null;
+  archetypeFlags?: number;
+  mouthRealityMode?: number;
+  eyeCount?: number;
+  backHeadFillColor?: ArrayLike<number> | null;
+  facialFrameBlockF32?: Float32Array | null;
+  facialFrameBlockU32?: Uint32Array | null;
+  hasSingleViewWrap?: boolean;
+  isRigidMechanical?: boolean;
+  isTransparentLineart?: boolean;
+  useCallerPositions?: boolean;
+}
+
 export interface CpuRasterOptions {
   mirroredOrder?: boolean;
   mirrorAxisX?: number | null;
@@ -68,6 +116,12 @@ export interface CpuRasterOptions {
   bilinear?: boolean;
   /** Optional row stride in pixels when rasterizing into a sub-rectangle of a larger scratch buffer */
   rowStride?: number;
+  /** Optional Stage 3/4 facial acting runtime parameters (`FC-12`, `PSNR >= 42 dB`) */
+  faceRuntime?: FaceRuntimeCpuParams | null;
+  /** Optional Z-bucket limb isolation filter (defaults to `'all'`) */
+  layerFilter?: 'all' | 'arm_back' | 'body_no_arms' | 'arm_front';
+  /** Optional explicit back-arm region ID (`2: arm_l`, `3: arm_r`) */
+  backArmRegion?: 2 | 3;
 }
 
 const IS_LITTLE_ENDIAN = (() => {
@@ -108,6 +162,8 @@ let _vScreenX = new Float32Array(2048);
 let _vScreenY = new Float32Array(2048);
 let _vShade = new Float32Array(2048);
 let _vJac = new Float32Array(2048 * 4); // [j00, j01, j10, j11] per vertex
+let _vMorphDu = new Float32Array(2048);
+let _vMorphDv = new Float32Array(2048);
 let _haloCopyRgba = new Uint8ClampedArray(512 * 512 * 4);
 let _scratchOutRgba = new Uint8ClampedArray(512 * 512 * 4);
 let _cachedImgData: ImageData | null = null;
@@ -128,9 +184,130 @@ const _klausScratch: ResolvedKlausLightParams = {
 };
 const _corOut = { x: 0, y: 0, j00: 1, j01: 0, j10: 0, j11: 1 };
 const _shOut = { x: 0, y: 0, j00: 1, j01: 0, j10: 0, j11: 1 };
+const _stage3Out: Stage3UnifiedPointResult = {
+  x: 0,
+  y: 0,
+  j00: 1,
+  j01: 0,
+  j10: 0,
+  j11: 1,
+  faceU: 0,
+  faceV: 0,
+  morphDeltaU: 0,
+  morphDeltaV: 0,
+  faceDetJ: 1,
+  morphDampScale: 1,
+};
+const _stage3ShOut: Stage3UnifiedPointResult = {
+  x: 0,
+  y: 0,
+  j00: 1,
+  j01: 0,
+  j10: 0,
+  j11: 1,
+  faceU: 0,
+  faceV: 0,
+  morphDeltaU: 0,
+  morphDeltaV: 0,
+  faceDetJ: 1,
+  morphDampScale: 1,
+};
+const _stage3Params: Stage3UnifiedPointParams = {
+  restU: 0,
+  restV: 0,
+  drawW: 1,
+  drawH: 1,
+  hasValidCor: false,
+  corPxX: 0,
+  corPxY: 0,
+  bones: [],
+  b0: 0,
+  b1: 0,
+  b2: 0,
+  b3: 0,
+  w0: 0,
+  w1: 0,
+  w2: 0,
+  w3: 0,
+  b4: 0,
+  b5: 0,
+  b6: 0,
+  b7: 0,
+  w4: 0,
+  w5: 0,
+  w6: 0,
+  w7: 0,
+};
+const _boneThetaTmp = new Float32Array(64);
 const _nrmOut = { nx: 0, ny: 0, nz: 1 };
 const _texSample = { pr: 0, pg: 0, pb: 0, sa: 0 };
+const _auxSample = { pr: 0, pg: 0, pb: 0, sa: 0 };
+const _lidSkinSample = { pr: 0, pg: 0, pb: 0, sa: 0 };
 const _nrmSample = { nr: 128, ng: 128, nb: 255 };
+
+interface ResolvedFaceRuntime {
+  auxPremul: Uint8Array | null;
+  auxW: number;
+  auxH: number;
+  gazeU: number;
+  gazeV: number;
+  irisSquashX: number;
+  irisSquashY: number;
+  eyeBoxL: Float32Array;
+  eyeBoxR: Float32Array;
+  mouthBox: Float32Array;
+  eyeIrisRects: Float32Array; // 16 floats (4 x 4)
+  eyeScleraRects: Float32Array; // 16 floats (4 x 4)
+  mouthCavRect: Float32Array; // 4 floats
+  backHeadFill: Float32Array; // 4 floats [r01, g01, b01, a01]
+  visorBox: Float32Array; // 4 floats [cx, cy, halfW, halfH]
+  blinkL: number;
+  blinkR: number;
+  lidMeetY: number;
+  eqEnergy: number;
+  mechJawEnergy: number;
+  visorCornerR: number;
+  eyeCount: number;
+  mouthRealityMode: number;
+  isRigidMechanical: boolean;
+  isTransparentLineart: boolean;
+  isSunglasses: boolean;
+  isLedVisor: boolean;
+  hasScleraTiles: boolean;
+  hasMouthCavityTile: boolean;
+}
+
+const _resolvedFaceRt: ResolvedFaceRuntime = {
+  auxPremul: null,
+  auxW: 0,
+  auxH: 0,
+  gazeU: 0,
+  gazeV: 0,
+  irisSquashX: 1,
+  irisSquashY: 1,
+  eyeBoxL: new Float32Array(4),
+  eyeBoxR: new Float32Array(4),
+  mouthBox: new Float32Array(4),
+  eyeIrisRects: new Float32Array(16),
+  eyeScleraRects: new Float32Array(16),
+  mouthCavRect: new Float32Array(4),
+  backHeadFill: new Float32Array(4),
+  visorBox: new Float32Array(4),
+  blinkL: 0,
+  blinkR: 0,
+  lidMeetY: LID_MEET_Y_80_20,
+  eqEnergy: 0,
+  mechJawEnergy: 0,
+  visorCornerR: 0,
+  eyeCount: 2,
+  mouthRealityMode: 0,
+  isRigidMechanical: false,
+  isTransparentLineart: false,
+  isSunglasses: false,
+  isLedVisor: false,
+  hasScleraTiles: false,
+  hasMouthCavityTile: false,
+};
 
 const _boundaryEdgeCache = new WeakMap<
   ConformingSkinnedMesh,
@@ -217,7 +394,199 @@ function ensureVertexScratch(vCount: number): void {
     _vScreenY = new Float32Array(cap);
     _vShade = new Float32Array(cap);
     _vJac = new Float32Array(cap * 4);
+    _vMorphDu = new Float32Array(cap);
+    _vMorphDv = new Float32Array(cap);
   }
+}
+
+function copyRect4FromSources(
+  dst: Float32Array,
+  dstOff: number,
+  primary: ArrayLike<number> | null | undefined,
+  secondary: ArrayLike<number> | null | undefined,
+  f32: Float32Array | null,
+  f32Off: number
+): void {
+  if (primary && primary.length >= 4) {
+    dst[dstOff] = Number.isFinite(primary[0]) ? primary[0] : 0;
+    dst[dstOff + 1] = Number.isFinite(primary[1]) ? primary[1] : 0;
+    dst[dstOff + 2] = Number.isFinite(primary[2]) ? primary[2] : 0;
+    dst[dstOff + 3] = Number.isFinite(primary[3]) ? primary[3] : 0;
+  } else if (f32 && f32.length >= f32Off + 4) {
+    dst[dstOff] = f32[f32Off];
+    dst[dstOff + 1] = f32[f32Off + 1];
+    dst[dstOff + 2] = f32[f32Off + 2];
+    dst[dstOff + 3] = f32[f32Off + 3];
+  } else if (secondary && secondary.length >= 4) {
+    dst[dstOff] = Number.isFinite(secondary[0]) ? secondary[0] : 0;
+    dst[dstOff + 1] = Number.isFinite(secondary[1]) ? secondary[1] : 0;
+    dst[dstOff + 2] = Number.isFinite(secondary[2]) ? secondary[2] : 0;
+    dst[dstOff + 3] = Number.isFinite(secondary[3]) ? secondary[3] : 0;
+  } else {
+    dst[dstOff] = 0;
+    dst[dstOff + 1] = 0;
+    dst[dstOff + 2] = 0;
+    dst[dstOff + 3] = 0;
+  }
+}
+
+let _cachedFaceF32Buf: ArrayBufferLike | null = null;
+let _cachedFaceF32Off = -1;
+let _cachedFaceU32View: Uint32Array | null = null;
+
+function clamp01Scalar(v: number): number {
+  return v <= 0 ? 0 : v >= 1 ? 1 : v;
+}
+
+function smoothstepScalar(edge0: number, edge1: number, x: number): number {
+  const t = clamp01Scalar((x - edge0) / Math.max(1e-6, edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+function resolveFaceRuntimeZeroGC(
+  rt: FaceRuntimeCpuParams,
+  mesh: ConformingSkinnedMesh
+): ResolvedFaceRuntime {
+  const f32 = rt.facialFrameBlockF32 ?? null;
+  const hasF32 = Boolean(f32 && f32.length >= 112);
+  let u32: Uint32Array | null = rt.facialFrameBlockU32 ?? null;
+  if (!u32 && f32 && f32.length >= 116) {
+    if (
+      _cachedFaceF32Buf !== f32.buffer ||
+      _cachedFaceF32Off !== f32.byteOffset ||
+      !_cachedFaceU32View
+    ) {
+      _cachedFaceF32Buf = f32.buffer;
+      _cachedFaceF32Off = f32.byteOffset;
+      _cachedFaceU32View = new Uint32Array(
+        f32.buffer,
+        f32.byteOffset,
+        Math.min(128, f32.length)
+      );
+    }
+    u32 = _cachedFaceU32View;
+  }
+
+  const auxAtlas = rt.auxAtlas ?? rt.faceAuxAtlas ?? mesh.faceAuxAtlas ?? null;
+  _resolvedFaceRt.auxPremul = auxAtlas ? auxAtlas.atlasPremulRgba : null;
+  _resolvedFaceRt.auxW = auxAtlas ? auxAtlas.atlasW : 0;
+  _resolvedFaceRt.auxH = auxAtlas ? auxAtlas.atlasH : 0;
+
+  const gaze = rt.gazeShiftUV;
+  _resolvedFaceRt.gazeU =
+    gaze && gaze.length >= 2 ? gaze[0] : hasF32 ? f32![32] : 0;
+  _resolvedFaceRt.gazeV =
+    gaze && gaze.length >= 2 ? gaze[1] : hasF32 ? f32![33] : 0;
+  _resolvedFaceRt.irisSquashX =
+    gaze && gaze.length >= 4 && gaze[2] > 0 ? gaze[2] : hasF32 && f32![34] > 0 ? f32![34] : 1;
+  _resolvedFaceRt.irisSquashY =
+    gaze && gaze.length >= 4 && gaze[3] > 0 ? gaze[3] : hasF32 && f32![35] > 0 ? f32![35] : 1;
+
+  copyRect4FromSources(_resolvedFaceRt.eyeBoxL, 0, rt.eyeBoxL, auxAtlas?.eyeBoxL, f32, 36);
+  copyRect4FromSources(_resolvedFaceRt.eyeBoxR, 0, rt.eyeBoxR, auxAtlas?.eyeBoxR, f32, 40);
+  copyRect4FromSources(_resolvedFaceRt.mouthBox, 0, rt.mouthBoxRest, auxAtlas?.mouthBoxRest, f32, 44);
+
+  for (let k = 0; k < 4; k++) {
+    copyRect4FromSources(
+      _resolvedFaceRt.eyeIrisRects,
+      k * 4,
+      rt.eyeIrisAtlasRect ? rt.eyeIrisAtlasRect[k] : null,
+      auxAtlas ? auxAtlas.eyeIrisAtlasRect[k] : null,
+      f32,
+      48 + k * 4
+    );
+    copyRect4FromSources(
+      _resolvedFaceRt.eyeScleraRects,
+      k * 4,
+      rt.eyeScleraAtlasRect ? rt.eyeScleraAtlasRect[k] : null,
+      auxAtlas ? auxAtlas.eyeScleraAtlasRect[k] : null,
+      f32,
+      64 + k * 4
+    );
+  }
+  copyRect4FromSources(
+    _resolvedFaceRt.mouthCavRect,
+    0,
+    rt.mouthCavAtlasRect,
+    auxAtlas?.mouthCavAtlasRect,
+    f32,
+    80
+  );
+
+  const bg = rt.backHeadFillColor;
+  if (bg && bg.length >= 4) {
+    _resolvedFaceRt.backHeadFill[0] = bg[0];
+    _resolvedFaceRt.backHeadFill[1] = bg[1];
+    _resolvedFaceRt.backHeadFill[2] = bg[2];
+    _resolvedFaceRt.backHeadFill[3] = bg[3];
+  } else if (hasF32) {
+    _resolvedFaceRt.backHeadFill[0] = f32![96];
+    _resolvedFaceRt.backHeadFill[1] = f32![97];
+    _resolvedFaceRt.backHeadFill[2] = f32![98];
+    _resolvedFaceRt.backHeadFill[3] = f32![99];
+  } else if (mesh.facialProfile?.stylePalette.backHeadFillRgba) {
+    const p = mesh.facialProfile.stylePalette.backHeadFillRgba;
+    const isTrans = Boolean(rt.isTransparentLineart ?? mesh.facialProfile.isTransparentLineart);
+    _resolvedFaceRt.backHeadFill[0] = isTrans ? 0 : p[0] / 255;
+    _resolvedFaceRt.backHeadFill[1] = isTrans ? 0 : p[1] / 255;
+    _resolvedFaceRt.backHeadFill[2] = isTrans ? 0 : p[2] / 255;
+    _resolvedFaceRt.backHeadFill[3] = isTrans ? 0 : p[3] / 255;
+  } else {
+    _resolvedFaceRt.backHeadFill.fill(0);
+  }
+
+  copyRect4FromSources(_resolvedFaceRt.visorBox, 0, rt.visorBox, null, f32, 100);
+
+  const fx = rt.faceFxParams;
+  _resolvedFaceRt.blinkL = fx && fx.length >= 1 ? fx[0] : hasF32 ? f32![104] : 0;
+  _resolvedFaceRt.blinkR = fx && fx.length >= 2 ? fx[1] : hasF32 ? f32![105] : _resolvedFaceRt.blinkL;
+  _resolvedFaceRt.lidMeetY =
+    fx && fx.length >= 3 && fx[2] > 0 ? fx[2] : hasF32 && f32![106] > 0 ? f32![106] : LID_MEET_Y_80_20;
+  _resolvedFaceRt.eqEnergy = fx && fx.length >= 4 ? fx[3] : hasF32 ? f32![107] : 0;
+  _resolvedFaceRt.mechJawEnergy = fx && fx.length >= 5 ? fx[4] : hasF32 ? f32![108] : 0;
+  _resolvedFaceRt.visorCornerR =
+    fx && fx.length >= 6
+      ? fx[5]
+      : rt.visorBox && rt.visorBox.length >= 5
+        ? rt.visorBox[4]
+        : hasF32
+          ? f32![109]
+          : mesh.facialProfile?.visorBoxUV?.cornerR ?? 0;
+
+  const hasU32 = Boolean(u32 && u32.length >= 116);
+  const flags =
+    rt.archetypeFlags !== undefined ? rt.archetypeFlags : hasU32 ? u32![115] : 0;
+  _resolvedFaceRt.eyeCount =
+    rt.eyeCount !== undefined ? rt.eyeCount : hasU32 ? u32![113] : mesh.facialProfile?.capability.eyeCount ?? 2;
+  _resolvedFaceRt.mouthRealityMode =
+    rt.mouthRealityMode !== undefined ? rt.mouthRealityMode : hasU32 ? u32![114] : 0;
+  _resolvedFaceRt.isRigidMechanical = Boolean(
+    rt.isRigidMechanical ??
+      ((flags & FACE_ARCHETYPE_FLAG_IS_RIGID_MECHANICAL) !== 0 || mesh.isRigidMechanical)
+  );
+  _resolvedFaceRt.isTransparentLineart = Boolean(
+    rt.isTransparentLineart ??
+      ((flags & FACE_ARCHETYPE_FLAG_IS_TRANSPARENT_LINEART) !== 0 ||
+        mesh.facialProfile?.isTransparentLineart)
+  );
+  _resolvedFaceRt.isSunglasses =
+    (flags & FACE_ARCHETYPE_FLAG_IS_SUNGLASSES) !== 0 ||
+    mesh.facialProfile?.eyewearType === 'sunglasses';
+  _resolvedFaceRt.isLedVisor =
+    (flags & FACE_ARCHETYPE_FLAG_IS_LED_VISOR) !== 0 ||
+    mesh.facialProfile?.capability.eyeCapability === 'led_visor';
+  _resolvedFaceRt.hasScleraTiles = Boolean(
+    (flags & FACE_ARCHETYPE_FLAG_HAS_SCLERA_TILES) !== 0 ||
+      auxAtlas?.hasScleraTiles ||
+      _resolvedFaceRt.eyeScleraRects[2] > 0
+  );
+  _resolvedFaceRt.hasMouthCavityTile = Boolean(
+    (flags & FACE_ARCHETYPE_FLAG_HAS_MOUTH_CAVITY_TILE) !== 0 ||
+      auxAtlas?.hasMouthCavityTile ||
+      _resolvedFaceRt.mouthCavRect[2] > 0
+  );
+
+  return _resolvedFaceRt;
 }
 
 /**
@@ -457,6 +826,301 @@ interface TriangleRasterContext {
   cw: number;
   ch: number;
   stride: number;
+  faceRt: ResolvedFaceRuntime | null;
+}
+
+function sampleFacialFragmentPremul255(
+  rc: TriangleRasterContext,
+  facePartRole: number,
+  sampleU: number,
+  sampleV: number
+): void {
+  const rt = rc.faceRt;
+  if (!rt) {
+    sampleBilinearPremul255(
+      rc.texRgba,
+      rc.texPremul,
+      rc.texW,
+      rc.texH,
+      sampleU,
+      sampleV,
+      rc.useBilinear,
+      _texSample
+    );
+    return;
+  }
+
+  // role === 5: BACK_SHELL_HEAD (`u_backHeadFillColor`; `[0,0,0,0]` on transparent_lineart!)
+  if (facePartRole === 5) {
+    const a = rt.backHeadFill[3] * 255;
+    if (a < 0.5) {
+      _texSample.pr = 0;
+      _texSample.pg = 0;
+      _texSample.pb = 0;
+      _texSample.sa = 0;
+      return;
+    }
+    _texSample.sa = a;
+    _texSample.pr = rt.backHeadFill[0] * a;
+    _texSample.pg = rt.backHeadFill[1] * a;
+    _texSample.pb = rt.backHeadFill[2] * a;
+    return;
+  }
+
+  // role === 3: MOUTH_CAVITY (`v_uv = a_restUV + morphDeltaUV` into `u_mouthCavAtlasRect`)
+  if (facePartRole === 3) {
+    if (rt.mouthRealityMode === 2) {
+      _texSample.pr = 0;
+      _texSample.pg = 0;
+      _texSample.pb = 0;
+      _texSample.sa = 0;
+      return;
+    }
+    const mInvW = rt.mouthBox[2];
+    const mInvH = rt.mouthBox[3];
+    const mRectScaleU = rt.mouthCavRect[2];
+    const mRectScaleV = rt.mouthCavRect[3];
+    if (
+      rt.hasMouthCavityTile &&
+      rt.auxPremul &&
+      rt.auxW > 0 &&
+      rt.auxH > 0 &&
+      mInvW > 0 &&
+      mInvH > 0 &&
+      mRectScaleU > 0 &&
+      mRectScaleV > 0
+    ) {
+      const mLocalU = (sampleU - rt.mouthBox[0]) * mInvW + 0.5;
+      const mLocalV = (sampleV - rt.mouthBox[1]) * mInvH + 0.5;
+      if (mLocalU < 0 || mLocalU > 1 || mLocalV < 0 || mLocalV > 1) {
+        _texSample.pr = 0;
+        _texSample.pg = 0;
+        _texSample.pb = 0;
+        _texSample.sa = 0;
+        return;
+      }
+      const mu = rt.mouthCavRect[0] + mLocalU * mRectScaleU;
+      const mv = rt.mouthCavRect[1] + mLocalV * mRectScaleV;
+      sampleBilinearPremul255(
+        rt.auxPremul,
+        rt.auxPremul,
+        rt.auxW,
+        rt.auxH,
+        mu,
+        mv,
+        rc.useBilinear,
+        _texSample
+      );
+      return;
+    }
+  }
+
+  // role === 1 / 2: EYE_SOCKET_L / EYE_SOCKET_R (`SCLERA` at fixed `v_uv` + `IRIS` at `v_uv - gazeOffsetUV` + 80/20 lid curve)
+  if (
+    (facePartRole === 1 || facePartRole === 2) &&
+    !rt.isSunglasses &&
+    !rt.isLedVisor &&
+    rt.auxPremul &&
+    rt.auxW > 0 &&
+    rt.auxH > 0
+  ) {
+    const slotIdx = facePartRole === 1 ? 0 : 1;
+    const eyeBox = facePartRole === 1 ? rt.eyeBoxL : rt.eyeBoxR;
+    const ebCx = eyeBox[0];
+    const ebCy = eyeBox[1];
+    const ebInvW = eyeBox[2];
+    const ebInvH = eyeBox[3];
+    const scOff = slotIdx * 4;
+    const scU0 = rt.eyeScleraRects[scOff];
+    const scV0 = rt.eyeScleraRects[scOff + 1];
+    const scUScale = rt.eyeScleraRects[scOff + 2];
+    const scVScale = rt.eyeScleraRects[scOff + 3];
+    const irU0 = rt.eyeIrisRects[scOff];
+    const irV0 = rt.eyeIrisRects[scOff + 1];
+    const irUScale = rt.eyeIrisRects[scOff + 2];
+    const irVScale = rt.eyeIrisRects[scOff + 3];
+
+    if (
+      ebInvW > 0 &&
+      ebInvH > 0 &&
+      ((scUScale > 0 && scVScale > 0) || (irUScale > 0 && irVScale > 0))
+    ) {
+      const localU = (sampleU - ebCx) * ebInvW + 0.5;
+      const localV = (sampleV - ebCy) * ebInvH + 0.5;
+      const ex = (localU - 0.5) * 2.0;
+      const ey = (localV - 0.5) * 2.0;
+
+      // 1) Sample SCLERA at fixed v_uv (0 alpha on transparent_lineart!)
+      if (!rt.isTransparentLineart && rt.hasScleraTiles && scUScale > 0 && scVScale > 0) {
+        const su = scU0 + clamp01Scalar(localU) * scUScale;
+        const sv = scV0 + clamp01Scalar(localV) * scVScale;
+        sampleBilinearPremul255(
+          rt.auxPremul,
+          rt.auxPremul,
+          rt.auxW,
+          rt.auxH,
+          su,
+          sv,
+          rc.useBilinear,
+          _texSample
+        );
+      } else {
+        _texSample.pr = 0;
+        _texSample.pg = 0;
+        _texSample.pb = 0;
+        _texSample.sa = 0;
+      }
+
+      // 2) Sample IRIS at v_uv - gazeOffsetUV with spherical squash, clipped to eyeBox
+      if (irUScale > 0 && irVScale > 0 && ex * ex + ey * ey <= 1.25) {
+        const gLocalU = ((sampleU - rt.gazeU - ebCx) / Math.max(0.5, rt.irisSquashX)) * ebInvW + 0.5;
+        const gLocalV = ((sampleV - rt.gazeV - ebCy) / Math.max(0.5, rt.irisSquashY)) * ebInvH + 0.5;
+        if (gLocalU >= 0 && gLocalU <= 1 && gLocalV >= 0 && gLocalV <= 1) {
+          const iu = irU0 + gLocalU * irUScale;
+          const iv = irV0 + gLocalV * irVScale;
+          sampleBilinearPremul255(
+            rt.auxPremul,
+            rt.auxPremul,
+            rt.auxW,
+            rt.auxH,
+            iu,
+            iv,
+            rc.useBilinear,
+            _auxSample
+          );
+          const ia = _auxSample.sa / 255;
+          if (ia > 1e-4) {
+            const invIa = 1 - ia;
+            _texSample.pr = _auxSample.pr + _texSample.pr * invIa;
+            _texSample.pg = _auxSample.pg + _texSample.pg * invIa;
+            _texSample.pb = _auxSample.pb + _texSample.pb * invIa;
+            _texSample.sa = _auxSample.sa + _texSample.sa * invIa;
+          }
+        }
+      }
+
+      // 3) 80/20 asymmetric lid curtain (y_meet = +0.60)
+      const blink = facePartRole === 1 ? rt.blinkL : rt.blinkR;
+      if (blink > 0.01) {
+        const yMeet = rt.lidMeetY;
+        const yUpper = -1.05 + blink * (yMeet + 1.05);
+        const yLower = 1.05 - blink * (1.05 - yMeet);
+        const lidCurve = 0.08 * (1 - Math.min(1, ex * ex));
+        const yUpperEff = yUpper - lidCurve;
+        const yLowerEff = yLower + lidCurve * 0.5;
+        const dUpper = yUpperEff - ey;
+        const dLower = ey - yLowerEff;
+        const dLid = dUpper > dLower ? dUpper : dLower;
+        const lidCov = smoothstepScalar(-0.08, 0.08, dLid);
+
+        if (lidCov > 0.005) {
+          if (rt.isTransparentLineart) {
+            // transparent_lineart: alpha=0 sclera parity; draw crisp ink lash line only
+            const distEdge = Math.abs(ey - yUpperEff);
+            const strokeCov =
+              (1 - smoothstepScalar(0.04, 0.14, distEdge)) * Math.min(1, blink * 3.0);
+            const keepEye = 1 - lidCov;
+            const inkA = 255 * strokeCov;
+            _texSample.pr = _texSample.pr * keepEye + 24 * strokeCov;
+            _texSample.pg = _texSample.pg * keepEye + 22 * strokeCov;
+            _texSample.pb = _texSample.pb * keepEye + 22 * strokeCov;
+            _texSample.sa = Math.min(255, _texSample.sa * keepEye + inkA);
+          } else {
+            sampleBilinearPremul255(
+              rt.auxPremul,
+              rt.auxPremul,
+              rt.auxW,
+              rt.auxH,
+              scU0 + 0.5 * scUScale,
+              scV0 + 0.04 * scVScale,
+              rc.useBilinear,
+              _lidSkinSample
+            );
+            let lidR = 240;
+            let lidG = 212;
+            let lidB = 188;
+            let lidA = 255;
+            if (_lidSkinSample.sa >= 24) {
+              const invLidA = 255 / _lidSkinSample.sa;
+              lidR = Math.min(255, _lidSkinSample.pr * invLidA);
+              lidG = Math.min(255, _lidSkinSample.pg * invLidA);
+              lidB = Math.min(255, _lidSkinSample.pb * invLidA);
+              lidA = _lidSkinSample.sa;
+            } else if (rt.backHeadFill[3] > 0.1) {
+              lidR = rt.backHeadFill[0] * 255;
+              lidG = rt.backHeadFill[1] * 255;
+              lidB = rt.backHeadFill[2] * 255;
+              lidA = rt.backHeadFill[3] * 255;
+            }
+            const distEdge = Math.abs(ey - yUpperEff);
+            const lashMix = (1 - smoothstepScalar(0.03, 0.12, distEdge)) * Math.min(1, blink * 2.5);
+            const effR = lidR * (1 - lashMix) + 26 * lashMix;
+            const effG = lidG * (1 - lashMix) + 22 * lashMix;
+            const effB = lidB * (1 - lashMix) + 24 * lashMix;
+            const lidPremulA = lidA / 255;
+            const invCov = 1 - lidCov;
+            _texSample.pr = _texSample.pr * invCov + effR * lidPremulA * lidCov;
+            _texSample.pg = _texSample.pg * invCov + effG * lidPremulA * lidCov;
+            _texSample.pb = _texSample.pb * invCov + effB * lidPremulA * lidCov;
+            _texSample.sa = _texSample.sa * invCov + lidA * lidCov;
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  // Default u_tex sample
+  sampleBilinearPremul255(
+    rc.texRgba,
+    rc.texPremul,
+    rc.texW,
+    rc.texH,
+    sampleU,
+    sampleV,
+    rc.useBilinear,
+    _texSample
+  );
+
+  // isRigidMechanical visorSDF CRT blink & eq_vent parity (`A4`)
+  if (rt.isRigidMechanical && rt.isLedVisor && rt.visorBox[2] > 0 && rt.visorBox[3] > 0) {
+    const vCx = rt.visorBox[0];
+    const vCy = rt.visorBox[1];
+    const vHalfW = rt.visorBox[2];
+    const vHalfH = rt.visorBox[3];
+    const cr = Math.min(rt.visorCornerR, Math.min(vHalfW, vHalfH));
+    const dx = Math.abs(sampleU - vCx) - (vHalfW - cr);
+    const dy = Math.abs(sampleV - vCy) - (vHalfH - cr);
+    const ox = dx > 0 ? dx : 0;
+    const oy = dy > 0 ? dy : 0;
+    const m = dx > dy ? dx : dy;
+    const sdf = Math.hypot(ox, oy) + (m < 0 ? m : 0) - cr;
+
+    if (sdf <= 0 && _texSample.sa >= 4) {
+      const vx = (sampleU - vCx) / Math.max(1e-4, vHalfW);
+      const vy = (sampleV - vCy) / Math.max(1e-4, vHalfH);
+      const blink = vx < 0 ? rt.blinkL : rt.blinkR;
+      if (vy < 0.25 && blink > 0.02) {
+        const openHalf = Math.max(0.06, (1 - blink) * 0.42);
+        const distEyeCenter = Math.abs(vy + 0.22);
+        if (distEyeCenter > openHalf) {
+          const atten = 0.22;
+          _texSample.pr = _texSample.pr * atten + 18 * (1 - atten) * (_texSample.sa / 255);
+          _texSample.pg = _texSample.pg * atten + 22 * (1 - atten) * (_texSample.sa / 255);
+          _texSample.pb = _texSample.pb * atten + 32 * (1 - atten) * (_texSample.sa / 255);
+        }
+      } else if (vy >= 0.25 && rt.eqEnergy > 0.02) {
+        const barPhase = Math.abs((((vx + 0.7) * 3.5) % 1 + 1) % 1 - 0.5);
+        const barH = Math.abs(vy - 0.55);
+        if (barPhase < 0.28 && barH < rt.eqEnergy * 0.35) {
+          const boost = 1 + rt.eqEnergy * 0.45;
+          _texSample.pr = Math.min(_texSample.sa, _texSample.pr * boost);
+          _texSample.pg = Math.min(_texSample.sa, _texSample.pg * boost);
+          _texSample.pb = Math.min(_texSample.sa, _texSample.pb * boost);
+        }
+      }
+    }
+  }
 }
 
 function rasterizeSingleTriangle(
@@ -490,7 +1154,8 @@ function rasterizeSingleTriangle(
   j11_2In: number,
   bEdge0In = 0,
   bEdge1In = 0,
-  bEdge2In = 0
+  bEdge2In = 0,
+  facePartRole = 0
 ): number {
   let x0 = x0In;
   let y0 = y0In;
@@ -743,16 +1408,20 @@ function rasterizeSingleTriangle(
             }
           }
         }
-        sampleBilinearPremul255(
-          rc.texRgba,
-          rc.texPremul,
-          rc.texW,
-          rc.texH,
-          sampleU,
-          sampleV,
-          rc.useBilinear,
-          _texSample
-        );
+        if (rc.faceRt) {
+          sampleFacialFragmentPremul255(rc, facePartRole, sampleU, sampleV);
+        } else {
+          sampleBilinearPremul255(
+            rc.texRgba,
+            rc.texPremul,
+            rc.texW,
+            rc.texH,
+            sampleU,
+            sampleV,
+            rc.useBilinear,
+            _texSample
+          );
+        }
         const rawSaFloat = _texSample.sa;
         const saFloat = rawSaFloat * covScale;
         if (rawSaFloat >= alphaDiscard && saFloat >= 0.5) {
@@ -927,6 +1596,8 @@ export function rasterizeSkinnedMeshToRgba(
   ensureVertexScratch(vCount);
 
   const isMirrored = Boolean(opts?.mirroredOrder);
+  const layerFilter = opts?.layerFilter ?? 'all';
+  const isArmOnly = layerFilter === 'arm_back' || layerFilter === 'arm_front';
   const tris = isMirrored && mesh.trianglesMirrored ? mesh.trianglesMirrored : mesh.triangles;
   const rawShade = isMirrored && mesh.vertexShadeMirrored ? mesh.vertexShadeMirrored : mesh.vertexShade;
   const isRefl = Boolean(opts?.isReflection);
@@ -938,6 +1609,8 @@ export function rasterizeSkinnedMeshToRgba(
   const normalRgba = resolvedKlaus ? (opts?.normalRgba ?? null) : null;
   const hasKlaus = Boolean(resolvedKlaus && normalRgba && normalRgba.length >= sw * sh * 4);
 
+  const resolvedFaceRt = opts?.faceRuntime ? resolveFaceRuntimeZeroGC(opts.faceRuntime, mesh) : null;
+
   const gpuBones = opts?.gpuBones;
   const bounds = opts?.bounds;
   const hasBones = Boolean(gpuBones && gpuBones.length > 0);
@@ -946,12 +1619,70 @@ export function rasterizeSkinnedMeshToRgba(
   const hasCor = Boolean(corUV && corUV.length >= vCount * 2);
   const bIdx = mesh.boneIndices;
   const bWt = mesh.boneWeights;
+  const bIdx2 = mesh.boneIndices2;
+  const bWt2 = mesh.boneWeights2;
+  const hasK8 = Boolean(bIdx2 && bWt2 && bIdx2.length >= vCount * 4 && bWt2.length >= vCount * 4);
+  const faceMeta = mesh.faceMetaUint16;
+  const hasFaceMeta = Boolean(faceMeta && faceMeta.length >= vCount * 2);
+  const psdData = mesh.psdDataFloat32;
+  const hasPsdData = Boolean(psdData && psdData.length >= vCount * 4);
   const shLPivX = (mesh.bones[3]?.start.x ?? 0.35) * (bounds?.w ?? sw);
   const shLPivY = (mesh.bones[3]?.start.y ?? 0.35) * (bounds?.h ?? sh);
   const shRPivX = (mesh.bones[5]?.start.x ?? 0.65) * (bounds?.w ?? sw);
   const shRPivY = (mesh.bones[5]?.start.y ?? 0.35) * (bounds?.h ?? sh);
   const isSpineBone = (b: number): boolean =>
     b === 0 || b === 1 || b === 11 || b === 12 || b === 13 || b === 15;
+
+  const useStage3FaceEval = Boolean(opts?.faceRuntime);
+  const stage3BoneCount = gpuBones ? Math.min(64, gpuBones.length) : 0;
+  if (useStage3FaceEval && opts?.faceRuntime) {
+    const rt = opts.faceRuntime;
+    const f32 = rt.facialFrameBlockF32 ?? null;
+    const hasF32 = Boolean(f32 && f32.length >= 112);
+    const drawW = bounds?.w ?? sw;
+    const drawH = bounds?.h ?? sh;
+    for (let b = 0; b < stage3BoneCount; b++) {
+      const gb = gpuBones![b];
+      _boneThetaTmp[b] = gb.unwrappedRotRad ?? gb.rotRad;
+    }
+
+    const cran = rt.cranialSquash;
+    const sxHeadVal = cran && cran.length >= 4 ? cran[2] : hasF32 ? f32![86] : 1;
+    const syHeadVal = cran && cran.length >= 4 ? cran[3] : hasF32 ? f32![87] : 1;
+    const turn = rt.headTurnState;
+    const psiEffVal = turn && turn.length >= 1 ? turn[0] : hasF32 ? f32![88] : 0;
+    const isMech = resolvedFaceRt ? resolvedFaceRt.isRigidMechanical : Boolean(mesh.isRigidMechanical);
+
+    _stage3Params.drawW = drawW;
+    _stage3Params.drawH = drawH;
+    _stage3Params.bones = gpuBones ?? [];
+    _stage3Params.morphWeights = rt.morphWeights ?? f32;
+    _stage3Params.cpuBasisTable = rt.cpuBasisTable ?? rt.faceMorphBank?.cpuBasisTable ?? null;
+    _stage3Params.isRigidMechanical = isMech;
+    _stage3Params.cranialSquashActive = Boolean(
+      !isMech && (Math.abs(sxHeadVal - 1) > 1e-6 || Math.abs(syHeadVal - 1) > 1e-6)
+    );
+    _stage3Params.collarU = cran && cran.length >= 2 ? cran[0] : hasF32 ? f32![84] : 0.5;
+    _stage3Params.collarV =
+      cran && cran.length >= 2 ? cran[1] : hasF32 ? f32![85] : rt.faceMorphBank?.collarV ?? 0.35;
+    _stage3Params.headCenterV =
+      rt.headCenterV ?? (hasF32 ? f32![92] : 0.2);
+    _stage3Params.headRadiusV =
+      rt.headRadiusV ?? (hasF32 ? f32![93] : 0.14);
+    _stage3Params.sxHead = sxHeadVal;
+    _stage3Params.syHead = syHeadVal;
+    _stage3Params.hasSingleViewWrap = Boolean(
+      rt.hasSingleViewWrap ?? Math.abs(psiEffVal) > 1e-4
+    );
+    _stage3Params.psiEffRad = psiEffVal;
+    _stage3Params.wrapCenterU = turn && turn.length >= 2 ? turn[1] : hasF32 ? f32![89] : 0.5;
+    _stage3Params.wrapCenterV = turn && turn.length >= 3 ? turn[2] : hasF32 ? f32![90] : 0.2;
+    _stage3Params.wrapRadiusU = turn && turn.length >= 4 ? turn[3] : hasF32 ? f32![91] : 0.25;
+    _stage3Params.wrapRadiusV = rt.wrapRadiusV ?? (hasF32 ? f32![94] : 0.2);
+    _stage3Params.wrapDepthScale = rt.wrapDepthScale ?? (hasF32 ? f32![95] : 1.0);
+    _stage3Params.untangleDeltaX = 0;
+    _stage3Params.untangleDeltaY = 0;
+  }
 
   for (let vi = 0; vi < vCount; vi++) {
     const rawX = positions[vi * 2];
@@ -962,7 +1693,137 @@ export function rasterizeSkinnedMeshToRgba(
     _vShade[vi] = isRefl ? 1.0 : dequantizeParityShadeByte(quantizeParityShadeByte(rawShade[vi]));
 
     const jOff = vi * 4;
-    if (hasKlaus && hasBones && gpuBones) {
+    if (useStage3FaceEval) {
+      const bw = bounds?.w ?? sw;
+      const bh = bounds?.h ?? sh;
+      const o4 = vi * 4;
+      const b0 = bIdx[o4];
+      const b1 = bIdx[o4 + 1];
+      const b2 = bIdx[o4 + 2];
+      const b3 = bIdx[o4 + 3];
+      const w0 = bWt[o4];
+      const w1 = bWt[o4 + 1];
+      const w2 = bWt[o4 + 2];
+      const w3 = bWt[o4 + 3];
+
+      let validCor = hasCor && corUV![vi * 2] >= -0.5;
+      let corX = validCor ? corUV![vi * 2] * bw : 0;
+      let corY = validCor ? corUV![vi * 2 + 1] * bh : 0;
+      if (!validCor && w0 < 0.999999 && w1 > 1e-6 && mesh.bones.length > 0) {
+        const fb = resolveDistalHingePivotUV(mesh.bones, b0, b1);
+        if (fb) {
+          validCor = true;
+          corX = fb.x * bw;
+          corY = fb.y * bh;
+        }
+      }
+
+      _stage3Params.restU = restUV[vi * 2];
+      _stage3Params.restV = restUV[vi * 2 + 1];
+      _stage3Params.hasValidCor = validCor;
+      _stage3Params.corPxX = corX;
+      _stage3Params.corPxY = corY;
+      _stage3Params.b0 = b0;
+      _stage3Params.b1 = b1;
+      _stage3Params.b2 = b2;
+      _stage3Params.b3 = b3;
+      _stage3Params.w0 = w0;
+      _stage3Params.w1 = w1;
+      _stage3Params.w2 = w2;
+      _stage3Params.w3 = w3;
+      if (hasK8) {
+        _stage3Params.b4 = bIdx2![o4];
+        _stage3Params.b5 = bIdx2![o4 + 1];
+        _stage3Params.b6 = bIdx2![o4 + 2];
+        _stage3Params.b7 = bIdx2![o4 + 3];
+        _stage3Params.w4 = bWt2![o4];
+        _stage3Params.w5 = bWt2![o4 + 1];
+        _stage3Params.w6 = bWt2![o4 + 2];
+        _stage3Params.w7 = bWt2![o4 + 3];
+      } else {
+        _stage3Params.w4 = 0;
+        _stage3Params.w5 = 0;
+        _stage3Params.w6 = 0;
+        _stage3Params.w7 = 0;
+      }
+      _stage3Params.headVertIdPlus1 = hasFaceMeta ? faceMeta![vi * 2] : 0;
+      _stage3Params.facePartRole = hasFaceMeta ? (faceMeta![vi * 2 + 1] & 7) : 0;
+
+      let bulgeScalar = 0;
+      if (hasPsdData && hasBones && w0 > 1e-6 && w1 > 1e-6 && b0 < stage3BoneCount && b1 < stage3BoneCount) {
+        _stage3Params.rEdtIso = psdData![o4];
+        _stage3Params.signedBellWeight = psdData![o4 + 1];
+        _stage3Params.nPerpRestX = psdData![o4 + 2];
+        _stage3Params.nPerpRestY = psdData![o4 + 3];
+        const t0 = _boneThetaTmp[b0];
+        const t1 = unwrapAngleNear(_boneThetaTmp[b1], t0);
+        const pairBendRad = Math.abs(t1 - t0);
+        if (pairBendRad > 0.35) {
+          const tBend = Math.min(1, (pairBendRad - 0.35) / 1.45);
+          bulgeScalar = tBend * tBend * (3 - 2 * tBend);
+        }
+      } else {
+        _stage3Params.rEdtIso = 0;
+        _stage3Params.signedBellWeight = 0;
+      }
+      _stage3Params.bulgeScalar = bulgeScalar;
+      _stage3Params.scaleBarY = undefined;
+
+      evaluateStage3UnifiedPoint2D(_stage3Params, _stage3Out);
+      let localX = _stage3Out.x;
+      let localY = _stage3Out.y;
+      let j00 = _stage3Out.j00;
+      let j01 = _stage3Out.j01;
+      let j10 = _stage3Out.j10;
+      let j11 = _stage3Out.j11;
+
+      if (!validCor && hasBones && gpuBones && mesh.bones.length > 5) {
+        let hasSpine = false;
+        let armL = 0;
+        let armR = 0;
+        for (let k = 0; k < 4; k++) {
+          const w = k === 0 ? w0 : k === 1 ? w1 : k === 2 ? w2 : w3;
+          if (w <= 1e-6) continue;
+          const bi = k === 0 ? b0 : k === 1 ? b1 : k === 2 ? b2 : b3;
+          if (isSpineBone(bi)) hasSpine = true;
+          if (bi === 3 || bi === 4) armL += w;
+          else if (bi === 5 || bi === 6) armR += w;
+        }
+        if (hasSpine && (armL > 0.005 || armR > 0.005)) {
+          const isLeft = armL >= armR;
+          const armAbsRot = Math.abs(gpuBones[isLeft ? 3 : 5]?.rotRad ?? 0);
+          if (armAbsRot > 0.72) {
+            const tHigh = Math.min(1, (armAbsRot - 0.72) / 0.65);
+            const dqsMix = tHigh * tHigh * (3 - 2 * tHigh) * 0.62;
+            _stage3Params.hasValidCor = true;
+            _stage3Params.corPxX = isLeft ? shLPivX : shRPivX;
+            _stage3Params.corPxY = isLeft ? shLPivY : shRPivY;
+            evaluateStage3UnifiedPoint2D(_stage3Params, _stage3ShOut);
+            const invMix = 1 - dqsMix;
+            localX = localX * invMix + _stage3ShOut.x * dqsMix;
+            localY = localY * invMix + _stage3ShOut.y * dqsMix;
+            j00 = j00 * invMix + _stage3ShOut.j00 * dqsMix;
+            j01 = j01 * invMix + _stage3ShOut.j01 * dqsMix;
+            j10 = j10 * invMix + _stage3ShOut.j10 * dqsMix;
+            j11 = j11 * invMix + _stage3ShOut.j11 * dqsMix;
+          }
+        }
+      }
+
+      _vMorphDu[vi] = _stage3Out.morphDeltaU;
+      _vMorphDv[vi] = _stage3Out.morphDeltaV;
+      _vJac[jOff] = j00;
+      _vJac[jOff + 1] = j01;
+      _vJac[jOff + 2] = j10;
+      _vJac[jOff + 3] = j11;
+
+      if (!opts?.faceRuntime?.useCallerPositions && hasBones && bounds) {
+        const wx = bounds.x + localX;
+        const wy = bounds.y + localY;
+        _vScreenX[vi] = (hasMirror ? 2 * mirrorAxisX! - wx : wx) - originX;
+        _vScreenY[vi] = wy - originY;
+      }
+    } else if (hasKlaus && hasBones && gpuBones) {
       const bw = bounds?.w ?? sw;
       const bh = bounds?.h ?? sh;
       const px = restUV[vi * 2] * bw;
@@ -1065,6 +1926,10 @@ export function rasterizeSkinnedMeshToRgba(
       _vJac[jOff + 2] = 0;
       _vJac[jOff + 3] = 1;
     }
+    if (!useStage3FaceEval) {
+      _vMorphDu[vi] = 0;
+      _vMorphDv[vi] = 0;
+    }
   }
 
   let trianglesDrawn = 0;
@@ -1073,6 +1938,7 @@ export function rasterizeSkinnedMeshToRgba(
   // ---- Pass 0: SocketMiniAtlas Backing Pass (1:1 with WebGL2 VERT_SOCKET_SRC!) ----
   if (
     !isRefl &&
+    !isArmOnly &&
     bounds &&
     gpuBones &&
     gpuBones.length > 1 &&
@@ -1103,6 +1969,7 @@ export function rasterizeSkinnedMeshToRgba(
       cw,
       ch,
       stride,
+      faceRt: null,
     };
 
     const subPatches = mesh.inpaintedSubPatches;
@@ -1217,7 +2084,7 @@ export function rasterizeSkinnedMeshToRgba(
     texH: sh,
     normalRgba,
     hasKlaus,
-    flatNormalOnly: false,
+    flatNormalOnly: Boolean(resolvedFaceRt?.isRigidMechanical || mesh.isRigidMechanical),
     hasMirror,
     klaus: resolvedKlaus,
     useBilinear,
@@ -1226,23 +2093,68 @@ export function rasterizeSkinnedMeshToRgba(
     cw,
     ch,
     stride,
+    faceRt: resolvedFaceRt,
   };
 
   const bFlags = getOrBuildBoundaryEdgeFlags(mesh, isMirrored);
-  for (let i = 0; i + 2 < tris.length; i += 3) {
+  const triRoleArr = !isMirrored ? mesh.triangleRole : undefined;
+  const vReg =
+    layerFilter !== 'all' && mesh.vertexRegion && mesh.vertexRegion.length >= vCount
+      ? mesh.vertexRegion
+      : null;
+  const backReg: 2 | 3 = opts?.backArmRegion ?? (isMirrored ? 2 : 3);
+  const frontReg: 2 | 3 = backReg === 2 ? 3 : 2;
+
+  for (let i = 0, triIdx = 0; i + 2 < tris.length; i += 3, triIdx++) {
     const i0 = tris[i];
     const i1 = tris[i + 1];
     const i2 = tris[i + 2];
+
+    if (vReg) {
+      const r0 = vReg[i0];
+      const r1 = vReg[i1];
+      const r2 = vReg[i2];
+      const domReg = r0 === r1 || r0 === r2 ? r0 : r1 === r2 ? r1 : r0;
+      if (layerFilter === 'arm_back') {
+        if (domReg !== backReg) continue;
+      } else if (layerFilter === 'arm_front') {
+        if (domReg !== frontReg) continue;
+      } else if (layerFilter === 'body_no_arms') {
+        if (domReg === 2 || domReg === 3) continue;
+      }
+    }
+
     const j0 = i0 * 4;
     const j1 = i1 * 4;
     const j2 = i2 * 4;
+
+    let triRole = 0;
+    if (triRoleArr && triIdx < triRoleArr.length) {
+      triRole = triRoleArr[triIdx] & 7;
+    } else if (hasFaceMeta) {
+      const r0 = faceMeta![i0 * 2 + 1] & 7;
+      const r1 = faceMeta![i1 * 2 + 1] & 7;
+      const r2 = faceMeta![i2 * 2 + 1] & 7;
+      if (r0 === r1 || r0 === r2) triRole = r0;
+      else if (r1 === r2) triRole = r1;
+      else if (r0 === 5 || r1 === 5 || r2 === 5) triRole = 5;
+      else triRole = r0;
+    }
+
+    const isMouthCavity = triRole === 3;
+    const u0 = isMouthCavity ? restUV[i0 * 2] + _vMorphDu[i0] : restUV[i0 * 2];
+    const v0 = isMouthCavity ? restUV[i0 * 2 + 1] + _vMorphDv[i0] : restUV[i0 * 2 + 1];
+    const u1 = isMouthCavity ? restUV[i1 * 2] + _vMorphDu[i1] : restUV[i1 * 2];
+    const v1 = isMouthCavity ? restUV[i1 * 2 + 1] + _vMorphDv[i1] : restUV[i1 * 2 + 1];
+    const u2 = isMouthCavity ? restUV[i2 * 2] + _vMorphDu[i2] : restUV[i2 * 2];
+    const v2 = isMouthCavity ? restUV[i2 * 2 + 1] + _vMorphDv[i2] : restUV[i2 * 2 + 1];
 
     const shaded = rasterizeSingleTriangle(
       mainCtx,
       _vScreenX[i0],
       _vScreenY[i0],
-      restUV[i0 * 2],
-      restUV[i0 * 2 + 1],
+      u0,
+      v0,
       _vShade[i0],
       _vJac[j0],
       _vJac[j0 + 1],
@@ -1250,8 +2162,8 @@ export function rasterizeSkinnedMeshToRgba(
       _vJac[j0 + 3],
       _vScreenX[i1],
       _vScreenY[i1],
-      restUV[i1 * 2],
-      restUV[i1 * 2 + 1],
+      u1,
+      v1,
       _vShade[i1],
       _vJac[j1],
       _vJac[j1 + 1],
@@ -1259,8 +2171,8 @@ export function rasterizeSkinnedMeshToRgba(
       _vJac[j1 + 3],
       _vScreenX[i2],
       _vScreenY[i2],
-      restUV[i2 * 2],
-      restUV[i2 * 2 + 1],
+      u2,
+      v2,
       _vShade[i2],
       _vJac[j2],
       _vJac[j2 + 1],
@@ -1268,7 +2180,8 @@ export function rasterizeSkinnedMeshToRgba(
       _vJac[j2 + 3],
       bFlags[i],
       bFlags[i + 1],
-      bFlags[i + 2]
+      bFlags[i + 2],
+      triRole
     );
     if (shaded > 0) {
       trianglesDrawn++;
@@ -1391,7 +2304,10 @@ export function renderConformingMeshCpuScanline(
     return false;
   }
 
-  const src = getOrComputeCharacterSourcePixels(sourceCanvas);
+  const src = getOrComputeCharacterSourcePixels(sourceCanvas, {
+    normalMapScratchRgba: mesh.normalMapScratchRgba ?? null,
+    isRigidMechanical: Boolean(mesh.isRigidMechanical || opts?.faceRuntime?.isRigidMechanical),
+  });
   if (!src) return false;
 
   const targetCanvas = ctx.canvas;

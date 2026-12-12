@@ -11,6 +11,7 @@ import type {
   RigWorkerRequest,
   RigWorkerResponse,
 } from './rigWorker';
+import type { ReheatRegionResult, Stage5QualityReport } from './rigQualityGate';
 
 /**
  * Non-Preemptive, Livelock-Free, Watchdog-Protected Client Queue for INKTROPE V4 Rig Web Worker.
@@ -31,6 +32,9 @@ export const RIG_WORKER_WATCHDOG_MS = 8_000;
 const RIG_WORKER_IDLE_MS = 45_000;
 const MAX_CONSECUTIVE_FAILURES = 3;
 const FAILURE_COOLDOWN_MS = 5_000;
+const MAX_RIG_WORKER_DIM = 8_192;
+const MAX_MAIN_THREAD_FALLBACK_DIM = 4_096;
+const MAX_LATEST_CHANNEL_ENTRIES = 64;
 
 interface QueuedRigJob {
   id: number;
@@ -60,6 +64,24 @@ const pendingLatestByChannel = new Map<string, QueuedRigJob>();
 /** Fair FIFO dispatch queue containing unchanneled jobs and at most one entry per `channelKey`. */
 const _queue: QueuedRigJob[] = [];
 const _latestChannelReqId = new Map<string, number>();
+
+function recordLatestChannelReqId(channelKey: string, id: number): void {
+  _latestChannelReqId.delete(channelKey);
+  _latestChannelReqId.set(channelKey, id);
+  if (_latestChannelReqId.size > MAX_LATEST_CHANNEL_ENTRIES) {
+    for (const oldKey of _latestChannelReqId.keys()) {
+      if (_latestChannelReqId.size <= MAX_LATEST_CHANNEL_ENTRIES) break;
+      if (!inFlightByChannel.has(oldKey) && !pendingLatestByChannel.has(oldKey)) {
+        _latestChannelReqId.delete(oldKey);
+      }
+    }
+    while (_latestChannelReqId.size > MAX_LATEST_CHANNEL_ENTRIES) {
+      const oldest = _latestChannelReqId.keys().next().value;
+      if (oldest === undefined) break;
+      _latestChannelReqId.delete(oldest);
+    }
+  }
+}
 
 function makeAbortError(): Error {
   const err = new Error('RigWorker request superseded or cancelled');
@@ -354,7 +376,7 @@ function pumpQueue(): void {
  */
 export function cancelRigChannel(channelKey: string): void {
   const bumpId = _nextId++;
-  _latestChannelReqId.set(channelKey, bumpId);
+  recordLatestChannelReqId(channelKey, bumpId);
 
   const pendingJob = pendingLatestByChannel.get(channelKey);
   if (pendingJob) {
@@ -451,7 +473,7 @@ function enqueueWorkerRequest(
     }
 
     if (channelKey) {
-      _latestChannelReqId.set(channelKey, id);
+      recordLatestChannelReqId(channelKey, id);
 
       // Mark any in-flight job on the same channel as superseded WITHOUT terminating the warm Worker!
       const runningSameChannel = inFlightByChannel.get(channelKey);
@@ -546,7 +568,14 @@ export async function buildFullRigPackInWorkerAsync(
   if (opts?.signal?.aborted) {
     throw makeAbortError();
   }
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_RIG_WORKER_DIM ||
+    height > MAX_RIG_WORKER_DIM
+  ) {
     return null;
   }
   const expectedLen = Math.floor(width) * Math.floor(height) * 4;
@@ -558,6 +587,9 @@ export async function buildFullRigPackInWorkerAsync(
 
   const worker = getOrSpawnRigWorker();
   if (!worker) {
+    if (width > MAX_MAIN_THREAD_FALLBACK_DIM || height > MAX_MAIN_THREAD_FALLBACK_DIM) {
+      return null;
+    }
     return fallbackFullRigPackOnMainThread(snapshotRgba, width, height, anatomy, opts);
   }
 
@@ -582,12 +614,13 @@ export async function buildFullRigPackInWorkerAsync(
     if (res.ok && res.fullPack) {
       return res.fullPack;
     }
+    return null;
   } catch (err) {
     if (isAbortOrTimeoutError(err)) {
       throw err;
     }
+    return null;
   }
-  return fallbackFullRigPackOnMainThread(snapshotRgba, width, height, anatomy, opts);
 }
 
 export async function buildHumanoidMeshAsync(
@@ -599,7 +632,14 @@ export async function buildHumanoidMeshAsync(
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<ConformingSkinnedMesh | null> {
   if (opts?.signal?.aborted) throw makeAbortError();
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_RIG_WORKER_DIM ||
+    height > MAX_RIG_WORKER_DIM
+  ) {
     return null;
   }
   const expectedLen = Math.floor(width) * Math.floor(height) * 4;
@@ -607,31 +647,37 @@ export async function buildHumanoidMeshAsync(
   const snapshotRgba = rgba.slice(0, expectedLen);
 
   const worker = getOrSpawnRigWorker();
-  if (worker) {
-    try {
-      const res = await enqueueWorkerRequest(
-        (id) => {
-          const xferCopy = snapshotRgba.slice();
-          const req: RigWorkerRequest = {
-            id,
-            kind: 'build-humanoid-mesh',
-            width,
-            height,
-            rgbaBuffer: xferCopy.buffer,
-            anatomy,
-            meshOptions,
-          };
-          return { req, transfer: [xferCopy.buffer] };
-        },
-        opts
-      );
-      if (res.ok) return res.mesh ?? null;
-    } catch (err) {
-      if (isAbortOrTimeoutError(err)) throw err;
+  if (!worker) {
+    if (width > MAX_MAIN_THREAD_FALLBACK_DIM || height > MAX_MAIN_THREAD_FALLBACK_DIM) {
+      return null;
     }
+    const { buildConformingSkinnedMeshRGBA } = await import('./conformingMeshEngine');
+    return buildConformingSkinnedMeshRGBA(snapshotRgba, width, height, anatomy, meshOptions);
   }
-  const { buildConformingSkinnedMeshRGBA } = await import('./conformingMeshEngine');
-  return buildConformingSkinnedMeshRGBA(snapshotRgba, width, height, anatomy, meshOptions);
+
+  try {
+    const res = await enqueueWorkerRequest(
+      (id) => {
+        const xferCopy = snapshotRgba.slice();
+        const req: RigWorkerRequest = {
+          id,
+          kind: 'build-humanoid-mesh',
+          width,
+          height,
+          rgbaBuffer: xferCopy.buffer,
+          anatomy,
+          meshOptions,
+        };
+        return { req, transfer: [xferCopy.buffer] };
+      },
+      opts
+    );
+    if (res.ok) return res.mesh ?? null;
+    return null;
+  } catch (err) {
+    if (isAbortOrTimeoutError(err)) throw err;
+    return null;
+  }
 }
 
 export async function buildCreatureMeshAsync(
@@ -644,7 +690,14 @@ export async function buildCreatureMeshAsync(
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<ConformingSkinnedMesh | null> {
   if (opts?.signal?.aborted) throw makeAbortError();
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_RIG_WORKER_DIM ||
+    height > MAX_RIG_WORKER_DIM
+  ) {
     return null;
   }
   const expectedLen = Math.floor(width) * Math.floor(height) * 4;
@@ -652,39 +705,45 @@ export async function buildCreatureMeshAsync(
   const snapshotRgba = rgba.slice(0, expectedLen);
 
   const worker = getOrSpawnRigWorker();
-  if (worker) {
-    try {
-      const res = await enqueueWorkerRequest(
-        (id) => {
-          const xferCopy = snapshotRgba.slice();
-          const req: RigWorkerRequest = {
-            id,
-            kind: 'build-creature-mesh',
-            width,
-            height,
-            rgbaBuffer: xferCopy.buffer,
-            anatomy,
-            creatureClass,
-            meshOptions,
-          };
-          return { req, transfer: [xferCopy.buffer] };
-        },
-        opts
-      );
-      if (res.ok) return res.mesh ?? null;
-    } catch (err) {
-      if (isAbortOrTimeoutError(err)) throw err;
+  if (!worker) {
+    if (width > MAX_MAIN_THREAD_FALLBACK_DIM || height > MAX_MAIN_THREAD_FALLBACK_DIM) {
+      return null;
     }
+    const { buildUniversalCreatureMeshRGBA } = await import('./universalCreatureRig');
+    return buildUniversalCreatureMeshRGBA(
+      snapshotRgba,
+      width,
+      height,
+      anatomy,
+      creatureClass,
+      meshOptions
+    );
   }
-  const { buildUniversalCreatureMeshRGBA } = await import('./universalCreatureRig');
-  return buildUniversalCreatureMeshRGBA(
-    snapshotRgba,
-    width,
-    height,
-    anatomy,
-    creatureClass,
-    meshOptions
-  );
+
+  try {
+    const res = await enqueueWorkerRequest(
+      (id) => {
+        const xferCopy = snapshotRgba.slice();
+        const req: RigWorkerRequest = {
+          id,
+          kind: 'build-creature-mesh',
+          width,
+          height,
+          rgbaBuffer: xferCopy.buffer,
+          anatomy,
+          creatureClass,
+          meshOptions,
+        };
+        return { req, transfer: [xferCopy.buffer] };
+      },
+      opts
+    );
+    if (res.ok) return res.mesh ?? null;
+    return null;
+  } catch (err) {
+    if (isAbortOrTimeoutError(err)) throw err;
+    return null;
+  }
 }
 
 export async function buildSilhouetteMeshAsync(
@@ -694,7 +753,14 @@ export async function buildSilhouetteMeshAsync(
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<ConformingSkinnedMesh | null> {
   if (opts?.signal?.aborted) throw makeAbortError();
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_RIG_WORKER_DIM ||
+    height > MAX_RIG_WORKER_DIM
+  ) {
     return null;
   }
   const expectedLen = Math.floor(width) * Math.floor(height) * 4;
@@ -702,29 +768,35 @@ export async function buildSilhouetteMeshAsync(
   const snapshotRgba = rgba.slice(0, expectedLen);
 
   const worker = getOrSpawnRigWorker();
-  if (worker) {
-    try {
-      const res = await enqueueWorkerRequest(
-        (id) => {
-          const xferCopy = snapshotRgba.slice();
-          const req: RigWorkerRequest = {
-            id,
-            kind: 'build-silhouette-mesh',
-            width,
-            height,
-            rgbaBuffer: xferCopy.buffer,
-          };
-          return { req, transfer: [xferCopy.buffer] };
-        },
-        opts
-      );
-      if (res.ok) return res.mesh ?? null;
-    } catch (err) {
-      if (isAbortOrTimeoutError(err)) throw err;
+  if (!worker) {
+    if (width > MAX_MAIN_THREAD_FALLBACK_DIM || height > MAX_MAIN_THREAD_FALLBACK_DIM) {
+      return null;
     }
+    const { buildSilhouetteConformingMeshRGBA } = await import('./conformingMeshEngine');
+    return buildSilhouetteConformingMeshRGBA(snapshotRgba, width, height);
   }
-  const { buildSilhouetteConformingMeshRGBA } = await import('./conformingMeshEngine');
-  return buildSilhouetteConformingMeshRGBA(snapshotRgba, width, height);
+
+  try {
+    const res = await enqueueWorkerRequest(
+      (id) => {
+        const xferCopy = snapshotRgba.slice();
+        const req: RigWorkerRequest = {
+          id,
+          kind: 'build-silhouette-mesh',
+          width,
+          height,
+          rgbaBuffer: xferCopy.buffer,
+        };
+        return { req, transfer: [xferCopy.buffer] };
+      },
+      opts
+    );
+    if (res.ok) return res.mesh ?? null;
+    return null;
+  } catch (err) {
+    if (isAbortOrTimeoutError(err)) throw err;
+    return null;
+  }
 }
 
 export async function computeDepthAndNormalAsync(
@@ -734,7 +806,14 @@ export async function computeDepthAndNormalAsync(
   opts?: { channelKey?: string; signal?: AbortSignal }
 ): Promise<{ depthRgba: Uint8ClampedArray; normalRgba: Uint8ClampedArray }> {
   if (opts?.signal?.aborted) throw makeAbortError();
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_RIG_WORKER_DIM ||
+    height > MAX_RIG_WORKER_DIM
+  ) {
     return { depthRgba: new Uint8ClampedArray(0), normalRgba: new Uint8ClampedArray(0) };
   }
   const expectedLen = Math.floor(width) * Math.floor(height) * 4;
@@ -744,34 +823,40 @@ export async function computeDepthAndNormalAsync(
   const snapshotRgba = rgba.slice(0, expectedLen);
 
   const worker = getOrSpawnRigWorker();
-  if (worker) {
-    try {
-      const res = await enqueueWorkerRequest(
-        (id) => {
-          const xferCopy = snapshotRgba.slice();
-          const req: RigWorkerRequest = {
-            id,
-            kind: 'compute-normals',
-            width,
-            height,
-            rgbaBuffer: xferCopy.buffer,
-          };
-          return { req, transfer: [xferCopy.buffer] };
-        },
-        opts
-      );
-      if (res.ok && res.depthBuffer && res.normalBuffer) {
-        return {
-          depthRgba: new Uint8ClampedArray(res.depthBuffer),
-          normalRgba: new Uint8ClampedArray(res.normalBuffer),
-        };
-      }
-    } catch (err) {
-      if (isAbortOrTimeoutError(err)) throw err;
+  if (!worker) {
+    if (width > MAX_MAIN_THREAD_FALLBACK_DIM || height > MAX_MAIN_THREAD_FALLBACK_DIM) {
+      return { depthRgba: new Uint8ClampedArray(0), normalRgba: new Uint8ClampedArray(0) };
     }
+    const { computeDepthAndNormalRGBA } = await import('./normalMapEngine');
+    return computeDepthAndNormalRGBA(snapshotRgba, width, height);
   }
-  const { computeDepthAndNormalRGBA } = await import('./normalMapEngine');
-  return computeDepthAndNormalRGBA(snapshotRgba, width, height);
+
+  try {
+    const res = await enqueueWorkerRequest(
+      (id) => {
+        const xferCopy = snapshotRgba.slice();
+        const req: RigWorkerRequest = {
+          id,
+          kind: 'compute-normals',
+          width,
+          height,
+          rgbaBuffer: xferCopy.buffer,
+        };
+        return { req, transfer: [xferCopy.buffer] };
+      },
+      opts
+    );
+    if (res.ok && res.depthBuffer && res.normalBuffer) {
+      return {
+        depthRgba: new Uint8ClampedArray(res.depthBuffer),
+        normalRgba: new Uint8ClampedArray(res.normalBuffer),
+      };
+    }
+    return { depthRgba: new Uint8ClampedArray(0), normalRgba: new Uint8ClampedArray(0) };
+  } catch (err) {
+    if (isAbortOrTimeoutError(err)) throw err;
+    return { depthRgba: new Uint8ClampedArray(0), normalRgba: new Uint8ClampedArray(0) };
+  }
 }
 
 export async function analyzeAutoRigAsync(
@@ -786,7 +871,14 @@ export async function analyzeAutoRigAsync(
   }
 ): Promise<AutoRigReport | null> {
   if (opts?.signal?.aborted) throw makeAbortError();
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_RIG_WORKER_DIM ||
+    height > MAX_RIG_WORKER_DIM
+  ) {
     return null;
   }
   const expectedLen = Math.floor(width) * Math.floor(height) * 4;
@@ -794,32 +886,145 @@ export async function analyzeAutoRigAsync(
   const snapshotRgba = rgba.slice(0, expectedLen);
 
   const worker = getOrSpawnRigWorker();
-  if (worker) {
-    try {
-      const res = await enqueueWorkerRequest(
-        (id) => {
-          const xferCopy = snapshotRgba.slice();
-          const req: RigWorkerRequest = {
-            id,
-            kind: 'analyze-auto-rig',
-            width,
-            height,
-            rgbaBuffer: xferCopy.buffer,
-            anatomy: opts?.anatomy,
-            creatureClass: opts?.creatureClass,
-          };
-          return { req, transfer: [xferCopy.buffer] };
-        },
-        { channelKey: opts?.channelKey, signal: opts?.signal }
-      );
-      if (res.ok && res.autoRigReport) return res.autoRigReport;
-    } catch (err) {
-      if (isAbortOrTimeoutError(err)) throw err;
+  if (!worker) {
+    if (width > MAX_MAIN_THREAD_FALLBACK_DIM || height > MAX_MAIN_THREAD_FALLBACK_DIM) {
+      return null;
     }
+    const { analyzeAutoRigRGBA } = await import('./autoRigSetupEngine');
+    return analyzeAutoRigRGBA(snapshotRgba, width, height, {
+      anatomy: opts?.anatomy,
+      creatureClass: opts?.creatureClass,
+    });
   }
-  const { analyzeAutoRigRGBA } = await import('./autoRigSetupEngine');
-  return analyzeAutoRigRGBA(snapshotRgba, width, height, {
-    anatomy: opts?.anatomy,
-    creatureClass: opts?.creatureClass,
-  });
+
+  try {
+    const res = await enqueueWorkerRequest(
+      (id) => {
+        const xferCopy = snapshotRgba.slice();
+        const req: RigWorkerRequest = {
+          id,
+          kind: 'analyze-auto-rig',
+          width,
+          height,
+          rgbaBuffer: xferCopy.buffer,
+          anatomy: opts?.anatomy,
+          creatureClass: opts?.creatureClass,
+        };
+        return { req, transfer: [xferCopy.buffer] };
+      },
+      { channelKey: opts?.channelKey, signal: opts?.signal }
+    );
+    if (res.ok && res.autoRigReport) return res.autoRigReport;
+    return null;
+  } catch (err) {
+    if (isAbortOrTimeoutError(err)) throw err;
+    return null;
+  }
+}
+
+export async function runStage5QualityGateAsync(
+  mesh: ConformingSkinnedMesh,
+  width: number,
+  height: number,
+  opts?: { autoReheat?: boolean; channelKey?: string; signal?: AbortSignal }
+): Promise<Stage5QualityReport | null> {
+  if (opts?.signal?.aborted) throw makeAbortError();
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_RIG_WORKER_DIM ||
+    height > MAX_RIG_WORKER_DIM
+  ) {
+    return null;
+  }
+
+  const worker = getOrSpawnRigWorker();
+  if (!worker) {
+    if (width > MAX_MAIN_THREAD_FALLBACK_DIM || height > MAX_MAIN_THREAD_FALLBACK_DIM) {
+      return null;
+    }
+    const { evaluateStage5RigQualityGate } = await import('./rigQualityGate');
+    return evaluateStage5RigQualityGate(mesh, {
+      width,
+      height,
+      autoReheat: opts?.autoReheat ?? true,
+    });
+  }
+
+  try {
+    const res = await enqueueWorkerRequest(
+      (id) => {
+        const empty = new ArrayBuffer(0);
+        const req: RigWorkerRequest = {
+          id,
+          kind: 'run-quality-gate',
+          width,
+          height,
+          rgbaBuffer: empty,
+          mesh,
+          autoReheat: opts?.autoReheat ?? true,
+        };
+        return { req, transfer: [] };
+      },
+      { channelKey: opts?.channelKey, signal: opts?.signal }
+    );
+    return res.qualityGateReport ?? null;
+  } catch (err) {
+    if (isAbortOrTimeoutError(err)) throw err;
+    return null;
+  }
+}
+
+export async function reheatMeshRegionAsync(
+  mesh: ConformingSkinnedMesh,
+  badVertices: Uint32Array,
+  width: number,
+  height: number,
+  opts?: { channelKey?: string; signal?: AbortSignal }
+): Promise<ReheatRegionResult | null> {
+  if (opts?.signal?.aborted) throw makeAbortError();
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_RIG_WORKER_DIM ||
+    height > MAX_RIG_WORKER_DIM
+  ) {
+    return null;
+  }
+
+  const worker = getOrSpawnRigWorker();
+  if (!worker) {
+    if (width > MAX_MAIN_THREAD_FALLBACK_DIM || height > MAX_MAIN_THREAD_FALLBACK_DIM) {
+      return null;
+    }
+    const { reheatMeshRegionSPD } = await import('./rigQualityGate');
+    return reheatMeshRegionSPD(mesh, badVertices);
+  }
+
+  try {
+    const bvCopy = badVertices.slice();
+    const res = await enqueueWorkerRequest(
+      (id) => {
+        const req: RigWorkerRequest = {
+          id,
+          kind: 'reheat-region',
+          width,
+          height,
+          rgbaBuffer: new ArrayBuffer(0),
+          mesh,
+          badVerticesBuffer: bvCopy.buffer,
+        };
+        return { req, transfer: [bvCopy.buffer] };
+      },
+      { channelKey: opts?.channelKey, signal: opts?.signal }
+    );
+    return res.ok ? (res.reheatResult ?? null) : null;
+  } catch (err) {
+    if (isAbortOrTimeoutError(err)) throw err;
+    return null;
+  }
 }

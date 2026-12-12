@@ -26,7 +26,7 @@ import {
 import { remapMasterRigBlobs, triggerArchiveDownload } from './portableVaultArchive';
 import { collectMasterRigBlobKeys, sanitizeBlobKeyOrNull } from './projectSchemaValidator';
 import { scopeEpochGuard } from './scopeEpochGuard';
-import { canvasToPngBlob, loadBlob, makeId, saveBlob, withTransientBlobLease } from './db';
+import { canvasToPngBlob, getBlobBitmap, loadBlob, makeId, saveBlob, withTransientBlobLease } from './db';
 import { buildZipBlob, extractZipEntries, type ZipEntryInput } from './zipBuilder';
 import { analyzeCanvasAnatomy } from './cartoonMotionEngine';
 import {
@@ -49,7 +49,12 @@ export type CinemaLookId =
   | 'ghibli-watercolor'
   | 'klaus-3d-cel'
   | 'anime-makoto'
-  | 'noir-35mm';
+  | 'noir-35mm'
+  | 'natural'
+  | 'watercolor'
+  | 'cinema-35mm'
+  | 'vibrant-anime'
+  | 'vintage-ink';
 
 export type CinemaRefinerEngine = 'gpu-opencv' | 'gemini-neural';
 
@@ -68,8 +73,10 @@ export interface CloudPipelineStatus {
 
 const CLOUD_URL_KEY = 'kagit:cloud-gpu-url:v1';
 const LEGACY_CLOUD_URL_KEY = 'kagit_25d_pipeline_url';
+const CLOUD_TOKEN_KEY = 'kagit:cloud-gpu-token:v1';
 
 let cachedSessionCloudUrl: string | null = null;
+let cachedSessionPipelineToken: string | null = null;
 const pingStatusCache = new Map<string, { status: CloudPipelineStatus; ts: number }>();
 const inFlightPipelineControllers = new Set<AbortController>();
 
@@ -159,6 +166,7 @@ export function isSafeCloudPipelineEndpoint(
  */
 export function clear25dRuntimeCaches(): void {
   cachedSessionCloudUrl = null;
+  cachedSessionPipelineToken = null;
   pingStatusCache.clear();
   for (const ctrl of Array.from(inFlightPipelineControllers)) {
     try {
@@ -173,13 +181,62 @@ export function clear25dRuntimeCaches(): void {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem(CLOUD_URL_KEY);
       sessionStorage.removeItem(LEGACY_CLOUD_URL_KEY);
+      sessionStorage.removeItem(CLOUD_TOKEN_KEY);
     }
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(LEGACY_CLOUD_URL_KEY);
+      localStorage.removeItem(CLOUD_TOKEN_KEY);
     }
   } catch {
     // ignore storage access errors
   }
+}
+
+export function savePipelineAuthToken(token: string): void {
+  const clean = typeof token === 'string' ? token.trim().slice(0, 512) : '';
+  cachedSessionPipelineToken = clean;
+  pingStatusCache.clear();
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (!clean) {
+        sessionStorage.removeItem(CLOUD_TOKEN_KEY);
+      } else {
+        sessionStorage.setItem(CLOUD_TOKEN_KEY, clean);
+      }
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+export function loadPipelineAuthToken(): string {
+  if (cachedSessionPipelineToken !== null) {
+    return cachedSessionPipelineToken;
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const raw = (sessionStorage.getItem(CLOUD_TOKEN_KEY) || '').trim().slice(0, 512);
+      cachedSessionPipelineToken = raw;
+      return raw;
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+  return '';
+}
+
+function buildPipelineAuthHeaders(extra?: Record<string, string>): Record<string, string> | undefined {
+  const token = loadPipelineAuthToken();
+  if (!token && !extra) return undefined;
+  return {
+    ...(extra ?? {}),
+    ...(token ? { 'X-Pipeline-Token': token } : {}),
+  };
+}
+
+function normalizePipelineSourceEngine(raw: string | undefined | null): 'cloud-gpu' | 'local-cv' {
+  if (raw === 'gpu-neural' || raw === 'cloud-gpu') return 'cloud-gpu';
+  return 'local-cv';
 }
 
 scopeEpochGuard.registerSessionPurgeHook(() => {
@@ -265,11 +322,15 @@ export async function pingCloudPipeline(baseUrl: string): Promise<CloudPipelineS
 
   const { ctrl, release } = createTrackedController(2_500);
   try {
-    const res = await fetch(`${clean}/health`, { signal: ctrl.signal });
+    const authHeaders = buildPipelineAuthHeaders();
+    const res = await fetch(`${clean}/health`, {
+      ...(authHeaders ? { headers: authHeaders } : {}),
+      signal: ctrl.signal,
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = parseSafeJson<{
       device?: string;
-      mode?: 'gpu-neural' | 'local-cv';
+      mode?: 'gpu-neural' | 'cloud-gpu' | 'local-cv';
       models?: string[];
       cuda?: boolean;
       opencv?: boolean;
@@ -281,7 +342,7 @@ export async function pingCloudPipeline(baseUrl: string): Promise<CloudPipelineS
       online: true,
       url: clean,
       device: typeof data.device === 'string' ? data.device : 'cpu',
-      mode: data.mode === 'gpu-neural' ? 'gpu-neural' : 'local-cv',
+      mode: data.mode === 'gpu-neural' || data.mode === 'cloud-gpu' ? 'gpu-neural' : 'local-cv',
       models: Array.isArray(data.models) ? data.models.map(String) : [],
       cuda: Boolean(data.cuda),
       opencv: Boolean(data.opencv),
@@ -331,8 +392,10 @@ export async function refineCinemaFrameRemote(
 
   const { ctrl, release } = createTrackedController(30_000);
   try {
+    const authHeaders = buildPipelineAuthHeaders();
     const res = await fetch(`${clean}/api/v1/refine-frame`, {
       method: 'POST',
+      ...(authHeaders ? { headers: authHeaders } : {}),
       body: form,
       signal: ctrl.signal,
     });
@@ -373,7 +436,7 @@ export async function synthesizeCharacterVoiceRemote(
   try {
     const res = await fetch(`${clean}/api/v1/synthesize-voice`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildPipelineAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ text, emotion, voice_name: voiceName }),
       signal: ctrl.signal,
     });
@@ -405,8 +468,10 @@ export async function transcodeBroadcastMp4Remote(
 
   const { ctrl, release } = createTrackedController(60_000);
   try {
+    const authHeaders = buildPipelineAuthHeaders();
     const res = await fetch(`${clean}/api/v1/transcode-mp4`, {
       method: 'POST',
+      ...(authHeaders ? { headers: authHeaders } : {}),
       body: form,
       signal: ctrl.signal,
     });
@@ -454,6 +519,238 @@ function ensureTransparentCharacterCanvas(
   return c;
 }
 
+function distSqPointToSegment25D(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq <= 1e-10) {
+    const dx = px - ax;
+    const dy = py - ay;
+    return dx * dx + dy * dy;
+  }
+  let t = ((px - ax) * abx + (py - ay) * aby) / lenSq;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  const qx = ax + abx * t;
+  const qy = ay + aby * t;
+  const dx = px - qx;
+  const dy = py - qy;
+  return dx * dx + dy * dy;
+}
+
+interface SilhouetteRegionAnalysis {
+  totalOpaque: number;
+  hasNeckNarrowing: boolean;
+  hasLegSplit: boolean;
+  hasWidthProtrusions: boolean;
+  hasLeftExtension: boolean;
+  hasRightExtension: boolean;
+  isElongated: boolean;
+}
+
+function analyzeDecomposeSilhouette(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  anatomy: ReturnType<typeof analyzeCanvasAnatomy>
+): SilhouetteRegionAnalysis {
+  let totalOpaque = 0;
+  const rowWidths = new Int32Array(h);
+  const rowRuns = new Uint8Array(h);
+  const rowMinX = new Int32Array(h).fill(w);
+  const rowMaxX = new Int32Array(h).fill(-1);
+  const gapThresh = Math.max(2, Math.round(w * 0.025));
+
+  for (let y = 0; y < h; y++) {
+    const rowBase = y * w;
+    let inRun = false;
+    let gapLen = 0;
+    let runs = 0;
+    let minX = w;
+    let maxX = -1;
+    for (let x = 0; x < w; x++) {
+      const a = rgba[(rowBase + x) * 4 + 3];
+      if (a > 28) {
+        totalOpaque++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (!inRun) {
+          if (runs === 0 || gapLen >= gapThresh) {
+            runs++;
+          }
+          inRun = true;
+        }
+        gapLen = 0;
+      } else if (inRun) {
+        gapLen++;
+        if (gapLen >= gapThresh) {
+          inRun = false;
+        }
+      }
+    }
+    rowMinX[y] = minX;
+    rowMaxX[y] = maxX;
+    rowWidths[y] = maxX >= minX ? maxX - minX + 1 : 0;
+    rowRuns[y] = runs;
+  }
+
+  const neckY = Math.max(1, Math.min(h - 2, Math.round(anatomy.headEndV * (h - 1))));
+  const hipY = Math.max(neckY + 1, Math.min(h - 1, Math.round(anatomy.hipV * (h - 1))));
+
+  let headMaxW = 0;
+  const headY0 = Math.max(0, Math.round(h * 0.03));
+  const headY1 = Math.max(headY0, neckY - 2);
+  for (let y = headY0; y <= headY1; y++) {
+    if (rowWidths[y] > headMaxW) headMaxW = rowWidths[y];
+  }
+
+  let neckMinW = w;
+  const neckBand = Math.max(2, Math.round(h * 0.07));
+  for (let y = Math.max(0, neckY - neckBand); y <= Math.min(h - 1, neckY + neckBand); y++) {
+    if (rowWidths[y] > 0 && rowWidths[y] < neckMinW) neckMinW = rowWidths[y];
+  }
+
+  const torsoWidths: number[] = [];
+  let torsoMaxW = 0;
+  let midMultiRunRows = 0;
+  const midY0 = Math.min(h - 1, neckY + Math.max(1, Math.round(h * 0.04)));
+  const midY1 = Math.max(midY0, hipY);
+  for (let y = midY0; y <= midY1; y++) {
+    if (rowWidths[y] > 0) {
+      torsoWidths.push(rowWidths[y]);
+      if (rowWidths[y] > torsoMaxW) torsoMaxW = rowWidths[y];
+    }
+    if (rowRuns[y] >= 2) midMultiRunRows++;
+  }
+  torsoWidths.sort((a, b) => a - b);
+  const torsoMedianW =
+    torsoWidths.length > 0 ? torsoWidths[Math.floor(torsoWidths.length * 0.45)] : torsoMaxW;
+
+  let widthSpikeRows = 0;
+  const centerPx = anatomy.centerX * (w - 1);
+  let leftExtRows = 0;
+  let rightExtRows = 0;
+  const extThreshold = Math.max(4, torsoMedianW * 0.62);
+  for (let y = neckY; y <= midY1; y++) {
+    if (torsoMedianW > 0 && rowWidths[y] > torsoMedianW * 1.28) widthSpikeRows++;
+    if (rowMaxX[y] >= rowMinX[y]) {
+      if (centerPx - rowMinX[y] > extThreshold) leftExtRows++;
+      if (rowMaxX[y] - centerPx > extThreshold) rightExtRows++;
+    }
+  }
+
+  let lowerMultiRunRows = 0;
+  const botY1 = Math.min(h - 1, Math.round(h * 0.96));
+  for (let y = hipY; y <= botY1; y++) {
+    if (rowRuns[y] >= 2) lowerMultiRunRows++;
+  }
+
+  const hasNeckNarrowing =
+    headMaxW > 4 &&
+    torsoMaxW > 4 &&
+    neckMinW < Math.min(headMaxW, torsoMaxW) * 0.80;
+  const hasLegSplit =
+    anatomy.bipedal ||
+    lowerMultiRunRows >= Math.max(3, Math.round((botY1 - hipY + 1) * 0.18));
+  const hasWidthProtrusions =
+    midMultiRunRows >= Math.max(2, Math.round((midY1 - midY0 + 1) * 0.14)) ||
+    widthSpikeRows >= 2;
+  const isElongated = Math.max(w, h) / Math.max(1, Math.min(w, h)) >= 1.38;
+
+  return {
+    totalOpaque,
+    hasNeckNarrowing,
+    hasLegSplit,
+    hasWidthProtrusions,
+    hasLeftExtension: midMultiRunRows >= 2 || leftExtRows >= 2,
+    hasRightExtension: midMultiRunRows >= 2 || rightExtRows >= 2,
+    isElongated,
+  };
+}
+
+interface CreatureDecomposeSpec {
+  role: DecomposedPartRole;
+  label: string;
+  zIndex: number;
+  rigidity: number;
+  boneIndices: number[];
+  pivotBoneIdx: number;
+}
+
+function getCreatureDecomposeSpecs(
+  creatureClass: string
+): CreatureDecomposeSpec[] {
+  if (creatureClass === 'quadruped') {
+    return [
+      { role: 'torso', label: 'Gövde', zIndex: 4, rigidity: 0.65, boneIndices: [0, 1, 2], pivotBoneIdx: 0 },
+      { role: 'scarf', label: 'Kuyruk', zIndex: 1, rigidity: 0.35, boneIndices: [17, 18], pivotBoneIdx: 17 },
+      { role: 'leg_l', label: 'Arka Sol', zIndex: 2, rigidity: 0.72, boneIndices: [11, 12, 13], pivotBoneIdx: 11 },
+      { role: 'leg_r', label: 'Arka Sağ', zIndex: 3, rigidity: 0.72, boneIndices: [14, 15, 16], pivotBoneIdx: 14 },
+      { role: 'arm_l', label: 'Ön Sol', zIndex: 2, rigidity: 0.68, boneIndices: [5, 6, 7], pivotBoneIdx: 5 },
+      { role: 'arm_r', label: 'Ön Sağ', zIndex: 5, rigidity: 0.68, boneIndices: [8, 9, 10], pivotBoneIdx: 8 },
+      { role: 'head', label: 'Baş', zIndex: 6, rigidity: 1.0, boneIndices: [3, 4], pivotBoneIdx: 3 },
+    ];
+  }
+  if (creatureClass === 'avian_winged') {
+    return [
+      { role: 'torso', label: 'Gövde', zIndex: 4, rigidity: 0.65, boneIndices: [0, 1], pivotBoneIdx: 0 },
+      { role: 'scarf', label: 'Kuyruk', zIndex: 1, rigidity: 0.38, boneIndices: [14, 15], pivotBoneIdx: 14 },
+      { role: 'leg_l', label: 'Sol Ayak', zIndex: 2, rigidity: 0.72, boneIndices: [10, 11], pivotBoneIdx: 10 },
+      { role: 'leg_r', label: 'Sağ Ayak', zIndex: 2, rigidity: 0.72, boneIndices: [12, 13], pivotBoneIdx: 12 },
+      { role: 'arm_l', label: 'Sol Kanat', zIndex: 3, rigidity: 0.58, boneIndices: [4, 5, 6], pivotBoneIdx: 4 },
+      { role: 'arm_r', label: 'Sağ Kanat', zIndex: 6, rigidity: 0.58, boneIndices: [7, 8, 9], pivotBoneIdx: 7 },
+      { role: 'head', label: 'Baş', zIndex: 5, rigidity: 1.0, boneIndices: [2, 3], pivotBoneIdx: 2 },
+    ];
+  }
+  if (creatureClass === 'biped_tailed') {
+    return [
+      { role: 'torso', label: 'Gövde', zIndex: 4, rigidity: 0.65, boneIndices: [0, 1, 11], pivotBoneIdx: 0 },
+      { role: 'scarf', label: 'Kuyruk', zIndex: 1, rigidity: 0.38, boneIndices: [21, 22, 23], pivotBoneIdx: 21 },
+      { role: 'leg_l', label: 'Sol Bacak', zIndex: 2, rigidity: 0.72, boneIndices: [7, 8, 17, 18], pivotBoneIdx: 7 },
+      { role: 'leg_r', label: 'Sağ Bacak', zIndex: 2, rigidity: 0.72, boneIndices: [9, 10, 19, 20], pivotBoneIdx: 9 },
+      { role: 'arm_l', label: 'Sol Kol', zIndex: 3, rigidity: 0.62, boneIndices: [3, 4, 13, 14], pivotBoneIdx: 3 },
+      { role: 'arm_r', label: 'Sağ Kol', zIndex: 6, rigidity: 0.62, boneIndices: [5, 6, 15, 16], pivotBoneIdx: 5 },
+      { role: 'head', label: 'Baş', zIndex: 5, rigidity: 1.0, boneIndices: [2, 12], pivotBoneIdx: 2 },
+    ];
+  }
+  if (creatureClass === 'aquatic_fish') {
+    return [
+      { role: 'torso', label: 'Gövde', zIndex: 4, rigidity: 0.65, boneIndices: [1, 2, 6, 7, 8, 9], pivotBoneIdx: 1 },
+      { role: 'scarf', label: 'Kuyruk', zIndex: 2, rigidity: 0.35, boneIndices: [3, 4, 5], pivotBoneIdx: 3 },
+      { role: 'head', label: 'Baş', zIndex: 5, rigidity: 0.95, boneIndices: [0, 10], pivotBoneIdx: 0 },
+    ];
+  }
+  // serpentine_tentacle
+  return [
+    { role: 'torso', label: 'Gövde', zIndex: 4, rigidity: 0.55, boneIndices: [4, 5, 6, 7, 8, 9], pivotBoneIdx: 6 },
+    { role: 'scarf', label: 'Kuyruk', zIndex: 2, rigidity: 0.32, boneIndices: [10, 11, 12, 13, 14, 15], pivotBoneIdx: 10 },
+    { role: 'head', label: 'Baş', zIndex: 5, rigidity: 0.95, boneIndices: [0, 1, 2, 3], pivotBoneIdx: 2 },
+  ];
+}
+
+function applyTorsoShadingAtop(
+  pctx: CanvasRenderingContext2D,
+  pw: number,
+  ph: number,
+  styleDna: StyleDNA
+): void {
+  pctx.save();
+  pctx.globalCompositeOperation = 'source-atop';
+  pctx.fillStyle = styleDna.palette[0] || '#26221F';
+  pctx.globalAlpha = 0.25;
+  pctx.beginPath();
+  pctx.ellipse(pw * 0.5, ph * 0.34, pw * 0.32, ph * 0.24, 0, 0, Math.PI * 2);
+  pctx.fill();
+  pctx.restore();
+}
+
 export async function decomposeCharacterLocally(
   source: HTMLCanvasElement | ImageBitmap,
   styleDna: StyleDNA
@@ -467,8 +764,8 @@ export async function decomposeCharacterLocally(
 
   let minX = W;
   let minY = H;
-  let maxX = 0;
-  let maxY = 0;
+  let maxX = -1;
+  let maxY = -1;
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       if (d[(y * W + x) * 4 + 3] > 28) {
@@ -479,92 +776,186 @@ export async function decomposeCharacterLocally(
       }
     }
   }
-  if (maxX <= minX || maxY <= minY) {
+  if (maxX < minX || maxY < minY) {
     minX = 0;
     minY = 0;
     maxX = W - 1;
     maxY = H - 1;
   }
 
-  const bw = Math.max(16, maxX - minX);
-  const bh = Math.max(16, maxY - minY);
+  const rawW = maxX - minX + 1;
+  const rawH = maxY - minY + 1;
+  const bw = Math.min(W, Math.max(16, rawW));
+  const bh = Math.min(H, Math.max(16, rawH));
+  const cropX = Math.max(0, Math.min(W - bw, minX - Math.floor((bw - rawW) / 2)));
+  const cropY = Math.max(0, Math.min(H - bh, minY - Math.floor((bh - rawH) / 2)));
 
   const cropC = document.createElement('canvas');
   cropC.width = bw;
   cropC.height = bh;
   cropC
     .getContext('2d', { willReadFrequently: true })!
-    .drawImage(clean, minX, minY, bw, bh, 0, 0, bw, bh);
+    .drawImage(clean, cropX, cropY, bw, bh, 0, 0, bw, bh);
   const anatomy = analyzeCanvasAnatomy(cropC);
   const pack = await buildRiggedCharacterPackAsync(cropC, anatomy);
 
   const parts: DecomposedPart25D[] = [];
-  if (!pack.useMultiPart) {
-    const blobKey = await saveBlob(await canvasToPngBlob(pack.filledCanvas));
-    parts.push({
-      id: makeId('p25'),
-      role: 'torso',
-      label: 'Gövde',
-      blobKey,
-      x: minX,
-      y: minY,
-      w: bw,
-      h: bh,
-      pivotX: Math.round(anatomy.centerX * bw),
-      pivotY: Math.round(anatomy.hipV * bh),
-      zIndex: 4,
-      rigidity: 0.72,
-    });
-  } else {
-    const roleMeta: {
-      role: DecomposedPartRole;
-      label: string;
-      zIndex: number;
-      rigidity: number;
-    }[] = [
-      { role: 'leg_l', label: 'Sol Bacak', zIndex: 1, rigidity: 0.72 },
-      { role: 'leg_r', label: 'Sağ Bacak', zIndex: 2, rigidity: 0.72 },
-      { role: 'arm_l', label: 'Sol Kol', zIndex: 3, rigidity: 0.62 },
-      { role: 'torso', label: 'Gövde', zIndex: 4, rigidity: 0.65 },
-      { role: 'arm_r', label: 'Sağ Kol', zIndex: 5, rigidity: 0.62 },
-      { role: 'head', label: 'Baş', zIndex: 6, rigidity: 1.0 },
-    ];
+  const roleMeta: {
+    role: DecomposedPartRole;
+    label: string;
+    zIndex: number;
+    rigidity: number;
+  }[] = [
+    { role: 'leg_l', label: 'Sol Bacak', zIndex: 1, rigidity: 0.72 },
+    { role: 'leg_r', label: 'Sağ Bacak', zIndex: 2, rigidity: 0.72 },
+    { role: 'arm_l', label: 'Sol Kol', zIndex: 3, rigidity: 0.62 },
+    { role: 'torso', label: 'Gövde', zIndex: 4, rigidity: 0.65 },
+    { role: 'arm_r', label: 'Sağ Kol', zIndex: 5, rigidity: 0.62 },
+    { role: 'head', label: 'Baş', zIndex: 6, rigidity: 1.0 },
+  ];
+
+  const emitFromPackRoles = async (enabledRoles: Set<DecomposedPartRole>) => {
+    const filledCtx = pack.filledCanvas.getContext('2d', { willReadFrequently: true });
+    const filledRgba = filledCtx ? filledCtx.getImageData(0, 0, bw, bh).data : null;
+    const claimedByChild = new Uint8Array(bw * bh);
 
     for (const rm of roleMeta) {
+      if (rm.role === 'torso' || !enabledRoles.has(rm.role)) continue;
       const partId = rm.role as LimbPartId;
       const seg = pack.parts[partId];
       if (!seg || seg.pixelCount < 4) continue;
-      const sx0 = Math.max(0, Math.floor(seg.u0 * bw) - 2);
-      const sy0 = Math.max(0, Math.floor(seg.v0 * bh) - 2);
+      const patch = seg.croppedPatch;
+      if (patch && patch.cropW > 0 && patch.cropH > 0) {
+        for (let py = 0; py < patch.cropH; py++) {
+          const gy = patch.cropY + py;
+          if (gy < 0 || gy >= bh) continue;
+          for (let px = 0; px < patch.cropW; px++) {
+            const gx = patch.cropX + px;
+            if (gx < 0 || gx >= bw) continue;
+            if (patch.rgba[(py * patch.cropW + px) * 4 + 3] > 128) {
+              claimedByChild[gy * bw + gx] = 1;
+            }
+          }
+        }
+      }
+    }
+
+    for (const rm of roleMeta) {
+      if (!enabledRoles.has(rm.role)) continue;
+      const partId = rm.role as LimbPartId;
+      const seg = pack.parts[partId];
+      if (!seg || seg.pixelCount < 4) continue;
+
+      if (rm.role === 'torso' && filledRgba && enabledRoles.size < 6) {
+        // Re-collect torso + any un-emitted region pixels so nothing gets lost when limbs don't exist
+        let tMinX = bw;
+        let tMinY = bh;
+        let tMaxX = -1;
+        let tMaxY = -1;
+        const torsoPatch = seg.croppedPatch;
+        const torsoKeep = new Uint8ClampedArray(bw * bh * 4);
+        for (let y = 0; y < bh; y++) {
+          for (let x = 0; x < bw; x++) {
+            const idx = y * bw + x;
+            const o = idx * 4;
+            const fa = filledRgba[o + 3];
+            if (fa <= 28) continue;
+            let keep = !claimedByChild[idx];
+            if (!keep && torsoPatch) {
+              const lx = x - torsoPatch.cropX;
+              const ly = y - torsoPatch.cropY;
+              if (lx >= 0 && lx < torsoPatch.cropW && ly >= 0 && ly < torsoPatch.cropH) {
+                if (torsoPatch.rgba[(ly * torsoPatch.cropW + lx) * 4 + 3] > 28) keep = true;
+              }
+            }
+            if (keep) {
+              torsoKeep[o] = filledRgba[o];
+              torsoKeep[o + 1] = filledRgba[o + 1];
+              torsoKeep[o + 2] = filledRgba[o + 2];
+              torsoKeep[o + 3] = fa;
+              if (x < tMinX) tMinX = x;
+              if (x > tMaxX) tMaxX = x;
+              if (y < tMinY) tMinY = y;
+              if (y > tMaxY) tMaxY = y;
+            }
+          }
+        }
+        if (tMaxX < tMinX || tMaxY < tMinY) continue;
+        const sx1 = Math.min(bw, tMaxX + 3);
+        const sy1 = Math.min(bh, tMaxY + 3);
+        const sx0 = Math.max(0, Math.min(tMinX - 2, sx1 - 8));
+        const sy0 = Math.max(0, Math.min(tMinY - 2, sy1 - 8));
+        const pw = Math.max(1, sx1 - sx0);
+        const ph = Math.max(1, sy1 - sy0);
+
+        const pc = document.createElement('canvas');
+        pc.width = pw;
+        pc.height = ph;
+        const pctx = pc.getContext('2d', { willReadFrequently: true })!;
+        const pImg = pctx.createImageData(pw, ph);
+        for (let py = 0; py < ph; py++) {
+          const sy = sy0 + py;
+          if (sy < 0 || sy >= bh) continue;
+          for (let px = 0; px < pw; px++) {
+            const sx = sx0 + px;
+            if (sx < 0 || sx >= bw) continue;
+            const so = (sy * bw + sx) * 4;
+            const doff = (py * pw + px) * 4;
+            pImg.data[doff] = torsoKeep[so];
+            pImg.data[doff + 1] = torsoKeep[so + 1];
+            pImg.data[doff + 2] = torsoKeep[so + 2];
+            pImg.data[doff + 3] = torsoKeep[so + 3];
+          }
+        }
+        pctx.putImageData(pImg, 0, 0);
+        applyTorsoShadingAtop(pctx, pw, ph, styleDna);
+        const blobKey = await saveBlob(await canvasToPngBlob(pc));
+        pc.width = 0;
+        pc.height = 0;
+        parts.push({
+          id: makeId('p25'),
+          role: 'torso',
+          label: rm.label,
+          blobKey,
+          x: cropX + sx0,
+          y: cropY + sy0,
+          w: pw,
+          h: ph,
+          pivotX: Math.max(0, Math.min(pw, Math.round(seg.root.x * bw - sx0))),
+          pivotY: Math.max(0, Math.min(ph, Math.round(seg.root.y * bh - sy0))),
+          zIndex: rm.zIndex,
+          rigidity: rm.rigidity,
+        });
+        continue;
+      }
+
       const sx1 = Math.min(bw, Math.ceil(seg.u1 * bw) + 2);
       const sy1 = Math.min(bh, Math.ceil(seg.v1 * bh) + 2);
-      const pw = Math.max(8, sx1 - sx0);
-      const ph = Math.max(8, sy1 - sy0);
+      const sx0 = Math.max(0, Math.min(Math.floor(seg.u0 * bw) - 2, sx1 - 8));
+      const sy0 = Math.max(0, Math.min(Math.floor(seg.v0 * bh) - 2, sy1 - 8));
+      const pw = Math.max(1, sx1 - sx0);
+      const ph = Math.max(1, sy1 - sy0);
 
       const pc = document.createElement('canvas');
       pc.width = pw;
       pc.height = ph;
       const pctx = pc.getContext('2d')!;
-      if (rm.role === 'torso') {
-        pctx.save();
-        pctx.fillStyle = styleDna.palette[0] || '#26221F';
-        pctx.globalAlpha = 0.25;
-        pctx.beginPath();
-        pctx.ellipse(pw * 0.5, ph * 0.34, pw * 0.32, ph * 0.24, 0, 0, Math.PI * 2);
-        pctx.fill();
-        pctx.restore();
-      }
       // Blit directly from cropped limb patch (0 lazy full-actor `seg.canvas` materializations!)
       blitCroppedPartFromFullSourceRect(pctx, pack, partId, sx0, sy0, pw, ph, 0, 0, pw, ph);
+      if (rm.role === 'torso') {
+        applyTorsoShadingAtop(pctx, pw, ph, styleDna);
+      }
 
       const blobKey = await saveBlob(await canvasToPngBlob(pc));
+      pc.width = 0;
+      pc.height = 0;
       parts.push({
         id: makeId('p25'),
         role: rm.role,
         label: rm.label,
         blobKey,
-        x: minX + sx0,
-        y: minY + sy0,
+        x: cropX + sx0,
+        y: cropY + sy0,
         w: pw,
         h: ph,
         pivotX: Math.max(0, Math.min(pw, Math.round(seg.root.x * bw - sx0))),
@@ -573,6 +964,201 @@ export async function decomposeCharacterLocally(
         rigidity: rm.rigidity,
       });
     }
+  };
+
+  if (pack.useMultiPart) {
+    await emitFromPackRoles(new Set(roleMeta.map((r) => r.role)));
+  } else {
+    const fctx = pack.filledCanvas.getContext('2d', { willReadFrequently: true });
+    const filledRgba = fctx ? fctx.getImageData(0, 0, bw, bh).data : d;
+    const sil = analyzeDecomposeSilhouette(filledRgba, bw, bh, anatomy);
+    const minPartPx = Math.max(20, Math.round(sil.totalOpaque * 0.03));
+
+    const mesh = pack.skinnedMesh;
+    const isArticulatedCreature =
+      pack.creatureClass !== 'humanoid' &&
+      pack.creatureClass !== 'amorphous_vehicle' &&
+      Boolean(mesh && mesh.bones.length >= 6) &&
+      (sil.hasLegSplit ||
+        sil.hasNeckNarrowing ||
+        sil.hasWidthProtrusions ||
+        (pack.autoRigReport?.quality.limbSeparation ?? 0) >= 0.25 ||
+        ((pack.creatureClass === 'aquatic_fish' || pack.creatureClass === 'serpentine_tentacle') &&
+          sil.isElongated));
+
+    if (isArticulatedCreature && mesh) {
+      const specs = getCreatureDecomposeSpecs(pack.creatureClass);
+      const boneToGroup = new Int8Array(mesh.bones.length).fill(0);
+      for (let g = 0; g < specs.length; g++) {
+        for (const bi of specs[g].boneIndices) {
+          if (bi >= 0 && bi < boneToGroup.length) boneToGroup[bi] = g;
+        }
+      }
+
+      const pxGroup = new Int8Array(bw * bh).fill(-1);
+      const groupCounts = new Int32Array(specs.length);
+      for (let y = 0; y < bh; y++) {
+        const v = y / Math.max(1, bh - 1);
+        const row = y * bw;
+        for (let x = 0; x < bw; x++) {
+          const idx = row + x;
+          if (filledRgba[idx * 4 + 3] <= 28) continue;
+          const u = x / Math.max(1, bw - 1);
+          let bestBi = 0;
+          let bestD2 = Infinity;
+          for (let bi = 0; bi < mesh.bones.length; bi++) {
+            const bn = mesh.bones[bi];
+            const d2 = distSqPointToSegment25D(u, v, bn.start.x, bn.start.y, bn.end.x, bn.end.y);
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              bestBi = bi;
+            }
+          }
+          const grp = boneToGroup[bestBi];
+          pxGroup[idx] = grp;
+          groupCounts[grp]++;
+        }
+      }
+
+      // Merge tiny groups back into torso (group 0) so we never emit degenerate fragments
+      for (let i = 0; i < pxGroup.length; i++) {
+        const grp = pxGroup[i];
+        if (grp > 0 && groupCounts[grp] < minPartPx) {
+          pxGroup[i] = 0;
+          groupCounts[0]++;
+        }
+      }
+
+      const gMinX = new Int32Array(specs.length).fill(bw);
+      const gMaxX = new Int32Array(specs.length).fill(-1);
+      const gMinY = new Int32Array(specs.length).fill(bh);
+      const gMaxY = new Int32Array(specs.length).fill(-1);
+      const activeGroups = new Int32Array(specs.length);
+      for (let y = 0; y < bh; y++) {
+        const row = y * bw;
+        for (let x = 0; x < bw; x++) {
+          const grp = pxGroup[row + x];
+          if (grp < 0) continue;
+          activeGroups[grp]++;
+          if (x < gMinX[grp]) gMinX[grp] = x;
+          if (x > gMaxX[grp]) gMaxX[grp] = x;
+          if (y < gMinY[grp]) gMinY[grp] = y;
+          if (y > gMaxY[grp]) gMaxY[grp] = y;
+        }
+      }
+
+      const nonEmptyCount = specs.filter((_, gi) => activeGroups[gi] >= minPartPx).length;
+      if (nonEmptyCount >= 2) {
+        for (let gi = 0; gi < specs.length; gi++) {
+          if (activeGroups[gi] < minPartPx || gMaxX[gi] < gMinX[gi]) continue;
+          const sp = specs[gi];
+          const pivBone = mesh.bones[Math.max(0, Math.min(mesh.bones.length - 1, sp.pivotBoneIdx))];
+          const pivX = pivBone.start.x * bw;
+          const pivY = pivBone.start.y * bh;
+          const sx1 = Math.min(bw, gMaxX[gi] + 3);
+          const sy1 = Math.min(bh, gMaxY[gi] + 3);
+          const sx0 = Math.max(0, Math.min(gMinX[gi] - 2, sx1 - 8));
+          const sy0 = Math.max(0, Math.min(gMinY[gi] - 2, sy1 - 8));
+          const pw = Math.max(1, sx1 - sx0);
+          const ph = Math.max(1, sy1 - sy0);
+
+          const pc = document.createElement('canvas');
+          pc.width = pw;
+          pc.height = ph;
+          const pctx = pc.getContext('2d', { willReadFrequently: true })!;
+          const pImg = pctx.createImageData(pw, ph);
+          for (let py = 0; py < ph; py++) {
+            const sy = sy0 + py;
+            if (sy < 0 || sy >= bh) continue;
+            for (let px = 0; px < pw; px++) {
+              const sx = sx0 + px;
+              if (sx < 0 || sx >= bw) continue;
+              const sIdx = sy * bw + sx;
+              if (pxGroup[sIdx] !== gi) continue;
+              const so = sIdx * 4;
+              const doff = (py * pw + px) * 4;
+              pImg.data[doff] = filledRgba[so];
+              pImg.data[doff + 1] = filledRgba[so + 1];
+              pImg.data[doff + 2] = filledRgba[so + 2];
+              pImg.data[doff + 3] = filledRgba[so + 3];
+            }
+          }
+          pctx.putImageData(pImg, 0, 0);
+          if (sp.role === 'torso') applyTorsoShadingAtop(pctx, pw, ph, styleDna);
+          const blobKey = await saveBlob(await canvasToPngBlob(pc));
+          pc.width = 0;
+          pc.height = 0;
+          parts.push({
+            id: makeId('p25'),
+            role: sp.role,
+            label: sp.label,
+            blobKey,
+            x: cropX + sx0,
+            y: cropY + sy0,
+            w: pw,
+            h: ph,
+            pivotX: Math.max(0, Math.min(pw, Math.round(pivX - sx0))),
+            pivotY: Math.max(0, Math.min(ph, Math.round(pivY - sy0))),
+            zIndex: sp.zIndex,
+            rigidity: sp.rigidity,
+          });
+        }
+      }
+    } else if (
+      sil.hasNeckNarrowing ||
+      sil.hasLegSplit ||
+      sil.hasWidthProtrusions ||
+      (pack.autoRigReport?.secondaryChains.length ?? 0) > 0
+    ) {
+      const enabled = new Set<DecomposedPartRole>(['torso']);
+      const headSeg = pack.parts.head;
+      if (
+        headSeg &&
+        headSeg.pixelCount >= minPartPx &&
+        (sil.hasNeckNarrowing ||
+          sil.hasLegSplit ||
+          (sil.hasWidthProtrusions && anatomy.headEndV >= 0.14 && anatomy.headEndV <= 0.45))
+      ) {
+        enabled.add('head');
+      }
+      if (
+        sil.hasLegSplit &&
+        pack.parts.leg_l?.pixelCount >= minPartPx &&
+        pack.parts.leg_r?.pixelCount >= minPartPx
+      ) {
+        enabled.add('leg_l');
+        enabled.add('leg_r');
+      }
+      if (sil.hasWidthProtrusions) {
+        if (sil.hasLeftExtension && pack.parts.arm_l?.pixelCount >= minPartPx) {
+          enabled.add('arm_l');
+        }
+        if (sil.hasRightExtension && pack.parts.arm_r?.pixelCount >= minPartPx) {
+          enabled.add('arm_r');
+        }
+      }
+      if (enabled.size >= 2) {
+        await emitFromPackRoles(enabled);
+      }
+    }
+  }
+
+  if (parts.length === 0) {
+    const blobKey = await saveBlob(await canvasToPngBlob(pack.filledCanvas));
+    parts.push({
+      id: makeId('p25'),
+      role: 'torso',
+      label: 'Gövde',
+      blobKey,
+      x: cropX,
+      y: cropY,
+      w: bw,
+      h: bh,
+      pivotX: Math.round(anatomy.centerX * bw),
+      pivotY: Math.round(anatomy.hipV * bh),
+      zIndex: 4,
+      rigidity: 0.72,
+    });
   }
 
   const mapW = 256;
@@ -608,6 +1194,18 @@ export async function decomposeCharacterLocally(
     saveBlob(await canvasToPngBlob(nc)),
   ]);
 
+  pack.disposeLazyCanvases?.();
+  clean.width = 0;
+  clean.height = 0;
+  cropC.width = 0;
+  cropC.height = 0;
+  mc.width = 0;
+  mc.height = 0;
+  dc.width = 0;
+  dc.height = 0;
+  nc.width = 0;
+  nc.height = 0;
+
   return {
     parts,
     depthBlobKey,
@@ -615,6 +1213,28 @@ export async function decomposeCharacterLocally(
     sourceEngine: 'local-cv',
     createdAt: new Date().toISOString(),
   };
+}
+
+export interface DecomposedDepthAndNormalTextures {
+  depthBitmap: ImageBitmap | null;
+  normalBitmap: ImageBitmap | null;
+}
+
+/**
+ * Loads server-computed or local-CV `depthBlobKey` & `normalBlobKey` textures cleanly
+ * for WebGL2 `UNIT 1 u_normalTex` and `UNIT 2 u_texHeight` without main-thread recomputation.
+ */
+export async function loadDecomposedDepthAndNormalTextures(
+  decomposed: Pick<DecomposedCharacterRig25D, 'depthBlobKey' | 'normalBlobKey'> | null | undefined
+): Promise<DecomposedDepthAndNormalTextures> {
+  if (!decomposed) {
+    return { depthBitmap: null, normalBitmap: null };
+  }
+  const [depthBitmap, normalBitmap] = await Promise.all([
+    decomposed.depthBlobKey ? getBlobBitmap(decomposed.depthBlobKey) : Promise.resolve(null),
+    decomposed.normalBlobKey ? getBlobBitmap(decomposed.normalBlobKey) : Promise.resolve(null),
+  ]);
+  return { depthBitmap, normalBitmap };
 }
 
 export async function decomposeCharacterPipeline(
@@ -630,14 +1250,16 @@ export async function decomposeCharacterPipeline(
       const pngBlob = await canvasToPngBlob(srcCanvas);
       const form = new FormData();
       form.append('file', pngBlob, 'character.png');
+      const authHeaders = buildPipelineAuthHeaders();
       const res = await fetch(`${clean}/api/v1/decompose-character`, {
         method: 'POST',
+        ...(authHeaders ? { headers: authHeaders } : {}),
         body: form,
         signal: ctrl.signal,
       });
       if (res.ok) {
         const json = parseSafeJson<{
-          source_engine?: 'cloud-gpu' | 'local-cv';
+          source_engine?: 'cloud-gpu' | 'gpu-neural' | 'local-cv';
           depth_png_b64?: string;
           normal_png_b64?: string;
           parts: {
@@ -689,7 +1311,7 @@ export async function decomposeCharacterPipeline(
               parts,
               depthBlobKey,
               normalBlobKey,
-              sourceEngine: json.source_engine === 'local-cv' ? 'local-cv' : 'cloud-gpu',
+              sourceEngine: normalizePipelineSourceEngine(json.source_engine),
               createdAt: new Date().toISOString(),
             };
           },
@@ -1371,14 +1993,16 @@ export async function decomposeBackgroundPipeline(
       const form = new FormData();
       form.append('file', await canvasToPngBlob(c), 'background.png');
       form.append('horizon_y', String(horizonY));
+      const authHeaders = buildPipelineAuthHeaders();
       const res = await fetch(`${clean}/api/v1/decompose-background`, {
         method: 'POST',
+        ...(authHeaders ? { headers: authHeaders } : {}),
         body: form,
         signal: ctrl.signal,
       });
       if (res.ok) {
         const json = parseSafeJson<{
-          source_engine?: 'cloud-gpu' | 'local-cv';
+          source_engine?: 'cloud-gpu' | 'gpu-neural' | 'local-cv';
           horizon_y: number;
           light_angle_deg: number;
           depth_png_b64?: string;
@@ -1413,7 +2037,7 @@ export async function decomposeBackgroundPipeline(
               depthBlobKey,
               horizonY: json.horizon_y ?? horizonY,
               lightAngleDeg: json.light_angle_deg ?? 20,
-              sourceEngine: json.source_engine ?? 'cloud-gpu',
+              sourceEngine: normalizePipelineSourceEngine(json.source_engine),
               createdAt: new Date().toISOString(),
             };
           },

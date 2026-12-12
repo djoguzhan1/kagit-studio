@@ -1,5 +1,8 @@
 import type {
+  ArticulatedPoseSnapshot,
+  CatalogPropId,
   CinemaLookId,
+  ExtendedPropContinuitySnapshot,
   FilmActionId,
   FilmActor,
   FilmEmotionId,
@@ -9,15 +12,25 @@ import type {
   FilmShot,
   FilmStyleTag,
   FilmWorldConfig,
+  GestureOverlayId,
   LivePerformanceOverride,
+  MotionPathProfile,
+  PropSocketId,
+  SceneBoundaryState,
+  SceneColliderSpec,
   ShotActorTrack,
   ShotFraming,
+  StanceGaitId,
   StyleDNA,
+  TimingEnvelopeSample,
   VisemeId,
   WeatherKind,
   WorldSetId,
 } from '../types/film';
-import type { CustomMouthKey } from '../types/masterRig';
+import type {
+  CustomMouthKey,
+  FacialArchetypeProfile,
+} from '../types/masterRig';
 import { evaluateUniversalCreatureMesh, UNIVERSAL_CREATURE_CATALOG, type UniversalActionId } from './universalCreatureRig';
 import { MasterRigRuntimeCache, renderMasterRigCharacter } from './viewRigBlender';
 import type { DirectedShotPlan } from './aiStudioClient';
@@ -30,8 +43,6 @@ import {
 import { evaluateDeterministicVerletRibbon, type VerletCapsule } from './verletPhysics';
 import type { AutoSecondaryChainSpec } from './autoRigSetupEngine';
 import {
-  blendArticulatedPosesWithArc,
-  drawCartoonMouth,
   drawCharacterFacialActing,
   easeOutCubic,
   evalNaturalFootRoll,
@@ -41,18 +52,102 @@ import {
   organicBreathCurve,
   renderMultiLayerRiggedCharacter,
   type ArticulatedCartoonPose,
+  type RiggedIKOverrides,
 } from './cartoonMotionEngine';
-import { rasterizeSkinnedMeshToRgba, type KlausLightConfig } from './cpuRasterizer';
-import { evaluateArchetypeSilhouetteMesh, evaluateConformingSkinnedMesh } from './dualQuatSkinning';
+import {
+  rasterizeSkinnedMeshToRgba,
+  type FaceRuntimeCpuParams,
+  type KlausLightConfig,
+} from './cpuRasterizer';
+import {
+  evaluateArchetypeSilhouetteMesh,
+  evaluateConformingSkinnedMesh,
+  type ArticulatedPoseLimits,
+  type DynamicPropArmState,
+  type ExtendedRiggedIKOverrides,
+} from './dualQuatSkinning';
 import { getOrComputeCharacterSourcePixels } from './webglResourcePool';
 import { getOrBuildCachedRigPack } from './characterIntakeEngine';
-import { getCanvasRevision } from './renderParitySpec';
+import {
+  getCanvasRevision,
+  SQUASH_SPEC,
+  type GpuBoneTransform2D,
+} from './renderParitySpec';
+import { getLiveDeviceProfile } from './deviceTierEngine';
+import {
+  FACIAL_FRAME_BLOCK_FLOATS,
+  createFacialActingState,
+  dispatchLegacyPuppetMouthActing,
+  evaluateFaceRuntimeStateZeroGC,
+  type FacialActingState,
+  type FacialStepFps,
+} from './facialActingEngine';
+import { buildFaceBlendshapeBank, type FaceBlendshapeBank } from './faceBlendshapeEngine';
+import type { ConformingSkinnedMesh } from './conformingMeshEngine';
+import type { FaceAuxAtlasData } from './eyeLayerInpaint';
+import {
+  SCENE_OPTICS_BLOCK_FLOATS,
+  packSceneOpticsBlock,
+  type PracticalLightEmitter,
+} from './level1RelightingPass';
+import { L2_MAX_PRACTICAL_LIGHTS_PER_PIXEL } from './level2StylizationPass';
+import {
+  getWebGL2MasterRenderTargets,
+  renderSceneGraphPass1To4,
+  renderSkinnedMeshWithWebGL2,
+  type SceneGraphActorDrawDescriptor,
+  type SceneGraphPassResources,
+} from './webglSkinnedRenderer';
 import type { RiggedCharacterPack } from './skeletonSkinEngine';
 import {
   getCachedSampleHeroCanvas,
   preloadSampleHeroCanvas,
   SAMPLE_HERO_NAME_TR,
 } from './sampleHeroAsset';
+import {
+  blendCrossShotContinuityInPlace,
+  computeSteppedPoseCacheKey,
+  evaluateOverlapChainScrubDeterministic,
+  resolveShotCadenceAndTime,
+  type OverlapCascadeOutput,
+} from './timingRhythmEngine';
+import {
+  evaluateActingChoreography,
+  evaluateFacialCueEvent,
+} from './actingChoreographyEngine';
+import type { CreatureBoneDeltaMap } from './nonHumanoidActingMap';
+import {
+  drawPropPrimitivesCanvas2D,
+  evaluatePropWorldState,
+  isSocketReserved,
+  type PropDrawPrimitive,
+  type PropWorldEvaluationResult,
+  type RainDeflectionCapsule,
+} from './propInteractionEngine';
+import {
+  buildGlobalDepthBuckets,
+  computeHeightAwareEyeLine,
+  solveMultiActorCapsulesAndContacts,
+  sortDepthBucketsGlobal,
+  type ActorCapsuleState,
+  type DepthBucketEntry,
+  type MultiActorActorCorrection,
+  type NeighborBodyCapsule,
+} from './multiActorInteractionEngine';
+import {
+  buildTerrainField25D,
+  computeBilateralGroundCompensation,
+  createFootDecalRingBuffer,
+  evaluateSceneColliderInteraction,
+  isPointInPuddleMask,
+  reconstructActiveDecalsAtTime,
+  resolveGroundSurfaceAt,
+  sampleWindGustField,
+  type EvaluatedSceneColliderOutput,
+  type SceneColliderDepthSlice,
+} from './environmentPhysicsEngine';
+
+export { blendCrossShotContinuityInPlace } from './timingRhythmEngine';
 
 // ============================================================================
 // 1. AUTOMATIC STYLE-DNA EXTRACTOR (Adapts world, lighting & shading to ANY art!)
@@ -277,32 +372,168 @@ function detectWorldFromText(low: string): { setId: WorldSetId; weather: Weather
   };
 }
 
+function stripQuotedText(low: string): string {
+  return low.replace(/['"“”«][^'"“”»]*['"“”»]/g, ' ');
+}
+
 function detectActionFromClause(low: string, fallback: FilmActionId): FilmActionId {
-  if (/koş|run|sprint/.test(low)) return 'run';
-  if (/zıpla|jump|sıçra|sevinçle/.test(low)) return 'jump-joy';
-  if (/eğil|diz çök|yerden|pick\s*up|kneel/.test(low)) return 'kneel-pickup';
-  if (/el salla|wave|selam/.test(low)) return 'wave';
-  if (/şaşır|irkil|surpris|gözleri büyü|şok/.test(low)) return 'surprise';
-  if (/(^|\s)der([\s.,!?]|$)|söyler|konuş|speak|say|bağır|fısılda|['"“”]/.test(low)) return 'talk-hero';
-  if (/yorgun|yavaş|tired|slow/.test(low)) return 'walk-tired';
-  if (/yürü|girer|gelir|ilerle|walk|enter/.test(low)) return 'walk-hero';
+  const body = stripQuotedText(low);
+  const hasQuote = /['"“”«][^'"“”»]{2,}['"“”»]/.test(low);
+  const hasWalkVerb =
+    /yürü|girer|gelir|ilerle|\bwalk\b|\bwalks\b|\bwalking\b|\benter\b|\benters\b|\bstroll\b|\bmarch\b/.test(
+      body
+    );
+
+  if (/koş|\brun\b|\bruns\b|\brunning\b|\bsprint/.test(body)) return 'run';
+  if (/zıpla|jump|sıçra/.test(body) || (/sevinçle/.test(body) && !hasWalkVerb)) return 'jump-joy';
+  if (/eğil|diz çök|yerden|pick\s*up|kneel/.test(body)) return 'kneel-pickup';
+  if (/el salla|\bwave\b|\bwaves\b|selam/.test(body)) return 'wave';
+  if (/şaşır|irkil|surpris|gözleri büyü|şok/.test(body)) return 'surprise';
+  if (hasWalkVerb) {
+    return /yorgun|yavaş|tired|slow/.test(body) ? 'walk-tired' : 'walk-hero';
+  }
+  if (/(^|\s)der([\s.,!?]|$)|söyler|konuş|speak|say|bağır|fısılda/.test(body) || hasQuote) {
+    return 'talk-hero';
+  }
+  if (/yorgun|yavaş|tired|slow/.test(body)) return 'walk-tired';
   return fallback;
 }
 
 function detectEmotionFromClause(low: string, fallback: FilmEmotionId): FilmEmotionId {
-  if (/şaşır|şok|surpris|gözleri büyü/.test(low)) return 'surprised';
-  if (/gülümse|mutlu|sevinç|happy|smile|joy/.test(low)) return 'happy';
-  if (/kız|öfke|angry|sinir/.test(low)) return 'angry';
-  if (/kararlı|cesur|korkmuy|determin|brave/.test(low)) return 'determined';
-  if (/yorgun|üzgün|tired|sad/.test(low)) return 'tired';
+  const body = stripQuotedText(low);
+  if (/şaşır|şok|surpris|gözleri büyü/.test(body)) return 'surprised';
+  if (/gülümse|mutlu|sevinç|happy|smile|joy/.test(body)) return 'happy';
+  if (/kız|öfke|angry|sinir/.test(body)) return 'angry';
+  if (/kararlı|cesur|korkmuy|determin|brave/.test(body)) return 'determined';
+  if (/yorgun|üzgün|tired|sad/.test(body)) return 'tired';
   return fallback;
 }
 
 function detectPropFromText(low: string): FilmPropId {
-  if (/mektu[pb]|zarf|letter|envelope/.test(low)) return 'glowing-letter';
-  if (/fener|lantern|ışık tut/.test(low)) return 'lantern';
-  if (/şemsiye|umbrella/.test(low)) return 'umbrella';
+  const body = stripQuotedText(low);
+  if (/mektu[pb]|zarf|letter|envelope/.test(body)) return 'glowing-letter';
+  if (/fener|lantern|ışık tut/.test(body)) return 'lantern';
+  if (/şemsiye|umbrella/.test(body)) return 'umbrella';
   return 'none';
+}
+
+function splitSingleSentenceClausesOutsideQuotes(
+  sentence: string,
+  actionRe: RegExp
+): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  let quoteChar: string | null = null;
+  const closeMap: Record<string, string> = { '"': '"', "'": "'", '“': '”', '«': '»' };
+
+  for (let i = 0; i < sentence.length; i++) {
+    const ch = sentence[i];
+    if (quoteChar) {
+      cur += ch;
+      if (ch === closeMap[quoteChar]) quoteChar = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '“' || ch === '«') {
+      quoteChar = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ',') {
+      if (cur.trim().length > 4) parts.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    const rest = sentence.slice(i);
+    const conj = rest.match(/^\s+(?:ve|sonra|ardından|and|then)\s+/i);
+    if (conj) {
+      if (cur.trim().length > 4) parts.push(cur.trim());
+      cur = '';
+      i += conj[0].length - 1;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim().length > 4) parts.push(cur.trim());
+
+  const meaningful = parts.filter(
+    (p) => actionRe.test(p.toLowerCase()) || /['"“”«][^'"“”»]{2,}['"“”»]/.test(p)
+  );
+  return meaningful.length >= 2 ? meaningful : [];
+}
+
+function detectExplicitWorldOverride(
+  low: string,
+  baseWorld: FilmWorldConfig
+): Partial<FilmWorldConfig> | undefined {
+  if (baseWorld.setId === 'custom') return undefined;
+  const body = stripQuotedText(low);
+  const hasRain = /yağmur|rain|fırtına|storm/.test(body);
+  const hasSnow = SNOW_RE.test(body);
+  const hasWind = /rüzgar|rüzgâr|wind|yaprak/.test(body);
+  const hasFireflies = /ateşböce|firefl/.test(body);
+
+  let nextSet: WorldSetId | null = null;
+  if (/uzay|gezegen|galaksi|nebula|astronot|\bspace\b|cosmic/.test(body)) nextSet = 'cosmic-nebula';
+  else if (/konser|spot\s*ışık|sahne\s*ışık|\bconcert\b/.test(body)) nextSet = 'concert-stage';
+  else if (/kanyon|kovalama|\bcanyon\b|\bchase\b/.test(body)) nextSet = 'canyon-chase';
+  else if (/orman|forest|ağaç|ay ışık|ay ışığ|moon|gece orman/.test(body) || hasFireflies) {
+    nextSet = 'moonlit-forest';
+  } else if (/gün batım|sunset|tepe|hill|çayır|golden/.test(body)) {
+    nextSet = 'golden-hill';
+  } else if (/sokak|alley|şehir|city/.test(body) || (hasRain && baseWorld.setId !== 'cosmic-nebula')) {
+    nextSet = 'rainy-alley';
+  }
+
+  let nextTod: FilmWorldConfig['timeOfDay'] | undefined;
+  if (/gün batım|sunset|akşam/.test(body)) nextTod = 'sunset';
+  else if (/gece|night|ay ışık|moonlit|karanlık/.test(body)) nextTod = 'night';
+  else if (/gündüz|sabah|daylight|sunny/.test(body)) nextTod = 'day';
+
+  let nextWeather: WeatherKind | null = null;
+  if (hasSnow && !hasRain) nextWeather = 'snow';
+  else if (hasRain) nextWeather = 'rain';
+  else if (hasFireflies) nextWeather = 'fireflies';
+  else if (hasWind) nextWeather = 'wind-leaves';
+  else if (nextSet && nextSet !== baseWorld.setId) {
+    nextWeather =
+      nextSet === 'moonlit-forest'
+        ? 'fireflies'
+        : nextSet === 'golden-hill' || nextSet === 'canyon-chase'
+          ? 'wind-leaves'
+          : nextSet === 'rainy-alley'
+            ? 'rain'
+            : 'none';
+  }
+
+  const override: Partial<FilmWorldConfig> = {};
+  if (nextSet && nextSet !== baseWorld.setId) {
+    override.setId = nextSet;
+    override.horizonY =
+      nextSet === 'golden-hill'
+        ? 0.56
+        : nextSet === 'cosmic-nebula'
+          ? 0.62
+          : nextSet === 'concert-stage' || nextSet === 'canyon-chase'
+            ? 0.6
+            : 0.58;
+    override.lightAngleDeg = nextSet === 'golden-hill' || nextSet === 'canyon-chase' ? -35 : 22;
+    override.windStrength =
+      nextSet === 'golden-hill'
+        ? 0.55
+        : nextSet === 'canyon-chase'
+          ? -0.72
+          : nextSet === 'cosmic-nebula'
+            ? -0.18
+            : -0.32;
+  }
+  if (nextWeather && nextWeather !== baseWorld.weather) {
+    override.weather = nextWeather;
+    override.weatherIntensity = nextWeather === 'none' ? 0 : 0.68;
+  }
+  if (nextTod && nextTod !== baseWorld.timeOfDay) {
+    override.timeOfDay = nextTod;
+  }
+  return Object.keys(override).length > 0 ? override : undefined;
 }
 
 function extractDialogue(text: string): string {
@@ -383,32 +614,120 @@ export function compileDirectorPromptToFilmGraph(
     .map((s) => s.trim())
     .filter((s) => s.length > 4);
 
+  const ACTION_BEAT_RE =
+    /(girer|yürür|koşar|zıplar|şaşır|eğil|alır|der|gülümse|bakar|çıkar|gider|gelir|bulur|açar|oynar|döner|uçar|düşer|görür|tırman|tutar|yakar|bekler|ilerler|durur|kalkar|oturur|atar|atlar|sallar|uzanır|sevinir|ağlar|söyler|dinler|walk|run|jump|smile|say|step|steps|open|opens|find|finds|climb|climbs|leave|leaves|enter|enters|wait|waits|turn|turns|fly|flies|fall|falls|look|looks|pick|picks|hold|holds|wave|waves|dance|dances)/;
   const beats: string[] = [];
   for (const s of rawSentences) {
     const low = s.toLowerCase();
     const isPureSetting =
       beats.length === 0 &&
+      rawSentences.length >= 4 &&
       s.length < 44 &&
-      !/(girer|yürür|koşar|zıplar|şaşır|eğil|alır|der|gülümse|bakar|walk|run|jump|smile|say)/.test(low);
+      !ACTION_BEAT_RE.test(low);
     if (isPureSetting) continue;
     beats.push(s);
   }
 
-  const shotTexts =
-    beats.length >= 2
-      ? beats.slice(0, 4)
-      : [
-          clean,
-          `${clean} (Orta Plan)`,
-          `${clean} (Yakın Plan)`,
-        ];
+  const keepCustom = baseWorld?.setId === 'custom' && Boolean(baseWorld?.customBgBlobKey);
+  const world: FilmWorldConfig = {
+    setId: keepCustom ? 'custom' : setId,
+    customBgBlobKey: baseWorld?.customBgBlobKey ?? null,
+    decomposedBg: baseWorld?.decomposedBg ?? null,
+    horizonY:
+      setId === 'golden-hill'
+        ? 0.56
+        : setId === 'cosmic-nebula'
+          ? 0.62
+          : setId === 'concert-stage' || setId === 'canyon-chase'
+            ? 0.6
+            : 0.58,
+    weather,
+    weatherIntensity: weather === 'none' ? 0 : 0.68,
+    windStrength:
+      setId === 'golden-hill'
+        ? 0.55
+        : setId === 'canyon-chase'
+          ? -0.72
+          : setId === 'cosmic-nebula'
+            ? -0.18
+            : -0.32,
+    klausLighting: baseWorld?.klausLighting ?? true,
+    cinemaGrade: baseWorld?.cinemaGrade ?? true,
+    cinemaLook: baseWorld?.cinemaLook ?? 'natural',
+    letterbox: baseWorld?.letterbox ?? true,
+    grainStrength: baseWorld?.grainStrength ?? 0.35,
+    lightAngleDeg: setId === 'golden-hill' || setId === 'canyon-chase' ? -35 : 22,
+    harmonizeToStyleDna: baseWorld?.harmonizeToStyleDna ?? true,
+  };
 
-  const shots: FilmShot[] = shotTexts.map((text, idx) => {
+  interface CompiledBeatInput {
+    text: string;
+    forcedFraming?: ShotFraming;
+    forcedAction?: FilmActionId;
+    forcedDialogue?: string;
+    forcedEmotion?: FilmEmotionId;
+  }
+
+  let beatInputs: CompiledBeatInput[];
+  if (beats.length >= 2) {
+    beatInputs = beats.slice(0, 4).map((text) => ({ text }));
+  } else {
+    const single = beats[0] ?? clean;
+    const subClauses = splitSingleSentenceClausesOutsideQuotes(single, ACTION_BEAT_RE);
+    if (subClauses.length >= 2) {
+      beatInputs = subClauses.slice(0, 4).map((text) => ({ text }));
+    } else {
+      const lowSingle = single.toLowerCase();
+      const singleAction = detectActionFromClause(lowSingle, 'walk-hero');
+      const singleEmotion = detectEmotionFromClause(lowSingle, 'neutral');
+      const singleDialogue = extractDialogue(single);
+      const isLocomotion =
+        singleAction === 'walk-hero' || singleAction === 'walk-tired' || singleAction === 'run';
+      beatInputs = [
+        {
+          text: single,
+          forcedFraming: 'wide',
+          forcedAction: isLocomotion ? singleAction : singleAction === 'talk-hero' ? 'walk-hero' : singleAction,
+          forcedDialogue: '',
+          forcedEmotion: singleEmotion,
+        },
+        {
+          text: `${stripQuotedText(single).trim() || single}`,
+          forcedFraming: 'medium',
+          forcedAction:
+            singleAction === 'run'
+              ? 'walk-hero'
+              : singleAction === 'jump-joy'
+                ? 'wave'
+                : 'idle-breathe',
+          forcedDialogue: '',
+          forcedEmotion: singleEmotion === 'neutral' ? 'determined' : singleEmotion,
+        },
+        {
+          text: single,
+          forcedFraming: 'closeup',
+          forcedAction: singleDialogue
+            ? isLocomotion
+              ? singleAction
+              : 'talk-hero'
+            : singleAction === 'run' || singleAction === 'walk-hero' || singleAction === 'walk-tired'
+              ? 'idle-breathe'
+              : singleAction,
+          forcedDialogue: singleDialogue,
+          forcedEmotion: singleDialogue && singleEmotion === 'neutral' ? 'happy' : singleEmotion,
+        },
+      ];
+    }
+  }
+
+  const shots: FilmShot[] = beatInputs.map((beat, idx) => {
+    const text = beat.text;
     const low = text.toLowerCase();
     const isFirst = idx === 0;
-    const isLast = idx === shotTexts.length - 1;
-    const dialogue = extractDialogue(text) || (isLast ? extractDialogue(clean) : '');
-    const hasLightning = /şimşek|gök gürl|lightning|thunder/.test(low);
+    const isLast = idx === beatInputs.length - 1;
+    const dialogue =
+      beat.forcedDialogue !== undefined ? beat.forcedDialogue : extractDialogue(text);
+    const hasLightning = /şimşek|gök gürl|lightning|thunder/.test(stripQuotedText(low));
     const shotProp =
       detectPropFromText(low) !== 'none'
         ? detectPropFromText(low)
@@ -418,25 +737,31 @@ export function compileDirectorPromptToFilmGraph(
             ? globalProp
             : 'none';
 
-    let framing: ShotFraming = isFirst ? 'wide' : isLast ? 'closeup' : 'medium';
-    if (/yakın|close\s*up|yüzüne/.test(low)) framing = 'closeup';
-    else if (/geniş|wide|uzak/.test(low)) framing = 'wide';
-    else if (/alttan|alt açı|low\s*angle|kahraman/.test(low)) framing = 'low-angle';
+    let framing: ShotFraming = beat.forcedFraming ?? (isFirst ? 'wide' : isLast ? 'closeup' : 'medium');
+    if (!beat.forcedFraming) {
+      if (/yakın|close\s*up|yüzüne/.test(low)) framing = 'closeup';
+      else if (/geniş|wide|uzak/.test(low)) framing = 'wide';
+      else if (/alttan|alt açı|low\s*angle|kahraman/.test(low)) framing = 'low-angle';
+    }
 
-    const action = detectActionFromClause(
-      low,
-      isFirst ? 'walk-tired' : isLast && dialogue ? 'talk-hero' : 'surprise'
-    );
-    const emotion = detectEmotionFromClause(
-      low,
-      action === 'walk-tired'
-        ? 'tired'
-        : action === 'surprise' || action === 'kneel-pickup'
-          ? 'surprised'
-          : action === 'jump-joy' || dialogue
-            ? 'happy'
-            : 'neutral'
-    );
+    const action =
+      beat.forcedAction ??
+      detectActionFromClause(
+        low,
+        isFirst ? 'walk-tired' : isLast && dialogue ? 'talk-hero' : 'surprise'
+      );
+    const emotion =
+      beat.forcedEmotion ??
+      detectEmotionFromClause(
+        low,
+        action === 'walk-tired'
+          ? 'tired'
+          : action === 'surprise' || action === 'kneel-pickup'
+            ? 'surprised'
+            : action === 'jump-joy' || dialogue
+              ? 'happy'
+              : 'neutral'
+      );
 
     const startX = isFirst ? 0.16 : idx === 1 ? 0.48 : 0.52;
     const endX = isFirst ? 0.48 : idx === 1 ? 0.52 : 0.52;
@@ -479,6 +804,8 @@ export function compileDirectorPromptToFilmGraph(
           : framing === 'low-angle'
             ? 'Alt Açı'
             : 'Orta';
+    const worldOverride =
+      beatInputs.length >= 2 ? detectExplicitWorldOverride(low, world) : undefined;
 
     return {
       id: makeId('sht'),
@@ -499,6 +826,7 @@ export function compileDirectorPromptToFilmGraph(
             : { x: Math.min(0.86, endX + 0.22), y: 0.54 },
       dialogue,
       lightningAtSec: hasLightning ? 0.75 : null,
+      ...(worldOverride ? { worldOverride } : {}),
       camera: makeCameraForFraming(framing, startX, endX),
       transition: idx === 0 ? 'cut' : isLast ? 'dissolve' : 'cut',
     };
@@ -514,38 +842,6 @@ export function compileDirectorPromptToFilmGraph(
     rigidHeadEndY: 0.31,
     secondaryPhysics: false,
     scale: 1,
-  };
-
-  const keepCustom = baseWorld?.setId === 'custom' && Boolean(baseWorld?.customBgBlobKey);
-  const world: FilmWorldConfig = {
-    setId: keepCustom ? 'custom' : setId,
-    customBgBlobKey: baseWorld?.customBgBlobKey ?? null,
-    decomposedBg: baseWorld?.decomposedBg ?? null,
-    horizonY:
-      setId === 'golden-hill'
-        ? 0.56
-        : setId === 'cosmic-nebula'
-          ? 0.62
-          : setId === 'concert-stage' || setId === 'canyon-chase'
-            ? 0.6
-            : 0.58,
-    weather,
-    weatherIntensity: weather === 'none' ? 0 : 0.68,
-    windStrength:
-      setId === 'golden-hill'
-        ? 0.55
-        : setId === 'canyon-chase'
-          ? -0.72
-          : setId === 'cosmic-nebula'
-            ? -0.18
-            : -0.32,
-    klausLighting: baseWorld?.klausLighting ?? true,
-    cinemaGrade: baseWorld?.cinemaGrade ?? true,
-    cinemaLook: baseWorld?.cinemaLook ?? 'natural',
-    letterbox: baseWorld?.letterbox ?? true,
-    grainStrength: baseWorld?.grainStrength ?? 0.35,
-    lightAngleDeg: setId === 'golden-hill' || setId === 'canyon-chase' ? -35 : 22,
-    harmonizeToStyleDna: baseWorld?.harmonizeToStyleDna ?? true,
   };
 
   return {
@@ -787,14 +1083,22 @@ export interface CharacterPose25D {
   headYawRad: number;
   /** Eye-lead horizontal offset normalized (-1..1), leads head turn by ~3 frames! */
   eyeLeadX: number;
+  /** Eye-lead vertical offset normalized (-1..1) */
+  eyeLeadY?: number;
   /** Whole-body lean / squash & stretch (volume-preserving: sx = 1/sy) */
   bodyLeanRad: number;
+  chestCounterRad?: number;
+  headLagY?: number;
   squashX: number;
   squashY: number;
   verticalLiftNorm: number; // jump height in normalized actor heights
   /** Articulated limb phases */
   leftArmSwing: number;
   rightArmSwing: number;
+  leftArmLag?: number;
+  rightArmLag?: number;
+  shoulderShrugL?: number;
+  shoulderShrugR?: number;
   leftLegPhase: number;
   rightLegPhase: number;
   /** Richard Williams Passing-Pose foot lift (0 = planted on ground, 0..1 = raised arc!) */
@@ -824,6 +1128,17 @@ export interface CharacterPose25D {
   gestureMode?: FilmGestureMode;
   /** Exact distance-locked walk/run stride cycle [0..1) for 0.00ms ripple/dust phase lock */
   strideCycle?: number;
+  /** Faz 4 stepped cadence & timing telemetry */
+  tPoseSec?: number;
+  cadenceIntervalIndex?: number;
+  poseCacheKey?: number;
+  steppedFps?: 8 | 12 | 24;
+  inHitStop?: boolean;
+  inSnapHold?: boolean;
+  stillnessMask?: number;
+  movingHoldTremorPx?: number;
+  stepAgeMs?: number;
+  timingEnvelope?: TimingEnvelopeSample;
 }
 
 function easeInOutCubic(t: number): number {
@@ -831,15 +1146,58 @@ function easeInOutCubic(t: number): number {
   return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
 }
 
-function sampleMotionPath(
+export function sampleMotionPath(
   path: { x: number; y: number }[],
-  t: number
+  t: number,
+  profile: MotionPathProfile = 'easeInOut',
+  prevVelocity?: { vx: number; vy: number }
 ): { x: number; y: number; vx: number; vy: number } {
   if (path.length === 0) return { x: 0.5, y: 0.8, vx: 0, vy: 0 };
   if (path.length === 1) return { x: path[0].x, y: path[0].y, vx: 0, vy: 0 };
-  const eased = easeInOutCubic(t);
+
+  const c = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
   const segCount = path.length - 1;
-  const scaled = eased * segCount;
+  let eased: number;
+  let dsdt: number;
+
+  switch (profile) {
+    case 'linear':
+      eased = c;
+      dsdt = 1;
+      break;
+    case 'easeInOnly':
+      eased = c * c * c;
+      dsdt = 3 * c * c;
+      break;
+    case 'easeOutOnly': {
+      const inv = 1 - c;
+      eased = 1 - inv * inv * inv;
+      dsdt = 3 * inv * inv;
+      break;
+    }
+    case 'matchMomentum': {
+      const dxTotal = path[segCount].x - path[0].x;
+      const dyTotal = path[segCount].y - path[0].y;
+      const lenSq = dxTotal * dxTotal + dyTotal * dyTotal;
+      let m0 = 0;
+      if (prevVelocity && lenSq > 1e-8) {
+        const proj = (prevVelocity.vx * dxTotal + prevVelocity.vy * dyTotal) / lenSq;
+        m0 = Math.max(0, Math.min(2.5, Number.isFinite(proj) ? proj : 0));
+      }
+      const c2 = c * c;
+      const c3 = c2 * c;
+      eased = Math.max(0, Math.min(1, -2 * c3 + 3 * c2 + m0 * (c3 - 2 * c2 + c)));
+      dsdt = -6 * c2 + 6 * c + m0 * (3 * c2 - 4 * c + 1);
+      break;
+    }
+    case 'easeInOut':
+    default:
+      eased = c * c * (3 - 2 * c);
+      dsdt = 6 * c * (1 - c);
+      break;
+  }
+
+  const scaled = Math.max(0, Math.min(1, eased)) * segCount;
   const seg = Math.min(segCount - 1, Math.floor(scaled));
   const localT = scaled - seg;
   const a = path[seg];
@@ -847,21 +1205,32 @@ function sampleMotionPath(
   return {
     x: a.x + (b.x - a.x) * localT,
     y: a.y + (b.y - a.y) * localT,
-    vx: (b.x - a.x) * segCount,
-    vy: (b.y - a.y) * segCount,
+    vx: (b.x - a.x) * segCount * dsdt,
+    vy: (b.y - a.y) * segCount * dsdt,
   };
 }
 
 const _motionPathArcLutCache = new WeakMap<
   object,
-  { steps: number; len: number; x0: number; y0: number; xN: number; yN: number; cum: Float32Array; totalDist: number }
+  {
+    steps: number;
+    len: number;
+    profile: MotionPathProfile;
+    x0: number;
+    y0: number;
+    xN: number;
+    yN: number;
+    cum: Float32Array;
+    totalDist: number;
+  }
 >();
 
 /** Integrates cumulative path travel distance from t=0..targetT via cached O(1) LUT so walking stride locks 0.00px to ground! */
 export function computeMotionPathArcDistance(
   pts: { x: number; y: number }[],
   targetT: number,
-  steps = 28
+  steps = 28,
+  profile: MotionPathProfile = 'easeInOut'
 ): { cumDist: number; totalDist: number } {
   if (pts.length < 2) return { cumDist: 0, totalDist: 0 };
   const clamped = Math.max(0, Math.min(1, targetT));
@@ -873,6 +1242,7 @@ export function computeMotionPathArcDistance(
     !cached ||
     cached.steps !== nSteps ||
     cached.len !== pts.length ||
+    cached.profile !== profile ||
     cached.x0 !== first.x ||
     cached.y0 !== first.y ||
     cached.xN !== last.x ||
@@ -880,9 +1250,9 @@ export function computeMotionPathArcDistance(
   ) {
     const cum = new Float32Array(nSteps + 1);
     let total = 0;
-    let prev = sampleMotionPath(pts, 0);
+    let prev = sampleMotionPath(pts, 0, profile);
     for (let i = 1; i <= nSteps; i++) {
-      const cur = sampleMotionPath(pts, i / nSteps);
+      const cur = sampleMotionPath(pts, i / nSteps, profile);
       total += Math.hypot(cur.x - prev.x, (cur.y - prev.y) * 0.56);
       cum[i] = total;
       prev = cur;
@@ -890,6 +1260,7 @@ export function computeMotionPathArcDistance(
     cached = {
       steps: nSteps,
       len: pts.length,
+      profile,
       x0: first.x,
       y0: first.y,
       xN: last.x,
@@ -909,7 +1280,8 @@ export function computeMotionPathArcDistance(
 
 /**
  * Evaluates a cinematic Disney-12-Principles 2.5D character pose at local shot time.
- * Separates continuous 60 Hz ground/camera trajectory (`contT`) from stepped 12/24 FPS hand-drawn pose (`t`)!
+ * Separates continuous 60 Hz ground/camera trajectory (`contT`) from stepped 8/12/24 FPS hand-drawn pose (`t`),
+ * enforcing `K22` `tPoseSec` lock during stepped `On 2s / On 3s / Snap-Hold` (`0.00 px/hold` foot-skate!).
  */
 export function evaluateCharacterPose25D(
   shot: FilmShot,
@@ -918,25 +1290,27 @@ export function evaluateCharacterPose25D(
   liveOverride?: LivePerformanceOverride | null
 ): CharacterPose25D {
   const dur = Math.max(0.5, shot.durationSec);
-  const stepFps =
-    shot.timingMode === 'on2s-12fps'
-      ? 12
-      : shot.timingMode === 'hybrid-12-24'
-        ? shot.action === 'run' || shot.action === 'jump-joy'
-          ? 24
-          : 12
-        : 24;
-  const contSec = Math.max(0, Math.min(dur, localSec));
+  const timingRes = resolveShotCadenceAndTime(shot, localSec);
+  const stepFps = timingRes.steppedFps;
+  const contSec = timingRes.tCamSec;
   const contT = Math.max(0, Math.min(1, contSec / dur));
-  const qSec = Math.floor(localSec * stepFps) / stepFps;
+  const qSec = shot.mocapTrack ? contSec : timingRes.tPoseSec;
   const t = Math.max(0, Math.min(1, qSec / dur));
+  const stillnessMask = timingRes.stillnessMask;
+  const activeBeat = timingRes.activeBeat;
+  const pathProfile: MotionPathProfile = shot.motionPathProfile ?? 'easeInOut';
 
-  // Continuous 60 Hz trajectory on ground plane prevents camera/cloth staircase jitter,
-  // while stepped 12/24 FPS `mpPose` keeps hand-drawn character posture strictly on-2s!
-  const mp = sampleMotionPath(shot.motionPath, contT);
-  const mpPose = contT === t ? mp : sampleMotionPath(shot.motionPath, t);
+  // Continuous 60 Hz trajectory on ground plane vs stepped 8/12/24 FPS `mpPose` (`K22` tPoseSec lock)
+  const mp = sampleMotionPath(shot.motionPath, contT, pathProfile);
+  const mpPose = contT === t ? mp : sampleMotionPath(shot.motionPath, t, pathProfile);
+  const useSteppedGround =
+    !shot.mocapTrack &&
+    (stepFps < 24 || timingRes.inHitStop || timingRes.inSnapHold);
+  const outGroundX = useSteppedGround ? mpPose.x : mp.x;
+  const outGroundY = useSteppedGround ? mpPose.y : mp.y;
+
   const pathVelocity = Math.hypot(mp.vx, mp.vy);
-  const depthFactor = Math.max(0.25, (mp.y - horizonY) / Math.max(0.18, 0.9 - horizonY));
+  const depthFactor = Math.max(0.25, (outGroundY - horizonY) / Math.max(0.18, 0.9 - horizonY));
   const depthScale = 0.58 + depthFactor * 0.54;
   const poseDepthFactor = Math.max(0.25, (mpPose.y - horizonY) / Math.max(0.18, 0.9 - horizonY));
   const poseDepthScale = 0.58 + poseDepthFactor * 0.54;
@@ -952,9 +1326,9 @@ export function evaluateCharacterPose25D(
   let headYawRad = ((targetYawDeg * headEase) * Math.PI) / 180;
   let eyeLeadX = Math.max(-1, Math.min(1, (targetYawDeg / 35) * eyeEase));
 
-  let headTiltRad = Math.sin(qSec * 2.1) * 0.035;
+  let headTiltRad = Math.sin(qSec * 2.1) * 0.035 * stillnessMask;
   let bodyLeanRad = mpPose.vx * 0.18;
-  let squashY = 1 + Math.sin(qSec * 2.6) * 0.018;
+  let squashY = 1 + Math.sin(qSec * 2.6) * 0.018 * stillnessMask;
   let verticalLiftNorm = 0;
   let leftArmSwing = 0;
   let rightArmSwing = 0;
@@ -1001,10 +1375,12 @@ export function evaluateCharacterPose25D(
   if (act === 'walk-tired' || act === 'walk-hero' || act === 'run') {
     const baseStrideHz = act === 'run' ? 1.85 : act === 'walk-hero' ? 1.02 : 0.78;
     const strideHz = baseStrideHz * emoTempoMul;
-    const { cumDist, totalDist } = computeMotionPathArcDistance(shot.motionPath, t);
+    const { cumDist, totalDist } = computeMotionPathArcDistance(shot.motionPath, t, 28, pathProfile);
     const { cumDist: prevCumDist } = computeMotionPathArcDistance(
       shot.motionPath,
-      Math.max(0, (qSec - 1 / stepFps) / dur)
+      Math.max(0, (qSec - 1 / stepFps) / dur),
+      28,
+      pathProfile
     );
     const fullStrideNorm = Math.max(0.08, (act === 'run' ? 0.24 : 0.165) * poseDepthScale);
     const useDistanceLock = totalDist > 0.035;
@@ -1048,10 +1424,10 @@ export function evaluateCharacterPose25D(
       Math.max(0, (hipY + 0.35) * (act === 'run' ? 0.064 : 0.025)) * bounceEmoMul * activeMove;
     bodyLeanRad =
       (act === 'walk-tired' ? 0.095 : act === 'run' ? 0.19 : 0.052) * facing +
-      hipY * 0.014;
+      hipY * 0.014 * stillnessMask;
     headTiltRad =
       (act === 'walk-tired' ? 0.085 : 0.015) * facing +
-      delayedHipY * (act === 'run' ? 0.05 : 0.028);
+      delayedHipY * (act === 'run' ? 0.05 : 0.028) * stillnessMask;
     squashY =
       1 -
       downSquash * (act === 'run' ? 0.072 : 0.036) * activeMove +
@@ -1124,23 +1500,23 @@ export function evaluateCharacterPose25D(
     }
   } else if (act === 'wave') {
     gestureMode = 'wave';
-    const w = Math.sin(qSec * 9.5 + Math.sin(qSec * 3.2) * 0.4);
+    const w = Math.sin(qSec * 9.5 + Math.sin(qSec * 3.2) * 0.4) * stillnessMask;
     rightArmSwing = 0.9 + w * 0.3;
-    leftArmSwing = -0.14 + Math.sin(qSec * 2.2) * 0.06;
-    headTiltRad = Math.sin(qSec * 4.75 - 0.4) * 0.075;
-    squashY = 1 + (organicBreathCurve(qSec * 0.34) - 0.5) * 0.04;
+    leftArmSwing = -0.14 + Math.sin(qSec * 2.2) * 0.06 * stillnessMask;
+    headTiltRad = Math.sin(qSec * 4.75 - 0.4) * 0.075 * stillnessMask;
+    squashY = 1 + (organicBreathCurve(qSec * 0.34) - 0.5) * 0.04 * stillnessMask;
   } else if (act === 'talk-hero') {
-    const breath = organicBreathCurve(qSec * 0.32 * emoTempoMul) - 0.5;
-    const cadence = Math.sin(qSec * 6.8 + Math.sin(qSec * 2.3) * 0.7);
+    const breath = (organicBreathCurve(qSec * 0.32 * emoTempoMul) - 0.5) * stillnessMask;
+    const cadence = Math.sin(qSec * 6.8 + Math.sin(qSec * 2.3) * 0.7) * stillnessMask;
     headTiltRad = cadence * 0.065;
     rightArmSwing = 0.32 + Math.max(0, cadence) * 0.36;
     leftArmSwing = 0.12 + Math.max(0, -cadence) * 0.2;
     squashY = 1 + breath * 0.045 + Math.max(0, cadence) * 0.02;
   } else {
-    const breath = organicBreathCurve(qSec * 0.28 * emoTempoMul) - 0.5;
-    const breathLag = organicBreathCurve((qSec * 0.28 * emoTempoMul - 0.15 + 1) % 1) - 0.5;
+    const breath = (organicBreathCurve(qSec * 0.28 * emoTempoMul) - 0.5) * stillnessMask;
+    const breathLag = (organicBreathCurve((qSec * 0.28 * emoTempoMul - 0.15 + 1) % 1) - 0.5) * stillnessMask;
     squashY = 1 + breath * 0.042;
-    headTiltRad = Math.sin(qSec * 1.4) * 0.032 + breathLag * 0.02;
+    headTiltRad = Math.sin(qSec * 1.4) * 0.032 * stillnessMask + breathLag * 0.02;
     leftArmSwing = breathLag * 0.08;
     rightArmSwing = breathLag * 0.08;
   }
@@ -1155,7 +1531,14 @@ export function evaluateCharacterPose25D(
   } else if (shot.emotion === 'happy') {
     headTiltRad -= 0.045 * facing;
     squashY += 0.025;
-    verticalLiftNorm += Math.abs(Math.sin(qSec * 5.2)) * 0.018;
+    const isFootLockedAction =
+      act === 'walk-hero' ||
+      act === 'walk-tired' ||
+      act === 'run' ||
+      act === 'idle-breathe';
+    if (!isFootLockedAction) {
+      verticalLiftNorm += Math.abs(Math.sin(qSec * 5.2)) * 0.018 * stillnessMask;
+    }
     leftArmSwing += 0.12;
     rightArmSwing += 0.12;
   } else if (shot.emotion === 'angry') {
@@ -1262,7 +1645,7 @@ export function evaluateCharacterPose25D(
     }
   }
 
-  squashY = Math.max(0.82, Math.min(1.18, squashY));
+  squashY = Math.max(SQUASH_SPEC.MIN_Y, Math.min(SQUASH_SPEC.MAX_Y, squashY));
 
   let mouthOpen = 0;
   let viseme: VisemeId = 'closed';
@@ -1282,25 +1665,47 @@ export function evaluateCharacterPose25D(
     viseme = v.viseme;
   }
 
+  const faceCueOut = evaluateFacialCueEvent(activeBeat, contSec, stillnessMask);
   const micro = evaluateFacialMicroLife(qSec, 17, mouthOpen);
-  const blink = micro.blink;
-  eyeLeadX = Math.max(-1, Math.min(1, eyeLeadX + micro.eyeDartX));
-  squashY = Math.max(0.82, Math.min(1.18, squashY - micro.jawDip * 0.08));
+  const blink =
+    faceCueOut.blinkOverride !== null
+      ? faceCueOut.blinkOverride
+      : stillnessMask > 0
+        ? micro.blink
+        : 0;
+  const eyeDartX =
+    faceCueOut.gazeLockMode === 'target-locked' ? 0 : micro.eyeDartX * stillnessMask;
+  eyeLeadX = Math.max(-1, Math.min(1, eyeLeadX + eyeDartX));
+  mouthOpen = Math.max(mouthOpen, faceCueOut.sighMouthOpen);
+  squashY = Math.max(
+    SQUASH_SPEC.MIN_Y,
+    Math.min(
+      SQUASH_SPEC.MAX_Y,
+      squashY - micro.jawDip * 0.08 * stillnessMask + faceCueOut.sighSquashDelta
+    )
+  );
   const effSquashX = 1 / squashY;
 
   return {
-    groundX: mp.x,
-    groundY: mp.y,
+    groundX: outGroundX,
+    groundY: outGroundY,
     depthScale,
     headTiltRad,
     headYawRad,
     eyeLeadX,
+    eyeLeadY: 0,
     bodyLeanRad,
+    chestCounterRad: -bodyLeanRad * 0.25,
+    headLagY: 0,
     squashX: effSquashX,
     squashY,
     verticalLiftNorm,
     leftArmSwing,
     rightArmSwing,
+    leftArmLag: 0,
+    rightArmLag: 0,
+    shoulderShrugL: faceCueOut.sighShoulderDelta,
+    shoulderShrugR: faceCueOut.sighShoulderDelta,
     leftLegPhase,
     rightLegPhase,
     leftFootLift,
@@ -1318,6 +1723,16 @@ export function evaluateCharacterPose25D(
     blink,
     gestureMode,
     strideCycle,
+    tPoseSec: qSec,
+    cadenceIntervalIndex: timingRes.cadenceIntervalIndex,
+    poseCacheKey: timingRes.cacheKey,
+    steppedFps: timingRes.steppedFps,
+    inHitStop: timingRes.inHitStop,
+    inSnapHold: timingRes.inSnapHold,
+    stillnessMask,
+    movingHoldTremorPx: timingRes.movingHoldTremorPx,
+    stepAgeMs: timingRes.stepAgeMs,
+    timingEnvelope: timingRes.envelope,
   };
 }
 
@@ -1427,18 +1842,125 @@ function getScratchCanvas(slot: string, w: number, h: number): HTMLCanvasElement
 
 interface SteppedActorSlotCacheEntry {
   sig: string;
+  useGpuPrimary: boolean;
   canvas: HTMLCanvasElement;
   screenCanvas: HTMLCanvasElement | null;
   screenZoom: number;
+  screenBakeZoom: number;
+  screenBufW: number;
+  screenBufH: number;
   screenCropX: number;
   screenCropY: number;
+  screenCropW: number;
+  screenCropH: number;
   handRightPt: { x: number; y: number };
   footLeftLocalPt: { x: number; y: number };
   footRightLocalPt: { x: number; y: number };
+  gpuActorDraw: PreparedGpuActorDraw | null;
+  facialFrameData: Float32Array | null;
+  depthBlobKey: string | null;
+  normalBlobKey: string | null;
+  decomposedSourceEngine: 'local-cv' | 'cloud-gpu' | null;
 }
-const _steppedActorSlotCache = new Map<number, SteppedActorSlotCacheEntry>();
+const _steppedActorSlotCache = new Map<string, SteppedActorSlotCacheEntry>();
+const _steppedCanvasOwnerBySlot = new Map<number, string>();
+const _footDecalRingBuffer = createFootDecalRingBuffer();
+const _footDecalEventScratch: Array<{
+  tSec: number;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  verticalLiftNorm: number;
+  kind: 'footstep' | 'skid' | 'landing';
+}> = [{ tSec: 0, x: 0.5, y: 0.8, z: 0.8, vx: 0, verticalLiftNorm: 0, kind: 'footstep' }];
+
+const _sourceImageIdentityMap = new WeakMap<object, number>();
+let _nextSourceImageIdentityId = 1;
+
+function getSourceImageIdentityId(sourceImg: object): number {
+  let id = _sourceImageIdentityMap.get(sourceImg);
+  if (id === undefined) {
+    id = _nextSourceImageIdentityId++;
+    _sourceImageIdentityMap.set(sourceImg, id);
+  }
+  return id;
+}
+
+const _filmFaceBankCache = new WeakMap<ConformingSkinnedMesh, FaceBlendshapeBank>();
+const _filmFacialActingStateCache = new WeakMap<object, FacialActingState>();
+const _filmFacialFrameF32Pool = Array.from(
+  { length: 8 },
+  () => new Float32Array(FACIAL_FRAME_BLOCK_FLOATS)
+);
+const _filmFacialFrameU32Pool = _filmFacialFrameF32Pool.map(
+  (f32) => new Uint32Array(f32.buffer, f32.byteOffset, FACIAL_FRAME_BLOCK_FLOATS)
+);
+let _filmFacialFrameCursor = 0;
+const _filmPrevBonesMap = new Map<
+  string,
+  { shotId: string; hasMirror: boolean; timeSec: number; bones: GpuBoneTransform2D[] }
+>();
+const _filmPrevEyeLeadXMap = new Map<string, number>();
+
+function setFilmPrevEyeLeadX(key: string, value: number): void {
+  if (_filmPrevEyeLeadXMap.has(key)) {
+    _filmPrevEyeLeadXMap.delete(key);
+  } else if (_filmPrevEyeLeadXMap.size >= 64) {
+    const oldest = _filmPrevEyeLeadXMap.keys().next().value;
+    if (oldest !== undefined) _filmPrevEyeLeadXMap.delete(oldest);
+  }
+  _filmPrevEyeLeadXMap.set(key, value);
+}
+
+function buildFallbackFilmFacialProfile(
+  pack: RiggedCharacterPack,
+  actor: FilmActor
+): FacialArchetypeProfile {
+  const { anatomy } = pack;
+  const mouthX = anatomy.mouthX ?? 0.5;
+  const mouthY = anatomy.mouthY ?? 0.24;
+  return {
+    archetypeTag: 'humanoid_cel',
+    rigidityMode: 'elastic',
+    cranialRigidity: 0.25,
+    isRigidMechanical: false,
+    isTransparentLineart: false,
+    isRobedHumanoid: Boolean(anatomy.isRobedHumanoid),
+    capability: {
+      eyeCapability: pack.eyes.found ? 'standard_pair' : 'none',
+      mouthCapability: pack.hasDrawnMouth ? 'B_open_cavity' : 'A_closed_line',
+      hasExplicitFace: Boolean(pack.eyes.found || pack.hasDrawnMouth),
+      eyeCount: pack.eyes.found ? 2 : 0,
+      allowSyntheticEyes: false,
+      allowSyntheticMouth: false,
+    },
+    eyes: [],
+    browLeftUV: new Float32Array(8),
+    browRightUV: new Float32Array(8),
+    mouthRealityMode: pack.hasDrawnMouth ? 'B_open_cavity' : 'A_closed_line',
+    mouthCenterUV: { x: mouthX, y: mouthY },
+    mouthBoxUV: { cx: mouthX, cy: mouthY, invW: 12, invH: 18 },
+    visorBoxUV: null,
+    eyewearType: 'none',
+    occluderKind: 'none',
+    headBoneIdx: 2,
+    jawBoneIdx: 2,
+    headOpaqueRatio: 0.8,
+    grainSigma: 0.02,
+    stylePalette: {
+      inkRgba: [28, 25, 23, 255],
+      cavityRgba: [42, 18, 20, 255],
+      tongueRgba: [229, 77, 46, 255],
+      teethRgba: [255, 253, 247, 255],
+      backHeadFillRgba: [250, 243, 228, 255],
+      inkWidthPx: Math.max(1.5, actor.styleDna?.lineWeightPx ?? 2.4),
+    },
+  };
+}
 
 let _filmSkinnedPosBuf = new Float32Array(2048);
+let _filmScaledPosBuf = new Float32Array(2048);
 let _filmRasterImgData: ImageData | null = null;
 let _filmRasterImgW = 0;
 let _filmRasterImgH = 0;
@@ -1500,15 +2022,13 @@ function getSoftRadialSpriteCanvas(
   return c;
 }
 
-// Zero-getImageData local face fill resolver (uses pre-analyzed pack.faceFillColor / StyleDNA)
-const sampledFaceFillCache = new WeakMap<RiggedCharacterPack, string>();
-
 function resolveLocalMouthFaceColor(pack: RiggedCharacterPack, actor: FilmActor): string {
-  const cached = sampledFaceFillCache.get(pack);
-  if (cached) return cached;
-  const color = pack.faceFillColor || actor.styleDna.paperBaseColor || '#FAF3E4';
-  sampledFaceFillCache.set(pack, color);
-  return color;
+  const sampled = pack.faceFillColor;
+  const dnaBase = actor.styleDna.paperBaseColor;
+  if (sampled && sampled.toUpperCase() !== '#FAF3E4') {
+    return sampled;
+  }
+  return dnaBase || sampled || '#FAF3E4';
 }
 
 // Lightweight runtime cache for custom faceSprites.mouths data URLs
@@ -1549,13 +2069,32 @@ function resolveCustomMouthMap(
   return anyLoaded ? out : undefined;
 }
 
-function hexToRgba(hex: string, alpha: number): string {
-  const clean = hex.replace('#', '');
-  if (clean.length !== 6) return `rgba(250, 243, 228, ${alpha.toFixed(3)})`;
-  const r = parseInt(clean.slice(0, 2), 16) || 250;
-  const g = parseInt(clean.slice(2, 4), 16) || 243;
-  const b = parseInt(clean.slice(4, 6), 16) || 228;
-  return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+function hexToRgba(color: string, alpha: number): string {
+  const a = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
+  const s = (color || '').trim();
+  const rgbMatch = s.match(
+    /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i
+  );
+  if (rgbMatch) {
+    const r = Math.max(0, Math.min(255, Math.round(Number(rgbMatch[1]))));
+    const g = Math.max(0, Math.min(255, Math.round(Number(rgbMatch[2]))));
+    const b = Math.max(0, Math.min(255, Math.round(Number(rgbMatch[3]))));
+    return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+  }
+  const clean = s.startsWith('#') ? s.slice(1) : s;
+  const full =
+    clean.length === 3 || clean.length === 4
+      ? clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2]
+      : clean.length === 6 || clean.length === 8
+        ? clean.slice(0, 6)
+        : '';
+  if (full.length === 6 && /^[0-9a-fA-F]{6}$/.test(full)) {
+    const r = parseInt(full.slice(0, 2), 16);
+    const g = parseInt(full.slice(2, 4), 16);
+    const b = parseInt(full.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+  }
+  return `rgba(250, 243, 228, ${a.toFixed(3)})`;
 }
 
 /**
@@ -1706,9 +2245,25 @@ export function evaluateAndRenderFilmSecondaryChains(
   stageH: number,
   timeSec: number,
   styleDna: StyleDNA,
-  includeStageScarf: boolean
+  includeStageScarf: boolean,
+  extraOpts?: {
+    rainDeflectionCapsule?: RainDeflectionCapsule | null;
+    neighborCapsules?: NeighborBodyCapsule[] | null;
+  }
 ): Array<{ id: string; points: { x: number; y: number }[]; capsules: VerletCapsule[] }> {
-  const windForce = world.windStrength * 1.45 - pose.velocity * 1.15 * pose.facing;
+  const rCap = extraOpts?.rainDeflectionCapsule ?? null;
+  const umbrellaCone = rCap
+    ? {
+        tipX: (rCap.ax + rCap.bx) * 0.5,
+        tipY: (rCap.ay + rCap.by) * 0.5,
+        radius: Math.max(
+          0.08,
+          Math.hypot(rCap.bx - rCap.ax, rCap.by - rCap.ay) * 0.5 + rCap.radius
+        ),
+      }
+    : null;
+  const gust = sampleWindGustField(pose.groundX, pose.groundY, timeSec, world, umbrellaCone);
+  const windForce = gust.vx * 1.45 - pose.velocity * 1.15 * pose.facing;
   const dur = Math.max(0.5, shot.durationSec);
   const liftPx = pose.verticalLiftNorm * drawH;
   const minDim = Math.max(16, Math.min(drawW, drawH));
@@ -1736,6 +2291,32 @@ export function evaluateAndRenderFilmSecondaryChains(
       });
     }
   }
+  if (rCap) {
+    capsules.push({
+      ax: padX + rCap.ax * drawW,
+      ay: padY + (1 - rCap.ay) * drawH - liftPx,
+      bx: padX + rCap.bx * drawW,
+      by: padY + (1 - rCap.by) * drawH - liftPx,
+      radius: Math.max(4, rCap.radius * minDim),
+    });
+  }
+  const nCaps = extraOpts?.neighborCapsules;
+  if (nCaps && nCaps.length > 0) {
+    const drawLeft = pose.groundX * stageW - soleBufX;
+    const drawTop = pose.groundY * stageH - soleBufY;
+    for (let i = 0; i < nCaps.length; i++) {
+      const nc = nCaps[i];
+      capsules.push({
+        ax: nc.ax * stageW - drawLeft,
+        ay: nc.ay * stageH - drawTop,
+        bx: nc.bx * stageW - drawLeft,
+        by: nc.by * stageH - drawTop,
+        radius: Math.max(4, nc.radius * stageW),
+        vx: nc.vx,
+        vy: nc.vy,
+      });
+    }
+  }
 
   const out: Array<{ id: string; points: { x: number; y: number }[]; capsules: VerletCapsule[] }> = [];
 
@@ -1755,7 +2336,7 @@ export function evaluateAndRenderFilmSecondaryChains(
       material: 'scarf',
       anchorTrajectory: (tHistSec: number) => {
         const histT = Math.max(0, Math.min(1, tHistSec / dur));
-        const mpHist = sampleMotionPath(shot.motionPath, histT);
+        const mpHist = sampleMotionPath(shot.motionPath, histT, shot.motionPathProfile);
         const dxStage = (mpHist.x - pose.groundX) * stageW;
         const dyStage = (mpHist.y - pose.groundY) * stageH;
         const dLeanX = (mpHist.vx * 0.18 - Math.sin(pose.bodyLeanRad)) * drawW * 0.14;
@@ -1775,6 +2356,8 @@ export function evaluateAndRenderFilmSecondaryChains(
     }
   }
 
+  const isHumanoidPack =
+    (pack.creatureClass ?? pack.autoRigReport?.quality?.detectedCreatureClass ?? 'humanoid') === 'humanoid';
   const chains: AutoSecondaryChainSpec[] = pack.autoRigReport?.secondaryChains ?? [];
   for (let i = 0; i < chains.length; i++) {
     const chain = chains[i];
@@ -1802,7 +2385,7 @@ export function evaluateAndRenderFilmSecondaryChains(
       damping: Math.max(0.55, 1 - chain.damping),
       anchorTrajectory: (tHistSec: number) => {
         const histT = Math.max(0, Math.min(1, tHistSec / dur));
-        const mpHist = sampleMotionPath(shot.motionPath, histT);
+        const mpHist = sampleMotionPath(shot.motionPath, histT, shot.motionPathProfile);
         const dxStage = (mpHist.x - pose.groundX) * stageW;
         const dyStage = (mpHist.y - pose.groundY) * stageH;
         return {
@@ -1818,7 +2401,7 @@ export function evaluateAndRenderFilmSecondaryChains(
       capsules,
     });
 
-    if (ctx && pts.length >= 2) {
+    if (ctx && pts.length >= 2 && (includeStageScarf || !isHumanoidPack)) {
       const n = pts.length;
       const rootHW = Math.max(2, (chain.halfWidthNorm?.[0] ?? 0.018) * drawW);
       const tipHW = Math.max(1.4, (chain.halfWidthNorm?.[1] ?? 0.01) * drawW);
@@ -1876,12 +2459,29 @@ function drawDeterministicFootstepEffects(
   footY: number,
   drawW: number,
   drawH: number,
-  timeSec: number
+  timeSec: number,
+  floorSkidTriggered = false
 ) {
-  const isWet = world.setId === 'rainy-alley' || world.weather === 'rain';
+  const surface = resolveGroundSurfaceAt(pose.groundX, pose.groundY, world);
+  const isWet = isPointInPuddleMask(pose.groundX, pose.groundY, world);
   const dur = Math.max(0.5, shot.durationSec);
   const t = Math.max(0, Math.min(1, timeSec / dur));
   const act = shot.action;
+
+  const isSkidActive =
+    floorSkidTriggered ||
+    (Math.abs(pose.velocity) > 0.25 && pose.verticalLiftNorm < 0.02);
+  if (pose.footContact || isSkidActive) {
+    const ev = _footDecalEventScratch[0];
+    ev.tSec = timeSec;
+    ev.x = pose.groundX;
+    ev.y = pose.groundY;
+    ev.z = pose.groundY;
+    ev.vx = isSkidActive ? (pose.velocity || 0.35) * pose.facing : pose.velocity * pose.facing;
+    ev.verticalLiftNorm = pose.verticalLiftNorm;
+    ev.kind = isSkidActive ? 'skid' : act === 'jump-joy' ? 'landing' : 'footstep';
+    reconstructActiveDecalsAtTime(_footDecalRingBuffer, _footDecalEventScratch, timeSec, world);
+  }
 
   const drawBurst = (bx: number, by: number, age01: number, strength = 1) => {
     if (age01 < 0 || age01 > 1) return;
@@ -1914,11 +2514,15 @@ function drawDeterministicFootstepEffects(
     } else {
       const trailDir = -pose.facing;
       ctx.fillStyle =
-        world.setId === 'moonlit-forest' || world.setId === 'cosmic-nebula'
-          ? `rgba(195, 220, 240, ${(alpha * 0.36).toFixed(3)})`
-          : world.setId === 'canyon-chase'
+        surface === 'snow'
+          ? `rgba(240, 248, 255, ${(alpha * 0.56).toFixed(3)})`
+          : surface === 'sandstone'
             ? `rgba(232, 174, 128, ${(alpha * 0.56).toFixed(3)})`
-            : `rgba(246, 232, 204, ${(alpha * 0.52).toFixed(3)})`;
+            : surface === 'wood-stage' || surface === 'hallway-tile'
+              ? `rgba(220, 212, 198, ${(alpha * 0.34).toFixed(3)})`
+              : world.setId === 'moonlit-forest' || world.setId === 'cosmic-nebula'
+                ? `rgba(195, 220, 240, ${(alpha * 0.36).toFixed(3)})`
+                : `rgba(246, 232, 204, ${(alpha * 0.52).toFixed(3)})`;
       for (let p = 0; p < 3; p++) {
         const px = bx + trailDir * (drawW * (0.04 + p * 0.065) + age01 * drawW * 0.16);
         const py = by - age01 * drawH * (0.045 + p * 0.025) - p * 2;
@@ -1930,6 +2534,24 @@ function drawDeterministicFootstepEffects(
     }
     ctx.restore();
   };
+
+  if (floorSkidTriggered) {
+    const trailDir = -pose.facing;
+    ctx.save();
+    ctx.strokeStyle = isWet
+      ? 'rgba(186, 224, 255, 0.52)'
+      : 'rgba(64, 52, 42, 0.42)';
+    ctx.lineWidth = Math.max(2, drawW * 0.022);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(flWorldX, footY + 1);
+    ctx.lineTo(flWorldX + trailDir * drawW * 0.28, footY + 1);
+    ctx.moveTo(frWorldX, footY + 2);
+    ctx.lineTo(frWorldX + trailDir * drawW * 0.28, footY + 2);
+    ctx.stroke();
+    ctx.restore();
+    drawBurst((flWorldX + frWorldX) * 0.5, footY, 0.18, 1.15);
+  }
 
   if (
     (act === 'walk-tired' || act === 'walk-hero' || act === 'run') &&
@@ -1996,6 +2618,8 @@ function resolveEffectiveWorldSetId(world: FilmWorldConfig): CanonicalPresetWorl
     if (world.timeOfDay === 'sunset') return 'golden-hill';
     return 'moonlit-forest';
   }
+  if (world.setId === 'cozy-living-room') return 'golden-hill';
+  if (world.setId === 'school-hallway') return 'concert-stage';
   if (world.setId === 'custom') return 'rainy-alley';
   return world.setId;
 }
@@ -2085,7 +2709,64 @@ function resolveNightAmbientTint(
   return undefined;
 }
 
-interface Prepared25DActorPassData {
+export interface PreparedGpuActorDraw {
+  actorId: string;
+  sourceCanvas: HTMLCanvasElement;
+  mesh: ConformingSkinnedMesh;
+  gpuBones: readonly GpuBoneTransform2D[];
+  prevGpuBones: readonly GpuBoneTransform2D[];
+  bounds: { x: number; y: number; w: number; h: number };
+  screenBbox: { minX: number; minY: number; maxX: number; maxY: number };
+  mirrorAxisX: number | null;
+  klausLight: KlausLightConfig | null;
+  facialFrameData: Float32Array | null;
+  faceMorphBank: FaceBlendshapeBank | null;
+  faceAuxAtlas: FaceAuxAtlasData | null;
+  isRigidMechanical: boolean;
+  isTransparentLineart: boolean;
+  stylizationMode: number;
+  cw: number;
+  ch: number;
+  ox: number;
+  oy: number;
+  quantizedFaceMorphHash: number;
+  submittedToWebGL2: boolean;
+  layerFilter?: 'all' | 'arm_back' | 'body_no_arms' | 'arm_front';
+  backArmRegion?: 2 | 3;
+}
+
+export interface Prepare25DActorPassOptions {
+  forceCpuRaster?: boolean;
+  preferGpuSkinning?: boolean;
+  useGpuFacePipeline?: boolean;
+  stylizationMode?: number;
+  cam?: FilmCameraState;
+  sceneOptics?: SceneOpticsMatrices;
+  viewProjMatrix?: Float32Array | null;
+  modelMatrix?: Float32Array | null;
+  groundHomographyInv?: Float32Array | null;
+  stepFps?: FacialStepFps;
+  dtSec?: number;
+  useK8?: boolean;
+  isLevel2?: boolean;
+  submitWebGL2?: boolean;
+  prevShotEndPose?: ArticulatedPoseSnapshot | null;
+  sceneBoundaryState?: SceneBoundaryState | null;
+  ikOverrides?: RiggedIKOverrides | null;
+  poseLimits?: ArticulatedPoseLimits | null;
+  propArmState?: DynamicPropArmState | null;
+  layerFilter?: 'all' | 'arm_back' | 'body_no_arms' | 'arm_front';
+  backArmRegion?: 2 | 3;
+  gazeLockMode?: 'auto' | 'target-locked';
+  prevEyeLeadX?: number;
+  externalWebglPropQuad?: boolean;
+  neighborCapsules?: NeighborBodyCapsule[] | null;
+  rainDeflectionCapsule?: RainDeflectionCapsule | null;
+  propDrawPrimitives?: PropDrawPrimitive[] | null;
+  floorSkidTriggered?: boolean;
+}
+
+export interface Prepared25DActorPassData {
   actor: FilmActor;
   shot: FilmShot;
   pose: CharacterPose25D;
@@ -2094,6 +2775,10 @@ interface Prepared25DActorPassData {
   screenZoom: number;
   screenCropX: number;
   screenCropY: number;
+  screenCropW: number;
+  screenCropH: number;
+  screenBufW: number;
+  screenBufH: number;
   bufW: number;
   bufH: number;
   drawW: number;
@@ -2106,13 +2791,25 @@ interface Prepared25DActorPassData {
   soleBufY: number;
   liftPx: number;
   handRightX: number;
+  handRightY?: number;
   flWorldX: number;
   frWorldX: number;
   lx: number;
   isNightWorld: boolean;
+  layerFilter?: 'all' | 'arm_back' | 'body_no_arms' | 'arm_front';
+  gpuActorDraw?: PreparedGpuActorDraw | null;
+  facialFrameData?: Float32Array | null;
+  depthBlobKey?: string | null;
+  normalBlobKey?: string | null;
+  decomposedSourceEngine?: 'local-cv' | 'cloud-gpu' | null;
+  inHitStop?: boolean;
+  inSnapHold?: boolean;
+  stepAgeMs?: number;
+  propDrawPrimitives?: PropDrawPrimitive[];
+  floorSkidTriggered?: boolean;
 }
 
-function prepare25DActorPassData(
+export function prepare25DActorPassData(
   slotIdx: number,
   sourceImg: HTMLCanvasElement | ImageBitmap,
   srcW: number,
@@ -2130,20 +2827,28 @@ function prepare25DActorPassData(
   overrideYawDeg?: number,
   overrideUniversalAction?: UniversalActionId,
   screenSpaceZoom = 0,
-  liveOverride?: LivePerformanceOverride | null
+  liveOverride?: LivePerformanceOverride | null,
+  opts?: Prepare25DActorPassOptions
 ): Prepared25DActorPassData {
   const effSetId = resolveEffectiveWorldSetId(world);
-  const poseStepFps =
-    shot.timingMode === 'smooth-24fps'
-      ? 24
-      : shot.timingMode === 'hybrid-12-24' && (shot.action === 'run' || shot.action === 'jump-joy')
-        ? 24
-        : 12;
-  const poseTimeSec = shot.mocapTrack ? timeSec : Math.floor(timeSec * poseStepFps) / poseStepFps;
-  const steppedPose =
-    !shot.mocapTrack && Math.abs(poseTimeSec - timeSec) > 1e-6
-      ? evaluateCharacterPose25D(shot, poseTimeSec, world.horizonY, liveOverride)
-      : pose;
+  const timingRes = resolveShotCadenceAndTime(shot, timeSec, actor.id);
+  const poseStepFps = timingRes.steppedFps;
+  const poseTimeSec = shot.mocapTrack ? timeSec : timingRes.tPoseSec;
+  const shouldReevalStepped =
+    !shot.mocapTrack &&
+    Math.abs(poseTimeSec - timeSec) > 1e-6 &&
+    !(pose.tPoseSec !== undefined && Math.abs(pose.tPoseSec - poseTimeSec) <= 1e-6);
+  const steppedPose = shouldReevalStepped
+    ? evaluateCharacterPose25D(shot, poseTimeSec, world.horizonY, liveOverride)
+    : pose;
+
+  const actorTrack = shot.actorTracks?.[actor.id];
+  const activeBeat = timingRes.activeBeat;
+  const effectivePropId: CatalogPropId = (activeBeat?.propSpec?.propId ??
+    actorTrack?.propId ??
+    actorTrack?.prop ??
+    shot.prop ??
+    'none') as CatalogPropId;
 
   const actorScale = Math.max(0.65, Math.min(1.5, actor.scale ?? 1));
   const actorNormH = computeAspectBalancedActorNormH(stageW, stageH, steppedPose.depthScale, actorScale);
@@ -2153,7 +2858,8 @@ function prepare25DActorPassData(
   const drawW = Math.max(64, Math.round(drawH * aspect));
 
   const isHighJump = shot.action === 'jump-joy' || steppedPose.verticalLiftNorm > 0.12;
-  const bufW = Math.round(drawW * (shot.prop === 'umbrella' ? 1.85 : 1.48));
+  const hasUmbrellaProp = effectivePropId === 'umbrella' || shot.prop === 'umbrella';
+  const bufW = Math.round(drawW * (hasUmbrellaProp ? 1.85 : 1.48));
   const bufH = Math.round(drawH * (isHighJump ? 1.85 : 1.44));
   const padX = Math.round((bufW - drawW) / 2);
   const padY = Math.round(drawH * (isHighJump ? 0.66 : 0.28));
@@ -2165,8 +2871,19 @@ function prepare25DActorPassData(
   const charBuf = getScratchCanvas(`actor-char-${slotIdx}`, bufW, bufH);
   const cctx = getFastOffscreen2D(charBuf)!;
 
-  // Allocate/blit separate bodyBuf when stage scarf physics OR detected secondary chains are active!
-  const needSeparateBodyBuf = Boolean(actor.secondaryPhysics || detectedChains.length > 0);
+  // Allocate/blit separate bodyBuf when stage scarf physics OR non-suppressed secondary chains are active!
+  const creatureCls =
+    pack.creatureClass ??
+    actor.creatureClass ??
+    pack.autoRigReport?.quality?.detectedCreatureClass ??
+    'humanoid';
+  const isHumanoidActor = creatureCls === 'humanoid';
+  const layerFilter = opts?.layerFilter ?? 'all';
+  const isArmOnly = layerFilter === 'arm_back' || layerFilter === 'arm_front';
+  const hasVisibleSecondaryChains =
+    detectedChains.length > 0 && (Boolean(actor.secondaryPhysics) || !isHumanoidActor);
+  const needSeparateBodyBuf =
+    !isArmOnly && Boolean(actor.secondaryPhysics || hasVisibleSecondaryChains);
   const bodyBuf = needSeparateBodyBuf ? getScratchCanvas('actor-body', bufW, bufH) : charBuf;
   const bctx = needSeparateBodyBuf ? getFastOffscreen2D(bodyBuf)! : cctx;
   const isNightWorld =
@@ -2182,11 +2899,19 @@ function prepare25DActorPassData(
 
   const soleBufX = padX + anatomy.centerX * drawW;
   const soleBufY = padY + anatomy.groundV * drawH;
-  const liftPx = pose.verticalLiftNorm * drawH;
+  const liftPx = steppedPose.verticalLiftNorm * drawH;
+
+  const liveProfile = getLiveDeviceProfile();
+  const useGpuPrimary =
+    !opts?.forceCpuRaster &&
+    (opts?.preferGpuSkinning ?? liveProfile.renderBackend === 'webgl-gpu-skinning');
 
   const decomposedParts = actor.decomposed?.parts;
+  const decomposedSourceEngine = actor.decomposed?.sourceEngine ?? null;
+  const decomposedDepthBlobKey = actor.decomposed?.depthBlobKey ?? null;
+  const decomposedNormalBlobKey = actor.decomposed?.normalBlobKey ?? null;
   const useCloudMultiPart =
-    actor.decomposed?.sourceEngine === 'cloud-gpu' &&
+    (decomposedSourceEngine === 'cloud-gpu' || decomposedSourceEngine === 'local-cv') &&
     decomposedParts &&
     decomposedParts.length > 0 &&
     decomposedPartBitmaps &&
@@ -2202,11 +2927,14 @@ function prepare25DActorPassData(
   let footLeftLocalPt = { x: padX + anatomy.footLeftX * drawW, y: padY + anatomy.groundV * drawH };
   let footRightLocalPt = { x: padX + anatomy.footRightX * drawW, y: padY + anatomy.groundV * drawH };
 
+  const rightSocketReserved = isSocketReserved(actor.id, 'hand_r', poseTimeSec, shot.beatEvents);
+  const leftSocketReserved = isSocketReserved(actor.id, 'hand_l', poseTimeSec, shot.beatEvents);
   const rightBusy = Boolean(pack.skinnedMesh?.rightHasRigidProp);
   const leftBusy = Boolean(pack.skinnedMesh?.leftHasRigidProp);
   let effLeftArmSwing = steppedPose.leftArmSwing;
   let effRightArmSwing = steppedPose.rightArmSwing;
   if (
+    !rightSocketReserved &&
     rightBusy &&
     !leftBusy &&
     (shot.action === 'wave' ||
@@ -2220,69 +2948,318 @@ function prepare25DActorPassData(
   const ambientTint = resolveNightAmbientTint(world);
   const customMouths = resolveCustomMouthMap(actor);
 
-  const canCacheSteppedActorBuf =
-    !needSeparateBodyBuf &&
-    !useCloudMultiPart &&
-    shot.prop === 'none' &&
-    !(masterCache && masterCache.getAvailableAngles().length >= 2);
+  // Terrain, Collider & Prop World Evaluation (Faz 4C/4D)
+  const terrainField = buildTerrainField25D(world);
+  const footLXNorm =
+    steppedPose.groundX +
+    (anatomy.footLeftX - anatomy.centerX) * (drawW / Math.max(1, stageW));
+  const footRXNorm =
+    steppedPose.groundX +
+    (anatomy.footRightX - anatomy.centerX) * (drawW / Math.max(1, stageW));
+  const groundComp = computeBilateralGroundCompensation(
+    terrainField,
+    footLXNorm,
+    footRXNorm,
+    steppedPose.groundY,
+    stageH
+  );
+
+  const stance: StanceGaitId | undefined = activeBeat?.stance ?? actorTrack?.stance;
+  const gesture: GestureOverlayId | undefined = activeBeat?.gesture ?? actorTrack?.gesture;
+  const personality =
+    actorTrack?.personality ?? actor.masterRig?.actingProfile?.defaultPersonality;
+  const listenerReaction = activeBeat?.listenerReaction ?? actorTrack?.listenerReaction;
+
+  let colliderOut: EvaluatedSceneColliderOutput | null = null;
+  if (shot.sceneColliders && shot.sceneColliders.length > 0) {
+    let bestCol: SceneColliderSpec | null = null;
+    let bestDist = Infinity;
+    for (let ci = 0; ci < shot.sceneColliders.length; ci++) {
+      const col = shot.sceneColliders[ci];
+      const dx = Math.abs(col.groundX - steppedPose.groundX);
+      const maxReach = Math.max(0.32, col.widthNorm * 1.4);
+      if (dx <= maxReach && dx < bestDist) {
+        bestDist = dx;
+        bestCol = col;
+      }
+    }
+    if (bestCol) {
+      colliderOut = evaluateSceneColliderInteraction(bestCol, actor.id, {
+        groundX: steppedPose.groundX,
+        groundY: steppedPose.groundY,
+        facing: steppedPose.facing,
+        stance,
+        stageW,
+        stageH,
+        actorW: drawW,
+        actorH: drawH,
+      });
+    }
+  }
+
+  let propEvalResult: PropWorldEvaluationResult | null = null;
+  const hasActorPropBeat = Boolean(
+    shot.beatEvents?.some(
+      (ev) =>
+        ev.propSpec &&
+        (ev.actorId === actor.id || ev.propSpec.targetActorId === actor.id)
+    )
+  );
+  if (effectivePropId !== 'none' || hasActorPropBeat) {
+    const propIdToEval: CatalogPropId =
+      effectivePropId !== 'none'
+        ? effectivePropId
+        : shot.beatEvents!.find(
+            (ev) =>
+              ev.propSpec &&
+              (ev.actorId === actor.id || ev.propSpec.targetActorId === actor.id)
+          )!.propSpec!.propId;
+    const propEvents =
+      shot.beatEvents && shot.beatEvents.some((ev) => ev.propSpec?.propId === propIdToEval)
+        ? shot.beatEvents
+        : [
+            {
+              id: `implicit-hold-${actor.id}-${shot.id}`,
+              actorId: actor.id,
+              startSec: 0,
+              endSec: Math.max(0.5, shot.durationSec),
+              propSpec: {
+                propId: propIdToEval,
+                op: 'hold' as const,
+                socket: (actorTrack?.propSocket ?? 'hand_r') as PropSocketId,
+              },
+            },
+          ];
+    propEvalResult = evaluatePropWorldState({
+      propId: propIdToEval,
+      events: propEvents,
+      tSec: poseTimeSec,
+      terrain: terrainField,
+      boundarySnapshot: opts?.sceneBoundaryState?.propContinuity?.[propIdToEval] ?? null,
+      world,
+      timingEnvelope: timingRes.envelope,
+    });
+  }
+
+  const isRigidMechActor = Boolean(
+    pack.skinnedMesh?.isRigidMechanical || pack.skinnedMesh?.facialProfile?.isRigidMechanical
+  );
+  const applyActingOverlay = Boolean(
+    stance || gesture || personality || listenerReaction || activeBeat
+  );
+  const actingOut = applyActingOverlay
+    ? evaluateActingChoreography({
+        actorId: actor.id,
+        shotId: shot.id,
+        creatureClass: creatureCls,
+        isRigidMechanical: isRigidMechActor,
+        stance: stance ?? 'stand-neutral',
+        gesture: gesture ?? 'wave-greet',
+        personality,
+        listenerReaction,
+        env: timingRes.envelope,
+        tSec: poseTimeSec,
+        facing: steppedPose.facing,
+        boundsW: drawW,
+        boundsH: drawH,
+        shoulderLeftPos: {
+          x: padX + anatomy.shoulderLeftX * drawW,
+          y: padY + anatomy.shoulderY * drawH,
+        },
+        shoulderRightPos: {
+          x: padX + anatomy.shoulderRightX * drawW,
+          y: padY + anatomy.shoulderY * drawH,
+        },
+        chestCenterPos: {
+          x: padX + anatomy.centerX * drawW,
+          y: padY + ((anatomy.shoulderY + anatomy.hipV) * 0.5) * drawH,
+        },
+        torsoRadiusPx: drawW * 0.14,
+        accessoryClearance: actor.masterRig?.actingProfile?.accessoryClearance ?? null,
+        reservedSockets: { left: leftSocketReserved, right: rightSocketReserved },
+        activeBeat,
+      })
+    : null;
+
+  const mergedIkOverrides: RiggedIKOverrides | null = (() => {
+    const hasAny =
+      Boolean(opts?.ikOverrides) ||
+      Boolean(colliderOut?.ikOverrides) ||
+      Boolean(actingOut && gesture && (actingOut.ikOverrides.handLeft || actingOut.ikOverrides.handRight)) ||
+      Boolean(
+        propEvalResult &&
+          (Math.abs(propEvalResult.cushionIkOffset.x) > 1e-5 ||
+            Math.abs(propEvalResult.cushionIkOffset.y) > 1e-5)
+      );
+    if (!hasAny) return null;
+    const out: RiggedIKOverrides = {
+      ...(colliderOut?.ikOverrides ?? {}),
+      ...(actingOut && gesture ? actingOut.ikOverrides : {}),
+      ...(opts?.ikOverrides ?? {}),
+    };
+    if (
+      propEvalResult &&
+      (Math.abs(propEvalResult.cushionIkOffset.x) > 1e-5 ||
+        Math.abs(propEvalResult.cushionIkOffset.y) > 1e-5)
+    ) {
+      const dxPx = propEvalResult.cushionIkOffset.x * drawW;
+      const dyPx = -propEvalResult.cushionIkOffset.y * drawH;
+      if (propEvalResult.socket === 'hand_l') {
+        const base = out.handLeft ?? {
+          x: padX + anatomy.handLeftX * drawW,
+          y: padY + anatomy.handLeftY * drawH,
+        };
+        out.handLeft = { x: base.x + dxPx, y: base.y + dyPx };
+      } else {
+        const base = out.handRight ?? handRightPt;
+        out.handRight = { x: base.x + dxPx, y: base.y + dyPx };
+      }
+    }
+    return out;
+  })();
+
   const effectiveYawForKey =
     overrideYawDeg ??
     shot.viewYawDeg ??
     (steppedPose.facing < 0
       ? -Math.min(85, Math.abs(shot.headAngleX) + 35)
       : Math.min(85, Math.abs(shot.headAngleX)));
+  const effYawRadForArms = (effectiveYawForKey * Math.PI) / 180;
+  const effSinYawForArms = Math.sin(effYawRadForArms);
+  const effLeftIsFront =
+    Math.abs(effSinYawForArms) > 1e-6 ? effSinYawForArms > 0 : steppedPose.facing >= 0;
+  const effBackArmRegion: 2 | 3 = opts?.backArmRegion ?? (effLeftIsFront ? 3 : 2);
+  const gazeLockMode =
+    opts?.gazeLockMode ??
+    actorTrack?.gazeLockMode ??
+    timingRes.activeBeat?.faceCue?.gazeLockMode ??
+    'auto';
+  const faceCueSig = `${steppedPose.viseme}:${Math.round(steppedPose.mouthOpen * 100)}:${Math.round(
+    steppedPose.blink * 100
+  )}:${Math.round(steppedPose.eyeLeadX * 200)}:${Math.round(
+    (steppedPose.eyeLeadY ?? 0) * 200
+  )}:${shot.emotion}:${gazeLockMode}`;
+  const ikOverridesHash = mergedIkOverrides
+    ? `${mergedIkOverrides.handLeft ? `${Math.round(mergedIkOverrides.handLeft.x)}:${Math.round(mergedIkOverrides.handLeft.y)}` : 'n'}|${mergedIkOverrides.handRight ? `${Math.round(mergedIkOverrides.handRight.x)}:${Math.round(mergedIkOverrides.handRight.y)}` : 'n'}|${mergedIkOverrides.footLeft ? `${Math.round(mergedIkOverrides.footLeft.x)}:${Math.round(mergedIkOverrides.footLeft.y)}` : 'n'}|${mergedIkOverrides.footRight ? `${Math.round(mergedIkOverrides.footRight.x)}:${Math.round(mergedIkOverrides.footRight.y)}` : 'n'}|${mergedIkOverrides.headOffset ? `${Math.round(mergedIkOverrides.headOffset.x)}:${Math.round(mergedIkOverrides.headOffset.y)}` : 'n'}`
+    : 'none';
+  const hasActiveSpeechOrBlinkOrGaze =
+    steppedPose.mouthOpen > 0.02 ||
+    steppedPose.blink > 0.02 ||
+    (opts?.prevEyeLeadX !== undefined &&
+      Math.abs((steppedPose.eyeLeadX ?? 0) - opts.prevEyeLeadX) > 0.005);
+
+  const prevEndPose =
+    opts?.prevShotEndPose ??
+    opts?.sceneBoundaryState?.prevShotEndPoseByActor?.[actor.id] ??
+    null;
+
+  const canCacheSteppedActorBuf =
+    !needSeparateBodyBuf &&
+    !useCloudMultiPart &&
+    effectivePropId === 'none' &&
+    !mergedIkOverrides &&
+    !opts?.poseLimits &&
+    !applyActingOverlay &&
+    !colliderOut &&
+    layerFilter === 'all' &&
+    !hasActiveSpeechOrBlinkOrGaze &&
+    !(Boolean(prevEndPose) && poseTimeSec < 0.18) &&
+    !(masterCache && masterCache.getAvailableAngles().length >= 2);
   const boilTickStep = Math.floor(poseTimeSec * 6);
+  const steppedCacheKey = computeSteppedPoseCacheKey(
+    timingRes.cadenceIntervalIndex,
+    poseTimeSec
+  );
+  const cacheKey = `${actor.id}:${shot.id}`;
   const actorPoseSig = canCacheSteppedActorBuf
-    ? `${actor.id}|${getCanvasRevision(sourceImg)}|${bufW}x${bufH}|${effSetId}|${world.timeOfDay ?? ''}|${world.klausLighting ? 1 : 0}|${Math.round(world.lightAngleDeg)}|${Math.round(lightningFlash * 20)}|${shot.emotion}|${overrideUniversalAction ?? shot.universalAction ?? shot.action}|${Math.round(effectiveYawForKey * 2)}|${steppedPose.facing}|${steppedPose.viseme}|${Math.round(steppedPose.mouthOpen * 40)}|${Math.round(steppedPose.blink * 20)}|${Math.round(steppedPose.bodyLeanRad * 240)}|${Math.round(steppedPose.headTiltRad * 240)}|${Math.round(steppedPose.headYawRad * 240)}|${Math.round(effLeftArmSwing * 240)}|${Math.round(effRightArmSwing * 240)}|${Math.round(steppedPose.leftLegPhase * 240)}|${Math.round(steppedPose.rightLegPhase * 240)}|${Math.round(steppedPose.leftFootLift * 240)}|${Math.round(steppedPose.rightFootLift * 240)}|${Math.round(steppedPose.squashX * 240)}|${Math.round(steppedPose.squashY * 240)}|${boilTickStep}|${Math.round(poseTimeSec * 24)}`
+    ? `${actor.id}|${shot.id}|${getSourceImageIdentityId(sourceImg)}:${getCanvasRevision(sourceImg)}|${bufW}x${bufH}|${effSetId}|${world.timeOfDay ?? ''}|${world.klausLighting ? 1 : 0}|${Math.round(world.lightAngleDeg)}|${Math.round(lightningFlash * 20)}|${shot.emotion}|${overrideUniversalAction ?? shot.universalAction ?? shot.action}|${Math.round(effectiveYawForKey * 2)}|${steppedPose.facing}|${steppedPose.viseme}|${Math.round(steppedPose.mouthOpen * 40)}|${Math.round(steppedPose.blink * 20)}|${Math.round(steppedPose.bodyLeanRad * 240)}|${Math.round(steppedPose.headTiltRad * 240)}|${Math.round(steppedPose.headYawRad * 240)}|${Math.round(effLeftArmSwing * 240)}|${Math.round(effRightArmSwing * 240)}|${Math.round(steppedPose.leftLegPhase * 240)}|${Math.round(steppedPose.rightLegPhase * 240)}|${Math.round(steppedPose.leftFootLift * 240)}|${Math.round(steppedPose.rightFootLift * 240)}|${Math.round(steppedPose.squashX * 240)}|${Math.round(steppedPose.squashY * 240)}|${Math.round(steppedPose.groundX * 4096)}|${Math.round(steppedPose.groundY * 4096)}|${Math.round((steppedPose.leftWristLag ?? 0) * 240)}|${Math.round((steppedPose.rightWristLag ?? 0) * 240)}|${Math.round((steppedPose.leftFootRoll ?? 0) * 240)}|${Math.round((steppedPose.rightFootRoll ?? 0) * 240)}|${Math.round((steppedPose.chestCounterRad ?? 0) * 240)}|${Math.round((steppedPose.headLagY ?? 0) * 240)}|${Math.round((steppedPose.shoulderShrugL ?? 0) * 240)}|${Math.round((steppedPose.shoulderShrugR ?? 0) * 240)}|${Math.round(steppedPose.eyeLeadX * 240)}|${Math.round((steppedPose.eyeLeadY ?? 0) * 240)}|${faceCueSig}|${ikOverridesHash}|${layerFilter}|${actor.styleDna.paperBaseColor ?? ''}|${boilTickStep}|${steppedCacheKey}`
     : '';
-  const qScreenZoom = screenSpaceZoom > 0.1 ? Math.round(screenSpaceZoom * 32) / 32 : 0;
+  const effScreenZoom = screenSpaceZoom > 0.1 ? screenSpaceZoom : 0;
+  const targetBakeZoom =
+    effScreenZoom > 0.1 ? Math.min(3.5, Math.ceil(effScreenZoom * 4) / 4) : 0;
   const tightMarginX = Math.max(12, Math.round(drawW * 0.12));
   const tightMarginTop = Math.max(16, Math.round(drawH * (isHighJump ? 0.42 : 0.14)));
   const tightMarginBot = Math.max(12, Math.round(drawH * 0.08));
-  const cropX = shot.prop === 'none' ? Math.max(0, padX - tightMarginX) : 0;
-  const cropY = shot.prop === 'none' ? Math.max(0, padY - tightMarginTop) : 0;
+  const cropX = effectivePropId === 'none' ? Math.max(0, padX - tightMarginX) : 0;
+  const cropY = effectivePropId === 'none' ? Math.max(0, padY - tightMarginTop) : 0;
   const cropW =
-    shot.prop === 'none'
+    effectivePropId === 'none'
       ? Math.min(bufW - cropX, drawW + tightMarginX * 2)
       : bufW;
   const cropH =
-    shot.prop === 'none'
+    effectivePropId === 'none'
       ? Math.min(bufH - cropY, drawH + tightMarginTop + tightMarginBot)
       : bufH;
 
-  const prevSlotCache = canCacheSteppedActorBuf ? _steppedActorSlotCache.get(slotIdx) : undefined;
+  const prevSlotCache =
+    canCacheSteppedActorBuf && _steppedCanvasOwnerBySlot.get(slotIdx) === cacheKey
+      ? _steppedActorSlotCache.get(cacheKey)
+      : undefined;
   if (
     prevSlotCache &&
+    prevSlotCache.useGpuPrimary === useGpuPrimary &&
     prevSlotCache.canvas === charBuf &&
     prevSlotCache.sig === actorPoseSig
   ) {
+    _steppedActorSlotCache.delete(cacheKey);
+    _steppedActorSlotCache.set(cacheKey, prevSlotCache);
     let screenCharBuf = prevSlotCache.screenCanvas;
-    if (qScreenZoom > 0.1 && (!screenCharBuf || Math.abs(prevSlotCache.screenZoom - qScreenZoom) > 1e-4)) {
-      const sw = Math.max(16, Math.round(cropW * qScreenZoom));
-      const sh = Math.max(16, Math.round(cropH * qScreenZoom));
-      screenCharBuf = getScratchCanvas(`actor-screen-${slotIdx}`, sw, sh);
+    let curBakeZoom = prevSlotCache.screenBakeZoom;
+    let curBufW = prevSlotCache.screenBufW;
+    let curBufH = prevSlotCache.screenBufH;
+    let curCropX = prevSlotCache.screenCropX;
+    let curCropY = prevSlotCache.screenCropY;
+    let curCropW = prevSlotCache.screenCropW;
+    let curCropH = prevSlotCache.screenCropH;
+    const needBakeUpdate =
+      effScreenZoom > 0.1 &&
+      (!screenCharBuf ||
+        effScreenZoom > curBakeZoom + 1e-4 ||
+        curBakeZoom - effScreenZoom > 0.3 ||
+        curCropW !== cropW ||
+        curCropH !== cropH);
+    if (needBakeUpdate) {
+      curBakeZoom = targetBakeZoom;
+      curCropX = cropX;
+      curCropY = cropY;
+      curCropW = cropW;
+      curCropH = cropH;
+      curBufW = Math.max(16, Math.round(cropW * curBakeZoom));
+      curBufH = Math.max(16, Math.round(cropH * curBakeZoom));
+      screenCharBuf = getScratchCanvas(`actor-screen-${slotIdx}`, curBufW, curBufH);
       const sctx = getFastOffscreen2D(screenCharBuf)!;
       sctx.clearRect(0, 0, screenCharBuf.width, screenCharBuf.height);
       sctx.imageSmoothingEnabled = true;
-      sctx.drawImage(charBuf, cropX, cropY, cropW, cropH, 0, 0, sw, sh);
+      sctx.drawImage(charBuf, cropX, cropY, cropW, cropH, 0, 0, curBufW, curBufH);
       prevSlotCache.screenCanvas = screenCharBuf;
-      prevSlotCache.screenZoom = qScreenZoom;
-      prevSlotCache.screenCropX = cropX;
-      prevSlotCache.screenCropY = cropY;
+      prevSlotCache.screenZoom = effScreenZoom;
+      prevSlotCache.screenBakeZoom = curBakeZoom;
+      prevSlotCache.screenBufW = curBufW;
+      prevSlotCache.screenBufH = curBufH;
+      prevSlotCache.screenCropX = curCropX;
+      prevSlotCache.screenCropY = curCropY;
+      prevSlotCache.screenCropW = curCropW;
+      prevSlotCache.screenCropH = curCropH;
+    } else if (effScreenZoom > 0.1) {
+      prevSlotCache.screenZoom = effScreenZoom;
     }
-    const footX = pose.groundX * stageW;
-    const footY = pose.groundY * stageH;
+    const footX = steppedPose.groundX * stageW;
+    const footY = steppedPose.groundY * stageH;
     const drawLeft = footX - soleBufX;
     const drawTop = footY - soleBufY;
     return {
       actor,
       shot,
-      pose,
+      pose: steppedPose,
       charBuf,
-      screenCharBuf: qScreenZoom > 0.1 ? screenCharBuf : null,
-      screenZoom: qScreenZoom,
-      screenCropX: prevSlotCache.screenCropX,
-      screenCropY: prevSlotCache.screenCropY,
+      screenCharBuf: effScreenZoom > 0.1 ? screenCharBuf : null,
+      screenZoom: effScreenZoom,
+      screenCropX: curCropX,
+      screenCropY: curCropY,
+      screenCropW: curCropW,
+      screenCropH: curCropH,
+      screenBufW: curBufW,
+      screenBufH: curBufH,
       bufW,
       bufH,
       drawW,
@@ -2295,12 +3272,27 @@ function prepare25DActorPassData(
       soleBufY,
       liftPx,
       handRightX: prevSlotCache.handRightPt.x,
+      handRightY: prevSlotCache.handRightPt.y,
       flWorldX: drawLeft + prevSlotCache.footLeftLocalPt.x,
       frWorldX: drawLeft + prevSlotCache.footRightLocalPt.x,
       lx,
       isNightWorld,
+      layerFilter,
+      gpuActorDraw: prevSlotCache.gpuActorDraw,
+      facialFrameData: prevSlotCache.facialFrameData,
+      depthBlobKey: decomposedDepthBlobKey,
+      normalBlobKey: decomposedNormalBlobKey,
+      decomposedSourceEngine,
+      inHitStop: timingRes.inHitStop,
+      inSnapHold: timingRes.inSnapHold,
+      stepAgeMs: timingRes.stepAgeMs,
+      floorSkidTriggered: opts?.floorSkidTriggered,
     };
   }
+
+  let gpuActorDraw: PreparedGpuActorDraw | null = null;
+  let facialFrameData: Float32Array | null = null;
+  let useGpuFacePipeline = false;
 
   cctx.clearRect(0, 0, charBuf.width, charBuf.height);
   if (needSeparateBodyBuf) {
@@ -2311,59 +3303,134 @@ function prepare25DActorPassData(
     const sx = drawW / Math.max(1, srcW);
     const sy = drawH / Math.max(1, srcH);
     const sorted = [...decomposedParts].sort((a, b) => a.zIndex - b.zIndex);
+    const cloudLiftPx = steppedPose.verticalLiftNorm * drawH;
     const hipX = soleBufX;
-    const hipY = soleBufY - liftPx;
+    const hipY = soleBufY - cloudLiftPx;
+    const bodyTiltRad = (steppedPose.facing < 0 ? -steppedPose.bodyLeanRad : steppedPose.bodyLeanRad) * 0.55;
+    const cosBody = Math.cos(bodyTiltRad);
+    const sinBody = Math.sin(bodyTiltRad);
 
-    bctx.save();
-    if (pose.facing < 0) {
-      bctx.translate(hipX, 0);
-      bctx.scale(-1, 1);
-      bctx.translate(-hipX, 0);
-    }
-    bctx.translate(hipX, hipY);
-    bctx.rotate((pose.facing < 0 ? -pose.bodyLeanRad : pose.bodyLeanRad) * 0.55);
-    bctx.scale(pose.squashX, pose.squashY);
-    bctx.translate(-hipX, -hipY);
+    const mapBodyPt = (lx0: number, ly0: number): { x: number; y: number } => {
+      const sx0 = (lx0 - hipX) * steppedPose.squashX;
+      const sy0 = (ly0 - hipY) * steppedPose.squashY;
+      const rx = sx0 * cosBody - sy0 * sinBody + hipX;
+      const ry = sx0 * sinBody + sy0 * cosBody + hipY;
+      return { x: steppedPose.facing < 0 ? 2 * hipX - rx : rx, y: ry };
+    };
 
-    for (const part of sorted) {
-      const bmp = decomposedPartBitmaps.get(part.blobKey);
-      if (!bmp) continue;
+    const getPartTransform = (part: (typeof sorted)[number]) => {
       const px = padX + (part.x + part.pivotX) * sx;
-      const py = padY + (part.y + part.pivotY) * sy - liftPx;
+      const py = padY + (part.y + part.pivotY) * sy - cloudLiftPx;
       let rot = 0;
       let offX = 0;
       let offY = 0;
       let scaleX = 1;
       if (part.role === 'head') {
-        rot = pose.facing < 0 ? -pose.headTiltRad : pose.headTiltRad;
-        offX = Math.sin(pose.headYawRad) * drawW * 0.045 * pose.facing;
-        scaleX = 1 - Math.abs(Math.sin(pose.headYawRad)) * 0.12;
+        rot = steppedPose.facing < 0 ? -steppedPose.headTiltRad : steppedPose.headTiltRad;
+        offX = Math.sin(steppedPose.headYawRad) * drawW * 0.045 * steppedPose.facing;
+        scaleX = 1 - Math.abs(Math.sin(steppedPose.headYawRad)) * 0.12;
       } else if (part.role === 'arm_l') {
         rot = effLeftArmSwing * 0.52;
       } else if (part.role === 'arm_r') {
         rot = -effRightArmSwing * 0.52;
       } else if (part.role === 'leg_l') {
-        rot = -pose.leftLegPhase * 0.34;
-        offY = -pose.leftFootLift * drawH * 0.06;
+        rot = -steppedPose.leftLegPhase * 0.34;
+        offY = -steppedPose.leftFootLift * drawH * 0.06;
       } else if (part.role === 'leg_r') {
-        rot = -pose.rightLegPhase * 0.34;
-        offY = -pose.rightFootLift * drawH * 0.06;
+        rot = -steppedPose.rightLegPhase * 0.34;
+        offY = -steppedPose.rightFootLift * drawH * 0.06;
       } else if (part.role === 'torso') {
-        rot = (pose.facing < 0 ? -pose.bodyLeanRad : pose.bodyLeanRad) * 0.35;
+        rot = (steppedPose.facing < 0 ? -steppedPose.bodyLeanRad : steppedPose.bodyLeanRad) * 0.35;
       }
+      return { px, py, rot, offX, offY, scaleX };
+    };
+
+    const mapCloudPartPt = (
+      part: (typeof sorted)[number] | undefined,
+      baseX: number,
+      baseY: number
+    ): { x: number; y: number } => {
+      if (!part) return mapBodyPt(baseX, baseY - cloudLiftPx);
+      const tf = getPartTransform(part);
+      const ux = baseX - tf.px;
+      const uy = baseY - cloudLiftPx - tf.py;
+      const c = Math.cos(tf.rot);
+      const s = Math.sin(tf.rot);
+      const lx0 = tf.px + tf.offX + ux * tf.scaleX * c - uy * s;
+      const ly0 = tf.py + tf.offY + ux * tf.scaleX * s + uy * c;
+      return mapBodyPt(lx0, ly0);
+    };
+
+    bctx.save();
+    if (steppedPose.facing < 0) {
+      bctx.translate(hipX, 0);
+      bctx.scale(-1, 1);
+      bctx.translate(-hipX, 0);
+    }
+    bctx.translate(hipX, hipY);
+    bctx.rotate(bodyTiltRad);
+    bctx.scale(steppedPose.squashX, steppedPose.squashY);
+    bctx.translate(-hipX, -hipY);
+
+    let headPart: (typeof sorted)[number] | undefined;
+    let torsoPart: (typeof sorted)[number] | undefined;
+    let armLPart: (typeof sorted)[number] | undefined;
+    let armRPart: (typeof sorted)[number] | undefined;
+    let legLPart: (typeof sorted)[number] | undefined;
+    let legRPart: (typeof sorted)[number] | undefined;
+
+    for (const part of sorted) {
+      if (part.role === 'head' && !headPart) headPart = part;
+      else if (part.role === 'torso' && !torsoPart) torsoPart = part;
+      else if (part.role === 'arm_l' && !armLPart) armLPart = part;
+      else if (part.role === 'arm_r' && !armRPart) armRPart = part;
+      else if (part.role === 'leg_l' && !legLPart) legLPart = part;
+      else if (part.role === 'leg_r' && !legRPart) legRPart = part;
+    }
+
+    const cloudArms = sorted.filter((p) => p.role === 'arm_l' || p.role === 'arm_r');
+    const cloudBackRole =
+      cloudArms.length >= 2
+        ? cloudArms[0].role
+        : (armRPart ?? armLPart)?.role ?? 'arm_r';
+    const cloudFrontRole =
+      cloudArms.length >= 2
+        ? cloudArms[cloudArms.length - 1].role
+        : cloudArms.length === 1
+          ? cloudArms[0].role === 'arm_r'
+            ? 'arm_l'
+            : 'arm_r'
+          : (armLPart ?? armRPart)?.role ?? 'arm_l';
+
+    for (const part of sorted) {
+      const shouldDrawPart =
+        layerFilter === 'all' ||
+        (layerFilter === 'arm_back' && part.role === cloudBackRole) ||
+        (layerFilter === 'arm_front' && part.role === cloudFrontRole) ||
+        (layerFilter === 'body_no_arms' && part.role !== 'arm_l' && part.role !== 'arm_r');
+      if (!shouldDrawPart) continue;
+      const bmp = decomposedPartBitmaps.get(part.blobKey);
+      if (!bmp) continue;
+      const tf = getPartTransform(part);
       bctx.save();
-      bctx.translate(px + offX, py + offY);
-      bctx.rotate(rot);
-      bctx.scale(scaleX, 1);
+      bctx.translate(tf.px + tf.offX, tf.py + tf.offY);
+      bctx.rotate(tf.rot);
+      bctx.scale(tf.scaleX, 1);
       bctx.drawImage(bmp, -part.pivotX * sx, -part.pivotY * sy, part.w * sx, part.h * sy);
       bctx.restore();
     }
     bctx.restore();
+
+    const anchorHead = headPart ?? torsoPart;
+    neckPt = mapCloudPartPt(torsoPart ?? anchorHead, neckPt.x, neckPt.y);
+    mouthPt = mapCloudPartPt(anchorHead, mouthPt.x, mouthPt.y);
+    headTopPt = mapCloudPartPt(anchorHead, headTopPt.x, headTopPt.y);
+    const activeHandPart =
+      steppedPose.facing >= 0 ? (armRPart ?? torsoPart) : (armLPart ?? armRPart ?? torsoPart);
+    handRightPt = mapCloudPartPt(activeHandPart, handRightPt.x, handRightPt.y);
+    footLeftLocalPt = mapCloudPartPt(legLPart ?? torsoPart, footLeftLocalPt.x, footLeftLocalPt.y);
+    footRightLocalPt = mapCloudPartPt(legRPart ?? torsoPart, footRightLocalPt.x, footRightLocalPt.y);
   } else {
-    const armMotionAmt = Math.min(
-      1,
-      Math.abs(effLeftArmSwing) + Math.abs(effRightArmSwing) + steppedPose.velocity * 1.6
-    );
     const effectiveAction =
       overrideUniversalAction ??
       shot.universalAction ??
@@ -2377,64 +3444,105 @@ function prepare25DActorPassData(
         ? -Math.min(85, Math.abs(shot.headAngleX) + 35)
         : Math.min(85, Math.abs(shot.headAngleX)));
 
+    const overlapCascade: OverlapCascadeOutput = evaluateOverlapChainScrubDeterministic(
+      (sampleTSec) => {
+        const sp =
+          Math.abs(sampleTSec - poseTimeSec) < 1e-5
+            ? steppedPose
+            : evaluateCharacterPose25D(shot, sampleTSec, world.horizonY, liveOverride);
+        return {
+          bodyLeanRad: sp.bodyLeanRad,
+          verticalLiftNorm: sp.verticalLiftNorm,
+          leftArmSwing: sp.leftArmSwing,
+          rightArmSwing: sp.rightArmSwing,
+          velocity: sp.velocity,
+          stillnessMask: sp.stillnessMask ?? timingRes.stillnessMask,
+        };
+      },
+      poseTimeSec
+    );
+
+    const actingDelta = actingOut?.poseDelta;
+    const nhDeltas: CreatureBoneDeltaMap | null = actingOut?.nonHumanoidDeltas ?? null;
+    const nhSquashDelta = nhDeltas && !nhDeltas.psdDisabled ? nhDeltas.squashDelta : 0;
+    const baseSqY =
+      (actingDelta?.squashY ?? steppedPose.squashY) + nhSquashDelta;
+    const clampedSqY = Math.max(SQUASH_SPEC.MIN_Y, Math.min(SQUASH_SPEC.MAX_Y, baseSqY));
+
+    const tremorShiftX =
+      !actingDelta &&
+      timingRes.inSnapHold &&
+      !timingRes.inHitStop &&
+      timingRes.stillnessMask > 0 &&
+      timingRes.movingHoldTremorPx !== 0
+        ? (timingRes.movingHoldTremorPx / Math.max(1, drawW)) * timingRes.stillnessMask
+        : 0;
+
     const rawArtPose: ArticulatedCartoonPose & {
       viewYawRad?: number;
       gestureMode?: FilmGestureMode;
     } = {
-      hipShiftX: 0,
-      hipLiftY: steppedPose.verticalLiftNorm,
-      squashY: steppedPose.squashY,
-      squashX: steppedPose.squashX,
-      torsoLeanRad: steppedPose.bodyLeanRad,
-      chestCounterRad: -steppedPose.bodyLeanRad * 0.25,
-      headTiltRad: steppedPose.headTiltRad,
-      headLagY: Math.sin(poseTimeSec * 4.2) * 0.008 * Math.max(0.25, armMotionAmt),
-      headTurnX: Math.max(-1, Math.min(1, steppedPose.headYawRad / 0.55)),
-      leftArmAngle: effLeftArmSwing,
-      rightArmAngle: effRightArmSwing,
-      leftArmLag: Math.cos(poseTimeSec * 5.2) * 0.14 * armMotionAmt,
-      rightArmLag: -Math.cos(poseTimeSec * 5.2) * 0.14 * armMotionAmt,
-      leftLegStride: steppedPose.leftLegPhase,
-      rightLegStride: steppedPose.rightLegPhase,
-      leftFootLift: steppedPose.leftFootLift,
-      rightFootLift: steppedPose.rightFootLift,
+      hipShiftX: (actingDelta?.hipShiftX ?? 0) + tremorShiftX,
+      hipLiftY:
+        (actingDelta?.hipLiftY ?? steppedPose.verticalLiftNorm) +
+        (nhDeltas?.pelvisOffsetY ?? 0) -
+        (propEvalResult?.pelvisDropNorm ?? 0),
+      squashY: clampedSqY,
+      squashX: 1 / clampedSqY,
+      torsoLeanRad:
+        colliderOut?.torsoLeanOverrideRad ??
+        (actingDelta?.torsoLeanRad ?? steppedPose.bodyLeanRad) +
+          (propEvalResult?.torsoLeanDeltaRad ?? 0),
+      chestCounterRad:
+        actingDelta?.chestCounterRad ?? overlapCascade.chestCounterRad,
+      headTiltRad:
+        (actingDelta?.headTiltRad ?? steppedPose.headTiltRad) +
+        overlapCascade.headTiltRad * 0.35,
+      headLagY: (actingDelta?.headLagY ?? 0) + overlapCascade.headLagY,
+      headTurnX: Math.max(
+        -1,
+        Math.min(1, steppedPose.headYawRad / 0.55 + (actingDelta?.headTurnX ?? 0))
+      ),
+      leftArmAngle:
+        actingDelta && gesture
+          ? actingDelta.leftArmAngle ?? effLeftArmSwing
+          : effLeftArmSwing,
+      rightArmAngle:
+        actingDelta && gesture
+          ? actingDelta.rightArmAngle ?? effRightArmSwing
+          : effRightArmSwing,
+      leftArmLag: overlapCascade.leftArmLag,
+      rightArmLag: overlapCascade.rightArmLag,
+      shoulderShrugL:
+        (actingDelta?.shoulderShrugL ?? steppedPose.shoulderShrugL ?? 0) +
+        overlapCascade.shoulderShrugL,
+      shoulderShrugR:
+        (actingDelta?.shoulderShrugR ?? steppedPose.shoulderShrugR ?? 0) +
+        overlapCascade.shoulderShrugR,
+      leftLegStride: actingDelta?.leftLegStride ?? steppedPose.leftLegPhase,
+      rightLegStride: actingDelta?.rightLegStride ?? steppedPose.rightLegPhase,
+      leftFootLift: actingDelta?.leftFootLift ?? steppedPose.leftFootLift,
+      rightFootLift: actingDelta?.rightFootLift ?? steppedPose.rightFootLift,
       leftFootRoll: steppedPose.leftFootRoll,
       rightFootRoll: steppedPose.rightFootRoll,
-      leftWristLag: steppedPose.leftWristLag,
-      rightWristLag: steppedPose.rightWristLag,
+      leftWristLag: (steppedPose.leftWristLag ?? 0) + overlapCascade.leftWristLag,
+      rightWristLag: (steppedPose.rightWristLag ?? 0) + overlapCascade.rightWristLag,
       footContact: steppedPose.footContact,
       contactSide: steppedPose.contactSide,
-      mouthOpen: steppedPose.mouthOpen,
+      mouthOpen: Math.max(steppedPose.mouthOpen, actingDelta?.mouthOpen ?? 0),
       viseme: steppedPose.viseme,
-      blink: steppedPose.blink,
+      blink:
+        actingDelta?.blink !== undefined
+          ? actingDelta.blink
+          : steppedPose.blink,
       facing: steppedPose.facing,
       viewYawRad: (effectiveYawDeg * Math.PI) / 180,
-      gestureMode: steppedPose.gestureMode ?? 'none',
+      gestureMode: actingDelta?.gestureMode ?? steppedPose.gestureMode ?? 'none',
     };
     const artPose: ArticulatedCartoonPose & {
       viewYawRad?: number;
       gestureMode?: FilmGestureMode;
-    } =
-      poseTimeSec > 0 && poseTimeSec < 0.18
-        ? {
-            ...blendArticulatedPosesWithArc(
-              {
-                ...rawArtPose,
-                hipLiftY: 0,
-                squashY: 1,
-                squashX: 1,
-                torsoLeanRad: 0,
-                leftArmAngle: 0,
-                rightArmAngle: 0,
-              },
-              rawArtPose,
-              poseTimeSec / 0.18,
-              { anticipation: 0.04, overshoot: 0.05 }
-            ),
-            viewYawRad: rawArtPose.viewYawRad,
-            gestureMode: rawArtPose.gestureMode,
-          }
-        : rawArtPose;
+    } = blendCrossShotContinuityInPlace(rawArtPose, prevEndPose, poseTimeSec, 0.18);
 
     const klausLight: KlausLightConfig | null = world.klausLighting
       ? {
@@ -2491,8 +3599,11 @@ function prepare25DActorPassData(
       emotion: shot.emotion,
       eyeLeadX: steppedPose.eyeLeadX,
       klausLight,
+      forceCpuRaster: opts?.forceCpuRaster,
       universalAction: effectiveAction,
       yawDeg: effectiveYawDeg,
+      layerFilter,
+      backArmRegion: effBackArmRegion,
     };
 
     const useMultiViewRig = Boolean(masterCache && masterCache.getAvailableAngles().length >= 2);
@@ -2509,11 +3620,12 @@ function prepare25DActorPassData(
             ? pack.silhouetteMesh
             : null
       : null;
+    const canCpuPutImage =
+      typeof ImageData !== 'undefined' && typeof bctx.putImageData === 'function';
     const cachedMeshPixels =
       activeDirectMesh &&
       pack.filledCanvas &&
-      typeof ImageData !== 'undefined' &&
-      typeof bctx.putImageData === 'function'
+      (useGpuPrimary || canCpuPutImage)
         ? getOrComputeCharacterSourcePixels(pack.filledCanvas)
         : null;
 
@@ -2531,19 +3643,158 @@ function prepare25DActorPassData(
             const mesh = activeDirectMesh;
             const bounds = { x: padX, y: padY, w: drawW, h: drawH };
             const facingLeft = artPose.facing < 0;
-            if (_filmSkinnedPosBuf.length < mesh.vertexCount * 2) {
+            if (!useGpuPrimary && _filmSkinnedPosBuf.length < mesh.vertexCount * 2) {
               _filmSkinnedPosBuf = new Float32Array(mesh.vertexCount * 2);
+            }
+
+            const meshWithCompatFlags = mesh as ConformingSkinnedMesh & {
+              hasFacialDecomposition?: boolean;
+              facePartRoles?: unknown;
+            };
+            const meshHasFacialDecomp = Boolean(
+              mesh.facialProfile ||
+                mesh.faceAuxAtlas ||
+                mesh.faceMetaUint16 ||
+                (mesh.headVertexCount ?? 0) > 0 ||
+                meshWithCompatFlags.hasFacialDecomposition ||
+                meshWithCompatFlags.facePartRoles
+            );
+            useGpuFacePipeline =
+              opts?.useGpuFacePipeline !== undefined
+                ? Boolean(opts.useGpuFacePipeline)
+                : Boolean(meshHasFacialDecomp || useGpuPrimary);
+
+            let faceMorphBank: FaceBlendshapeBank | null = null;
+            let faceRuntime: FaceRuntimeCpuParams | null = null;
+            let quantizedFaceMorphHash = 0;
+
+            if (useGpuFacePipeline) {
+              const effProfile =
+                mesh.facialProfile ?? buildFallbackFilmFacialProfile(pack, actor);
+              if ((mesh.headVertexCount ?? 0) > 0) {
+                faceMorphBank = _filmFaceBankCache.get(mesh) ?? null;
+                if (!faceMorphBank) {
+                  faceMorphBank = buildFaceBlendshapeBank(mesh, {
+                    facialProfile: effProfile,
+                    drawW,
+                    drawH,
+                  });
+                  _filmFaceBankCache.set(mesh, faceMorphBank);
+                }
+              }
+
+              let actingState = _filmFacialActingStateCache.get(pack) ?? null;
+              if (!actingState) {
+                actingState = createFacialActingState();
+                _filmFacialActingStateCache.set(pack, actingState);
+              }
+
+              const fSlot = _filmFacialFrameCursor;
+              _filmFacialFrameCursor = (_filmFacialFrameCursor + 1) & 7;
+              const frameF32 = _filmFacialFrameF32Pool[fSlot];
+              const frameU32 = _filmFacialFrameU32Pool[fSlot];
+              const yawRad = (effectiveYawDeg * Math.PI) / 180;
+              const effStepFps: FacialStepFps =
+                opts?.stepFps ?? (poseStepFps === 24 ? 24 : 12);
+
+              quantizedFaceMorphHash = evaluateFaceRuntimeStateZeroGC(
+                actingState,
+                {
+                  profile: effProfile,
+                  auxAtlas: mesh.faceAuxAtlas ?? null,
+                  timeSec: poseTimeSec,
+                  dtSec: opts?.dtSec,
+                  stepFps: effStepFps,
+                  emotion: shot.emotion,
+                  viseme: steppedPose.viseme,
+                  mouthOpen: steppedPose.mouthOpen,
+                  isBilabialClosed:
+                    steppedPose.viseme === 'closed' || steppedPose.mouthOpen < 0.06,
+                  headYawRad: yawRad,
+                  lookAtX: steppedPose.eyeLeadX,
+                  lookAtY: steppedPose.eyeLeadY ?? 0,
+                  gazeLockMode:
+                    gazeLockMode === 'target-locked' ? 'target-locked' : 'free',
+                  hasMirror: facingLeft,
+                  actorSquashY: steppedPose.squashY,
+                  collarU: anatomy.neckX,
+                  collarV: faceMorphBank?.collarV ?? anatomy.headEndV,
+                  headCenterV: anatomy.headCenterY,
+                  headRadiusV: Math.max(0.08, Math.abs(anatomy.headEndV - anatomy.headCenterY)),
+                  psiEffRad: yawRad,
+                  rowsPerChannel: faceMorphBank?.rowsPerChannel ?? 1,
+                  isSideProfile: Math.abs(effectiveYawDeg) >= 65,
+                },
+                frameF32,
+                frameU32
+              );
+              if (artPose.blink > 0.02) {
+                if (artPose.blink > frameF32[15]) frameF32[15] = artPose.blink;
+                if (artPose.blink > frameF32[16]) frameF32[16] = artPose.blink;
+                if (artPose.blink > frameF32[104]) frameF32[104] = artPose.blink;
+                if (artPose.blink > frameF32[105]) frameF32[105] = artPose.blink;
+              }
+              facialFrameData = frameF32;
+              faceRuntime = {
+                morphWeights: frameF32.subarray(0, 32),
+                faceMorphBank,
+                cpuBasisTable: faceMorphBank?.cpuBasisTable ?? null,
+                faceAuxAtlas: mesh.faceAuxAtlas ?? null,
+                facialFrameBlockF32: frameF32,
+                facialFrameBlockU32: frameU32,
+                isRigidMechanical: Boolean(
+                  mesh.isRigidMechanical || effProfile.isRigidMechanical
+                ),
+                isTransparentLineart: Boolean(effProfile.isTransparentLineart),
+              };
             }
 
             let positions: Float32Array;
             let gpuBones: ReturnType<typeof evaluateConformingSkinnedMesh>['gpuBones'];
             let mirrorAxisX: number | null = null;
             let outAnchors: ReturnType<typeof renderMultiLayerRiggedCharacter>;
+            let evaluatedBbox: { minX: number; minY: number; maxX: number; maxY: number } | null =
+              null;
             let headActInfo: {
               pelvisX: number;
               headMapLocal: (u: number, v: number) => { x: number; y: number };
               headTotalRot: number;
+              facialPack?: RiggedCharacterPack;
             } | null = null;
+
+            const combinedPoseLimits: ArticulatedPoseLimits | null =
+              opts?.poseLimits ||
+              actingOut ||
+              colliderOut?.limits ||
+              Math.abs(groundComp.pelvisDropOffsetPx) > 1e-3 ||
+              Math.abs(colliderOut?.pelvisDropOffsetPx ?? 0) > 1e-3
+                ? {
+                    ...(actingOut
+                      ? {
+                          maxTorsoRad: actingOut.maxTorsoRad,
+                          minSafeLegDistRatio: actingOut.minSafeLegDistRatio,
+                          maxLegUpRad: actingOut.maxLegUpRad,
+                          maxWorldKneeRad: actingOut.maxWorldKneeRad,
+                        }
+                      : {}),
+                    ...(colliderOut?.limits ?? {}),
+                    ...(opts?.poseLimits ?? {}),
+                    pelvisDropOffsetPx:
+                      (opts?.poseLimits?.pelvisDropOffsetPx ?? 0) +
+                      (colliderOut?.pelvisDropOffsetPx ?? 0) +
+                      groundComp.pelvisDropOffsetPx,
+                  }
+                : null;
+            const combinedPropArmState: DynamicPropArmState | null =
+              opts?.propArmState ?? propEvalResult?.propArmState ?? null;
+            const extendedIk: ExtendedRiggedIKOverrides | null =
+              mergedIkOverrides || combinedPoseLimits || combinedPropArmState
+                ? {
+                    ...(mergedIkOverrides ?? {}),
+                    limits: combinedPoseLimits,
+                    propArmState: combinedPropArmState,
+                  }
+                : null;
 
             if (pack.useMultiPart && mesh === pack.skinnedMesh) {
               const ev = evaluateConformingSkinnedMesh(
@@ -2551,14 +3802,18 @@ function prepare25DActorPassData(
                 anatomy,
                 artPose,
                 bounds,
+                extendedIk,
+                useGpuPrimary ? undefined : _filmSkinnedPosBuf,
+                useGpuPrimary,
                 undefined,
-                _filmSkinnedPosBuf,
-                false
+                combinedPoseLimits,
+                combinedPropArmState
               );
               positions = ev.positions;
               gpuBones = ev.gpuBones;
               mirrorAxisX = facingLeft ? ev.pelvisX : null;
               outAnchors = ev.anchors;
+              evaluatedBbox = ev.screenBbox;
               headActInfo = {
                 pelvisX: ev.pelvisX,
                 headMapLocal: ev.headMapLocal,
@@ -2568,6 +3823,13 @@ function prepare25DActorPassData(
               const cls = mesh.creatureClass ?? 'quadruped';
               const cAct: UniversalActionId =
                 effectiveAction ?? UNIVERSAL_CREATURE_CATALOG[cls].defaultAction;
+              const nhDeltas = actingOut?.nonHumanoidDeltas ?? null;
+              const isMechClamp = Boolean(
+                mesh.isRigidMechanical || mesh.facialProfile?.isRigidMechanical
+              );
+              const effCreatureHeadTilt = isMechClamp
+                ? Math.max(-0.04, Math.min(0.04, artPose.headTiltRad))
+                : artPose.headTiltRad;
               const ev = evaluateUniversalCreatureMesh(
                 mesh,
                 bounds,
@@ -2575,15 +3837,20 @@ function prepare25DActorPassData(
                   timeSec: poseTimeSec,
                   action: cAct,
                   facingLeft,
-                  headTiltRad: artPose.headTiltRad,
+                  headTiltRad: effCreatureHeadTilt,
                   mouthOpen: artPose.mouthOpen,
                   yawDeg: effectiveYawDeg,
+                  hipShiftX: artPose.hipShiftX,
+                  hipLiftY:
+                    (artPose.hipLiftY ?? 0) + (nhDeltas?.pelvisOffsetY ?? 0),
+                  ikOverrides: mergedIkOverrides,
                 },
-                false,
-                _filmSkinnedPosBuf
+                useGpuPrimary,
+                useGpuPrimary ? undefined : _filmSkinnedPosBuf
               );
               positions = ev.positions;
               gpuBones = ev.gpuBones;
+              evaluatedBbox = ev.bbox;
               const pelvisX = bounds.x + anatomy.centerX * drawW;
               mirrorAxisX = facingLeft ? pelvisX : null;
               const toW = (pt: { x: number; y: number }) =>
@@ -2600,7 +3867,83 @@ function prepare25DActorPassData(
                 handRightScreen: toW({ x: bounds.x + drawW * 0.75, y: bounds.y + drawH * 0.52 }),
                 pelvisScreen: { x: pelvisX, y: bounds.y + anatomy.hipV * drawH },
               };
+              if (drawW >= 28 && drawH >= 28 && ev.eyeAnchors && ev.headAnchor) {
+                const el = ev.eyeAnchors.left;
+                const er = ev.eyeAnchors.right;
+                const ha = ev.headAnchor;
+                if (
+                  Number.isFinite(el.x) &&
+                  Number.isFinite(el.y) &&
+                  Number.isFinite(er.x) &&
+                  Number.isFinite(er.y) &&
+                  Number.isFinite(ha.x) &&
+                  Number.isFinite(ha.y)
+                ) {
+                  const headIdx = Math.min(
+                    Math.max(0, mesh.bones.length - 1),
+                    cls === 'quadruped' ? 4 : cls === 'avian_winged' ? 3 : cls === 'biped_tailed' ? 2 : 0
+                  );
+                  const headBone = mesh.bones[headIdx];
+                  const headBoneLen = headBone
+                    ? Math.hypot(headBone.end.x - headBone.start.x, headBone.end.y - headBone.start.y)
+                    : 0;
+                  const eyeSepPx = Math.hypot(er.x - el.x, er.y - el.y);
+                  const hasExplicitFace =
+                    cls === 'quadruped' ||
+                    cls === 'avian_winged' ||
+                    cls === 'biped_tailed' ||
+                    cls === 'amorphous_vehicle' ||
+                    pack.eyes.found;
+                  const isTinyWarning =
+                    pack.autoRigReport?.quality.warnings.includes('tiny_silhouette') &&
+                    (drawW < 40 || drawH < 40);
+                  if (hasExplicitFace && !isTinyWarning && headBoneLen >= 0.03 && eyeSepPx >= 4.5) {
+                    const headRot = gpuBones[headIdx]?.rotRad ?? artPose.headTiltRad;
+                    const eyeMidX = (el.x + er.x) * 0.5;
+                    const eyeMidY = (el.y + er.y) * 0.5;
+                    const eyeVecX = er.x - el.x;
+                    const eyeVecY = er.y - el.y;
+                    const downX = (-eyeVecY / eyeSepPx) * eyeSepPx * 0.55;
+                    const downY = (eyeVecX / eyeSepPx) * eyeSepPx * 0.55;
+                    const mouthTargetX = eyeMidX + downX;
+                    const mouthTargetY = eyeMidY + Math.max(Math.abs(downY), eyeSepPx * 0.45);
+                    const mappedMouthLocal = {
+                      x: eyeMidX + (mouthTargetX - eyeMidX) * 0.65 + (ha.x - eyeMidX) * 0.25,
+                      y: eyeMidY + (mouthTargetY - eyeMidY) * 0.65 + (ha.y - eyeMidY) * 0.2,
+                    };
+                    outAnchors.mouthScreen = toW(mappedMouthLocal);
+                    headActInfo = {
+                      pelvisX,
+                      headTotalRot: headRot,
+                      facialPack: {
+                        ...pack,
+                        eyes: {
+                          found: true,
+                          left: { x: 0, y: 0 },
+                          right: { x: 1, y: 0 },
+                          radius: Math.max(0.014, Math.min(0.042, (eyeSepPx * 0.28) / Math.max(1, drawW))),
+                        },
+                        anatomy: {
+                          ...pack.anatomy,
+                          mouthX: 0.5,
+                          mouthY: 1,
+                        },
+                      },
+                      headMapLocal: (u: number, v: number) => {
+                        if (v >= 0.9) return mappedMouthLocal;
+                        return {
+                          x: el.x + (er.x - el.x) * u,
+                          y: el.y + (er.y - el.y) * u,
+                        };
+                      },
+                    };
+                  }
+                }
+              }
             } else {
+              if (_filmSkinnedPosBuf.length < mesh.vertexCount * 2) {
+                _filmSkinnedPosBuf = new Float32Array(mesh.vertexCount * 2);
+              }
               const archKind = pack.archetype === 'quadruped' ? 'quadruped' : 'floater';
               const ev = evaluateArchetypeSilhouetteMesh(
                 mesh,
@@ -2615,6 +3958,7 @@ function prepare25DActorPassData(
               gpuBones = ev.gpuBones;
               mirrorAxisX = facingLeft ? ev.pelvisX : null;
               outAnchors = ev.anchors;
+              evaluatedBbox = ev.screenBbox;
               headActInfo = {
                 pelvisX: ev.pelvisX,
                 headMapLocal: ev.headMapLocal,
@@ -2626,89 +3970,279 @@ function prepare25DActorPassData(
             let minY = Infinity;
             let maxX = -Infinity;
             let maxY = -Infinity;
-            for (let vi = 0; vi < mesh.vertexCount; vi++) {
-              const rx = positions[vi * 2];
-              const x = mirrorAxisX !== null ? 2 * mirrorAxisX - rx : rx;
-              const y = positions[vi * 2 + 1];
-              if (x < minX) minX = x;
-              if (y < minY) minY = y;
-              if (x > maxX) maxX = x;
-              if (y > maxY) maxY = y;
-            }
-            const ox = Math.max(0, Math.floor(minX) - 4);
-            const oy = Math.max(0, Math.floor(minY) - 4);
-            const ex = Math.min(bodyBuf.width, Math.ceil(maxX) + 4);
-            const ey = Math.min(bodyBuf.height, Math.ceil(maxY) + 4);
-            const cw = ex - ox;
-            const ch = ey - oy;
-            if (cw >= 2 && ch >= 2 && cw <= 2048 && ch <= 2048) {
-              if (!_filmRasterImgData || _filmRasterImgW !== cw || _filmRasterImgH !== ch) {
-                _filmRasterImgData = new ImageData(cw, ch);
-                _filmRasterImgW = cw;
-                _filmRasterImgH = ch;
+            if (useGpuPrimary && evaluatedBbox) {
+              minX = evaluatedBbox.minX;
+              minY = evaluatedBbox.minY;
+              maxX = evaluatedBbox.maxX;
+              maxY = evaluatedBbox.maxY;
+            } else {
+              for (let vi = 0; vi < mesh.vertexCount; vi++) {
+                const rx = positions[vi * 2];
+                const x = mirrorAxisX !== null ? 2 * mirrorAxisX - rx : rx;
+                const y = positions[vi * 2 + 1];
+                if (x < minX) minX = x;
+                if (y < minY) minY = y;
+                if (x > maxX) maxX = x;
+                if (y > maxY) maxY = y;
               }
-              const effKlaus: KlausLightConfig | null = (() => {
-                if (!ambientTint || ambientTint.strength <= 0.005) return klausLight;
-                const tr = ambientTint.r / 255;
-                const tg = ambientTint.g / 255;
-                const tb = ambientTint.b / 255;
-                const ts = Math.min(0.6, ambientTint.strength);
-                if (klausLight) {
-                  return {
-                    ...klausLight,
-                    shadowR: klausLight.shadowR * 0.65 + tr * 0.35,
-                    shadowG: klausLight.shadowG * 0.65 + tg * 0.35,
-                    shadowB: klausLight.shadowB * 0.65 + tb * 0.35,
-                    shadowStrength: Math.min(0.58, klausLight.shadowStrength + ts * 0.45),
-                  };
-                }
+            }
+            if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+              minX = bounds.x;
+              minY = bounds.y;
+              maxX = bounds.x + bounds.w;
+              maxY = bounds.y + bounds.h;
+            }
+
+            const effKlaus: KlausLightConfig | null = (() => {
+              if (!ambientTint || ambientTint.strength <= 0.005) return klausLight;
+              const tr = ambientTint.r / 255;
+              const tg = ambientTint.g / 255;
+              const tb = ambientTint.b / 255;
+              const ts = Math.min(0.6, ambientTint.strength);
+              if (klausLight) {
                 return {
-                  lx: 0.35,
-                  ly: -0.45,
-                  rimR: 0.96,
-                  rimG: 0.82,
-                  rimB: 0.54,
-                  rimStrength: 0.18,
-                  shadowR: tr,
-                  shadowG: tg,
-                  shadowB: tb,
-                  shadowStrength: ts,
+                  ...klausLight,
+                  shadowR: klausLight.shadowR * 0.65 + tr * 0.35,
+                  shadowG: klausLight.shadowG * 0.65 + tg * 0.35,
+                  shadowB: klausLight.shadowB * 0.65 + tb * 0.35,
+                  shadowStrength: Math.min(0.58, klausLight.shadowStrength + ts * 0.45),
                 };
-              })();
-              rasterizeSkinnedMeshToRgba(
-                cachedMeshPixels.srcRgba,
-                cachedMeshPixels.w,
-                cachedMeshPixels.h,
+              }
+              return {
+                lx: 0.35,
+                ly: -0.45,
+                rimR: 0.96,
+                rimG: 0.82,
+                rimB: 0.54,
+                rimStrength: 0.18,
+                shadowR: tr,
+                shadowG: tg,
+                shadowB: tb,
+                shadowStrength: ts,
+              };
+            })();
+
+            if (useGpuPrimary) {
+              const ox = Math.max(0, Math.floor(minX) - 4);
+              const oy = Math.max(0, Math.floor(minY) - 4);
+              const ex = Math.max(ox + 2, Math.ceil(maxX) + 4);
+              const ey = Math.max(oy + 2, Math.ceil(maxY) + 4);
+              const cw = ex - ox;
+              const ch = ey - oy;
+
+              const prevKey = `${slotIdx}:${actor.id}`;
+              const prevRec = _filmPrevBonesMap.get(prevKey);
+              const dt = prevRec ? poseTimeSec - prevRec.timeSec : 0;
+              const shouldResetPrev =
+                !prevRec ||
+                prevRec.shotId !== shot.id ||
+                prevRec.hasMirror !== facingLeft ||
+                dt <= 0 ||
+                dt > 0.15 ||
+                timingRes.inHitStop ||
+                timingRes.inSnapHold;
+              const prevGpuBones = shouldResetPrev ? gpuBones : prevRec.bones;
+              if (_filmPrevBonesMap.size >= 32 && !prevRec) {
+                const oldest = _filmPrevBonesMap.keys().next().value;
+                if (oldest !== undefined) _filmPrevBonesMap.delete(oldest);
+              }
+              _filmPrevBonesMap.set(prevKey, {
+                shotId: shot.id,
+                hasMirror: facingLeft,
+                timeSec: poseTimeSec,
+                bones: gpuBones.map((b) => ({ ...b })),
+              });
+
+              const stylizationMode =
+                opts?.stylizationMode ?? (actor.styleDna?.styleTag === 'anime-cel' ? 2 : 1);
+              const isRigidMechanical = Boolean(
+                mesh.isRigidMechanical || mesh.facialProfile?.isRigidMechanical
+              );
+              const isTransparentLineart = Boolean(mesh.facialProfile?.isTransparentLineart);
+              const screenBbox = {
+                minX,
+                minY,
+                maxX,
+                maxY,
+              };
+
+              let submittedToWebGL2 = false;
+              if (
+                opts?.submitWebGL2 !== false &&
+                gpuBones.length > 0 &&
+                typeof WebGL2RenderingContext !== 'undefined'
+              ) {
+                const clampedMinX = Math.max(minX, ox + 4);
+                const clampedMinY = Math.max(minY, oy + 4);
+                const clampedBbox =
+                  cw > 4088 || ch > 4088
+                    ? {
+                        minX: cw > 4088 ? clampedMinX : minX,
+                        minY: ch > 4088 ? clampedMinY : minY,
+                        maxX:
+                          cw > 4088
+                            ? Math.min(maxX, Math.floor(clampedMinX) + 4088)
+                            : maxX,
+                        maxY:
+                          ch > 4088
+                            ? Math.min(maxY, Math.floor(clampedMinY) + 4088)
+                            : maxY,
+                      }
+                    : screenBbox;
+                submittedToWebGL2 = renderSkinnedMeshWithWebGL2(
+                  bctx,
+                  pack.filledCanvas,
+                  mesh,
+                  gpuBones,
+                  bounds,
+                  clampedBbox,
+                  {
+                    mirroredOrder: facingLeft,
+                    nightHalo: false,
+                    isReflection: false,
+                    mirrorAxisX,
+                    klausLight: effKlaus,
+                    gpuBones,
+                    prevGpuBones,
+                    bounds,
+                    facialFrameData,
+                    faceMorphBank,
+                    faceAuxAtlas: mesh.faceAuxAtlas ?? null,
+                    viewProjMatrix: opts?.viewProjMatrix ?? opts?.sceneOptics?.viewProjMatrix ?? null,
+                    modelMatrix: opts?.modelMatrix ?? opts?.sceneOptics?.modelMatrix ?? null,
+                    groundHomographyInv:
+                      opts?.groundHomographyInv ?? opts?.sceneOptics?.groundHomographyInv ?? null,
+                    cameraParams: opts?.sceneOptics?.cameraParams,
+                    dofParams: opts?.sceneOptics?.dofParams,
+                    stylizationMode,
+                    isLevel2: opts?.isLevel2 ?? stylizationMode >= 2,
+                    useK8: opts?.useK8 ?? Boolean(mesh.boneIndices2 && mesh.boneWeights2),
+                    actorId: actor.id,
+                    shotId: shot.id,
+                    dtSec: opts?.dtSec ?? (dt > 0 ? dt : 1 / 60),
+                    layerFilter,
+                    backArmRegion: effBackArmRegion,
+                  }
+                );
+              }
+
+              gpuActorDraw = {
+                actorId: actor.id,
+                sourceCanvas: pack.filledCanvas,
                 mesh,
-                positions,
-                _filmRasterImgData.data,
+                gpuBones,
+                prevGpuBones,
+                bounds,
+                screenBbox,
+                mirrorAxisX,
+                klausLight: effKlaus,
+                facialFrameData,
+                faceMorphBank,
+                faceAuxAtlas: mesh.faceAuxAtlas ?? null,
+                isRigidMechanical,
+                isTransparentLineart,
+                stylizationMode,
                 cw,
                 ch,
                 ox,
                 oy,
-                {
-                  mirroredOrder: facingLeft,
-                  nightHalo: false,
-                  isReflection: false,
-                  mirrorAxisX,
-                  klausLight: effKlaus,
-                  gpuBones,
-                  bounds,
-                  bilinear: qScreenZoom <= 1.05,
-                  premulRgba: cachedMeshPixels.premulRgba,
-                  normalRgba: effKlaus ? cachedMeshPixels.normalRgba : null,
+                quantizedFaceMorphHash,
+                submittedToWebGL2,
+                layerFilter,
+                backArmRegion: effBackArmRegion,
+              };
+            } else {
+              const ox = Math.max(0, Math.floor(minX) - 4);
+              const oy = Math.max(0, Math.floor(minY) - 4);
+              const ex = Math.min(bodyBuf.width, Math.ceil(maxX) + 4);
+              const ey = Math.min(bodyBuf.height, Math.ceil(maxY) + 4);
+              const cw = ex - ox;
+              const ch = ey - oy;
+              if (cw >= 2 && ch >= 2) {
+                const scale = cw > 2048 || ch > 2048 ? Math.min(1, 2048 / Math.max(cw, ch)) : 1;
+                const rw = Math.max(2, Math.round(cw * scale));
+                const rh = Math.max(2, Math.round(ch * scale));
+                if (!_filmRasterImgData || _filmRasterImgW !== rw || _filmRasterImgH !== rh) {
+                  _filmRasterImgData = new ImageData(rw, rh);
+                  _filmRasterImgW = rw;
+                  _filmRasterImgH = rh;
                 }
-              );
-              bctx.putImageData(_filmRasterImgData, ox, oy);
+                let rasterPositions = positions;
+                let rasterOx = ox;
+                let rasterOy = oy;
+                let rasterBounds = bounds;
+                let rasterBones = gpuBones;
+                let rasterMirrorAxisX = mirrorAxisX;
+                if (scale < 1) {
+                  if (_filmScaledPosBuf.length < mesh.vertexCount * 2) {
+                    _filmScaledPosBuf = new Float32Array(mesh.vertexCount * 2);
+                  }
+                  for (let vi = 0; vi < mesh.vertexCount * 2; vi++) {
+                    _filmScaledPosBuf[vi] = positions[vi] * scale;
+                  }
+                  rasterPositions = _filmScaledPosBuf;
+                  rasterOx = Math.round(ox * scale);
+                  rasterOy = Math.round(oy * scale);
+                  rasterBounds = {
+                    x: bounds.x * scale,
+                    y: bounds.y * scale,
+                    w: bounds.w * scale,
+                    h: bounds.h * scale,
+                  };
+                  rasterBones = gpuBones.map((b) => ({
+                    ...b,
+                    tx: b.tx * scale,
+                    ty: b.ty * scale,
+                  }));
+                  rasterMirrorAxisX = mirrorAxisX !== null ? mirrorAxisX * scale : null;
+                }
+                rasterizeSkinnedMeshToRgba(
+                  cachedMeshPixels.srcRgba,
+                  cachedMeshPixels.w,
+                  cachedMeshPixels.h,
+                  mesh,
+                  rasterPositions,
+                  _filmRasterImgData.data,
+                  rw,
+                  rh,
+                  rasterOx,
+                  rasterOy,
+                  {
+                    mirroredOrder: facingLeft,
+                    nightHalo: false,
+                    isReflection: false,
+                    mirrorAxisX: rasterMirrorAxisX,
+                    klausLight: effKlaus,
+                    gpuBones: rasterBones,
+                    bounds: rasterBounds,
+                    bilinear: effScreenZoom <= 1.05,
+                    premulRgba: cachedMeshPixels.premulRgba,
+                    normalRgba: effKlaus ? cachedMeshPixels.normalRgba : null,
+                    faceRuntime,
+                    layerFilter,
+                    backArmRegion: effBackArmRegion,
+                  }
+                );
+                if (scale < 1) {
+                  const scaledCanvas = getScratchCanvas('actor-cpu-scaled', rw, rh);
+                  const sctx = getFastOffscreen2D(scaledCanvas);
+                  if (sctx && typeof sctx.putImageData === 'function') {
+                    sctx.putImageData(_filmRasterImgData, 0, 0);
+                    bctx.drawImage(scaledCanvas, 0, 0, rw, rh, ox, oy, cw, ch);
+                  }
+                } else {
+                  bctx.putImageData(_filmRasterImgData, ox, oy);
+                }
+              }
             }
-            if (headActInfo) {
+            if (!isArmOnly && headActInfo && !useGpuFacePipeline) {
               bctx.save();
               if (facingLeft) {
                 bctx.translate(headActInfo.pelvisX, 0);
                 bctx.scale(-1, 1);
                 bctx.translate(-headActInfo.pelvisX, 0);
               }
-              drawCharacterFacialActing(bctx, pack, {
+              drawCharacterFacialActing(bctx, headActInfo.facialPack ?? pack, {
                 blink: artPose.blink,
                 emotion: shot.emotion,
                 eyeLeadX: facingLeft ? -steppedPose.eyeLeadX : steppedPose.eyeLeadX,
@@ -2772,7 +4306,12 @@ function prepare25DActorPassData(
       stageH,
       timeSec,
       actor.styleDna,
-      Boolean(actor.secondaryPhysics)
+      Boolean(actor.secondaryPhysics),
+      {
+        rainDeflectionCapsule:
+          opts?.rainDeflectionCapsule ?? propEvalResult?.rainDeflectionCapsule ?? null,
+        neighborCapsules: opts?.neighborCapsules ?? null,
+      }
     );
     cctx.drawImage(bodyBuf, 0, 0);
     if (actor.secondaryPhysics) {
@@ -2788,21 +4327,21 @@ function prepare25DActorPassData(
     }
   }
 
-  if (steppedPose.viseme !== 'closed' && steppedPose.mouthOpen > 0.08) {
+  if (!isArmOnly && !useGpuFacePipeline && steppedPose.viseme !== 'closed' && steppedPose.mouthOpen > 0.08) {
     const mouthScale = Math.max(0.55, Math.min(1.65, (drawW / 245) * anatomy.mouthScale));
     const faceMaskColor = resolveLocalMouthFaceColor(pack, actor);
 
     if (pack.hasDrawnMouth) {
-      const coverRx = Math.max(15, 21 * mouthScale);
-      const coverRy = Math.max(10, 14 * mouthScale);
+      const coverRx = Math.max(18, 25 * mouthScale);
+      const coverRy = Math.max(12, 16 * mouthScale);
       const sprite = getSoftRadialSpriteCanvas(
         hexToRgba(faceMaskColor, 1),
-        hexToRgba(faceMaskColor, 0.94),
-        0.68
+        hexToRgba(faceMaskColor, 0.97),
+        0.76
       );
       cctx.save();
       cctx.translate(mouthPt.x, mouthPt.y);
-      cctx.rotate(pose.headTiltRad * 0.85);
+      cctx.rotate(steppedPose.headTiltRad * 0.85);
       if (sprite) {
         cctx.drawImage(sprite, -coverRx, -coverRy, coverRx * 2, coverRy * 2);
       } else {
@@ -2827,47 +4366,33 @@ function prepare25DActorPassData(
       cctx.drawImage(customSprite, -sw * 0.5, -sh * 0.5, sw, sh);
       cctx.restore();
     } else {
-      type DrawMouthCompat = (
-        ctx: CanvasRenderingContext2D,
-        x: number,
-        y: number,
-        scale: number,
-        viseme: VisemeId,
-        mouthOpen: number,
-        tiltRad: number,
-        opts?: {
-          maskUnderlayColor?: string;
-          hasDrawnMouth?: boolean;
-          customMouths?: Partial<Record<'closed' | 'A' | 'E' | 'O', CanvasImageSource>>;
-        }
-      ) => void;
-      (drawCartoonMouth as DrawMouthCompat)(
-        cctx,
-        mouthPt.x,
-        mouthPt.y,
-        mouthScale,
-        steppedPose.viseme,
-        steppedPose.mouthOpen,
-        steppedPose.headTiltRad * 0.85,
-        {
-          maskUnderlayColor: faceMaskColor,
-          hasDrawnMouth: pack.hasDrawnMouth,
-          customMouths,
-        }
-      );
+      dispatchLegacyPuppetMouthActing(cctx, {
+        x: mouthPt.x,
+        y: mouthPt.y,
+        scale: mouthScale,
+        viseme: steppedPose.viseme,
+        mouthOpen: steppedPose.mouthOpen,
+        tiltRad: steppedPose.headTiltRad * 0.85,
+        maskUnderlayColor: faceMaskColor,
+        hasDrawnMouth: pack.hasDrawnMouth,
+        customMouths,
+        inkColor: actor.styleDna.inkColor,
+        paperColor: actor.styleDna.paperBaseColor,
+        emotion: shot.emotion,
+      });
     }
-  } else if (customMouths?.closed && !pack.hasDrawnMouth) {
+  } else if (!isArmOnly && !useGpuFacePipeline && customMouths?.closed && !pack.hasDrawnMouth) {
     const mouthScale = Math.max(0.55, Math.min(1.65, (drawW / 245) * anatomy.mouthScale));
     const sw = Math.max(18, 28 * mouthScale);
     const sh = Math.max(10, 14 * mouthScale);
     cctx.save();
     cctx.translate(mouthPt.x, mouthPt.y);
-    cctx.rotate(pose.headTiltRad * 0.85);
+    cctx.rotate(steppedPose.headTiltRad * 0.85);
     cctx.drawImage(customMouths.closed, -sw * 0.5, -sh * 0.5, sw, sh);
     cctx.restore();
   }
 
-  if (shot.emotion === 'surprised') {
+  if (!isArmOnly && shot.emotion === 'surprised') {
     cctx.save();
     cctx.strokeStyle = actor.styleDna.accentColor || '#E54D2E';
     cctx.lineWidth = Math.max(2.2, drawW * 0.014);
@@ -2934,143 +4459,153 @@ function prepare25DActorPassData(
 
   const px = handRightPt.x;
   const py = handRightPt.y;
-  if (shot.prop === 'glowing-letter') {
-    cctx.save();
-    const glowR = drawW * 0.32;
-    const glowSprite = getSoftRadialSpriteCanvas('rgba(255, 232, 148, 0.78)', 'rgba(255, 212, 98, 0.28)');
-    if (glowSprite) {
-      cctx.drawImage(glowSprite, px - glowR, py - glowR, glowR * 2, glowR * 2);
+  const activePropPrims: PropDrawPrimitive[] = [];
+  if (opts?.propDrawPrimitives && opts.propDrawPrimitives.length > 0) {
+    for (let pi = 0; pi < opts.propDrawPrimitives.length; pi++) {
+      const sp = opts.propDrawPrimitives[pi];
+      if (!sp || sp.propId === 'none') continue;
+      activePropPrims.push(sp);
     }
-    cctx.translate(px, py);
-    cctx.rotate((-0.18 + Math.sin(timeSec * 3) * 0.06) * pose.facing);
-    cctx.fillStyle = '#FFFDF5';
-    cctx.strokeStyle = actor.styleDna.inkColor;
-    cctx.lineWidth = 2.4;
-    cctx.beginPath();
-    cctx.roundRect(-drawW * 0.085, -drawH * 0.04, drawW * 0.17, drawH * 0.08, 3);
-    cctx.fill();
-    cctx.stroke();
-    cctx.fillStyle = '#E54D2E';
-    cctx.beginPath();
-    cctx.arc(0, 0, Math.max(3, drawW * 0.017), 0, Math.PI * 2);
-    cctx.fill();
-    cctx.restore();
-  } else if (shot.prop === 'lantern') {
-    cctx.save();
-    const flicker = 0.94 + Math.sin(timeSec * 14.3) * 0.06;
-    const glowR = drawW * 0.52 * flicker;
-    const glowCy = py + drawH * 0.06;
-    const lanternSprite = getSoftRadialSpriteCanvas('rgba(255, 228, 138, 0.85)', 'rgba(245, 162, 46, 0.28)', 0.5);
-    if (lanternSprite) {
-      cctx.drawImage(lanternSprite, px - glowR, glowCy - glowR, glowR * 2, glowR * 2);
-    }
-    cctx.strokeStyle = '#1C1917';
-    cctx.lineWidth = 2.4;
-    cctx.beginPath();
-    cctx.arc(px, py + drawH * 0.02, drawW * 0.028, Math.PI, 0);
-    cctx.stroke();
-    cctx.fillStyle = '#F7C95B';
-    cctx.beginPath();
-    cctx.roundRect(px - drawW * 0.046, py + drawH * 0.022, drawW * 0.092, drawH * 0.092, 5);
-    cctx.fill();
-    cctx.stroke();
-    cctx.fillStyle = '#FFF9DC';
-    cctx.beginPath();
-    cctx.ellipse(px, py + drawH * 0.068, drawW * 0.02, drawH * 0.026, 0, 0, Math.PI * 2);
-    cctx.fill();
-    cctx.restore();
-  } else if (shot.prop === 'umbrella') {
-    cctx.save();
-    const gripX = pack.useMultiPart ? px + pose.facing * drawW * 0.05 : headTopPt.x + pose.facing * drawW * 0.1;
-    const gripY = pack.useMultiPart ? py : headTopPt.y + drawH * 0.14;
-    const domeY = Math.min(gripY - drawH * 0.34, headTopPt.y - drawH * 0.12);
-    const domeX = gripX - pose.facing * drawW * 0.04;
-    const domeR = Math.max(drawW * 0.34, drawH * 0.2);
-
-    cctx.strokeStyle = '#5C3820';
-    cctx.lineWidth = Math.max(3, drawW * 0.018);
-    cctx.lineCap = 'round';
-    cctx.beginPath();
-    cctx.moveTo(gripX, gripY + drawH * 0.04);
-    cctx.lineTo(domeX, domeY);
-    cctx.stroke();
-
-    cctx.fillStyle = actor.styleDna.accentColor || '#D9432C';
-    cctx.strokeStyle = '#1C1917';
-    cctx.lineWidth = 2.6;
-    cctx.beginPath();
-    cctx.arc(domeX, domeY + drawH * 0.04, domeR, Math.PI, 0);
-    cctx.quadraticCurveTo(domeX + domeR * 0.5, domeY + drawH * 0.04 - 9, domeX, domeY + drawH * 0.04);
-    cctx.quadraticCurveTo(domeX - domeR * 0.5, domeY + drawH * 0.04 - 9, domeX - domeR, domeY + drawH * 0.04);
-    cctx.closePath();
-    cctx.fill();
-    cctx.stroke();
-
-    cctx.fillStyle = '#FAF2DE';
-    cctx.beginPath();
-    cctx.moveTo(domeX, domeY + drawH * 0.04 - domeR);
-    cctx.quadraticCurveTo(domeX + domeR * 0.35, domeY + drawH * 0.04 - domeR * 0.45, domeX + domeR * 0.32, domeY + drawH * 0.04 - 4);
-    cctx.quadraticCurveTo(domeX, domeY + drawH * 0.04 - 10, domeX - domeR * 0.32, domeY + drawH * 0.04 - 4);
-    cctx.quadraticCurveTo(domeX - domeR * 0.35, domeY + drawH * 0.04 - domeR * 0.45, domeX, domeY + drawH * 0.04 - domeR);
-    cctx.closePath();
-    cctx.fill();
-    cctx.stroke();
-
-    if (world.weather === 'rain' || effSetId === 'rainy-alley') {
-      cctx.strokeStyle = 'rgba(220, 240, 255, 0.78)';
-      cctx.lineWidth = 1.4;
-      for (let d = 0; d < 4; d++) {
-        const dp = (timeSec * 3.1 + d * 0.27) % 1;
-        const sx = domeX + (d - 1.5) * domeR * 0.36 + (d % 2 === 0 ? 1 : -1) * dp * 10;
-        const sy = domeY + drawH * 0.04 - domeR + 8 + Math.abs(d - 1.5) * 6 - Math.sin(dp * Math.PI) * 12;
-        cctx.globalAlpha = 1 - dp;
-        cctx.beginPath();
-        cctx.arc(sx, sy, 1.6, 0, Math.PI * 2);
-        cctx.stroke();
-      }
-    }
-    cctx.restore();
-  }
-
-  let screenCharBuf: HTMLCanvasElement | null = null;
-  if (qScreenZoom > 0.1) {
-    const sw = Math.max(16, Math.round(cropW * qScreenZoom));
-    const sh = Math.max(16, Math.round(cropH * qScreenZoom));
-    screenCharBuf = getScratchCanvas(`actor-screen-${slotIdx}`, sw, sh);
-    const sctx = getFastOffscreen2D(screenCharBuf)!;
-    sctx.clearRect(0, 0, screenCharBuf.width, screenCharBuf.height);
-    sctx.imageSmoothingEnabled = true;
-    sctx.drawImage(charBuf, cropX, cropY, cropW, cropH, 0, 0, sw, sh);
-  }
-
-  if (canCacheSteppedActorBuf && actorPoseSig) {
-    _steppedActorSlotCache.set(slotIdx, {
-      sig: actorPoseSig,
-      canvas: charBuf,
-      screenCanvas: screenCharBuf,
-      screenZoom: qScreenZoom,
-      screenCropX: cropX,
-      screenCropY: cropY,
-      handRightPt,
-      footLeftLocalPt,
-      footRightLocalPt,
+  } else if (propEvalResult && propEvalResult.propId !== 'none') {
+    activePropPrims.push(propEvalResult.drawPrimitive);
+  } else if (effectivePropId !== 'none') {
+    activePropPrims.push({
+      propId: effectivePropId,
+      zEff: steppedPose.groundY + 0.002,
+      worldX: steppedPose.groundX,
+      worldY: 0.3,
+      rotRad: 0,
+      widthNorm: 0.08,
+      heightNorm: 0.12,
+      palmBehindFingersFront: true,
+      emissiveLight: null,
+      umbrellaBones: null,
+      rainDeflectionCapsule: null,
     });
   }
 
-  const footX = pose.groundX * stageW;
-  const footY = pose.groundY * stageH;
+  if (!isArmOnly && !opts?.externalWebglPropQuad && activePropPrims.length > 0) {
+    const localPrims: PropDrawPrimitive[] = activePropPrims.map((pr) => {
+      const gripXNorm =
+        pr.propId === 'umbrella' && !pack.useMultiPart
+          ? (headTopPt.x + pose.facing * drawW * 0.1) / Math.max(1, drawW)
+          : (pr.propId === 'umbrella' && pack.useMultiPart
+              ? px + pose.facing * drawW * 0.05
+              : px) / Math.max(1, drawW);
+      const gripYNorm =
+        pr.propId === 'umbrella' && !pack.useMultiPart
+          ? (headTopPt.y + drawH * 0.14) / Math.max(1, drawH)
+          : py / Math.max(1, drawH);
+
+      let localBones = pr.umbrellaBones ?? null;
+      if (localBones && localBones.length === 2) {
+        const dx = gripXNorm - localBones[0].x0;
+        const dy = gripYNorm - localBones[0].y0;
+        localBones = [
+          {
+            ...localBones[0],
+            x0: localBones[0].x0 + dx,
+            y0: localBones[0].y0 + dy,
+            x1: localBones[0].x1 + dx,
+            y1: localBones[0].y1 + dy,
+          },
+          {
+            ...localBones[1],
+            x0: localBones[1].x0 + dx,
+            y0: localBones[1].y0 + dy,
+            x1: localBones[1].x1 + dx,
+            y1: localBones[1].y1 + dy,
+          },
+        ] as const;
+      }
+
+      return {
+        ...pr,
+        worldX: gripXNorm,
+        worldY: gripYNorm,
+        rotRad:
+          pr.propId === 'glowing-letter' && !propEvalResult
+            ? -0.18 + Math.sin(timeSec * 3) * 0.06
+            : pr.rotRad,
+        umbrellaBones: localBones,
+      };
+    });
+    drawPropPrimitivesCanvas2D(cctx, localPrims, {
+      drawW,
+      drawH,
+      facing: pose.facing,
+      timeSec,
+      inkColor: actor.styleDna.inkColor,
+      accentColor: actor.styleDna.accentColor,
+      isRainy: world.weather === 'rain' || effSetId === 'rainy-alley',
+    });
+  }
+
+  let screenCharBuf: HTMLCanvasElement | null = null;
+  let screenBufW = 0;
+  let screenBufH = 0;
+  if (effScreenZoom > 0.1) {
+    screenBufW = Math.max(16, Math.round(cropW * targetBakeZoom));
+    screenBufH = Math.max(16, Math.round(cropH * targetBakeZoom));
+    screenCharBuf = getScratchCanvas(`actor-screen-${slotIdx}`, screenBufW, screenBufH);
+    const sctx = getFastOffscreen2D(screenCharBuf)!;
+    sctx.clearRect(0, 0, screenCharBuf.width, screenCharBuf.height);
+    sctx.imageSmoothingEnabled = true;
+    sctx.drawImage(charBuf, cropX, cropY, cropW, cropH, 0, 0, screenBufW, screenBufH);
+  }
+
+  if (canCacheSteppedActorBuf && actorPoseSig) {
+    if (_steppedActorSlotCache.has(cacheKey)) {
+      _steppedActorSlotCache.delete(cacheKey);
+    } else if (_steppedActorSlotCache.size >= 64) {
+      const oldestKey = _steppedActorSlotCache.keys().next().value;
+      if (oldestKey !== undefined) _steppedActorSlotCache.delete(oldestKey);
+    }
+    _steppedActorSlotCache.set(cacheKey, {
+      sig: actorPoseSig,
+      useGpuPrimary,
+      canvas: charBuf,
+      screenCanvas: screenCharBuf,
+      screenZoom: effScreenZoom,
+      screenBakeZoom: targetBakeZoom,
+      screenBufW,
+      screenBufH,
+      screenCropX: cropX,
+      screenCropY: cropY,
+      screenCropW: cropW,
+      screenCropH: cropH,
+      handRightPt,
+      footLeftLocalPt,
+      footRightLocalPt,
+      gpuActorDraw,
+      facialFrameData,
+      depthBlobKey: decomposedDepthBlobKey,
+      normalBlobKey: decomposedNormalBlobKey,
+      decomposedSourceEngine,
+    });
+    _steppedCanvasOwnerBySlot.set(slotIdx, cacheKey);
+  } else {
+    _steppedCanvasOwnerBySlot.set(slotIdx, '');
+  }
+
+  const footX = steppedPose.groundX * stageW;
+  const footY = steppedPose.groundY * stageH;
   const drawLeft = footX - soleBufX;
   const drawTop = footY - soleBufY;
 
   return {
     actor,
     shot,
-    pose,
+    pose: steppedPose,
     charBuf,
     screenCharBuf,
-    screenZoom: qScreenZoom,
+    screenZoom: effScreenZoom,
     screenCropX: cropX,
     screenCropY: cropY,
+    screenCropW: cropW,
+    screenCropH: cropH,
+    screenBufW,
+    screenBufH,
     bufW,
     bufH,
     drawW,
@@ -3083,10 +4618,22 @@ function prepare25DActorPassData(
     soleBufY,
     liftPx,
     handRightX: px,
+    handRightY: py,
     flWorldX: drawLeft + footLeftLocalPt.x,
     frWorldX: drawLeft + footRightLocalPt.x,
     lx,
     isNightWorld,
+    layerFilter,
+    gpuActorDraw,
+    facialFrameData,
+    depthBlobKey: decomposedDepthBlobKey,
+    normalBlobKey: decomposedNormalBlobKey,
+    decomposedSourceEngine,
+    inHitStop: timingRes.inHitStop,
+    inSnapHold: timingRes.inSnapHold,
+    stepAgeMs: timingRes.stepAgeMs,
+    propDrawPrimitives: activePropPrims,
+    floorSkidTriggered: opts?.floorSkidTriggered,
   };
 }
 
@@ -3098,7 +4645,14 @@ function drawActorPass1Reflection(
   timeSec: number
 ) {
   const effSetId = resolveEffectiveWorldSetId(world);
-  if (effSetId === 'rainy-alley' || effSetId === 'concert-stage') {
+  const probeWorld: FilmWorldConfig =
+    world.setId === 'custom' ? { ...world, setId: effSetId } : world;
+  const gx = item.pose.groundX;
+  const gz = item.pose.groundY;
+  const inPuddle = isPointInPuddleMask(gx, gz, probeWorld);
+  const surface = resolveGroundSurfaceAt(gx, gz, probeWorld);
+
+  if (inPuddle && surface === 'puddle') {
     drawSoleLockedPuddleReflection(
       targetCtx,
       item.charBuf,
@@ -3111,8 +4665,28 @@ function drawActorPass1Reflection(
       item.liftPx,
       item.drawH,
       timeSec,
-      effSetId === 'rainy-alley' ? 0.24 : 0.14
+      effSetId === 'rainy-alley' ? 0.24 : 0.18
     );
+  } else if (surface === 'wood-stage' && world.setId === 'concert-stage') {
+    const dx = (gx - 0.5) / 0.24;
+    const dz = (gz - (world.horizonY + (1 - world.horizonY) * 0.48)) / 0.085;
+    const roughness = dx * dx + dz * dz <= 1.0 ? 0.35 : 0.62;
+    if (roughness < 0.45) {
+      drawSoleLockedPuddleReflection(
+        targetCtx,
+        item.charBuf,
+        item.bufW,
+        item.bufH,
+        item.footX,
+        item.footY,
+        item.soleBufX,
+        item.soleBufY,
+        item.liftPx,
+        item.drawH,
+        timeSec,
+        0.08
+      );
+    }
   }
 }
 
@@ -3175,14 +4749,19 @@ function drawActorPass2GroundShadows(
     footY,
     drawW,
     drawH,
-    timeSec
+    timeSec,
+    Boolean(item.floorSkidTriggered)
   );
 }
 
 // Pass 3 of 3: Z-sorted character bodies + directional speed smear lines
-function drawActorPass3Body(targetCtx: CanvasRenderingContext2D, item: Prepared25DActorPassData) {
+function drawActorPass3Body(
+  targetCtx: CanvasRenderingContext2D,
+  item: Prepared25DActorPassData,
+  suppressSmear = false
+) {
   const { pose, shot, drawW, drawH, footX, footY, charBuf, bufW, bufH, drawLeft, drawTop, isNightWorld } = item;
-  if (pose.velocity > 0.22 || (shot.action === 'run' && pose.velocity > 0.03)) {
+  if (!suppressSmear && (pose.velocity > 0.22 || (shot.action === 'run' && pose.velocity > 0.03))) {
     const trail = -pose.facing;
     targetCtx.save();
     targetCtx.strokeStyle = isNightWorld ? 'rgba(255, 242, 206, 0.42)' : 'rgba(28, 25, 23, 0.22)';
@@ -3200,6 +4779,118 @@ function drawActorPass3Body(targetCtx: CanvasRenderingContext2D, item: Prepared2
   void bufW;
   void bufH;
   targetCtx.drawImage(charBuf, Math.round(drawLeft), Math.round(drawTop));
+}
+
+function drawColliderDepthSliceCanvas2D(
+  ctx: CanvasRenderingContext2D,
+  slice: SceneColliderDepthSlice,
+  collider: SceneColliderSpec,
+  width: number,
+  height: number,
+  dna: StyleDNA
+): void {
+  const sliceKey = slice.bucketKey.split(':').pop() ?? '';
+  const cx = collider.groundX * width;
+  const gy = collider.groundY * height;
+  const wPx = Math.max(12, collider.widthNorm * width);
+  const hPx = Math.max(16, collider.heightNorm * height);
+  const ink = dna.inkColor || '#1C1917';
+  const accent = dna.accentColor || '#A88256';
+  const lineW = Math.max(1.5, Math.min(4, dna.lineWeightPx || 2));
+
+  ctx.save();
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = lineW;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  if (sliceKey === 'seatBack') {
+    const seatTopPx =
+      (collider.seatTopY !== undefined && Number.isFinite(collider.seatTopY)
+        ? collider.seatTopY
+        : collider.groundY - collider.heightNorm * 0.45) * height;
+    const backX =
+      collider.backrestX !== undefined && Number.isFinite(collider.backrestX)
+        ? collider.backrestX * width
+        : collider.seatBackX !== undefined && Number.isFinite(collider.seatBackX)
+          ? collider.seatBackX * width
+          : cx - wPx * 0.42;
+    const backW = Math.max(8, wPx * 0.18);
+    const topY = gy - hPx;
+    const backH = Math.max(10, seatTopPx - topY + 6);
+    ctx.fillStyle = accent;
+    ctx.fillRect(backX - backW * 0.5, topY, backW, backH);
+    ctx.strokeRect(backX - backW * 0.5, topY, backW, backH);
+  } else if (sliceKey === 'seatBase') {
+    const seatTopPx =
+      (collider.seatTopY !== undefined && Number.isFinite(collider.seatTopY)
+        ? collider.seatTopY
+        : collider.groundY - collider.heightNorm * 0.45) * height;
+    const baseLeft = cx - wPx * 0.5;
+    const cushionH = Math.max(8, hPx * 0.14);
+    ctx.fillStyle = accent;
+    ctx.fillRect(baseLeft, seatTopPx, wPx, cushionH);
+    ctx.strokeRect(baseLeft, seatTopPx, wPx, cushionH);
+    const legW = Math.max(4, wPx * 0.08);
+    const legH = Math.max(6, gy - (seatTopPx + cushionH));
+    ctx.fillStyle = ink;
+    ctx.fillRect(baseLeft + wPx * 0.08, seatTopPx + cushionH, legW, legH);
+    ctx.fillRect(baseLeft + wPx * 0.92 - legW, seatTopPx + cushionH, legW, legH);
+  } else if (sliceKey === 'nearArmrest') {
+    const armY =
+      (collider.armrestY !== undefined && Number.isFinite(collider.armrestY)
+        ? collider.armrestY
+        : collider.groundY - collider.heightNorm * 0.61) * height;
+    const armW = Math.max(10, wPx * 0.72);
+    const armH = Math.max(6, hPx * 0.09);
+    const armLeft = cx - armW * 0.45;
+    ctx.fillStyle = accent;
+    ctx.fillRect(armLeft, armY, armW, armH);
+    ctx.strokeRect(armLeft, armY, armW, armH);
+  } else if (sliceKey === 'leanSurface') {
+    const wallLeft = cx - wPx * 0.5;
+    const wallTop = gy - hPx;
+    ctx.fillStyle = 'rgba(138, 126, 114, 0.88)';
+    ctx.fillRect(wallLeft, wallTop, wPx, hPx);
+    ctx.strokeRect(wallLeft, wallTop, wPx, hPx);
+  } else if (sliceKey === 'peekOccluder') {
+    const pilLeft = cx - wPx * 0.5;
+    const pilTop = gy - hPx;
+    ctx.fillStyle = 'rgba(104, 96, 90, 0.92)';
+    ctx.fillRect(pilLeft, pilTop, wPx, hPx);
+    ctx.strokeRect(pilLeft, pilTop, wPx, hPx);
+  } else if (sliceKey === 'portalInterior') {
+    const rect = collider.portalClipRect;
+    const ix = rect ? rect.x * width : cx - wPx * 0.36;
+    const iy = rect ? rect.y * height : gy - hPx * 0.88;
+    const iw = rect ? rect.w * width : wPx * 0.72;
+    const ih = rect ? rect.h * height : hPx * 0.88;
+    ctx.fillStyle = 'rgba(18, 20, 28, 0.78)';
+    ctx.fillRect(ix, iy, iw, ih);
+  } else if (sliceKey === 'portalFacade') {
+    const fx = cx - wPx * 0.5;
+    const fy = gy - hPx;
+    const jambW = Math.max(6, wPx * 0.14);
+    const lintelH = Math.max(8, hPx * 0.12);
+    ctx.fillStyle = accent;
+    ctx.fillRect(fx, fy, wPx, lintelH);
+    ctx.strokeRect(fx, fy, wPx, lintelH);
+    ctx.fillRect(fx, fy + lintelH, jambW, Math.max(4, hPx - lintelH));
+    ctx.strokeRect(fx, fy + lintelH, jambW, Math.max(4, hPx - lintelH));
+    ctx.fillRect(fx + wPx - jambW, fy + lintelH, jambW, Math.max(4, hPx - lintelH));
+    ctx.strokeRect(fx + wPx - jambW, fy + lintelH, jambW, Math.max(4, hPx - lintelH));
+  } else if (sliceKey === 'portalDoorLeaf') {
+    const openRatio = Math.max(0, Math.min(1, collider.doorOpenRatio ?? 0.85));
+    const hingeX = cx - wPx * 0.36;
+    const doorTop = gy - hPx * 0.88;
+    const doorH = Math.max(10, hPx * 0.88);
+    const leafW = Math.max(6, wPx * 0.72 * (1 - openRatio * 0.72));
+    ctx.fillStyle = accent;
+    ctx.fillRect(hingeX, doorTop, leafW, doorH);
+    ctx.strokeRect(hingeX, doorTop, leafW, doorH);
+  }
+
+  ctx.restore();
 }
 
 // ============================================================================
@@ -3399,7 +5090,7 @@ function getOrBuildCachedPresetWorldPlanes(
   if (typeof document === 'undefined' || world.setId === 'custom') return null;
   const effSetId = resolveEffectiveWorldSetId(world);
   const tod = world.timeOfDay ?? '';
-  const key = `${effSetId}|${tod}|${width}x${height}|${Math.round(horizonPx)}|${zBake.toFixed(3)}|${refCamX.toFixed(3)}|${refCamY.toFixed(3)}|${world.harmonizeToStyleDna ? dna.accentColor : 'std'}`;
+  const key = `${effSetId}|${tod}|${width}x${height}|${Math.round(horizonPx)}|${zBake.toFixed(3)}|${refCamX.toFixed(3)}|${refCamY.toFixed(3)}|${Math.round(world.lightAngleDeg)}|${world.harmonizeToStyleDna ? dna.accentColor : 'std'}`;
   const hit = _worldBackdropPlaneCache.get(key);
   if (hit) return hit;
 
@@ -4863,6 +6554,15 @@ export interface Render25DFrameOptions {
   showLetterbox?: boolean;
   cinemaLookOverride?: CinemaLookId;
   gazeLabel?: string;
+  forceCpuRaster?: boolean;
+  preferGpuSkinning?: boolean;
+  gpuGraphActive?: boolean;
+  webglSceneGraph?: SceneGraphPassResources | null;
+  gl?: WebGL2RenderingContext | null;
+  stylizationMode?: number;
+  dtSec?: number;
+  prevShotEndPoseByActor?: Record<string, ArticulatedPoseSnapshot> | null;
+  sceneBoundaryState?: SceneBoundaryState | null;
 }
 
 /** Returns backward-compatible normalized cast list (1..6 actors, lead actor always index 0). */
@@ -4877,6 +6577,161 @@ export function getGraphActors(graph: FilmProjectGraph): FilmActor[] {
 /** Pure back-to-front painter's depth sorter by normalized groundY (distant actors render first!). */
 export function sortActorsByGroundDepth<T extends { groundY: number }>(items: T[]): T[] {
   return [...items].sort((a, b) => a.groundY - b.groundY);
+}
+
+/**
+ * Extracts deterministic shot/scene boundary continuity state at `localSec`
+ * (Upgrade 2: cross-shot pose momentum, prop hand/world continuity, and depth tie-breaks).
+ */
+export function extractSceneBoundaryState(
+  graph: FilmProjectGraph,
+  shot: FilmShot,
+  localSec: number,
+  horizonY: number,
+  sceneIdx: number
+): SceneBoundaryState {
+  const rawWorld: FilmWorldConfig = shot.worldOverride
+    ? { ...graph.world, ...shot.worldOverride }
+    : graph.world;
+  const effSetId = resolveEffectiveWorldSetId(rawWorld);
+  const world: FilmWorldConfig =
+    rawWorld.setId === 'forest' ||
+    rawWorld.setId === 'cozy-living-room' ||
+    rawWorld.setId === 'school-hallway'
+      ? { ...rawWorld, setId: effSetId }
+      : rawWorld;
+  const cast = getGraphActors(graph);
+  const prevShotEndPoseByActor: Record<string, ArticulatedPoseSnapshot> = {};
+  const capsuleStates: ActorCapsuleState[] = [];
+  const activeProps = new Set<CatalogPropId>();
+
+  if (shot.prop && shot.prop !== 'none') {
+    activeProps.add(shot.prop as CatalogPropId);
+  }
+  for (const ev of shot.beatEvents ?? []) {
+    if (ev.propSpec?.propId && ev.propSpec.propId !== 'none') {
+      activeProps.add(ev.propSpec.propId);
+    }
+  }
+
+  for (let idx = 0; idx < cast.length; idx++) {
+    const act = cast[idx];
+    const isLead = act.id === graph.actor.id;
+    const tr = shot.actorTracks?.[act.id];
+    const fallbackX = Math.min(0.86, 0.24 + idx * 0.17);
+    const fallbackY = Math.min(0.88, 0.77 + (idx % 3) * 0.035);
+    const actShot: FilmShot = isLead
+      ? shot
+      : {
+          ...shot,
+          action: tr?.action ?? 'idle-breathe',
+          universalAction: tr?.universalAction,
+          emotion: tr?.emotion ?? 'neutral',
+          prop: tr?.prop ?? 'none',
+          dialogue: tr?.dialogue ?? '',
+          voiceTrack: null,
+          mocapTrack: null,
+          motionPath:
+            tr?.motionPath && tr.motionPath.length > 0
+              ? tr.motionPath
+              : [
+                  { x: fallbackX, y: fallbackY },
+                  { x: fallbackX, y: fallbackY },
+                ],
+          viewYawDeg: tr?.viewYawDeg ?? (idx % 2 === 1 ? -45 : 45),
+        };
+    if (actShot.prop && actShot.prop !== 'none') {
+      activeProps.add(actShot.prop as CatalogPropId);
+    }
+    if (tr?.propId && tr.propId !== 'none') {
+      activeProps.add(tr.propId);
+    }
+    const pose = evaluateCharacterPose25D(actShot, localSec, horizonY);
+    const tNorm = Math.max(0, Math.min(1, localSec / Math.max(0.5, actShot.durationSec)));
+    const mpVel = sampleMotionPath(
+      actShot.motionPath,
+      tNorm,
+      actShot.motionPathProfile ?? 'easeInOut'
+    );
+    const yawRad = ((tr?.viewYawDeg ?? actShot.viewYawDeg ?? 0) * Math.PI) / 180;
+    prevShotEndPoseByActor[act.id] = {
+      groundX: pose.groundX,
+      groundY: pose.groundY,
+      facing: pose.facing,
+      hipLiftY: pose.verticalLiftNorm,
+      squashY: pose.squashY,
+      squashX: pose.squashX,
+      torsoLeanRad: pose.bodyLeanRad,
+      chestCounterRad: pose.chestCounterRad ?? 0,
+      headTiltRad: pose.headTiltRad,
+      headTurnX: Math.max(-1, Math.min(1, pose.headYawRad / 0.55)),
+      leftArmAngle: pose.leftArmSwing,
+      rightArmAngle: pose.rightArmSwing,
+      leftLegStride: pose.leftLegPhase,
+      rightLegStride: pose.rightLegPhase,
+      leftFootLift: pose.leftFootLift,
+      rightFootLift: pose.rightFootLift,
+      viewYawRad: yawRad,
+    };
+    const actScale = act.scale ?? 1;
+    const headY = Math.max(0.05, pose.groundY - 0.38 * pose.depthScale * actScale);
+    capsuleStates.push({
+      actorId: act.id,
+      groundX: pose.groundX,
+      groundY: pose.groundY,
+      vx: mpVel.vx,
+      vy: mpVel.vy,
+      scale: actScale,
+      facing: pose.facing,
+      viewYawRad: yawRad,
+      headWorldPos: { x: pose.groundX, y: headY },
+    });
+  }
+
+  const terrain = buildTerrainField25D(world);
+  const propContinuity: Record<string, ExtendedPropContinuitySnapshot> = {};
+  const propPrimitives: PropDrawPrimitive[] = [];
+  for (const propId of activeProps) {
+    const propRes = evaluatePropWorldState({
+      propId,
+      events: shot.beatEvents ?? [],
+      tSec: localSec,
+      terrain,
+      world,
+    });
+    if (propRes.boundarySnapshot) {
+      propContinuity[propId] = propRes.boundarySnapshot;
+    }
+    if (propRes.drawPrimitive) {
+      propPrimitives.push(propRes.drawPrimitive);
+    }
+  }
+
+  const colliderSlices = (shot.sceneColliders ?? []).flatMap((col) => {
+    const lead = capsuleStates[0];
+    if (!lead) return [];
+    const colOut = evaluateSceneColliderInteraction(col, lead.actorId, {
+      groundX: lead.groundX,
+      groundY: lead.groundY,
+      facing: lead.facing,
+      stance: shot.actorTracks?.[lead.actorId]?.stance,
+      stageW: 1280,
+      stageH: 720,
+      actorW: 320,
+      actorH: 480,
+    });
+    return colOut.depthSlices ?? [];
+  });
+
+  const buckets = buildGlobalDepthBuckets(capsuleStates, propPrimitives, colliderSlices);
+  const sortedBuckets = sortDepthBucketsGlobal(buckets);
+  return {
+    sceneIdx,
+    sceneSeed: shot.seed ?? sceneIdx,
+    prevShotEndPoseByActor,
+    propContinuity,
+    depthOrderTieBreak: sortedBuckets.map((b) => b.bucketKey),
+  };
 }
 
 /** Maps any V4 26-action UniversalActionId cleanly to the closest FilmActionId locomotion curve. */
@@ -4914,6 +6769,59 @@ export function mapUniversalActionToLegacyFilmAction(ua: string): FilmActionId {
   }
 }
 
+function mapScreenplaySceneToWorldSet(sceneRaw: string): {
+  setId: WorldSetId;
+  weather: WeatherKind;
+  horizonY: number;
+  lightAngleDeg: number;
+  windStrength: number;
+} {
+  const s = (sceneRaw || 'meadow').toLowerCase();
+  const setId: WorldSetId =
+    s === 'space' || s === 'cosmic' || s === 'cosmic-nebula'
+      ? 'cosmic-nebula'
+      : s === 'concert' || s === 'stage' || s === 'concert-stage'
+        ? 'concert-stage'
+        : s === 'escape' || s === 'chase' || s === 'canyon' || s === 'canyon-chase'
+          ? 'canyon-chase'
+          : s === 'night-city' || s === 'rainy' || s === 'rainy-alley'
+            ? 'rainy-alley'
+            : s === 'forest' || s === 'moonlit-forest'
+              ? 'moonlit-forest'
+              : 'golden-hill';
+
+  const weather: WeatherKind =
+    setId === 'rainy-alley'
+      ? 'rain'
+      : setId === 'moonlit-forest'
+        ? 'fireflies'
+        : setId === 'golden-hill' || setId === 'canyon-chase'
+          ? 'wind-leaves'
+          : 'none';
+
+  return {
+    setId,
+    weather,
+    horizonY:
+      setId === 'golden-hill'
+        ? 0.56
+        : setId === 'cosmic-nebula'
+          ? 0.62
+          : setId === 'concert-stage' || setId === 'canyon-chase'
+            ? 0.6
+            : 0.58,
+    lightAngleDeg: setId === 'golden-hill' || setId === 'canyon-chase' ? -35 : 22,
+    windStrength:
+      setId === 'golden-hill'
+        ? 0.55
+        : setId === 'canyon-chase'
+          ? -0.72
+          : setId === 'cosmic-nebula'
+            ? -0.18
+            : -0.32,
+  };
+}
+
 /** Converts a live Cloudflare Llama 3.3 70B / BYOK directed screenplay into a multi-actor FilmProjectGraph! */
 export function applyDirectedScreenplayToFilmGraph(
   screenplay: { title: string; shots: DirectedShotPlan[] },
@@ -4921,29 +6829,9 @@ export function applyDirectedScreenplayToFilmGraph(
 ): FilmProjectGraph {
   const cast = getGraphActors(baseGraph);
   const lead = cast[0];
-  const firstScene = (screenplay.shots[0]?.scene || 'meadow').toLowerCase();
-
-  const mappedSet: WorldSetId =
-    firstScene === 'space' || firstScene === 'cosmic' || firstScene === 'cosmic-nebula'
-      ? 'cosmic-nebula'
-      : firstScene === 'concert' || firstScene === 'stage' || firstScene === 'concert-stage'
-        ? 'concert-stage'
-        : firstScene === 'escape' || firstScene === 'chase' || firstScene === 'canyon' || firstScene === 'canyon-chase'
-          ? 'canyon-chase'
-          : firstScene === 'night-city' || firstScene === 'rainy' || firstScene === 'rainy-alley'
-            ? 'rainy-alley'
-            : firstScene === 'forest' || firstScene === 'moonlit-forest'
-              ? 'moonlit-forest'
-              : 'golden-hill';
-
-  const mappedWeather: WeatherKind =
-    mappedSet === 'rainy-alley'
-      ? 'rain'
-      : mappedSet === 'moonlit-forest'
-        ? 'fireflies'
-        : mappedSet === 'golden-hill' || mappedSet === 'canyon-chase'
-          ? 'wind-leaves'
-          : 'none';
+  const { setId: mappedSet, weather: mappedWeather } = mapScreenplaySceneToWorldSet(
+    screenplay.shots[0]?.scene || 'meadow'
+  );
 
   const shots: FilmShot[] = screenplay.shots.slice(0, 8).map((s, idx) => {
     const leadTrack = s.actorTracks[lead.id] ?? Object.values(s.actorTracks)[0];
@@ -4989,6 +6877,21 @@ export function applyDirectedScreenplayToFilmGraph(
       s.narration ||
       '';
 
+    const shotWorld = !baseGraph.world.customBgBlobKey && s.scene
+      ? mapScreenplaySceneToWorldSet(s.scene)
+      : null;
+    const worldOverride: Partial<FilmWorldConfig> | undefined =
+      shotWorld && shotWorld.setId !== mappedSet
+        ? {
+            setId: shotWorld.setId,
+            weather: shotWorld.weather,
+            weatherIntensity: shotWorld.weather === 'none' ? 0 : 0.68,
+            horizonY: shotWorld.horizonY,
+            lightAngleDeg: shotWorld.lightAngleDeg,
+            windStrength: shotWorld.windStrength,
+          }
+        : undefined;
+
     return {
       id: makeId('shot'),
       title: s.title || `Plan ${idx + 1}`,
@@ -5009,6 +6912,7 @@ export function applyDirectedScreenplayToFilmGraph(
       dialogue: spoken,
       actorTracks,
       lightningAtSec: null,
+      ...(worldOverride ? { worldOverride } : {}),
       camera: {
         fromX: framing === 'closeup' ? 0.02 : -0.06,
         fromY: framing === 'closeup' ? 0.14 : 0,
@@ -5041,6 +6945,11 @@ export interface Render25DFrameTelemetry {
   pose: CharacterPose25D;
   lightningFlash: number;
   speaking: boolean;
+  gpuGraphActive?: boolean;
+  useHalo?: boolean;
+  bokehSkipped?: boolean;
+  gpuActorDraws?: PreparedGpuActorDraw[];
+  sceneOptics?: SceneOpticsMatrices;
 }
 
 export interface FilmCameraState {
@@ -5167,6 +7076,116 @@ export function unprojectScreenToWorld(
   return {
     x: (ux - pActor.ox) / Math.max(1, width),
     y: (uy - pActor.oy) / Math.max(1, height),
+  };
+}
+
+export interface SceneOpticsMatrices {
+  viewProjMatrix: Float32Array;
+  modelMatrix: Float32Array;
+  groundHomographyInv: Float32Array;
+  cameraParams: [number, number, number, number];
+  dofParams: [number, number, number, number];
+  groundY: number;
+}
+
+const _sceneOpticsUboScratch = new Float32Array(SCENE_OPTICS_BLOCK_FLOATS);
+
+/**
+ * Computes exact `P · V · M` and `u_groundHomographyInv` matrices for `SceneOpticsBlock (b2, 288 B)` (`K02`),
+ * matching `projectWorldToScreen` / `unprojectScreenToWorld` 1:1 without mutating existing 2D projection paths.
+ */
+export function computeSceneOpticsMatrices(
+  cam: FilmCameraState,
+  world: Pick<FilmWorldConfig, 'horizonY'>,
+  width: number,
+  height: number,
+  out?: Partial<SceneOpticsMatrices>
+): SceneOpticsMatrices {
+  const W = Math.max(1, Number.isFinite(width) ? width : 1280);
+  const H = Math.max(1, Number.isFinite(height) ? height : 720);
+  const Z = Math.max(0.05, Number.isFinite(cam.camZoom) ? cam.camZoom : 1);
+  const tilt = Number.isFinite(cam.tiltRad) ? cam.tiltRad : 0;
+  const c = Math.cos(tilt);
+  const s = Math.sin(tilt);
+  const pActor = computeParallaxOffset(
+    Number.isFinite(cam.camX) ? cam.camX : 0,
+    Number.isFinite(cam.camY) ? cam.camY : 0,
+    ACTOR_PARALLAX_FACTOR,
+    W,
+    H
+  );
+
+  const viewProjMatrix =
+    out?.viewProjMatrix && out.viewProjMatrix.length >= 16
+      ? out.viewProjMatrix
+      : new Float32Array(16);
+  const modelMatrix =
+    out?.modelMatrix && out.modelMatrix.length >= 16
+      ? out.modelMatrix
+      : new Float32Array(16);
+  const groundHomographyInv =
+    out?.groundHomographyInv && out.groundHomographyInv.length >= 16
+      ? out.groundHomographyInv
+      : new Float32Array(16);
+
+  // Column-major M: actor-plane pixels (x, y, z) -> world stage pixels (x + ox, y + oy, z)
+  modelMatrix.fill(0);
+  modelMatrix[0] = 1;
+  modelMatrix[5] = 1;
+  modelMatrix[10] = 1;
+  modelMatrix[12] = pActor.ox;
+  modelMatrix[13] = pActor.oy;
+  modelMatrix[15] = 1;
+
+  // Column-major P * V: maps world stage pixels (px, py, z) -> WebGL NDC [-1, 1]
+  viewProjMatrix.fill(0);
+  viewProjMatrix[0] = (2 * Z * c) / W;
+  viewProjMatrix[1] = (-2 * Z * s) / H;
+  viewProjMatrix[4] = (-2 * Z * s) / W;
+  viewProjMatrix[5] = (-2 * Z * c) / H;
+  viewProjMatrix[10] = -0.5;
+  viewProjMatrix[12] = Z * (-c + (s * H) / W);
+  viewProjMatrix[13] = Z * ((s * W) / H + c);
+  viewProjMatrix[14] = 0.5;
+  viewProjMatrix[15] = 1;
+
+  // Column-major H_gnd^-1: maps screen pixels (sx, sy, 0, 1) -> normalized ground coords (wx, wy, 0, 1)
+  const invZ = 1 / Z;
+  groundHomographyInv.fill(0);
+  groundHomographyInv[0] = (c * invZ) / W;
+  groundHomographyInv[1] = (-s * invZ) / H;
+  groundHomographyInv[4] = (s * invZ) / W;
+  groundHomographyInv[5] = (c * invZ) / H;
+  groundHomographyInv[10] = 1;
+  groundHomographyInv[12] = (W * 0.5 - pActor.ox - invZ * (c * W * 0.5 + s * H * 0.5)) / W;
+  groundHomographyInv[13] = (H * 0.5 - pActor.oy - invZ * (-s * W * 0.5 + c * H * 0.5)) / H;
+  groundHomographyInv[15] = 1;
+
+  const groundY = Number.isFinite(world.horizonY) ? world.horizonY : 0.62;
+  const dofStrength = Number.isFinite(cam.dofStrength) ? cam.dofStrength : 0;
+
+  const cameraParams: [number, number, number, number] = out?.cameraParams
+    ? ((out.cameraParams[0] = W / H),
+      (out.cameraParams[1] = Z),
+      (out.cameraParams[2] = tilt),
+      (out.cameraParams[3] = 1),
+      out.cameraParams)
+    : [W / H, Z, tilt, 1];
+  const dofParams: [number, number, number, number] = out?.dofParams
+    ? ((out.dofParams[0] = dofStrength),
+      (out.dofParams[1] = groundY),
+      (out.dofParams[2] = dofStrength * 14),
+      (out.dofParams[3] = 0.12),
+      out.dofParams)
+    : [dofStrength, groundY, dofStrength * 14, 0.12];
+
+  return {
+    viewProjMatrix,
+    modelMatrix,
+    groundHomographyInv,
+    cameraParams,
+    dofParams,
+    groundY,
   };
 }
 
@@ -5862,28 +7881,84 @@ function measureSubtitleWidthSafe(
   return text.length * fontSize * 0.54;
 }
 
-function wrapSubtitleLines(
+function breakLongSubtitleToken(
+  ctx: CanvasRenderingContext2D,
+  token: string,
+  maxLineWidth: number,
+  fontSize: number
+): string[] {
+  if (measureSubtitleWidthSafe(ctx, token, fontSize) <= maxLineWidth) {
+    return [token];
+  }
+  const pieces: string[] = [];
+  let cur = '';
+  for (let i = 0; i < token.length; i++) {
+    const ch = token[i];
+    const next = cur + ch;
+    if (cur.length > 0 && measureSubtitleWidthSafe(ctx, next, fontSize) > maxLineWidth) {
+      pieces.push(cur);
+      cur = ch;
+    } else {
+      cur = next;
+    }
+  }
+  if (cur.length > 0) pieces.push(cur);
+  return pieces;
+}
+
+function greedyWrapSubtitleTokens(
+  ctx: CanvasRenderingContext2D,
+  tokens: string[],
+  limitW: number,
+  fontSize: number
+): string[] {
+  const lines: string[] = [];
+  let cur = tokens[0];
+  for (let i = 1; i < tokens.length; i++) {
+    const candidate = `${cur} ${tokens[i]}`;
+    if (measureSubtitleWidthSafe(ctx, candidate, fontSize) <= limitW) {
+      cur = candidate;
+    } else {
+      lines.push(cur);
+      cur = tokens[i];
+    }
+  }
+  lines.push(cur);
+  return lines;
+}
+
+export function wrapSubtitleLines(
   ctx: CanvasRenderingContext2D,
   text: string,
   maxLineWidth: number,
   fontSize: number
 ): string[] {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return [];
-  const lines: string[] = [];
-  let cur = words[0];
+  const safeMaxW = Math.max(24, maxLineWidth);
+  const rawWords = text.trim().split(/\s+/).filter(Boolean);
+  if (rawWords.length === 0) return [];
+  const tokens: string[] = [];
+  for (const w of rawWords) {
+    const split = breakLongSubtitleToken(ctx, w, safeMaxW, fontSize);
+    for (const s of split) tokens.push(s);
+  }
+  const greedy = greedyWrapSubtitleTokens(ctx, tokens, safeMaxW, fontSize);
+  if (greedy.length <= 1) return greedy;
 
-  for (let i = 1; i < words.length; i++) {
-    const candidate = `${cur} ${words[i]}`;
-    if (measureSubtitleWidthSafe(ctx, candidate, fontSize) <= maxLineWidth) {
-      cur = candidate;
+  const targetCount = greedy.length;
+  let lo = safeMaxW * 0.45;
+  let hi = safeMaxW;
+  let best = greedy;
+  for (let step = 0; step < 8; step++) {
+    const mid = (lo + hi) * 0.5;
+    const cand = greedyWrapSubtitleTokens(ctx, tokens, mid, fontSize);
+    if (cand.length <= targetCount) {
+      best = cand;
+      hi = mid;
     } else {
-      lines.push(cur);
-      cur = words[i];
+      lo = mid;
     }
   }
-  lines.push(cur);
-  return lines.slice(0, 3);
+  return best;
 }
 
 /**
@@ -5910,16 +7985,34 @@ export function render25DFilmFrame(
   }
   lightningFlash = Math.min(1, lightningFlash);
 
-  const rawWorld = graph.world;
+  const rawWorld: FilmWorldConfig = shot.worldOverride
+    ? { ...graph.world, ...shot.worldOverride }
+    : graph.world;
   const effSetId = resolveEffectiveWorldSetId(rawWorld);
   const world: FilmWorldConfig =
-    rawWorld.setId === 'forest' ? { ...rawWorld, setId: effSetId } : rawWorld;
+    rawWorld.setId === 'forest' ||
+    rawWorld.setId === 'cozy-living-room' ||
+    rawWorld.setId === 'school-hallway'
+      ? { ...rawWorld, setId: effSetId }
+      : rawWorld;
   const dna = graph.actor.styleDna;
   const horizonPx = world.horizonY * height;
   const pose = evaluateCharacterPose25D(shot, localSec, world.horizonY, opts.liveOverride);
   const cam = computeFilmCameraState(graph, shot, pose, localSec, width, height);
   const { camX, camY, camZoom, tiltRad, dofStrength } = cam;
   const overscan = computeRotationOverscan(width, height, tiltRad, camZoom);
+  const sceneOptics = computeSceneOpticsMatrices(cam, rawWorld, width, height);
+  const liveProfile = getLiveDeviceProfile();
+  const gpuGraphActive = Boolean(
+    !opts.forceCpuRaster &&
+      (opts.gpuGraphActive ||
+        opts.webglSceneGraph ||
+        opts.preferGpuSkinning ||
+        getWebGL2MasterRenderTargets() !== null)
+  );
+  // Suppress HALO_SPEC whenever WebGL2 6-Pass Graph is active or world is custom mixed-media
+  const useHalo = gpuGraphActive || rawWorld.setId === 'custom' || world.setId === 'custom' ? false : false;
+  let bokehSkipped = gpuGraphActive;
 
   // Capture incoming base transform (e.g. Retina DPR scale) so internal passes never clobber it!
   const baseTransform = typeof ctx.getTransform === 'function' ? ctx.getTransform() : null;
@@ -5948,14 +8041,16 @@ export function render25DFilmFrame(
   const isSteadyZoom =
     Math.abs(shot.camera.toZoom - shot.camera.fromZoom) <= 0.22 ||
     ((shot.shotSize === 'close-up' || shot.shotSize === 'closeup') && shot.framing !== 'closeup');
-  const zBake = isSteadyZoom ? Math.round(refCam.camZoom * 50) / 50 : Math.round(camZoom * 6) / 6;
+  const zBake = isSteadyZoom
+    ? Math.round(refCam.camZoom * 50) / 50
+    : Math.min(3.2, Math.max(0.8, Math.round(camZoom * 4) / 4));
   const useShotRefCam = Math.abs(camX - refCam.camX) < 0.42 && Math.abs(camY - refCam.camY) < 0.40;
   const refCamX = useShotRefCam ? Math.round(refCam.camX * 20) / 20 : Math.round(camX * 2) / 2;
   const refCamY = useShotRefCam ? Math.round(refCam.camY * 20) / 20 : Math.round(camY * 2) / 2;
 
   const cachedPresetPlanes =
     Math.abs(tiltRad) < 1e-4 &&
-    Math.abs(camZoom - zBake) < 0.14 &&
+    Math.abs(camZoom - zBake) < 0.26 &&
     !hasSlicedCustomBg &&
     !isSingleCustomBg &&
     lightningFlash <= 0.01
@@ -5974,12 +8069,14 @@ export function render25DFilmFrame(
   if (cachedPresetPlanes) {
     const p0 = computeParallaxOffset(camX - cachedPresetPlanes.refCamX, camY - cachedPresetPlanes.refCamY, 0.14, width, height);
     const p2 = computeParallaxOffset(camX - cachedPresetPlanes.refCamX, camY - cachedPresetPlanes.refCamY, 0.58, width, height);
-    const useBokehPlanes = dofStrength > 0.12;
+    const useBokehPlanes = !gpuGraphActive && dofStrength > 0.12;
     const pl0 = useBokehPlanes ? cachedPresetPlanes.z0Bokeh : cachedPresetPlanes.z0Sharp;
     const pl2 = useBokehPlanes ? cachedPresetPlanes.z2Bokeh : cachedPresetPlanes.z2Sharp;
     const { padX, padY } = cachedPresetPlanes;
+    const bakeZ = cachedPresetPlanes.zBake;
+    const relZ = camZoom / Math.max(0.1, bakeZ);
 
-    // Blit 1:1 screen-baked layers directly in screen space (0 fractional scale shader -> 0.25ms memcpy!)
+    // Blit screen-baked layers continuously in screen space (smooth relZ scale avoids step pops during zoom!)
     ctx.save();
     if (baseTransform) {
       ctx.setTransform(
@@ -5993,8 +8090,16 @@ export function render25DFilmFrame(
     } else {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
     }
-    ctx.drawImage(pl0, Math.round(-padX + p0.ox * camZoom), Math.round(-padY + p0.oy * camZoom));
-    ctx.drawImage(pl2, Math.round(-padX + p2.ox * camZoom), Math.round(-padY + p2.oy * camZoom));
+    if (Math.abs(relZ - 1) > 1e-4) {
+      ctx.translate(width * 0.5, height * 0.5);
+      ctx.scale(relZ, relZ);
+      ctx.translate(-width * 0.5, -height * 0.5);
+      ctx.drawImage(pl0, -padX + p0.ox * bakeZ, -padY + p0.oy * bakeZ);
+      ctx.drawImage(pl2, -padX + p2.ox * bakeZ, -padY + p2.oy * bakeZ);
+    } else {
+      ctx.drawImage(pl0, Math.round(-padX + p0.ox * camZoom), Math.round(-padY + p0.oy * camZoom));
+      ctx.drawImage(pl2, Math.round(-padX + p2.ox * camZoom), Math.round(-padY + p2.oy * camZoom));
+    }
     ctx.restore();
 
     worldLights = cachedPresetPlanes.baseLights.map((bl) => {
@@ -6009,7 +8114,11 @@ export function render25DFilmFrame(
       const pOff = computeParallaxOffset(camX, camY, pl.parallax, width, height);
       drawBitmapWithOverscan(ctx, bmp, pOff, width, height, overscan);
     }
-    applyBilinearBokehPass(ctx, width, height, dofStrength, undefined, baseTransform);
+    if (!gpuGraphActive) {
+      applyBilinearBokehPass(ctx, width, height, dofStrength, undefined, baseTransform);
+    } else {
+      bokehSkipped = true;
+    }
   } else if (isSingleCustomBg && opts.customBgSource) {
     const bg = opts.customBgSource;
     const pBase = computeParallaxOffset(camX, camY, 0.36, width, height);
@@ -6051,7 +8160,11 @@ export function render25DFilmFrame(
         );
       }
     }
-    applyBilinearBokehPass(ctx, width, height, dofStrength, horizonPx, baseTransform);
+    if (!gpuGraphActive) {
+      applyBilinearBokehPass(ctx, width, height, dofStrength, horizonPx, baseTransform);
+    } else {
+      bokehSkipped = true;
+    }
   } else {
     worldLights = drawWorldBackgroundLayersZ0ToZ2(
       ctx,
@@ -6066,7 +8179,11 @@ export function render25DFilmFrame(
       localSec,
       lightningFlash
     );
-    applyBilinearBokehPass(ctx, width, height, dofStrength, undefined, baseTransform);
+    if (!gpuGraphActive) {
+      applyBilinearBokehPass(ctx, width, height, dofStrength, undefined, baseTransform);
+    } else {
+      bokehSkipped = true;
+    }
   }
 
   // =========================================================================
@@ -6088,6 +8205,8 @@ export function render25DFilmFrame(
       height
     );
     const gPlane = cachedPresetPlanes.z3Ground;
+    const bakeZ = cachedPresetPlanes.zBake;
+    const relZ = camZoom / Math.max(0.1, bakeZ);
     ctx.save();
     if (baseTransform) {
       ctx.setTransform(
@@ -6101,11 +8220,22 @@ export function render25DFilmFrame(
     } else {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
     }
-    ctx.drawImage(
-      gPlane,
-      Math.round(-cachedPresetPlanes.padX + p3.ox * camZoom),
-      Math.round(-cachedPresetPlanes.padY + cachedPresetPlanes.z3TopInFull + p3.oy * camZoom)
-    );
+    if (Math.abs(relZ - 1) > 1e-4) {
+      ctx.translate(width * 0.5, height * 0.5);
+      ctx.scale(relZ, relZ);
+      ctx.translate(-width * 0.5, -height * 0.5);
+      ctx.drawImage(
+        gPlane,
+        -cachedPresetPlanes.padX + p3.ox * bakeZ,
+        -cachedPresetPlanes.padY + cachedPresetPlanes.z3TopInFull + p3.oy * bakeZ
+      );
+    } else {
+      ctx.drawImage(
+        gPlane,
+        Math.round(-cachedPresetPlanes.padX + p3.ox * camZoom),
+        Math.round(-cachedPresetPlanes.padY + cachedPresetPlanes.z3TopInFull + p3.oy * camZoom)
+      );
+    }
     ctx.restore();
   } else if (!isSingleCustomBg) {
     drawWorldGroundLayerZ3(
@@ -6146,7 +8276,34 @@ export function render25DFilmFrame(
   const castList = getGraphActors(graph);
   const preparedActors: Prepared25DActorPassData[] = [];
 
+  const useSceneGraphMode = Boolean(opts.webglSceneGraph && !opts.forceCpuRaster);
+  const actorPassOpts: Prepare25DActorPassOptions = {
+    forceCpuRaster: opts.forceCpuRaster,
+    preferGpuSkinning: opts.preferGpuSkinning,
+    stylizationMode: opts.stylizationMode,
+    cam,
+    sceneOptics,
+    viewProjMatrix: sceneOptics.viewProjMatrix,
+    modelMatrix: sceneOptics.modelMatrix,
+    groundHomographyInv: sceneOptics.groundHomographyInv,
+    dtSec: opts.dtSec,
+    submitWebGL2: useSceneGraphMode ? false : undefined,
+    sceneBoundaryState: opts.sceneBoundaryState ?? null,
+  };
+
+  const activeBeatForLead = (shot.beatEvents ?? []).find(
+    (ev) => localSec >= ev.startSec && localSec <= ev.endSec && Boolean(ev.faceCue?.gazeLockMode)
+  );
+  const leadGazeLockMode =
+    activeBeatForLead?.faceCue?.gazeLockMode ??
+    shot.actorTracks?.[graph.actor.id]?.gazeLockMode ??
+    undefined;
+
   if (castList.length <= 1) {
+    const leadPrevPose =
+      opts.prevShotEndPoseByActor?.[graph.actor.id] ??
+      opts.sceneBoundaryState?.prevShotEndPoseByActor?.[graph.actor.id] ??
+      null;
     preparedActors.push(
       prepare25DActorPassData(
         0,
@@ -6166,7 +8323,12 @@ export function render25DFilmFrame(
         shot.viewYawDeg,
         shot.universalAction,
         Math.abs(tiltRad) < 1e-4 ? camZoom : 0,
-        opts.liveOverride
+        opts.liveOverride,
+        {
+          ...actorPassOpts,
+          prevShotEndPose: leadPrevPose,
+          gazeLockMode: leadGazeLockMode,
+        }
       )
     );
   } else {
@@ -6198,14 +8360,76 @@ export function render25DFilmFrame(
       const actPose = isLead
         ? pose
         : evaluateCharacterPose25D(actShot, localSec, world.horizonY);
+      const tNorm = Math.max(0, Math.min(1, localSec / Math.max(0.5, actShot.durationSec)));
+      const mpVel = sampleMotionPath(
+        actShot.motionPath,
+        tNorm,
+        actShot.motionPathProfile ?? 'easeInOut'
+      );
+      const actScale = act.scale ?? 1;
+      const headWorldPos = {
+        x: actPose.groundX,
+        y: Math.max(0.05, actPose.groundY - 0.38 * actPose.depthScale * actScale),
+      };
       return {
         act,
         actShot,
         actPose,
         tr,
         groundY: actPose.groundY,
+        vx: mpVel.vx,
+        vy: mpVel.vy,
+        headWorldPos,
+        corr: null as MultiActorActorCorrection | null,
       };
     });
+
+    const capsuleStates: ActorCapsuleState[] = prelim.map((entry) => ({
+      actorId: entry.act.id,
+      groundX: entry.actPose.groundX,
+      groundY: entry.actPose.groundY,
+      vx: entry.vx,
+      vy: entry.vy,
+      scale: entry.act.scale ?? 1,
+      facing: entry.actPose.facing,
+      viewYawRad: ((entry.tr?.viewYawDeg ?? entry.actShot.viewYawDeg ?? 0) * Math.PI) / 180,
+      headWorldPos: entry.headWorldPos,
+    }));
+
+    const multiSolve = solveMultiActorCapsulesAndContacts(
+      capsuleStates,
+      shot.beatEvents ?? [],
+      localSec
+    );
+
+    for (const entry of prelim) {
+      const corr = multiSolve.correctionsByActor[entry.act.id] ?? null;
+      if (corr) {
+        entry.corr = corr;
+        const newGroundY = corr.groundY;
+        const df = Math.max(
+          0.25,
+          (newGroundY - world.horizonY) / Math.max(0.18, 0.9 - world.horizonY)
+        );
+        const newDepthScale = 0.58 + df * 0.54;
+        entry.actPose = {
+          ...entry.actPose,
+          groundX: corr.groundX,
+          groundY: newGroundY,
+          depthScale: newDepthScale,
+          verticalLiftNorm: entry.actPose.verticalLiftNorm + corr.verticalLiftNorm,
+          bodyLeanRad: entry.actPose.bodyLeanRad + corr.torsoLeanDeltaRad,
+        };
+        entry.vx = corr.effectiveVx;
+        entry.vy = corr.effectiveVy;
+        entry.groundY = newGroundY;
+        const actScale = entry.act.scale ?? 1;
+        entry.headWorldPos = {
+          x: corr.groundX,
+          y: Math.max(0.05, newGroundY - 0.38 * newDepthScale * actScale),
+        };
+      }
+    }
 
     const byId = new Map(prelim.map((e) => [e.act.id, e]));
     for (const entry of prelim) {
@@ -6213,21 +8437,144 @@ export function render25DFilmFrame(
       if (targetId && byId.has(targetId)) {
         const tgt = byId.get(targetId)!;
         const dx = tgt.actPose.groundX - entry.actPose.groundX;
+        const yawRad = ((entry.tr?.viewYawDeg ?? entry.actShot.viewYawDeg ?? 0) * Math.PI) / 180;
+        const eyeRes = computeHeightAwareEyeLine(
+          entry.headWorldPos,
+          tgt.headWorldPos,
+          yawRad,
+          entry.actPose.facing < 0
+        );
         entry.actPose = {
           ...entry.actPose,
           facing: dx < -0.02 ? -1 : dx > 0.02 ? 1 : entry.actPose.facing,
-          eyeLeadX: Math.max(-1, Math.min(1, dx * 3.5)),
+          eyeLeadX: eyeRes.eyeLeadX,
+          eyeLeadY: eyeRes.eyeLeadY,
+          headTiltRad: entry.actPose.headTiltRad + eyeRes.headTiltPitchDeltaRad,
         };
       }
     }
 
-    const sortedCast = sortActorsByGroundDepth(prelim);
+    const updatedCapsules: ActorCapsuleState[] = prelim.map((entry) => ({
+      actorId: entry.act.id,
+      groundX: entry.actPose.groundX,
+      groundY: entry.actPose.groundY,
+      vx: entry.vx,
+      vy: entry.vy,
+      scale: entry.act.scale ?? 1,
+      facing: entry.actPose.facing,
+      viewYawRad: ((entry.tr?.viewYawDeg ?? entry.actShot.viewYawDeg ?? 0) * Math.PI) / 180,
+      headWorldPos: entry.headWorldPos,
+    }));
+
+    const terrainField = buildTerrainField25D(world);
+    const activePropIds = new Set<CatalogPropId>();
+    if (shot.prop && shot.prop !== 'none') activePropIds.add(shot.prop as CatalogPropId);
+    for (const e of prelim) {
+      if (e.actShot.prop && e.actShot.prop !== 'none') {
+        activePropIds.add(e.actShot.prop as CatalogPropId);
+      }
+      if (e.tr?.propId && e.tr.propId !== 'none') {
+        activePropIds.add(e.tr.propId);
+      }
+    }
+    for (const ev of shot.beatEvents ?? []) {
+      if (ev.propSpec?.propId && ev.propSpec.propId !== 'none') {
+        activePropIds.add(ev.propSpec.propId);
+      }
+    }
+    const scenePropPrimitives: PropDrawPrimitive[] = [];
+    for (const pid of activePropIds) {
+      const pEval = evaluatePropWorldState({
+        propId: pid,
+        events: shot.beatEvents ?? [],
+        tSec: localSec,
+        terrain: terrainField,
+        boundarySnapshot: opts.sceneBoundaryState?.propContinuity?.[pid] ?? null,
+        world,
+      });
+      if (pEval.drawPrimitive) scenePropPrimitives.push(pEval.drawPrimitive);
+    }
+    const leadEntry = prelim[0];
+    const colliderSlices = (shot.sceneColliders ?? []).flatMap((col) => {
+      if (!leadEntry) return [];
+      const colOut = evaluateSceneColliderInteraction(col, leadEntry.act.id, {
+        groundX: leadEntry.actPose.groundX,
+        groundY: leadEntry.actPose.groundY,
+        facing: leadEntry.actPose.facing,
+        stance: leadEntry.tr?.stance,
+        stageW: width,
+        stageH: height,
+        actorW: Math.max(64, leadEntry.act.sourceW || 320),
+        actorH: Math.max(64, leadEntry.act.sourceH || 480),
+      });
+      return colOut.depthSlices ?? [];
+    });
+
+    const depthBuckets = buildGlobalDepthBuckets(
+      updatedCapsules,
+      scenePropPrimitives,
+      colliderSlices
+    );
+    const sortedBuckets = sortDepthBucketsGlobal(
+      depthBuckets,
+      opts.sceneBoundaryState?.depthOrderTieBreak ?? null
+    );
+    const bucketActorRank = new Map<string, number>();
+    let rankCounter = 0;
+    for (const b of sortedBuckets) {
+      if (b.role !== 'prop_quad' && b.role !== 'collider_slice' && !bucketActorRank.has(b.entityId)) {
+        bucketActorRank.set(b.entityId, rankCounter++);
+      }
+    }
+
+    const sortedCast = sortActorsByGroundDepth(prelim).sort((a, b) => {
+      const ra = bucketActorRank.get(a.act.id);
+      const rb = bucketActorRank.get(b.act.id);
+      if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb;
+      return a.groundY - b.groundY;
+    });
+
     for (let ci = 0; ci < sortedCast.length; ci++) {
       const entry = sortedCast[ci];
       const src =
         entry.act.id === graph.actor.id
           ? opts.actorSource
           : opts.extraActorSources?.get(entry.act.id) ?? opts.actorSource;
+      const corr = entry.corr;
+      let multiIkOverrides: ExtendedRiggedIKOverrides | undefined;
+      if (corr?.worldSpaceIk && (corr.handLeftTarget || corr.handRightTarget)) {
+        const bufW = Math.max(64, entry.act.sourceW || 320);
+        const bufH = Math.max(64, entry.act.sourceH || 480);
+        const drawH = Math.max(24, height * 0.44 * entry.actPose.depthScale * (entry.act.scale ?? 1));
+        const pxScale = bufH / drawH;
+        multiIkOverrides = {
+          worldSpaceIk: true,
+          handLeft: corr.handLeftTarget
+            ? {
+                x: bufW * 0.5 + (corr.handLeftTarget.x - entry.actPose.groundX) * width * pxScale,
+                y: bufH * 0.9 + (corr.handLeftTarget.y - entry.actPose.groundY) * height * pxScale,
+              }
+            : undefined,
+          handRight: corr.handRightTarget
+            ? {
+                x: bufW * 0.5 + (corr.handRightTarget.x - entry.actPose.groundX) * width * pxScale,
+                y: bufH * 0.9 + (corr.handRightTarget.y - entry.actPose.groundY) * height * pxScale,
+              }
+            : undefined,
+        };
+      }
+      const actorBeatGazeLock = (shot.beatEvents ?? []).find(
+        (ev) =>
+          localSec >= ev.startSec &&
+          localSec <= ev.endSec &&
+          (!ev.actorId || ev.actorId === entry.act.id) &&
+          Boolean(ev.faceCue?.gazeLockMode)
+      )?.faceCue?.gazeLockMode;
+      const prevEndPose =
+        opts.prevShotEndPoseByActor?.[entry.act.id] ??
+        opts.sceneBoundaryState?.prevShotEndPoseByActor?.[entry.act.id] ??
+        null;
+
       preparedActors.push(
         prepare25DActorPassData(
           ci,
@@ -6247,9 +8594,128 @@ export function render25DFilmFrame(
           entry.tr?.viewYawDeg ?? entry.actShot.viewYawDeg,
           entry.tr?.universalAction ?? entry.actShot.universalAction,
           Math.abs(tiltRad) < 1e-4 ? camZoom : 0,
-          entry.act.id === graph.actor.id ? opts.liveOverride : null
+          entry.act.id === graph.actor.id ? opts.liveOverride : null,
+          {
+            ...actorPassOpts,
+            prevShotEndPose: prevEndPose,
+            ikOverrides: multiIkOverrides,
+            poseLimits: corr?.limits,
+            neighborCapsules: corr?.neighborCapsules,
+            floorSkidTriggered: Boolean(corr?.floorSkidTriggered),
+            gazeLockMode: actorBeatGazeLock ?? entry.tr?.gazeLockMode ?? undefined,
+          }
         )
       );
+    }
+  }
+
+  const gpuActorDraws: PreparedGpuActorDraw[] = [];
+  const actorDraws: SceneGraphActorDrawDescriptor[] = [];
+  for (let i = 0; i < preparedActors.length; i++) {
+    const pa = preparedActors[i];
+    const gd = pa.gpuActorDraw;
+    if (!gd) continue;
+    gpuActorDraws.push(gd);
+    actorDraws.push({
+      sourceCanvas: gd.sourceCanvas,
+      mesh: gd.mesh,
+      gpuBones: gd.gpuBones,
+      prevGpuBones: gd.prevGpuBones,
+      bounds: gd.bounds,
+      opts: {
+        mirroredOrder: pa.pose.facing < 0,
+        mirrorAxisX: gd.mirrorAxisX,
+        klausLight: gd.klausLight,
+        facialFrameData: gd.facialFrameData,
+        faceMorphBank: gd.faceMorphBank,
+        faceAuxAtlas: gd.faceAuxAtlas,
+        viewProjMatrix: sceneOptics.viewProjMatrix,
+        modelMatrix: sceneOptics.modelMatrix,
+        groundHomographyInv: sceneOptics.groundHomographyInv,
+        cameraParams: sceneOptics.cameraParams,
+        dofParams: sceneOptics.dofParams,
+        stylizationMode: gd.stylizationMode,
+        isLevel2: gd.stylizationMode >= 2,
+        useK8: Boolean(gd.mesh.boneIndices2 && gd.mesh.boneWeights2),
+        actorId: gd.actorId,
+        shotId: shot.id,
+        dtSec: opts.dtSec ?? 1 / 60,
+      },
+    });
+  }
+
+  if (useSceneGraphMode && opts.webglSceneGraph) {
+    const glCtx = opts.gl ?? getWebGL2MasterRenderTargets()?.gl ?? null;
+    if (glCtx) {
+      const leadGpu = gpuActorDraws[0] ?? null;
+      const effLightRad = (rawWorld.lightAngleDeg * Math.PI) / 180;
+      const leadTiming = resolveShotCadenceAndTime(shot, localSec, graph.actor.id);
+      const stepAgeMs = leadTiming.stepAgeMs;
+      const dtSec = opts.dtSec ?? 1 / 60;
+      const opticsInput = {
+        viewProjMatrix: sceneOptics.viewProjMatrix,
+        modelMatrix: sceneOptics.modelMatrix,
+        groundHomographyInv: sceneOptics.groundHomographyInv,
+        cameraParams: sceneOptics.cameraParams,
+        dofParams: sceneOptics.dofParams,
+        lightDir: [Math.cos(effLightRad), Math.sin(effLightRad), 0.62, sceneOptics.groundY] as const,
+        groundY: sceneOptics.groundY,
+        bounds: leadGpu?.bounds ?? { x: 0, y: 0, w: width, h: height },
+        stylizationMode: leadGpu?.stylizationMode ?? opts.stylizationMode ?? 1,
+      };
+      const propPracticalLights: PracticalLightEmitter[] = [];
+      let propLightIdx = 0;
+      for (const pa of preparedActors) {
+        for (const prim of pa.propDrawPrimitives ?? []) {
+          if (prim.emissiveLight) {
+            propPracticalLights.push({
+              id: `prop-${prim.propId}-${propLightIdx++}`,
+              kind: 'prop_lantern',
+              x: prim.worldX,
+              y: prim.worldY,
+              radius: prim.emissiveLight.radiusNorm,
+              colorR: prim.emissiveLight.r,
+              colorG: prim.emissiveLight.g,
+              colorB: prim.emissiveLight.b,
+              intensity: prim.emissiveLight.intensity,
+            });
+          }
+        }
+      }
+      const worldPracticalLights: PracticalLightEmitter[] = worldLights.map((wl, idx) => ({
+        id: `wl-${idx}`,
+        kind: 'streetlamp',
+        x: wl.x,
+        y: wl.y,
+        radius: wl.radius,
+        intensity: 1,
+      }));
+      const mergedPracticalLights = [...propPracticalLights, ...worldPracticalLights]
+        .sort((a, b) => (b.intensity ?? 1) - (a.intensity ?? 1))
+        .slice(0, L2_MAX_PRACTICAL_LIGHTS_PER_PIXEL);
+
+      packSceneOpticsBlock(opticsInput, _sceneOpticsUboScratch);
+      renderSceneGraphPass1To4(glCtx, opts.webglSceneGraph, {
+        actorId: leadGpu?.actorId ?? graph.actor.id,
+        shotId: shot.id,
+        hasMirror: Boolean(leadGpu?.mirrorAxisX !== null && leadGpu?.mirrorAxisX !== undefined),
+        dtSec,
+        stepAgeMs,
+        inHitStop: leadTiming.inHitStop,
+        inSnapHold: leadTiming.inSnapHold,
+        hasPuddle: effSetId === 'rainy-alley' || effSetId === 'concert-stage',
+        floorRoughnessMin:
+          effSetId === 'rainy-alley' ? 0.2 : effSetId === 'concert-stage' ? 0.35 : 0.85,
+        groundY: sceneOptics.groundY,
+        stylizationMode: opticsInput.stylizationMode,
+        sceneOptics: opticsInput,
+        actorDraws,
+        practicalLights: {
+          tier: liveProfile.tier,
+          maxActiveOverride: L2_MAX_PRACTICAL_LIGHTS_PER_PIXEL,
+          emitters: mergedPracticalLights,
+        },
+      });
     }
   }
 
@@ -6297,9 +8763,31 @@ export function render25DFilmFrame(
       }
       const footScreenX = width * 0.5 + (item.footX + pActor.ox - width * 0.5) * camZoom;
       const footScreenY = height * 0.5 + (item.footY + pActor.oy - height * 0.5) * camZoom;
-      const sx = Math.round(footScreenX - (item.soleBufX - item.screenCropX) * item.screenZoom);
-      const sy = Math.round(footScreenY - (item.soleBufY - item.screenCropY) * item.screenZoom);
-      ctx.drawImage(item.screenCharBuf, sx, sy);
+      const drawScale = item.screenZoom;
+      const sx = footScreenX - (item.soleBufX - item.screenCropX) * drawScale;
+      const sy = footScreenY - (item.soleBufY - item.screenCropY) * drawScale;
+      const dw = item.screenCropW * drawScale;
+      const dh = item.screenCropH * drawScale;
+      if (
+        item.screenBufW > 0 &&
+        item.screenBufH > 0 &&
+        (Math.abs(dw - item.screenBufW) > 0.25 || Math.abs(dh - item.screenBufH) > 0.25)
+      ) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(
+          item.screenCharBuf,
+          0,
+          0,
+          item.screenBufW,
+          item.screenBufH,
+          sx,
+          sy,
+          dw,
+          dh
+        );
+      } else {
+        ctx.drawImage(item.screenCharBuf, Math.round(sx), Math.round(sy));
+      }
       ctx.restore();
     } else {
       drawActorPass3Body(ctx, item);
@@ -6395,7 +8883,7 @@ export function render25DFilmFrame(
   if (hasSubtitle) {
     ctx.save();
     const minDim = Math.min(width, height);
-    const fontSize = Math.max(
+    let fontSize = Math.max(
       15,
       Math.round(isPortrait ? minDim * 0.042 : isSquare ? minDim * 0.038 : height * 0.036)
     );
@@ -6404,10 +8892,25 @@ export function render25DFilmFrame(
     ctx.textBaseline = 'middle';
 
     const maxCapsuleW = width * 0.84;
-    const padX = Math.round(fontSize * 0.85);
-    const padY = Math.round(fontSize * 0.42);
-    const maxLineW = Math.max(80, maxCapsuleW - padX * 2);
-    const lines = wrapSubtitleLines(ctx, shot.dialogue, maxLineW, fontSize);
+    let padX = Math.round(fontSize * 0.85);
+    let padY = Math.round(fontSize * 0.42);
+    let maxLineW = Math.max(80, maxCapsuleW - padX * 2);
+    let lines = wrapSubtitleLines(ctx, shot.dialogue, maxLineW, fontSize);
+
+    while (fontSize > 12) {
+      let maxW = 0;
+      for (const ln of lines) {
+        maxW = Math.max(maxW, measureSubtitleWidthSafe(ctx, ln, fontSize));
+      }
+      if (lines.length <= 3 && maxW <= maxLineW) break;
+      fontSize = Math.max(12, fontSize - 2);
+      padX = Math.round(fontSize * 0.85);
+      padY = Math.round(fontSize * 0.42);
+      maxLineW = Math.max(80, maxCapsuleW - padX * 2);
+      ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+      lines = wrapSubtitleLines(ctx, shot.dialogue, maxLineW, fontSize);
+    }
+
     const lineHeight = Math.round(fontSize * 1.32);
 
     let widestLine = 0;
@@ -6495,7 +8998,16 @@ export function render25DFilmFrame(
     ctx.restore();
   }
 
-  return { pose, lightningFlash, speaking };
+  return {
+    pose,
+    lightningFlash,
+    speaking,
+    gpuGraphActive,
+    useHalo,
+    bokehSkipped,
+    gpuActorDraws,
+    sceneOptics,
+  };
 }
 
 export function render25DFilmFrameAtGlobalTime(
@@ -6513,8 +9025,32 @@ export function render25DFilmFrameAtGlobalTime(
     tl.shot.transition === 'dissolve' &&
     tl.localSec < dissolveDur;
 
+  let frameOpts = opts;
+  if (
+    tl.shotIndex > 0 &&
+    tl.localSec < 0.18 &&
+    !opts.prevShotEndPoseByActor &&
+    !opts.sceneBoundaryState
+  ) {
+    const prevShot = graph.shots[tl.shotIndex - 1];
+    if (prevShot) {
+      const boundary = extractSceneBoundaryState(
+        graph,
+        prevShot,
+        Math.max(0, prevShot.durationSec),
+        graph.world.horizonY,
+        tl.shotIndex - 1
+      );
+      frameOpts = {
+        ...opts,
+        prevShotEndPoseByActor: boundary.prevShotEndPoseByActor,
+        sceneBoundaryState: boundary,
+      };
+    }
+  }
+
   if (!shouldDissolve) {
-    const tel = render25DFilmFrame(ctx, graph, tl.shot, tl.localSec, width, height, opts);
+    const tel = render25DFilmFrame(ctx, graph, tl.shot, tl.localSec, width, height, frameOpts);
     return { ...tel, ...tl };
   }
 

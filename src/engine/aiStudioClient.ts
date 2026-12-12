@@ -3,7 +3,7 @@ import type { UniversalCreatureClass } from './conformingMeshEngine';
 import type { CharacterViewAngle } from '../types/masterRig';
 import type { FilmEmotionId } from '../types/film';
 import type { StudioLocale } from '../types/studio';
-import { translate } from '../i18n/translations';
+import { translate, type TranslationKey } from '../i18n/translations';
 import { scopeEpochGuard } from './scopeEpochGuard';
 
 /**
@@ -45,7 +45,26 @@ function buildAiRequestHeaders(
   return headers;
 }
 
-function localizeAiHttpFailure(
+const CLEAN_AI_ERROR_BY_CODE: Readonly<Record<string, TranslationKey>> = {
+  auth_expired: 'cloudErrAuthExpired',
+  session_user_mismatch: 'cloudErrSessionMismatch',
+  account_mismatch: 'cloudErrSessionMismatch',
+  monthly_budget_capped: 'v4AiLimitNotice',
+  budget_capped: 'v4AiLimitNotice',
+  daily_quota_exceeded: 'v4AiLimitNotice',
+  daily_limit: 'v4AiLimitNotice',
+  rate_limited: 'v4AiLimitNotice',
+  ai_timeout: 'workerErrTimeout',
+  timeout: 'workerErrTimeout',
+  ai_unavailable: 'cloudErrServerGeneric',
+  byok_error: 'v4AiMissingKeyNotice',
+  empty_image: 'rigErrReadSingle',
+  invalid_image: 'rigErrReadSingle',
+  parse_error: 'cloudErrServerGeneric',
+  invalid_prompt: 'cloudErrServerGeneric',
+};
+
+export function localizeAiHttpFailure(
   status: number,
   data: { code?: string; error?: string },
   locale: StudioLocale
@@ -60,18 +79,24 @@ function localizeAiHttpFailure(
   ) {
     return { code: 'session_user_mismatch', error: translate(locale, 'cloudErrSessionMismatch') };
   }
-  if (status === 429 || data.code === 'monthly_budget_capped' || data.code === 'daily_quota_exceeded') {
-    if (data.error && !/failed to fetch|domexception|abortcontroller|sqlite|json|gemini|neuron/i.test(data.error)) {
-      return { code, error: data.error };
-    }
-    return {
-      code,
-      error: translate(locale, 'cloudErrQuotaExceeded'),
-    };
+  if (data.code && CLEAN_AI_ERROR_BY_CODE[data.code]) {
+    return { code, error: translate(locale, CLEAN_AI_ERROR_BY_CODE[data.code]) };
+  }
+  if (status === 429) {
+    return { code, error: translate(locale, 'v4AiLimitNotice') };
+  }
+  if (status === 504) {
+    return { code: data.code || 'ai_timeout', error: translate(locale, 'workerErrTimeout') };
+  }
+  if (status === 503 || status === 502) {
+    return { code, error: translate(locale, 'cloudErrServerGeneric') };
+  }
+  if (status === 400) {
+    return { code, error: translate(locale, 'rigErrReadSingle') };
   }
   if (
     data.error &&
-    !/failed to fetch|networkerror|domexception|abortcontroller|sqlite|stack trace|json|gemini|neuron/i.test(
+    !/failed to fetch|networkerror|domexception|abortcontroller|sqlite|stack trace|json|gemini|neuron|[çğıöşüÇĞİÖŞÜ]|\b(?:taslak|gerekli|yanıt|üretilemedi|doldu|çevrimdışı|bulunamadı|sahne|anahtar|lütfen|geçersiz|yapay|senaryo)\b/i.test(
       data.error
     )
   ) {
@@ -301,9 +326,14 @@ export async function requestAiDirectedFilm(params: {
   }>;
   byokGeminiKey?: string;
   expectedUserId?: string;
+  timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<DirectedScreenplayResponse> {
   const locale = resolveAiLocale(params.locale);
+  const timeoutMs =
+    typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? params.timeoutMs
+      : 6_000;
   const key = (params.byokGeminiKey ?? getSavedByokGeminiKey()).trim();
   const headers = buildAiRequestHeaders(
     {
@@ -326,7 +356,7 @@ export async function requestAiDirectedFilm(params: {
           actors: params.actors,
         }),
       },
-      AI_STUDIO_REQUEST_TIMEOUT_MS,
+      timeoutMs,
       params.signal
     );
     const data = (await res.json().catch(() => ({}))) as DirectedScreenplayResponse;
@@ -387,6 +417,7 @@ export async function requestAiSideProfileGuide(params: {
           creatureClass: params.creatureClass,
           targetAngle: params.targetAngle,
           byokFullTurnaround: Boolean(params.byokFullTurnaround && key),
+          locale,
         }),
       },
       AI_STUDIO_REQUEST_TIMEOUT_MS,

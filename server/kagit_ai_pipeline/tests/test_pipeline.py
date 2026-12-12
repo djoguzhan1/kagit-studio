@@ -4,17 +4,31 @@ from __future__ import annotations
 
 import base64
 import io
+import struct
 import unittest
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 from pipeline.background_slicer import decompose_background
-from pipeline.character_decomposer import decompose_character, detect_hardware_capabilities
-from pipeline.cinema_refiner import refine_cinema_frame
-from pipeline.director_llm import direct_film_script
-from pipeline.mp4_transcoder import find_ffmpeg_binary
+from pipeline.character_decomposer import (
+    _strip_light_paper_bg,
+    compute_depth_and_normal_maps,
+    decompose_character,
+    detect_hardware_capabilities,
+)
+from pipeline.cinema_refiner import refine_cinema_frame, resolve_gemini_aspect_ratio
+from pipeline.director_llm import _normalize_llm_film_response, direct_film_script
+from pipeline.mp4_transcoder import FFMPEG_LOOK_FILTERS, find_ffmpeg_binary
 from pipeline.style_dna import extract_style_dna
-from pipeline.voice_tts import _combine_prosody, _fallback_formant_wav
+from pipeline.voice_tts import (
+    EDGE_VOICE_MAP,
+    MAX_SPOKEN_CHARS,
+    VOICE_PRESETS,
+    _combine_prosody,
+    _fallback_formant_wav,
+    validate_wav_audio_bytes,
+)
 
 
 def _make_sample_character() -> Image.Image:
@@ -118,6 +132,147 @@ class TestKagit25DPipeline(unittest.TestCase):
         res_a = refine_cinema_frame(frame, look="noir-35mm", engine="gpu-opencv", grain_seed=101)
         res_b = refine_cinema_frame(frame, look="noir-35mm", engine="gpu-opencv", grain_seed=202)
         self.assertNotEqual(res_a["refined_png_b64"], res_b["refined_png_b64"])
+
+    def test_faz3_baron_white_shirt_preserved_and_voronoi_normals(self) -> None:
+        # White paper background + dark-ink outlined white shirt & eye sclera
+        img = Image.new("RGBA", (160, 200), (252, 250, 246, 255))
+        d = ImageDraw.Draw(img)
+        # Enclosed white shirt
+        d.rectangle([45, 80, 115, 165], fill=(252, 250, 246, 255), outline="#1C1917", width=4)
+        # Enclosed head + white sclera
+        d.ellipse([52, 24, 108, 78], fill=(252, 250, 246, 255), outline="#1C1917", width=4)
+        stripped = _strip_light_paper_bg(img)
+        arr = np.asarray(stripped, dtype=np.uint8)
+        self.assertEqual(int(arr[0, 0, 3]), 0)
+        # Interior white shirt center MUST stay opaque (0 hollowing!)
+        self.assertGreaterEqual(int(arr[120, 80, 3]), 240)
+        # Interior white head/sclera MUST stay opaque!
+        self.assertGreaterEqual(int(arr[50, 80, 3]), 240)
+
+        # Voronoi exterior normal extrapolation check
+        _, normal_img = compute_depth_and_normal_maps(stripped)
+        narr = np.asarray(normal_img, dtype=np.uint8)
+        transparent_mask = narr[:, :, 3] == 0
+        self.assertTrue(np.any(transparent_mask))
+        # Exterior pixels have extrapolated non-zero RGB normals (not all 0,0,0)
+        ext_rgb_sum = narr[transparent_mask, :3].sum(axis=1)
+        self.assertTrue(np.all(ext_rgb_sum > 0))
+
+        # No fake gpu-neural mode when no neural model is loaded
+        caps = detect_hardware_capabilities()
+        self.assertEqual(caps["mode"], "local-cv")
+
+    def test_faz3_cinema_refiner_looks_and_aspect_ratios(self) -> None:
+        frame = _make_sample_background()
+        outputs = {}
+        for look in ("ghibli-watercolor", "klaus-3d-cel", "anime-makoto", "noir-35mm"):
+            res = refine_cinema_frame(
+                frame,
+                look=look,
+                engine="gpu-opencv",
+                grain_seed=777,
+                style_dna={"warmTemp": 0.4, "inkColor": "#1C1917", "lineWeightPx": 3.5},
+            )
+            outputs[look] = res["refined_png_b64"]
+        # All 4 looks must produce distinct outputs even on CPU path
+        self.assertEqual(len(set(outputs.values())), 4)
+        self.assertEqual(resolve_gemini_aspect_ratio(1280, 720), "16:9")
+        self.assertEqual(resolve_gemini_aspect_ratio(720, 1280), "9:16")
+        self.assertEqual(resolve_gemini_aspect_ratio(1024, 1024), "1:1")
+
+    def test_faz3_background_slicer_zero_sky_leak_and_pillar_z5(self) -> None:
+        # Sky + flat wall with no foreground pillar -> z5 MUST have 0 sky leakage!
+        sky_scene = _make_sample_background()
+        res_clean = decompose_background(sky_scene, horizon_y=0.56)
+        self.assertEqual(res_clean["source_engine"], "local-cv")
+        z5_clean = Image.open(io.BytesIO(base64.b64decode(res_clean["planes"][4]["png_b64"])))
+        z5_clean_alpha = np.asarray(z5_clean, dtype=np.uint8)[:, :, 3]
+        self.assertEqual(int((z5_clean_alpha[:180, :] > 0).sum()), 0)
+
+        # Scene with strong bottom-anchored vertical pillar crossing horizon
+        pillar_scene = Image.new("RGB", (640, 360), "#98C8F0")
+        d = ImageDraw.Draw(pillar_scene)
+        d.rectangle([0, 200, 640, 360], fill="#607850")
+        d.rectangle([50, 90, 96, 359], fill="#241610")  # Tall dark foreground pillar
+        res_pillar = decompose_background(pillar_scene, horizon_y=0.56)
+        z5_p = Image.open(io.BytesIO(base64.b64decode(res_pillar["planes"][4]["png_b64"])))
+        z5_p_arr = np.asarray(z5_p, dtype=np.uint8)
+        # Sky area (away from pillar) has 0 alpha on z5; pillar region has >0 alpha
+        self.assertEqual(int((z5_p_arr[:120, 400:600, 3] > 0).sum()), 0)
+        self.assertGreater(int((z5_p_arr[240:680, 110:180, 3] > 20).sum()), 100)
+
+    def test_faz3_director_v4_schema_and_all_sets(self) -> None:
+        res = direct_film_script(
+            "Okul koridorunda iki arkadaş buluşur. 'Haydi koşalım!' der.",
+            actor_ids=["actor-1", "actor-2"],
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["world"]["setId"], "school-hallway")
+        self.assertIn("screenplay", res)
+        self.assertGreaterEqual(len(res["screenplay"]["shots"]), 2)
+        first_shot = res["screenplay"]["shots"][0]
+        self.assertIn("actor-1", first_shot["actorTracks"])
+        self.assertIn("actor-2", first_shot["actorTracks"])
+
+        # Normalize LLM response with all new ShotGrammarIds, sets, and dip-to-black
+        norm = _normalize_llm_film_response(
+            {
+                "title": "Uzay Macerası",
+                "world": {"setId": "cosmic-nebula", "weather": "none"},
+                "shots": [
+                    {
+                        "title": "Açılış",
+                        "durationSec": 3.5,
+                        "framing": "establishing-wide",
+                        "transition": "dip-to-black",
+                        "action": "walk-hero",
+                        "emotion": "determined",
+                        "dialogue": "Yola çıkıyoruz.",
+                    }
+                ],
+            },
+            actor_ids=["hero-1"],
+        )
+        self.assertIsNotNone(norm)
+        assert norm is not None
+        self.assertEqual(norm["world"]["setId"], "cosmic-nebula")
+        self.assertEqual(norm["screenplay"]["shots"][0]["shotGrammar"], "establishing-wide")
+        self.assertEqual(norm["screenplay"]["shots"][0]["transition"], "dip-to-black")
+
+    def test_faz3_voice_wav_data_before_fmt_ieee_float_and_roster(self) -> None:
+        self.assertEqual(MAX_SPOKEN_CHARS, 2400)
+        for v in (
+            "baron_tr_deep",
+            "hero_tr_youth",
+            "narrator_tr_warm",
+            "kid_tr_bright",
+            "hero_en_youth",
+            "narrator_en_warm",
+            "villain_en_gravel",
+            "kid_en_bright",
+        ):
+            self.assertIn(v, VOICE_PRESETS)
+            self.assertIn(v, EDGE_VOICE_MAP)
+
+        # Craft RIFF WAV where 'data' chunk appears BEFORE 'fmt ' chunk (IEEE float32 at 48000 Hz)
+        samples = [0.25 * (i % 16) / 16.0 for i in range(480)]
+        data_bytes = struct.pack(f"<{len(samples)}f", *samples)
+        fmt_bytes = struct.pack("<HHIIHH", 3, 1, 48000, 48000 * 4, 4, 32)
+        riff_body = b"WAVE" + b"data" + struct.pack("<I", len(data_bytes)) + data_bytes + b"fmt " + struct.pack("<I", len(fmt_bytes)) + fmt_bytes
+        wav_in = b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body
+        wav_out = validate_wav_audio_bytes(wav_in)
+        # Verify parsed 48000 Hz sample rate is preserved in output WAV fmt chunk
+        sr_out = struct.unpack("<I", wav_out[24:28])[0]
+        self.assertEqual(sr_out, 48000)
+
+        # Formant fallback no longer truncates at 42 chars
+        short_wav = _fallback_formant_wav("Merhaba dünya")
+        long_wav = _fallback_formant_wav("Merhaba dünya, bu çok uzun bir animasyon sahnesi repliği ve kırk iki karakterden uzun!")
+        self.assertGreater(len(long_wav), len(short_wav) + 2000)
+
+    def test_faz3_mp4_transcoder_look_filters_aligned(self) -> None:
+        for look_id in ("natural", "watercolor", "cinema-35mm", "vibrant-anime", "vintage-ink"):
+            self.assertIn(look_id, FFMPEG_LOOK_FILTERS)
 
 
 if __name__ == "__main__":

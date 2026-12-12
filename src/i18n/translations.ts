@@ -1396,6 +1396,10 @@ const TR = {
   exportErrEmptyFrames: "Dışa aktarılacak geçerli bir kare bulunamadı.",
   exportErrOutputTooSmall: "Üretilen video veya belge eksik göründüğü için indirme durduruldu. Lütfen tekrar deneyin.",
   workerErrTimeout: "İşlem beklenenden uzun sürdüğü için güvenli biçimde durduruldu.",
+  filmPartsReadyCount: '{count} Hareketli Parça Hazır',
+  filmSinglePartNotice: 'Tek parça gövde — temiz arka plan veya makasla böl',
+  v4AiMissingKeyNotice: 'AI taslak rehberi için aşağıya kişisel bulut AI anahtarını gir veya sunucu AI anahtarını yapılandır — Işıklı Masa kopya çizimi ve çoklu poz araçları her zaman sınırsız açık!',
+  refDefaultName: 'Referans',
 } as const;
 
 export type TranslationKey = keyof typeof TR;
@@ -2795,6 +2799,10 @@ const EN: Record<TranslationKey, string> = {
   exportErrEmptyFrames: "No valid frames were found to export.",
   exportErrOutputTooSmall: "Generated output looked incomplete and was stopped. Please try again.",
   workerErrTimeout: "Processing took longer than expected and was safely stopped.",
+  filmPartsReadyCount: '{count} Movable Parts Ready',
+  filmSinglePartNotice: 'Single body piece — clean backdrop or trim limbs',
+  v4AiMissingKeyNotice: 'Enter your personal cloud AI key below or configure a server AI key for AI side drafts — Light-Table tracing and multi-pose tools always stay unlimited!',
+  refDefaultName: 'Reference',
 };
 
 export const TRANSLATIONS: Record<StudioLocale, Record<TranslationKey, string>> = {
@@ -2976,6 +2984,8 @@ const ACTOR_NAME_PAIRS: ReadonlyArray<[string, string]> = [
   ['Horned Baron', 'Top-Hat Baron'],
   ['Şapkalı Baron (Hazır Kukla)', 'Top-Hat Baron (Sample Puppet)'],
   ['Horned Baron (Sample Puppet)', 'Top-Hat Baron (Sample Puppet)'],
+  ['Karakter', 'Character'],
+  ['Kukla', 'Puppet'],
 ];
 
 export function localizeActorName(name: string, locale: StudioLocale): string {
@@ -3043,6 +3053,13 @@ const PIN_PART_PAIRS: ReadonlyArray<[string, string]> = [
   ['Merkez', 'Center'],
   ['Sol Alt', 'Base Left'],
   ['Sağ Alt', 'Base Right'],
+  ['Boyun', 'Neck'],
+  ['Dirsek Sol', 'Left Elbow'],
+  ['Dirsek Sağ', 'Right Elbow'],
+  ['Kalça Sol', 'Left Hip'],
+  ['Diz Sol', 'Left Knee'],
+  ['Kalça Sağ', 'Right Hip'],
+  ['Diz Sağ', 'Right Knee'],
 ];
 
 export function localizePinOrPartLabel(label: string, locale: StudioLocale): string {
@@ -3105,7 +3122,86 @@ const STARTER_TEXT_PAIRS: ReadonlyArray<[string, string]> = [
     'Merhaba dünya, bugün hava çok güzel!',
     'Hello world, what a lovely day today!',
   ],
+  ['1: Temas (Ezilme)', '1: Contact (Squash)'],
+  ['2: Zıplayış', '2: Rebound'],
+  ['3: Uzama', '3: Stretch'],
+  ['4: Yükseliş', '4: Climb'],
+  ['5: Yavaşlama', '5: Ease Out'],
+  ['6: Tepe (Asılı)', '6: Apex (Hang)'],
+  ['7: Tepe 2', '7: Apex 2'],
+  ['8: Düşüş Başlar', '8: Fall Starts'],
+  ['9: Hızlanma', '9: Accelerate'],
+  ['10: Uzama', '10: Stretch'],
+  ['11: Çarpış Öncesi', '11: Pre-Impact'],
+  ['12: Temas (Ezilme)', '12: Contact (Squash)'],
 ];
+
+const UNIVERSAL_ACTION_LABELS: Readonly<Record<string, readonly [string, string]>> = {
+  'walk-natural': ['Doğal Yürüyüş', 'Natural Walk'],
+  trot: ['Tırıs Yürüyüş', 'Trot'],
+  'trot-walk': ['Tırıs Yürüyüş', 'Trot Walk'],
+  gallop: ['Dörtnal Koşu', 'Gallop'],
+  'gallop-run': ['Dörtnal Koşu', 'Gallop Run'],
+  sprint: ['Hızlı Koşu', 'Sprint'],
+  'sneak-tiptoe': ['Parmak Ucu Gizli', 'Sneak Tiptoe'],
+  'fly-flap': ['Kanat Çırpma', 'Flap Wings'],
+  'soar-glide': ['Süzülüş', 'Soar & Glide'],
+  'flap-glide': ['Kanat Çırpıp Süzül', 'Flap & Glide'],
+  dive: ['Dalış', 'Dive'],
+  'swim-cruise': ['Yüzme', 'Swim Cruise'],
+  'swim-glide': ['Yüzerek Süzül', 'Swim Glide'],
+  slither: ['Kıvrılarak Sürünme', 'Slither'],
+  'slither-wave': ['Dalgalı Sürünüş', 'Slither Wave'],
+  'tail-sway': ['Kuyruk Sallama', 'Tail Sway'],
+  'roll-drive': ['Yuvarlan / Sür', 'Roll & Drive'],
+  'sit-rest': ['Otur & Dinlen', 'Sit & Rest'],
+  'pounce-leap': ['Atılım Sıçrayışı', 'Pounce Leap'],
+  'startle-jump': ['Ürkme Sıçrayışı', 'Startle Jump'],
+  'roar-angry': ['Kükreme', 'Angry Roar'],
+  'laugh-joy': ['Kahkaha', 'Joyful Laugh'],
+  'cry-sad': ['Üzgün Ağlama', 'Sad Cry'],
+  'talk-expressive': ['İfadeli Konuşma', 'Expressive Talk'],
+  'listen-nod': ['Dinle & Baş Salla', 'Listen & Nod'],
+  'wave-greet': ['El Sallama', 'Wave Greet'],
+  'turn-around-360': ['360° Dönüş', '360° Turn Around'],
+  'pickup-prop': ['Eşya Al', 'Pick Up Prop'],
+  'hand-over-prop': ['Eşya Uzat', 'Hand Over Prop'],
+  'high-five-hug': ['Çak / Sarıl', 'High Five / Hug'],
+  'fall-comedic': ['Komik Düşüş', 'Comedic Fall'],
+  'sleep-breathe': ['Uyku Nefesi', 'Sleep & Breathe'],
+  'walk-tired': ['Yorgun Yürü', 'Tired Walk'],
+  'walk-hero': ['Yürü', 'Walk'],
+  run: ['Koş', 'Run'],
+  surprise: ['Şaşır & Dur', 'Gasp & Stop'],
+  'kneel-pickup': ['Eğil & Al', 'Pick Up'],
+  'jump-joy': ['Sevinçle Zıpla', 'Joy Jump'],
+  wave: ['El Salla', 'Wave'],
+  'talk-hero': ['Konuş', 'Speak'],
+  'idle-breathe': ['Nefes Al', 'Breathe'],
+};
+
+/** Localizes any V4 universal creature action ID (or legacy film action ID) cleanly across TR & EN. */
+export function localizeUniversalAction(actionId: string, locale: StudioLocale): string {
+  const pair = UNIVERSAL_ACTION_LABELS[actionId];
+  if (pair) return locale === 'en' ? pair[1] : pair[0];
+  return actionId.replace(/-/g, ' ');
+}
+
+/** Formats Film actor decomposition readiness badge cleanly for single-piece vs multi-part rigs. */
+export function formatFilmPartsReadyStatus(partCount: number, locale: StudioLocale): string {
+  if (partCount > 1) {
+    return translateFmt(locale, 'filmPartsReadyCount', { count: partCount });
+  }
+  return translate(locale, 'filmSinglePartNotice');
+}
+
+/** Resolves localized AI side-profile draft error/availability notices cleanly across TR & EN. */
+export function resolveV4AiNotice(code: string | undefined, locale: StudioLocale): string {
+  if (code === 'missing_key' || code === 'no_api_key' || code === 'unauthorized') {
+    return translate(locale, 'v4AiMissingKeyNotice');
+  }
+  return translate(locale, 'v4AiLimitNotice');
+}
 
 export function localizeSceneOrNote(text: string, locale: StudioLocale): string {
   if (!text) return text;

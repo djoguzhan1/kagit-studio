@@ -11,11 +11,20 @@ import {
 } from './conformingMeshEngine';
 import type { Vec2 } from './skeletonSkinEngine';
 import {
+  CREASE_JOINT_PAIRS,
+  SQUASH_SPEC,
+  decomposeBonePolarShear2D,
   evaluateCreaseVolumeBulge2D,
   evaluatePolarCoRPoint2D,
+  evaluateStage3UnifiedPoint2D,
   unwrapAngleNear,
   type GpuBoneTransform2D,
+  type PolarShearBone2D,
+  type Stage3UnifiedPointParams,
+  type Stage3UnifiedPointResult,
 } from './renderParitySpec';
+import { shouldRunCreaseUntangle } from './webglResourcePool';
+import type { FaceBlendshapeBank } from './faceBlendshapeEngine';
 
 /**
  * INKTROPE V3/V4 21-Bone Broadcast Skeleton, Reverse-Foot Roll IK & Polar CoR Skinning Evaluator
@@ -32,6 +41,39 @@ import {
  *     0 inverted triangles across 0°..175° multi-bone bends, 0.000000 px w0=0.998 continuity,
  *     and 0.00 px seam tearing under yaw foreshortening and squash-and-stretch!
  */
+
+export interface ArticulatedPoseLimits {
+  minSafeLegDistRatio?: number;
+  maxLegUpRad?: number;
+  maxWorldKneeRad?: number;
+  maxTorsoRad?: number;
+  allowSingleFootLift?: boolean;
+  worldSpaceIk?: boolean;
+  worldFootPinL?: Vec2 | null;
+  worldFootPinR?: Vec2 | null;
+  pelvisDropOffsetPx?: number;
+  squashLimits?: [number, number];
+  squashVolumeExp?: number;
+}
+
+export interface DynamicPropArmState {
+  leftAttachAlpha: number;
+  rightAttachAlpha: number;
+  leftMassKg?: number;
+  rightMassKg?: number;
+}
+
+export interface HandSocketTransform {
+  wristPos: Vec2;
+  tipPos: Vec2;
+  rotRad: number;
+}
+
+export type ExtendedRiggedIKOverrides = RiggedIKOverrides & {
+  worldSpaceIk?: boolean;
+  limits?: ArticulatedPoseLimits | null;
+  propArmState?: DynamicPropArmState | null;
+};
 
 export interface EvaluatedSkinnedPose {
   /** Deformed vertex screen coordinates [x0, y0, x1, y1, ...] in local facing-right screen space */
@@ -63,6 +105,38 @@ export interface EvaluatedSkinnedPose {
     leftToePitchDeg: number;
     rightToePitchDeg: number;
   };
+  /** Pre-allocated live world-space hand sockets for prop attachment (0 B/frame GC!) */
+  handSockets?: {
+    left: HandSocketTransform;
+    right: HandSocketTransform;
+    twoHandMid: Vec2;
+  };
+}
+
+export interface Stage3FaceSkinParams {
+  faceMorphBank?: FaceBlendshapeBank | null;
+  cpuBasisTable?: Float32Array | null;
+  morphWeights?: ArrayLike<number> | null;
+  facialFrameBlockF32?: Float32Array | null;
+  facialFrameScratch?: Float32Array | null;
+  faceRuntime?: Stage3FaceSkinParams | null;
+  cranialSquashActive?: boolean;
+  isRigidMechanical?: boolean;
+  collarU?: number;
+  collarV?: number;
+  headCenterV?: number;
+  headRadiusV?: number;
+  sxHead?: number;
+  syHead?: number;
+  hasSingleViewWrap?: boolean;
+  psiEffRad?: number;
+  wrapCenterU?: number;
+  wrapCenterV?: number;
+  wrapRadiusU?: number;
+  wrapRadiusV?: number;
+  wrapDepthScale?: number;
+  useStage3Unified?: boolean;
+  applyHeadParallax?: boolean;
 }
 
 // ============================================================================
@@ -78,9 +152,142 @@ const _ty = new Float32Array(SKIN_BONE_COUNT);
 const _rotRad = new Float32Array(SKIN_BONE_COUNT);
 const _sx = new Float32Array(SKIN_BONE_COUNT);
 const _sy = new Float32Array(SKIN_BONE_COUNT);
+const _restOx = new Float32Array(SKIN_BONE_COUNT);
+const _restOy = new Float32Array(SKIN_BONE_COUNT);
 
+const _psScratch: PolarShearBone2D = {
+  pxx: 1,
+  pxy: 0,
+  pyy: 1,
+  theta: 0,
+  restOx: 0,
+  restOy: 0,
+};
 const _corScratch = { x: 0, y: 0, j00: 1, j01: 0, j10: 0, j11: 1 };
 const _corShoulderScratch = { x: 0, y: 0, j00: 1, j01: 0, j10: 0, j11: 1 };
+const _stage3Out: Stage3UnifiedPointResult = {
+  x: 0,
+  y: 0,
+  j00: 1,
+  j01: 0,
+  j10: 0,
+  j11: 1,
+  faceU: 0,
+  faceV: 0,
+  morphDeltaU: 0,
+  morphDeltaV: 0,
+  faceDetJ: 1,
+  morphDampScale: 1,
+};
+const _stage3ShOut: Stage3UnifiedPointResult = {
+  x: 0,
+  y: 0,
+  j00: 1,
+  j01: 0,
+  j10: 0,
+  j11: 1,
+  faceU: 0,
+  faceV: 0,
+  morphDeltaU: 0,
+  morphDeltaV: 0,
+  faceDetJ: 1,
+  morphDampScale: 1,
+};
+const _stage3Params: Stage3UnifiedPointParams = {
+  restU: 0,
+  restV: 0,
+  drawW: 1,
+  drawH: 1,
+  hasValidCor: false,
+  corPxX: 0,
+  corPxY: 0,
+  bones: [],
+  b0: 0,
+  b1: 0,
+  b2: 0,
+  b3: 0,
+  w0: 0,
+  w1: 0,
+  w2: 0,
+  w3: 0,
+  b4: 0,
+  b5: 0,
+  b6: 0,
+  b7: 0,
+  w4: 0,
+  w5: 0,
+  w6: 0,
+  w7: 0,
+};
+const _boneThetaTmp = new Float32Array(SKIN_BONE_COUNT);
+
+const UNTANGLE_HIP_PAIRS: readonly [number, number][] = [
+  [0, 7],
+  [0, 9],
+];
+const UNTANGLE_JOINT_PAIRS: readonly [number, number][] = [
+  [1, 3],
+  [3, 4],
+  [4, 14],
+  [1, 5],
+  [5, 6],
+  [6, 16],
+  [0, 7],
+  [7, 8],
+  [8, 17],
+  [17, 18],
+  [0, 9],
+  [9, 10],
+  [10, 19],
+  [19, 20],
+  [12, 2],
+];
+
+function computeUntangleGateBends(bones: readonly GpuBoneTransform2D[]): {
+  maxHipBendRad: number;
+  maxJointBendRad: number;
+} {
+  let maxHip = 0;
+  for (let i = 0; i < UNTANGLE_HIP_PAIRS.length; i++) {
+    const p = UNTANGLE_HIP_PAIRS[i][0];
+    const c = UNTANGLE_HIP_PAIRS[i][1];
+    if (p < bones.length && c < bones.length && bones[p] && bones[c]) {
+      const tp = bones[p].unwrappedRotRad ?? bones[p].rotRad;
+      const tc = unwrapAngleNear(bones[c].unwrappedRotRad ?? bones[c].rotRad, tp);
+      const d = Math.abs(tc - tp);
+      if (d > maxHip) maxHip = d;
+    }
+  }
+  let maxBend = 0;
+  for (let i = 0; i < UNTANGLE_JOINT_PAIRS.length; i++) {
+    const p = UNTANGLE_JOINT_PAIRS[i][0];
+    const c = UNTANGLE_JOINT_PAIRS[i][1];
+    if (p < bones.length && c < bones.length && bones[p] && bones[c]) {
+      const tp = bones[p].unwrappedRotRad ?? bones[p].rotRad;
+      const tc = unwrapAngleNear(bones[c].unwrappedRotRad ?? bones[c].rotRad, tp);
+      const d = Math.abs(tc - tp);
+      if (d > maxBend) maxBend = d;
+    }
+  }
+  for (let i = 0; i < CREASE_JOINT_PAIRS.length; i++) {
+    const p = CREASE_JOINT_PAIRS[i][0];
+    const c = CREASE_JOINT_PAIRS[i][1];
+    if (p < bones.length && c < bones.length && bones[p] && bones[c]) {
+      const tp = bones[p].unwrappedRotRad ?? bones[p].rotRad;
+      const tc = unwrapAngleNear(bones[c].unwrappedRotRad ?? bones[c].rotRad, tp);
+      const d = Math.abs(tc - tp);
+      if (d > maxBend) maxBend = d;
+    }
+  }
+  for (let i = 0; i < bones.length; i++) {
+    const b = bones[i];
+    if (b) {
+      const a = Math.abs(b.unwrappedRotRad ?? b.rotRad);
+      if (a > maxBend) maxBend = a;
+    }
+  }
+  return { maxHipBendRad: maxHip, maxJointBendRad: maxBend };
+}
 
 interface UntangleTopologyCache {
   nbrOffsets: Uint32Array;
@@ -452,6 +659,7 @@ interface PosePoolSlot {
   positionsViews: Map<number, Float32Array>;
   screenBbox: { minX: number; minY: number; maxX: number; maxY: number };
   anchors: CharacterLiveAnchors;
+  handSockets: NonNullable<EvaluatedSkinnedPose['handSockets']>;
   biomechanics: EvaluatedSkinnedPose['biomechanics'];
   headRestX: number;
   headRestY: number;
@@ -459,6 +667,8 @@ interface PosePoolSlot {
   headLiveY: number;
   headCos: number;
   headSin: number;
+  headScaleX: number;
+  headScaleY: number;
   headW: number;
   headH: number;
   faceParallaxAmp: number;
@@ -491,6 +701,11 @@ function createPosePoolSlot(): PosePoolSlot {
       unwrappedRotRad: 0,
       sx: 1,
       sy: 1,
+      pxx: 1,
+      pxy: 0,
+      pyy: 1,
+      restOx: 0,
+      restOy: 0,
     };
     liveBonesFull[i] = {
       start: { x: 0, y: 0 },
@@ -513,6 +728,11 @@ function createPosePoolSlot(): PosePoolSlot {
     pelvisScreen: { x: 0, y: 0 },
   };
   const screenBbox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+  const handSockets: NonNullable<EvaluatedSkinnedPose['handSockets']> = {
+    left: { wristPos: { x: 0, y: 0 }, tipPos: { x: 0, y: 0 }, rotRad: 0 },
+    right: { wristPos: { x: 0, y: 0 }, tipPos: { x: 0, y: 0 }, rotRad: 0 },
+    twoHandMid: { x: 0, y: 0 },
+  };
   const biomechanics = {
     leftKneeFlexDeg: 0,
     rightKneeFlexDeg: 0,
@@ -531,6 +751,7 @@ function createPosePoolSlot(): PosePoolSlot {
     positionsViews: new Map(),
     screenBbox,
     anchors,
+    handSockets,
     biomechanics,
     headRestX: 0,
     headRestY: 0,
@@ -538,6 +759,8 @@ function createPosePoolSlot(): PosePoolSlot {
     headLiveY: 0,
     headCos: 1,
     headSin: 0,
+    headScaleX: 1,
+    headScaleY: 1,
     headW: 1,
     headH: 1,
     faceParallaxAmp: 0,
@@ -552,15 +775,23 @@ function createPosePoolSlot(): PosePoolSlot {
     result: null as unknown as EvaluatedSkinnedPose,
   };
 
+  const smoothstepRange = (e0: number, e1: number, x: number): number => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+
   slot.headMapFn = (u: number, v: number): Vec2 => {
-    const lx = u * slot.headW - slot.headRestX;
-    const ly = v * slot.headH - slot.headRestY;
+    const lx = (u * slot.headW - slot.headRestX) * slot.headScaleX;
+    const ly = (v * slot.headH - slot.headRestY) * slot.headScaleY;
     let ox = slot.headLiveX + lx * slot.headCos - ly * slot.headSin;
     let oy = slot.headLiveY + lx * slot.headSin + ly * slot.headCos;
-    if (Math.abs(slot.faceParallaxAmp) > 1e-4 && v >= slot.headCenterY - 0.08 && v <= slot.headEndV - 0.02) {
-      const rx = Math.abs(u - slot.headCenterX) / 0.16;
-      if (rx < 1) {
-        const depth = Math.sqrt(Math.max(0, 1 - rx * rx));
+    if (Math.abs(slot.faceParallaxAmp) > 1e-4) {
+      const rx = Math.min(1, Math.abs(u - slot.headCenterX) / 0.22);
+      const hMask = (1 - smoothstepRange(0.25, 1, rx)) * (1 - 0.35 * rx * rx);
+      const vTop = smoothstepRange(slot.headCenterY - 0.13, slot.headCenterY - 0.05, v);
+      const vBot = 1 - smoothstepRange(slot.headEndV - 0.055, slot.headEndV + 0.015, v);
+      const depth = hMask * vTop * vBot;
+      if (depth > 1e-5) {
         const shift = slot.faceParallaxAmp * depth;
         ox += shift * slot.headCos;
         oy += shift * slot.headSin;
@@ -594,6 +825,7 @@ function createPosePoolSlot(): PosePoolSlot {
     torsoLen: 0,
     liveBones: liveBonesFull,
     biomechanics,
+    handSockets,
   };
 
   return slot;
@@ -647,11 +879,20 @@ export function computeSoftIKReach(
   return dSoft + span * Math.tanh((rawDist - dSoft) / span);
 }
 
+export interface SafeTwoBoneIKResult {
+  midX: number;
+  midY: number;
+  endX: number;
+  endY: number;
+  upAng: number;
+  loAng: number;
+}
+
 /**
  * Singularity-proof, zero-allocation analytic 2-bone IK solver with C1 smooth asymptotic soft-IK.
  * Handles l1=0, l2=0, non-finite inputs, and coincident root==target with 0 NaNs.
  */
-function solveSafeTwoBoneIK(
+function solveSafeTwoBoneIKIntoScratch(
   rootX: number,
   rootY: number,
   targetX: number,
@@ -659,7 +900,8 @@ function solveSafeTwoBoneIK(
   len1: number,
   len2: number,
   bendDir: 1 | -1,
-  fallbackAngle: number
+  fallbackAngle = Math.PI * 0.5,
+  straightReachBlend = 0
 ): void {
   const safeRootX = Number.isFinite(rootX) ? rootX : 0;
   const safeRootY = Number.isFinite(rootY) ? rootY : 0;
@@ -685,7 +927,10 @@ function solveSafeTwoBoneIK(
 
   const dMax = (l1 + l2) * 0.996;
   const minDist = Math.min(dMax, Math.abs(l1 - l2) + Math.min(0.002, (l1 + l2) * 0.01));
-  const d = computeSoftIKReach(rawDist, l1, l2, minDist);
+  const softD = computeSoftIKReach(rawDist, l1, l2, minDist);
+  const straightRatio = Math.max(0, Math.min(1, straightReachBlend));
+  const straightD = Math.max(minDist, Math.min((l1 + l2) * 0.9996, rawDist));
+  const d = straightRatio > 0 ? softD + (straightD - softD) * straightRatio : softD;
   const baseAngle = rawDist > 1e-6 ? Math.atan2(dy, dx) : safeFallback;
 
   const denom = 2 * l1 * d;
@@ -708,6 +953,48 @@ function solveSafeTwoBoneIK(
   _ikEndY = endY;
   _ikUpAng = upperAngle;
   _ikLoAng = lowerAngle;
+}
+
+export function solveSafeTwoBoneIK(
+  rootX: number,
+  rootY: number,
+  targetX: number,
+  targetY: number,
+  len1: number,
+  len2: number,
+  bendDir: 1 | -1,
+  fallbackAngle = Math.PI * 0.5,
+  straightReachBlend = 0,
+  out?: SafeTwoBoneIKResult
+): SafeTwoBoneIKResult {
+  solveSafeTwoBoneIKIntoScratch(
+    rootX,
+    rootY,
+    targetX,
+    targetY,
+    len1,
+    len2,
+    bendDir,
+    fallbackAngle,
+    straightReachBlend
+  );
+  if (out) {
+    out.midX = _ikMidX;
+    out.midY = _ikMidY;
+    out.endX = _ikEndX;
+    out.endY = _ikEndY;
+    out.upAng = _ikUpAng;
+    out.loAng = _ikLoAng;
+    return out;
+  }
+  return {
+    midX: _ikMidX,
+    midY: _ikMidY,
+    endX: _ikEndX,
+    endY: _ikEndY,
+    upAng: _ikUpAng,
+    loAng: _ikLoAng,
+  };
 }
 
 function setBoneAffineTransform(
@@ -741,6 +1028,8 @@ function setBoneAffineTransform(
   _rotRad[b] = safeAng;
   _sx[b] = sx;
   _sy[b] = sy;
+  _restOx[b] = restOx;
+  _restOy[b] = restOy;
 }
 
 function evalBoneWorldX(b: number, u: number, v: number, W: number, H: number): number {
@@ -788,7 +1077,10 @@ function solveSkinnedArmIntoScratch(
   isLeft: boolean,
   hasProp: boolean,
   overheadMode: boolean,
-  explicitTarget?: Vec2 | null
+  explicitTarget?: Vec2 | null,
+  sqY = 1,
+  worldSpaceIk = false,
+  propAttachAlpha = hasProp ? 1 : 0
 ): void {
   const bUp = bones[upperIdx];
   const bLo = bones[lowerIdx];
@@ -802,17 +1094,18 @@ function solveSkinnedArmIntoScratch(
   const hdPxX = bHd ? bHd.end.x * W : wrPxX;
   const hdPxY = bHd ? bHd.end.y * H : wrPxY;
 
-  const rawUpLen = Math.hypot(elPxX - shPxX, elPxY - shPxY);
-  const rawLoLen = Math.hypot(wrPxX - elPxX, wrPxY - elPxY);
+  const armSqY = 1 + (sqY - 1) * SQUASH_SPEC.LIMB_GRADE;
+  const armSqX = Math.pow(armSqY, SQUASH_SPEC.WIDTH_EXPONENT);
+  const handSqY = 1 + (sqY - 1) * SQUASH_SPEC.PROP_HAND_GRADE;
+  const handSqX = Math.pow(handSqY, SQUASH_SPEC.WIDTH_EXPONENT);
+
+  const rawUpLen = Math.hypot((elPxX - shPxX) * armSqX, (elPxY - shPxY) * armSqY);
+  const rawLoLen = Math.hypot((wrPxX - elPxX) * armSqX, (wrPxY - elPxY) * armSqY);
   const upperLen = Math.max(8, rawUpLen);
   const lowerLen = Math.max(6, rawLoLen);
-  const handLen = bHd ? Math.max(3, Math.hypot(hdPxX - wrPxX, hdPxY - wrPxY)) : 0;
+  const handLen = bHd ? Math.max(3, Math.hypot((hdPxX - wrPxX) * handSqX, (hdPxY - wrPxY) * handSqY)) : 0;
   const restUpperAng = rawUpLen > 1e-5 ? Math.atan2(elPxY - shPxY, elPxX - shPxX) : Math.PI * 0.5;
   const restLowerAng = rawLoLen > 1e-5 ? Math.atan2(wrPxY - elPxY, wrPxX - elPxX) : restUpperAng;
-  const restHandAng =
-    bHd && Math.hypot(hdPxX - wrPxX, hdPxY - wrPxY) > 1e-5
-      ? Math.atan2(hdPxY - wrPxY, hdPxX - wrPxX)
-      : restLowerAng;
 
   const chordX = wrPxX - shPxX;
   const chordY = wrPxY - shPxY;
@@ -830,11 +1123,12 @@ function solveSkinnedArmIntoScratch(
 
   let targetX: number;
   let targetY: number;
+  const propAlpha = Math.max(0, Math.min(1, Number.isFinite(propAttachAlpha) ? propAttachAlpha : (hasProp ? 1 : 0)));
   const isExplicit = Boolean(explicitTarget);
-  const isOverhead = !isExplicit && overheadMode && !hasProp;
+  const isOverhead = !isExplicit && overheadMode && propAlpha < 0.5;
 
   if (explicitTarget) {
-    const exX = facingLeft ? 2 * pelvisX - explicitTarget.x : explicitTarget.x;
+    const exX = worldSpaceIk || !facingLeft ? explicitTarget.x : 2 * pelvisX - explicitTarget.x;
     const exY = explicitTarget.y;
     if (handLen > 1) {
       const dx = exX - liveShX;
@@ -852,9 +1146,6 @@ function solveSkinnedArmIntoScratch(
       targetX = exX;
       targetY = exY;
     }
-    if (targetY < liveShY + 0.04 * H) {
-      bendDir = isLeft ? -1 : 1;
-    }
   } else if (isOverhead) {
     const outSign = isLeft ? -1 : 1;
     const waveSway = Math.max(-0.65, Math.min(0.65, (swingAngle - 0.95) * 0.95 + lag * 1.5));
@@ -871,14 +1162,15 @@ function solveSkinnedArmIntoScratch(
     bendDir = isLeft ? -1 : 1;
   } else {
     const dirSign = isLeft ? 1 : -1;
-    const propScale = hasProp ? 0.42 : 0.78;
+    const propScale = 0.78 + (0.42 - 0.78) * propAlpha;
     const clampedSwing = Math.max(-0.68, Math.min(0.76, swingAngle * propScale));
-    const clampedLag = Math.max(-0.26, Math.min(0.26, lag * (hasProp ? 0.3 : 0.72)));
+    const lagScale = 0.72 + (0.3 - 0.72) * propAlpha;
+    const clampedLag = Math.max(-0.26, Math.min(0.26, lag * lagScale));
     const inwardLimit = -0.38;
     const safeDelta = Math.max(inwardLimit, Math.min(0.66, clampedSwing + clampedLag * 0.42));
     const targetAng = baseChordAng + chestAng * 0.32 + dirSign * safeDelta;
 
-    const forwardBendFactor = Math.max(0, clampedSwing) * (hasProp ? 0.04 : 0.14);
+    const forwardBendFactor = Math.max(0, clampedSwing) * (0.14 + (0.04 - 0.14) * propAlpha);
     const maxReach = (upperLen + lowerLen) * 0.97;
     const minReach = Math.max(Math.abs(upperLen - lowerLen) + 5, restChordLen * 0.76);
     const desiredReach = Math.min(
@@ -889,7 +1181,7 @@ function solveSkinnedArmIntoScratch(
     targetY = liveShY + Math.sin(targetAng) * desiredReach;
   }
 
-  solveSafeTwoBoneIK(liveShX, liveShY, targetX, targetY, upperLen, lowerLen, bendDir, baseChordAng);
+  solveSafeTwoBoneIKIntoScratch(liveShX, liveShY, targetX, targetY, upperLen, lowerLen, bendDir, baseChordAng);
 
   // Unwrap continuously along parentClavAng -> dUp -> dLo -> dHand (zero +-pi branch jump!)
   let dUp = unwrapAngleNear(_ikUpAng - restUpperAng, parentClavAng);
@@ -898,9 +1190,13 @@ function solveSkinnedArmIntoScratch(
   let endX = _ikEndX;
   let endY = _ikEndY;
 
-  const isElevated = isOverhead || (isExplicit && !hasProp && targetY < liveShY + 0.04 * H);
-  const maxUp = isElevated ? 2.45 : isExplicit ? (hasProp ? 0.48 : 0.92) : hasProp ? 0.36 : 0.64;
-  const maxRelBend = isElevated ? 1.85 : isExplicit ? (hasProp ? 0.38 : 1.15) : hasProp ? 0.30 : 0.92;
+  const isElevated = isOverhead || (isExplicit && targetY < liveShY + 0.04 * H);
+  const baseMaxUp = isElevated ? 2.45 : isExplicit ? 0.92 : 0.64;
+  const propMaxUp = isExplicit ? 0.48 : 0.36;
+  const maxUp = baseMaxUp + (propMaxUp - baseMaxUp) * propAlpha;
+  const baseMaxRelBend = isElevated ? 1.85 : isExplicit ? 1.15 : 0.92;
+  const propMaxRelBend = isExplicit ? 0.38 : 0.30;
+  const maxRelBend = baseMaxRelBend + (propMaxRelBend - baseMaxRelBend) * propAlpha;
   const clampedUp = Math.max(-maxUp, Math.min(maxUp, dUp));
 
   let dLo: number;
@@ -929,19 +1225,23 @@ function solveSkinnedArmIntoScratch(
     }
   }
 
-  setBoneAffineTransform(upperIdx, shPxX, shPxY, liveShX, liveShY, dUp, 1, 1);
-  setBoneAffineTransform(lowerIdx, elPxX, elPxY, midX, midY, dLo, 1, 1);
+  setBoneAffineTransform(upperIdx, shPxX, shPxY, liveShX, liveShY, dUp, armSqX, armSqY);
+  midX = evalBoneWorldX(upperIdx, bUp.end.x, bUp.end.y, W, H);
+  midY = evalBoneWorldY(upperIdx, bUp.end.x, bUp.end.y, W, H);
+  setBoneAffineTransform(lowerIdx, elPxX, elPxY, midX, midY, dLo, armSqX, armSqY);
+  endX = evalBoneWorldX(lowerIdx, bLo.end.x, bLo.end.y, W, H);
+  endY = evalBoneWorldY(lowerIdx, bLo.end.x, bLo.end.y, W, H);
 
   const rawWristLag = wristLagExplicit ?? lag * 0.55;
-  const wristOffset = hasProp ? 0 : Math.max(-0.28, Math.min(0.28, rawWristLag));
+  const wristMask = Math.max(0, 1 - propAlpha);
+  const wristOffset = Math.max(-0.28, Math.min(0.28, rawWristLag)) * wristMask;
   const dHand = dLo + wristOffset;
   let tipX = endX;
   let tipY = endY;
-  if (hasV3Bones) {
-    setBoneAffineTransform(handIdx, wrPxX, wrPxY, endX, endY, dHand, 1, 1);
-    const liveHandAng = restHandAng + dHand;
-    tipX = endX + Math.cos(liveHandAng) * handLen;
-    tipY = endY + Math.sin(liveHandAng) * handLen;
+  if (hasV3Bones && bHd) {
+    setBoneAffineTransform(handIdx, wrPxX, wrPxY, endX, endY, dHand, handSqX, handSqY);
+    tipX = evalBoneWorldX(handIdx, bHd.end.x, bHd.end.y, W, H);
+    tipY = evalBoneWorldY(handIdx, bHd.end.x, bHd.end.y, W, H);
   }
 
   _armRootX = liveShX;
@@ -981,8 +1281,12 @@ function solveReverseFootLegIntoScratch(
   stride: number,
   lift: number,
   explicitFootRoll: number | undefined,
-  explicitTarget?: Vec2 | null
+  explicitTarget?: Vec2 | null,
+  limits?: ArticulatedPoseLimits | null,
+  worldFootPin?: Vec2 | null,
+  worldSpaceIk = false
 ): void {
+  const effWorldSpaceIk = Boolean(worldSpaceIk || limits?.worldSpaceIk);
   const bUp = bones[upperIdx];
   const bLo = bones[lowerIdx];
   const hipPxX = bUp.start.x * W;
@@ -1019,6 +1323,8 @@ function solveReverseFootLegIntoScratch(
 
   if (
     !explicitTarget &&
+    !worldFootPin &&
+    Math.abs(limits?.pelvisDropOffsetPx ?? 0) < 1e-3 &&
     Math.abs(clampedStride) < 0.004 &&
     Math.abs(clampedLift) < 0.004 &&
     Math.abs(footRoll) < 0.004 &&
@@ -1067,7 +1373,7 @@ function solveReverseFootLegIntoScratch(
   let soleBaseY = groundSoleY;
 
   if (explicitTarget) {
-    const exX = facingLeft ? 2 * pelvisX - explicitTarget.x : explicitTarget.x;
+    const exX = effWorldSpaceIk || !facingLeft ? explicitTarget.x : 2 * pelvisX - explicitTarget.x;
     const exY = explicitTarget.y;
     const liftAboveFloor = Math.max(0, groundSoleY - exY);
     const liftNorm = Math.min(1, liftAboveFloor / Math.max(20, totalLegLen * 0.45));
@@ -1081,10 +1387,43 @@ function solveReverseFootLegIntoScratch(
     }
     ankleTargetY = exY - (soleRestY - anklePxY) * Math.cos(footDeltaAng);
     soleBaseY = exY;
+  } else if (worldFootPin && clampedLift < 0.04) {
+    const maxHeelStrikeRad = 0.29;
+    const maxPushOffRad = 0.39;
+    soleBaseY = worldFootPin.y;
+    const baseFootShiftX = worldFootPin.x - anklePxX;
+    if (footRoll > 0.01) {
+      footDeltaAng = -footDirSign * footRoll * maxHeelStrikeRad;
+      toeDeltaAng = footDeltaAng;
+      const liveHeelX = heelPxX + baseFootShiftX;
+      const liveHeelY = soleBaseY;
+      const cF = Math.cos(footDeltaAng);
+      const sF = Math.sin(footDeltaAng);
+      const offX = anklePxX - heelPxX;
+      const offY = anklePxY - heelPxY;
+      ankleTargetX = liveHeelX + (offX * cF - offY * sF);
+      ankleTargetY = liveHeelY + (offX * sF + offY * cF);
+    } else if (footRoll < -0.01) {
+      footDeltaAng = -footDirSign * footRoll * maxPushOffRad;
+      toeDeltaAng = 0;
+      const liveBallPivX = ballPxX + baseFootShiftX;
+      const liveBallPivY = soleBaseY;
+      const cF = Math.cos(footDeltaAng);
+      const sF = Math.sin(footDeltaAng);
+      const offX = anklePxX - ballPxX;
+      const offY = anklePxY - ballPxY;
+      ankleTargetX = liveBallPivX + (offX * cF - offY * sF);
+      ankleTargetY = liveBallPivY + (offX * sF + offY * cF);
+    } else {
+      footDeltaAng = 0;
+      toeDeltaAng = 0;
+      ankleTargetX = worldFootPin.x;
+      ankleTargetY = soleBaseY - (soleRestY - anklePxY);
+    }
   } else {
     const restAnkleOffX = anklePxX - pelvisRestPxX;
-    const walkBlend = Math.min(1, Math.abs(clampedStride) * 1.15 + clampedLift * 0.85);
-    const liveRestOffX = restAnkleOffX * (1 - 0.14 * walkBlend);
+    // Preserve drawn hip-to-ankle column alignment without pinching feet inward into ( ) bowlegs
+    const liveRestOffX = restAnkleOffX;
     const viewYaw = pose.viewYawRad ?? 0;
     const foreshortenX = Math.max(0.16, Math.min(1.0, Math.abs(Math.sin(viewYaw)) * 0.84 + 0.16));
     const strideSpan = Math.min(W * 0.17, totalLegLen * 0.48) * foreshortenX;
@@ -1101,7 +1440,9 @@ function solveReverseFootLegIntoScratch(
     }
 
     const baseFootShiftX = footCenterX - anklePxX;
-    const bothFeetAirborne = pose.leftFootLift > 0.04 && pose.rightFootLift > 0.04;
+    const bothFeetAirborne = limits?.allowSingleFootLift
+      ? (pose.leftFootLift > 0.04 || pose.rightFootLift > 0.04)
+      : (pose.leftFootLift > 0.04 && pose.rightFootLift > 0.04);
     const aerialHipLiftPx = bothFeetAirborne
       ? Math.max(0, pose.hipLiftY) * H * 0.88
       : 0;
@@ -1148,7 +1489,9 @@ function solveReverseFootLegIntoScratch(
     }
   }
 
-  const minSafeLegDist = Math.max(Math.abs(upperLen - lowerLen) + 6, totalLegLen * 0.68);
+  const isSitOrCrouch = pose.hipLiftY < -0.10;
+  const ratio = limits?.minSafeLegDistRatio ?? (isSitOrCrouch ? 0.36 : sqY < 0.72 ? 0.44 : 0.68);
+  const minSafeLegDist = Math.max(Math.abs(upperLen - lowerLen) + 6, totalLegLen * ratio);
   const dx = ankleTargetX - liveHipX;
   const dy = ankleTargetY - liveHipY;
   const rawDist = Math.hypot(dx, dy);
@@ -1159,19 +1502,41 @@ function solveReverseFootLegIntoScratch(
     ankleTargetY = liveHipY + safeDirY * minSafeLegDist;
   }
 
-  // Rubber-hose stance reach preservation when hip bobs upward while stance foot is planted (clampedLift < 0.04)
-  const bothFeetAir = pose.leftFootLift > 0.04 && pose.rightFootLift > 0.04;
+  // Rubber-hose stance reach preservation + crisp straight-stance compression (no ( ) bowleg knee pop on subtle stance/groove!)
+  const bothFeetAir = limits?.allowSingleFootLift
+    ? (pose.leftFootLift > 0.04 || pose.rightFootLift > 0.04)
+    : (pose.leftFootLift > 0.04 && pose.rightFootLift > 0.04);
   const postGuardDist = Math.hypot(ankleTargetX - liveHipX, ankleTargetY - liveHipY);
   const isPlantedStance = !explicitTarget && !bothFeetAir && clampedLift < 0.04;
-  const legStretch =
-    isPlantedStance && postGuardDist > totalLegLen * 0.994
-      ? Math.min(1.45, postGuardDist / (totalLegLen * 0.994))
-      : 1.0;
+  const softIkBlend = explicitTarget
+    ? 1
+    : Math.max(
+        Math.min(1, Math.max(0, (clampedLift - 0.26) / 0.20)),
+        Math.min(1, Math.max(0, (Math.abs(clampedStride) - 0.30) / 0.20))
+      );
+  const straightStanceRatio = 1 - softIkBlend;
+
+  let legStretch = 1.0;
+  if (!explicitTarget && straightStanceRatio > 0 && !bothFeetAir) {
+    const targetScale = Math.max(0.75, Math.min(1.45, postGuardDist / (totalLegLen * 0.9994)));
+    legStretch = 1.0 + (targetScale - 1.0) * straightStanceRatio;
+  } else if (isPlantedStance && postGuardDist > totalLegLen * 0.994) {
+    legStretch = Math.min(1.45, postGuardDist / (totalLegLen * 0.994));
+  }
   const effUpperLen = upperLen * legStretch;
   const effLowerLen = lowerLen * legStretch;
-  const limbScaleX = legStretch > 1.0001 ? 1 / Math.sqrt(legStretch) : 1;
+  const safeLegStretch = Math.max(0.1, legStretch);
+  const effLimbScale =
+    safeLegStretch < 1
+      ? 1 + (safeLegStretch - 1) * SQUASH_SPEC.LIMB_GRADE
+      : safeLegStretch;
+  const volExp = -(limits?.squashVolumeExp ?? -SQUASH_SPEC.WIDTH_EXPONENT);
+  const limbScaleX =
+    effLimbScale < 1
+      ? Math.pow(effLimbScale, volExp)
+      : Math.pow(effLimbScale, -0.50);
 
-  solveSafeTwoBoneIK(
+  solveSafeTwoBoneIKIntoScratch(
     liveHipX,
     liveHipY,
     ankleTargetX,
@@ -1179,7 +1544,8 @@ function solveReverseFootLegIntoScratch(
     effUpperLen,
     effLowerLen,
     kneePole,
-    restChordAng
+    restChordAng,
+    straightStanceRatio
   );
 
   let dUp = unwrapAngleNear(_ikUpAng - restUpperAng, pelvisAng);
@@ -1188,16 +1554,16 @@ function solveReverseFootLegIntoScratch(
   let endX = _ikEndX;
   let endY = _ikEndY;
 
-  const maxLegUp = explicitTarget ? 0.88 : 0.76;
-  const minWorldKnee = kneePole === -1 ? (explicitTarget ? -0.15 : -0.04) : -1.38;
-  const maxWorldKnee = kneePole === -1 ? (explicitTarget ? 1.42 : 1.32) : 0.04;
+  const maxLegUp = limits?.maxLegUpRad ?? (explicitTarget || isSitOrCrouch ? 1.65 : 0.76);
+  const minWorldKnee = kneePole === -1 ? (explicitTarget || isSitOrCrouch ? -0.15 : -0.04) : -1.38;
+  const maxWorldKnee = kneePole === -1 ? (limits?.maxWorldKneeRad ?? (explicitTarget || isSitOrCrouch ? 1.85 : 1.32)) : 0.04;
   const clampedUp = Math.max(-maxLegUp, Math.min(maxLegUp, dUp));
   const liveUpAng = restUpperAng + clampedUp;
   const rawWorldLoAng = unwrapAngleNear(_ikLoAng, liveUpAng);
   const worldKneeBend = rawWorldLoAng - liveUpAng;
   const clampedWorldKnee = Math.max(minWorldKnee, Math.min(maxWorldKnee, worldKneeBend));
   const finalWorldLoAng = liveUpAng + clampedWorldKnee;
-  const dLo = unwrapAngleNear(finalWorldLoAng - restLowerAng, clampedUp);
+  let dLo = unwrapAngleNear(finalWorldLoAng - restLowerAng, clampedUp);
 
   if (clampedUp !== dUp || Math.abs(clampedWorldKnee - worldKneeBend) > 1e-7) {
     dUp = clampedUp;
@@ -1237,14 +1603,80 @@ function solveReverseFootLegIntoScratch(
   let liveToeX = liveBallX + (tOffX * cToe - tOffY * sToe);
   let liveToeY = liveBallY + (tOffX * sToe + tOffY * cToe);
 
-  // Strict floor non-penetration guard during grounded stance / push-off
+  // Strict floor non-penetration guard during grounded stance / push-off (Post-Floor-Clamp 2-Bone Leg IK Re-Solve)
   if (!explicitTarget && clampedLift < 0.02) {
     const pen = Math.max(0, liveBallY - soleBaseY, liveToeY - soleBaseY);
     if (pen > 1e-4) {
-      endY -= pen;
-      liveBallY -= pen;
-      liveToeY -= pen;
+      ankleTargetY = Math.min(ankleTargetY - pen, soleBaseY - (soleRestY - anklePxY));
+      solveSafeTwoBoneIKIntoScratch(
+        liveHipX,
+        liveHipY,
+        ankleTargetX,
+        ankleTargetY,
+        effUpperLen,
+        effLowerLen,
+        kneePole,
+        restChordAng,
+        straightStanceRatio
+      );
+      dUp = unwrapAngleNear(_ikUpAng - restUpperAng, pelvisAng);
+      midX = _ikMidX;
+      midY = _ikMidY;
+      endX = _ikEndX;
+      endY = _ikEndY;
+      const clampedUp2 = Math.max(-maxLegUp, Math.min(maxLegUp, dUp));
+      const liveUpAng2 = restUpperAng + clampedUp2;
+      const rawWorldLoAng2 = unwrapAngleNear(_ikLoAng, liveUpAng2);
+      const worldKneeBend2 = rawWorldLoAng2 - liveUpAng2;
+      const clampedWorldKnee2 = Math.max(minWorldKnee, Math.min(maxWorldKnee, worldKneeBend2));
+      const finalWorldLoAng2 = liveUpAng2 + clampedWorldKnee2;
+      dLo = unwrapAngleNear(finalWorldLoAng2 - restLowerAng, clampedUp2);
+      if (clampedUp2 !== dUp || Math.abs(clampedWorldKnee2 - worldKneeBend2) > 1e-7) {
+        dUp = clampedUp2;
+        midX = liveHipX + Math.cos(liveUpAng2) * effUpperLen;
+        midY = liveHipY + Math.sin(liveUpAng2) * effUpperLen;
+        endX = midX + Math.cos(finalWorldLoAng2) * effLowerLen;
+        endY = midY + Math.sin(finalWorldLoAng2) * effLowerLen;
+      }
+
+      const rawFootUnwrapped2 = unwrapAngleNear(footDeltaAng, dLo);
+      const relAnkle2 = Math.max(-0.58, Math.min(0.62, rawFootUnwrapped2 - dLo));
+      footDeltaAng = dLo + relAnkle2;
+      if (footRoll < -0.01) {
+        const flatToe2 = unwrapAngleNear(0, footDeltaAng);
+        toeDeltaAng = footDeltaAng + Math.max(-0.39, Math.min(0, (flatToe2 - footDeltaAng) * footDirSign)) * footDirSign;
+      } else {
+        const rawToeUnwrapped2 = unwrapAngleNear(toeDeltaAng, footDeltaAng);
+        toeDeltaAng = footDeltaAng + Math.max(-0.32, Math.min(0.32, rawToeUnwrapped2 - footDeltaAng));
+      }
+
+      setBoneAffineTransform(upperIdx, hipPxX, hipPxY, liveHipX, liveHipY, dUp, limbScaleX, legStretch);
       setBoneAffineTransform(lowerIdx, kneePxX, kneePxY, midX, midY, dLo, limbScaleX, legStretch);
+
+      const cFoot2 = Math.cos(footDeltaAng);
+      const sFoot2 = Math.sin(footDeltaAng);
+      liveBallX = endX + (bOffX * cFoot2 - bOffY * sFoot2);
+      liveBallY = endY + (bOffX * sFoot2 + bOffY * cFoot2);
+
+      const cToe2 = Math.cos(toeDeltaAng);
+      const sToe2 = Math.sin(toeDeltaAng);
+      liveToeX = liveBallX + (tOffX * cToe2 - tOffY * sToe2);
+      liveToeY = liveBallY + (tOffX * sToe2 + tOffY * cToe2);
+
+      const pen2 = Math.max(0, liveBallY - soleBaseY, liveToeY - soleBaseY);
+      if (pen2 > 1e-4) {
+        const flatFoot = unwrapAngleNear(0, dLo);
+        if (Math.abs(flatFoot - dLo) <= 0.62) {
+          footDeltaAng = flatFoot;
+          toeDeltaAng = flatFoot;
+          const cf0 = Math.cos(footDeltaAng);
+          const sf0 = Math.sin(footDeltaAng);
+          liveBallX = endX + (bOffX * cf0 - bOffY * sf0);
+          liveBallY = endY + (bOffX * sf0 + bOffY * cf0);
+          liveToeX = liveBallX + (tOffX * cf0 - tOffY * sf0);
+          liveToeY = liveBallY + (tOffX * sf0 + tOffY * cf0);
+        }
+      }
     }
     if (liveToeY > liveBallY + 1e-4 && footRoll < -0.01) {
       toeDeltaAng = unwrapAngleNear(0, footDeltaAng);
@@ -1284,12 +1716,19 @@ export function evaluateConformingSkinnedMesh(
   anatomy: DrawingAnatomy,
   pose: ArticulatedCartoonPose,
   bounds: { x: number; y: number; w: number; h: number },
-  ikOverrides?: RiggedIKOverrides | null,
+  ikOverrides?: ExtendedRiggedIKOverrides | null,
   reusablePositions?: Float32Array,
-  skipCpuVertices = false
+  skipCpuVertices = false,
+  stage3Face?: Stage3FaceSkinParams | null,
+  poseLimits?: ArticulatedPoseLimits | null,
+  propArmState?: DynamicPropArmState | null
 ): EvaluatedSkinnedPose {
   const slot = _posePool[_poolCursor];
   _poolCursor = (_poolCursor + 1) & (POOL_SIZE - 1);
+
+  const limits = poseLimits ?? ikOverrides?.limits ?? null;
+  const effPropArmState = propArmState ?? ikOverrides?.propArmState ?? null;
+  const worldSpaceIk = Boolean(limits?.worldSpaceIk ?? ikOverrides?.worldSpaceIk);
 
   const W = Number.isFinite(bounds.w) && bounds.w > 0 ? bounds.w : 1;
   const H = Number.isFinite(bounds.h) && bounds.h > 0 ? bounds.h : 1;
@@ -1299,8 +1738,17 @@ export function evaluateConformingSkinnedMesh(
   const hasV3Bones = bones.length >= SKIN_BONE_COUNT;
   const facingLeft = pose.facing < 0;
 
-  const sqY = Math.max(0.88, Math.min(1.14, Number.isFinite(pose.squashY) ? pose.squashY : 1));
-  const sqX = 1 / Math.sqrt(sqY);
+  const minSqY = limits?.squashLimits?.[0] ?? SQUASH_SPEC.MIN_Y;
+  const maxSqY = limits?.squashLimits?.[1] ?? SQUASH_SPEC.MAX_Y;
+  const widthExp = limits?.squashVolumeExp !== undefined ? -limits.squashVolumeExp : SQUASH_SPEC.WIDTH_EXPONENT;
+  const sqY = Math.max(
+    minSqY,
+    Math.min(maxSqY, Number.isFinite(pose.squashY) ? pose.squashY : 1)
+  );
+  const spineSqY = 1 + (sqY - 1) * SQUASH_SPEC.SPINE_GRADE;
+  const spineSqX = Math.pow(spineSqY, widthExp);
+  const clavSqY = 1 + (sqY - 1) * SQUASH_SPEC.CLAVICLE_GRADE;
+  const clavSqX = Math.pow(clavSqY, widthExp);
 
   const groundY = by + anatomy.groundV * H;
   const legRestH = Math.max(20, (anatomy.groundV - anatomy.hipV) * H);
@@ -1320,9 +1768,16 @@ export function evaluateConformingSkinnedMesh(
     const supportU = (footLX * wStanceL + footRX * wStanceR) / wStanceSum;
     stanceBalanceShiftPx = (supportU - centerU) * W * 0.28 * Math.abs(wStanceL - wStanceR);
   }
-  const hasAsymmetricProp = mesh.leftHasRigidProp !== mesh.rightHasRigidProp;
-  const propCounterLean = hasAsymmetricProp ? (mesh.leftHasRigidProp ? 0.045 : -0.045) : 0;
-  const propCounterShiftPx = hasAsymmetricProp ? (mesh.leftHasRigidProp ? 0.008 : -0.008) * W : 0;
+  const attachL = Math.max(
+    0,
+    Math.min(1, effPropArmState?.leftAttachAlpha ?? (mesh.leftHasRigidProp ? 1 : 0))
+  );
+  const attachR = Math.max(
+    0,
+    Math.min(1, effPropArmState?.rightAttachAlpha ?? (mesh.rightHasRigidProp ? 1 : 0))
+  );
+  const propCounterLean = (attachL - attachR) * 0.045;
+  const propCounterShiftPx = (attachL - attachR) * 0.008 * W;
 
   const pelvisX =
     pelvisRestX +
@@ -1331,12 +1786,14 @@ export function evaluateConformingSkinnedMesh(
     propCounterShiftPx;
   const pelvisY =
     groundY -
-    legRestH * (1 - (1 - sqY) * 0.28) -
-    (Number.isFinite(pose.hipLiftY) ? pose.hipLiftY : 0) * H;
+    legRestH * (0.48 + 0.52 * sqY) -
+    (Number.isFinite(pose.hipLiftY) ? pose.hipLiftY : 0) * H +
+    (limits?.pelvisDropOffsetPx ?? 0);
 
+  const maxTorso = limits?.maxTorsoRad ?? 0.85;
   const torsoAng = Math.max(
-    -0.30,
-    Math.min(0.30, (facingLeft ? -pose.torsoLeanRad : pose.torsoLeanRad) + propCounterLean)
+    -maxTorso,
+    Math.min(maxTorso, (facingLeft ? -pose.torsoLeanRad : pose.torsoLeanRad) + propCounterLean)
   );
   const chestCounter = Math.max(-0.18, Math.min(0.18, facingLeft ? -pose.chestCounterRad : pose.chestCounterRad));
   const headTiltLocal = Math.max(-0.36, Math.min(0.36, facingLeft ? -pose.headTiltRad : pose.headTiltRad));
@@ -1357,7 +1814,7 @@ export function evaluateConformingSkinnedMesh(
   const chestAng = unwrapAngleNear(torsoAng + chestCounter * 0.58, lumbarAng);
   const neckAng = unwrapAngleNear(chestAng * 0.62 + headTiltLocal * 0.35, chestAng);
 
-  setBoneAffineTransform(0, pelvisRestPxX, pelvisRestPxY, pelvisX, pelvisY, pelvisAng, sqX, sqY);
+  setBoneAffineTransform(0, pelvisRestPxX, pelvisRestPxY, pelvisX, pelvisY, pelvisAng, spineSqX, spineSqY);
 
   let liveLumbarStartX = 0;
   let liveLumbarStartY = 0;
@@ -1366,7 +1823,7 @@ export function evaluateConformingSkinnedMesh(
   if (hasV3Bones) {
     liveLumbarStartX = evalBoneWorldX(0, bones[11].start.x, bones[11].start.y, W, H);
     liveLumbarStartY = evalBoneWorldY(0, bones[11].start.x, bones[11].start.y, W, H);
-    setBoneAffineTransform(11, lumbarStartPxX, lumbarStartPxY, liveLumbarStartX, liveLumbarStartY, lumbarAng, sqX, sqY);
+    setBoneAffineTransform(11, lumbarStartPxX, lumbarStartPxY, liveLumbarStartX, liveLumbarStartY, lumbarAng, spineSqX, spineSqY);
     liveMidSpineX = evalBoneWorldX(11, bones[11].end.x, bones[11].end.y, W, H);
     liveMidSpineY = evalBoneWorldY(11, bones[11].end.x, bones[11].end.y, W, H);
   } else {
@@ -1374,7 +1831,7 @@ export function evaluateConformingSkinnedMesh(
     liveMidSpineY = evalBoneWorldY(0, bones[0].end.x, bones[0].end.y, W, H);
   }
 
-  setBoneAffineTransform(1, chestStartPxX, chestStartPxY, liveMidSpineX, liveMidSpineY, chestAng, sqX, sqY);
+  setBoneAffineTransform(1, chestStartPxX, chestStartPxY, liveMidSpineX, liveMidSpineY, chestAng, spineSqX, spineSqY);
 
   let liveNeckBaseX = 0;
   let liveNeckBaseY = 0;
@@ -1383,7 +1840,7 @@ export function evaluateConformingSkinnedMesh(
   if (hasV3Bones) {
     liveNeckBaseX = evalBoneWorldX(1, bones[12].start.x, bones[12].start.y, W, H);
     liveNeckBaseY = evalBoneWorldY(1, bones[12].start.x, bones[12].start.y, W, H);
-    setBoneAffineTransform(12, bones[12].start.x * W, bones[12].start.y * H, liveNeckBaseX, liveNeckBaseY, neckAng, sqX, sqY);
+    setBoneAffineTransform(12, bones[12].start.x * W, bones[12].start.y * H, liveNeckBaseX, liveNeckBaseY, neckAng, spineSqX, spineSqY);
     liveNeckX = evalBoneWorldX(12, bones[12].end.x, bones[12].end.y, W, H);
     liveNeckY = evalBoneWorldY(12, bones[12].end.x, bones[12].end.y, W, H);
   } else {
@@ -1392,7 +1849,7 @@ export function evaluateConformingSkinnedMesh(
   }
   const torsoLen = Math.max(12, Math.hypot(liveNeckX - pelvisX, liveNeckY - pelvisY));
 
-  // ---- 2. RIGID HEAD BONE (2: head) LOCKED TO LIVE NECK ----
+  // ---- 2. RIGID HEAD BONE (2: head) LOCKED TO LIVE NECK (FR-04: strictly (1,1) when p_collar active / conforming facial mesh) ----
   const headTotalRot = unwrapAngleNear(headTiltLocal + chestAng * 0.36, neckAng);
   const headOffX = ikOverrides?.headOffset
     ? facingLeft
@@ -1402,7 +1859,30 @@ export function evaluateConformingSkinnedMesh(
   const headOffY = ikOverrides?.headOffset ? ikOverrides.headOffset.y : 0;
   const liveHeadPivotX = liveNeckX + headTurnLocal * W * 0.012 + headOffX;
   const liveHeadPivotY = liveNeckY + Math.max(-2.4, Math.min(2.4, pose.headLagY * H * 0.25)) + headOffY;
-  setBoneAffineTransform(2, neckRestPxX, neckRestPxY, liveHeadPivotX, liveHeadPivotY, headTotalRot, 1, 1);
+  const isConformingFacialMesh = Boolean(
+    (mesh.headVertexCount && mesh.headVertexCount > 0) ||
+      mesh.facialProfile ||
+      mesh.faceMetaUint16
+  );
+  const effStage3 = stage3Face?.faceRuntime ?? stage3Face ?? null;
+  const pCollarActive = Boolean(
+    effStage3?.cranialSquashActive ||
+      (effStage3?.facialFrameBlockF32 && effStage3.facialFrameBlockF32.length >= 88) ||
+      (effStage3?.facialFrameScratch && effStage3.facialFrameScratch.length >= 88) ||
+      isConformingFacialMesh
+  );
+  const headGradeSqY = pCollarActive ? 1 : 1 + (sqY - 1) * SQUASH_SPEC.HEAD_GRADE;
+  const headGradeSqX = pCollarActive ? 1 : Math.pow(headGradeSqY, widthExp);
+  setBoneAffineTransform(
+    2,
+    neckRestPxX,
+    neckRestPxY,
+    liveHeadPivotX,
+    liveHeadPivotY,
+    headTotalRot,
+    headGradeSqX,
+    headGradeSqY
+  );
 
   const ch = Math.cos(headTotalRot);
   const sh = Math.sin(headTotalRot);
@@ -1416,6 +1896,8 @@ export function evaluateConformingSkinnedMesh(
   slot.headLiveY = liveHeadPivotY;
   slot.headCos = ch;
   slot.headSin = sh;
+  slot.headScaleX = headGradeSqX;
+  slot.headScaleY = headGradeSqY;
   slot.headW = W;
   slot.headH = H;
   slot.faceParallaxAmp = faceParallaxAmp;
@@ -1425,11 +1907,35 @@ export function evaluateConformingSkinnedMesh(
   slot.headEndV = anatomy.headEndV;
 
   // ---- 3. CLAVICLES (13, 15) + SHOULDER & HIP SOCKETS ----
+  let liveChestTopLX = 0;
+  let liveChestTopLY = 0;
+  let liveChestTopRX = 0;
+  let liveChestTopRY = 0;
+  let liveShLYBase: number;
+  let liveShRYBase: number;
+  if (hasV3Bones) {
+    liveChestTopLX = evalBoneWorldX(1, bones[13].start.x, bones[13].start.y, W, H);
+    liveChestTopLY = evalBoneWorldY(1, bones[13].start.x, bones[13].start.y, W, H);
+    liveChestTopRX = evalBoneWorldX(1, bones[15].start.x, bones[15].start.y, W, H);
+    liveChestTopRY = evalBoneWorldY(1, bones[15].start.x, bones[15].start.y, W, H);
+    const cChest = Math.cos(chestAng);
+    const sChest = Math.sin(chestAng);
+    const clavLDx = (bones[13].end.x - bones[13].start.x) * W * clavSqX;
+    const clavLDy = (bones[13].end.y - bones[13].start.y) * H * clavSqY;
+    const clavRDx = (bones[15].end.x - bones[15].start.x) * W * clavSqX;
+    const clavRDy = (bones[15].end.y - bones[15].start.y) * H * clavSqY;
+    liveShLYBase = liveChestTopLY + clavLDx * sChest + clavLDy * cChest;
+    liveShRYBase = liveChestTopRY + clavRDx * sChest + clavRDy * cChest;
+  } else {
+    liveShLYBase = evalBoneWorldY(1, bones[3].start.x, bones[3].start.y, W, H);
+    liveShRYBase = evalBoneWorldY(1, bones[5].start.x, bones[5].start.y, W, H);
+  }
+
   const ikLiftL = ikOverrides?.handLeft
-    ? Math.max(0, Math.min(0.22, ((by + bones[3].start.y * H) - ikOverrides.handLeft.y) / Math.max(28, H * 0.45) * 0.22))
+    ? Math.max(0, Math.min(0.22, ((liveShLYBase - ikOverrides.handLeft.y) / Math.max(28, H * 0.45)) * 0.22))
     : 0;
   const ikLiftR = ikOverrides?.handRight
-    ? Math.max(0, Math.min(0.22, ((by + bones[5].start.y * H) - ikOverrides.handRight.y) / Math.max(28, H * 0.45) * 0.22))
+    ? Math.max(0, Math.min(0.22, ((liveShRYBase - ikOverrides.handRight.y) / Math.max(28, H * 0.45)) * 0.22))
     : 0;
   const shrugL = Math.max(-0.14, Math.min(0.26, (pose.shoulderShrugL ?? 0) * 0.12 + pose.leftArmAngle * 0.03 + ikLiftL));
   const shrugR = Math.max(-0.14, Math.min(0.26, (pose.shoulderShrugR ?? 0) * 0.12 + pose.rightArmAngle * 0.03 + ikLiftR));
@@ -1437,30 +1943,22 @@ export function evaluateConformingSkinnedMesh(
   const clavLAng = unwrapAngleNear(chestAng + shrugL, chestAng);
   const clavRAng = unwrapAngleNear(chestAng - shrugR, chestAng);
 
-  let liveChestTopLX = 0;
-  let liveChestTopLY = 0;
-  let liveChestTopRX = 0;
-  let liveChestTopRY = 0;
   let liveShLX: number;
   let liveShLY: number;
   let liveShRX: number;
   let liveShRY: number;
   if (hasV3Bones) {
-    liveChestTopLX = evalBoneWorldX(1, bones[13].start.x, bones[13].start.y, W, H);
-    liveChestTopLY = evalBoneWorldY(1, bones[13].start.x, bones[13].start.y, W, H);
-    liveChestTopRX = evalBoneWorldX(1, bones[15].start.x, bones[15].start.y, W, H);
-    liveChestTopRY = evalBoneWorldY(1, bones[15].start.x, bones[15].start.y, W, H);
-    setBoneAffineTransform(13, bones[13].start.x * W, bones[13].start.y * H, liveChestTopLX, liveChestTopLY, clavLAng, sqX, sqY);
-    setBoneAffineTransform(15, bones[15].start.x * W, bones[15].start.y * H, liveChestTopRX, liveChestTopRY, clavRAng, sqX, sqY);
+    setBoneAffineTransform(13, bones[13].start.x * W, bones[13].start.y * H, liveChestTopLX, liveChestTopLY, clavLAng, clavSqX, clavSqY);
+    setBoneAffineTransform(15, bones[15].start.x * W, bones[15].start.y * H, liveChestTopRX, liveChestTopRY, clavRAng, clavSqX, clavSqY);
     liveShLX = evalBoneWorldX(13, bones[13].end.x, bones[13].end.y, W, H);
     liveShLY = evalBoneWorldY(13, bones[13].end.x, bones[13].end.y, W, H);
     liveShRX = evalBoneWorldX(15, bones[15].end.x, bones[15].end.y, W, H);
     liveShRY = evalBoneWorldY(15, bones[15].end.x, bones[15].end.y, W, H);
   } else {
     liveShLX = evalBoneWorldX(1, bones[3].start.x, bones[3].start.y, W, H);
-    liveShLY = evalBoneWorldY(1, bones[3].start.x, bones[3].start.y, W, H);
+    liveShLY = liveShLYBase;
     liveShRX = evalBoneWorldX(1, bones[5].start.x, bones[5].start.y, W, H);
-    liveShRY = evalBoneWorldY(1, bones[5].start.x, bones[5].start.y, W, H);
+    liveShRY = liveShRYBase;
   }
   const liveHipLX = evalBoneWorldX(0, bones[7].start.x, bones[7].start.y, W, H);
   const liveHipLY = evalBoneWorldY(0, bones[7].start.x, bones[7].start.y, W, H);
@@ -1475,19 +1973,21 @@ export function evaluateConformingSkinnedMesh(
   let leftOverheadWave = false;
   let rightOverheadWave = false;
 
+  const hasPropL = attachL > 0.5;
+  const hasPropR = attachR > 0.5;
   const gesture = pose.gestureMode ?? 'none';
   if (gesture === 'handsUp' || gesture === 'surprise') {
-    if (!mesh.leftHasRigidProp) leftOverheadWave = true;
-    if (!mesh.rightHasRigidProp) rightOverheadWave = true;
+    if (!hasPropL) leftOverheadWave = true;
+    if (!hasPropR) rightOverheadWave = true;
   } else if (gesture === 'wave') {
-    if (mesh.rightHasRigidProp && !mesh.leftHasRigidProp) {
+    if (hasPropR && !hasPropL) {
       leftOverheadWave = true;
       if (Math.abs(pose.rightArmAngle) > Math.abs(pose.leftArmAngle)) {
         effLeftArmAngle = pose.rightArmAngle;
         effLeftArmLag = pose.rightArmLag;
       }
       effRightArmAngle = Math.min(0.28, pose.rightArmAngle * 0.25);
-    } else if (mesh.leftHasRigidProp && !mesh.rightHasRigidProp) {
+    } else if (hasPropL && !hasPropR) {
       rightOverheadWave = true;
       if (Math.abs(pose.leftArmAngle) > Math.abs(pose.rightArmAngle)) {
         effRightArmAngle = pose.leftArmAngle;
@@ -1504,14 +2004,14 @@ export function evaluateConformingSkinnedMesh(
       Math.max(Math.abs(pose.leftLegStride), Math.abs(pose.rightLegStride)) > 0.45 &&
       pose.leftArmAngle * pose.rightArmAngle < -0.2;
     if (!isOppositeArmSprint) {
-      if (mesh.rightHasRigidProp && !mesh.leftHasRigidProp && pose.rightArmAngle >= 0.85) {
+      if (hasPropR && !hasPropL && pose.rightArmAngle >= 0.85) {
         leftOverheadWave = true;
         if (pose.leftArmAngle < 0.85) {
           effLeftArmAngle = pose.rightArmAngle;
           effLeftArmLag = pose.rightArmLag;
         }
         effRightArmAngle = Math.min(0.32, pose.rightArmAngle * 0.3);
-      } else if (mesh.leftHasRigidProp && !mesh.rightHasRigidProp && pose.leftArmAngle >= 0.85) {
+      } else if (hasPropL && !hasPropR && pose.leftArmAngle >= 0.85) {
         rightOverheadWave = true;
         if (pose.rightArmAngle < 0.85) {
           effRightArmAngle = pose.leftArmAngle;
@@ -1519,8 +2019,8 @@ export function evaluateConformingSkinnedMesh(
         }
         effLeftArmAngle = Math.min(0.32, pose.leftArmAngle * 0.3);
       } else {
-        if (pose.leftArmAngle >= 0.85 && !mesh.leftHasRigidProp) leftOverheadWave = true;
-        if (pose.rightArmAngle >= 0.85 && !mesh.rightHasRigidProp) rightOverheadWave = true;
+        if (pose.leftArmAngle >= 0.85 && !hasPropL) leftOverheadWave = true;
+        if (pose.rightArmAngle >= 0.85 && !hasPropR) rightOverheadWave = true;
       }
     }
   }
@@ -1545,7 +2045,10 @@ export function evaluateConformingSkinnedMesh(
     true,
     mesh.leftHasRigidProp,
     leftOverheadWave,
-    ikOverrides?.handLeft
+    ikOverrides?.handLeft,
+    sqY,
+    worldSpaceIk,
+    attachL
   );
   const armLRootX = _armRootX, armLRootY = _armRootY;
   const armLMidX = _armMidX, armLMidY = _armMidY;
@@ -1573,7 +2076,10 @@ export function evaluateConformingSkinnedMesh(
     false,
     mesh.rightHasRigidProp,
     rightOverheadWave,
-    ikOverrides?.handRight
+    ikOverrides?.handRight,
+    sqY,
+    worldSpaceIk,
+    attachR
   );
   const armRRootX = _armRootX, armRRootY = _armRootY;
   const armRMidX = _armMidX, armRMidY = _armMidY;
@@ -1608,7 +2114,10 @@ export function evaluateConformingSkinnedMesh(
     pose.leftLegStride,
     pose.leftFootLift,
     pose.leftFootRoll,
-    ikOverrides?.footLeft
+    ikOverrides?.footLeft,
+    limits,
+    limits?.worldFootPinL,
+    worldSpaceIk
   );
   const legLRootX = _legRootX, legLRootY = _legRootY;
   const legLMidX = _legMidX, legLMidY = _legMidY;
@@ -1645,7 +2154,10 @@ export function evaluateConformingSkinnedMesh(
     pose.rightLegStride,
     pose.rightFootLift,
     pose.rightFootRoll,
-    ikOverrides?.footRight
+    ikOverrides?.footRight,
+    limits,
+    limits?.worldFootPinR,
+    worldSpaceIk
   );
   const legRRootX = _legRootX, legRRootY = _legRootY;
   const legRMidX = _legMidX, legRMidY = _legMidY;
@@ -1677,6 +2189,19 @@ export function evaluateConformingSkinnedMesh(
     gb.unwrappedRotRad = _rotRad[b];
     gb.sx = _sx[b];
     gb.sy = _sy[b];
+    gb.restOx = _restOx[b];
+    gb.restOy = _restOy[b];
+    gb.pxx = undefined;
+    gb.pxy = undefined;
+    gb.pyy = undefined;
+    decomposeBonePolarShear2D(gb, _rotRad[b], _psScratch);
+    gb.pxx = _psScratch.pxx;
+    gb.pxy = _psScratch.pxy;
+    gb.pyy = _psScratch.pyy;
+    gb.unwrappedRotRad = _psScratch.theta;
+    gb.rotRad = _psScratch.theta;
+    gb.restOx = _psScratch.restOx;
+    gb.restOy = _psScratch.restOy;
   }
 
   // ---- 7. UNWRAPPED so(2) + POSITIVE POLAR CoR VERTEX SKINNING (0.000000 px parity & continuity!) ----
@@ -1709,12 +2234,72 @@ export function evaluateConformingSkinnedMesh(
     const restUV = mesh.restUV;
     const bIdx = mesh.boneIndices;
     const bW = mesh.boneWeights;
+    const bIdx2 = mesh.boneIndices2;
+    const bW2 = mesh.boneWeights2;
+    const hasK8 = Boolean(bIdx2 && bW2 && bIdx2.length >= vCount * 4 && bW2.length >= vCount * 4);
     const corUV = mesh.corUV;
     const hasCor = Boolean(corUV && corUV.length >= vCount * 2);
     const shLPivX = bones[3].start.x * W;
     const shLPivY = bones[3].start.y * H;
     const shRPivX = bones[5].start.x * W;
     const shRPivY = bones[5].start.y * H;
+
+    const useStage3Unified = Boolean(effStage3);
+    const f32 = effStage3?.facialFrameBlockF32 ?? effStage3?.facialFrameScratch ?? null;
+    const hasF32 = Boolean(f32 && f32.length >= 112);
+    const faceMeta = mesh.faceMetaUint16;
+    const hasFaceMeta = Boolean(faceMeta && faceMeta.length >= vCount * 2);
+    const psdData = mesh.psdDataFloat32;
+    const hasPsdData = Boolean(psdData && psdData.length >= vCount * 4);
+
+    if (useStage3Unified) {
+      for (let b = 0; b < activeBoneCount; b++) {
+        const gb = gpuBones[b];
+        _boneThetaTmp[b] = gb.unwrappedRotRad ?? gb.rotRad;
+      }
+
+      const sxHeadVal = effStage3?.sxHead ?? (hasF32 ? f32![86] : 1);
+      const syHeadVal = effStage3?.syHead ?? (hasF32 ? f32![87] : 1);
+      const psiEffVal = effStage3?.psiEffRad ?? (hasF32 ? f32![88] : 0);
+      const isMech = Boolean(effStage3?.isRigidMechanical ?? mesh.isRigidMechanical);
+      const hasWrap = Boolean(
+        effStage3?.hasSingleViewWrap ?? Math.abs(psiEffVal) > 1e-4
+      );
+      _stage3Params.drawW = W;
+      _stage3Params.drawH = H;
+      _stage3Params.bones = gpuBones;
+      _stage3Params.morphWeights = effStage3?.morphWeights ?? f32;
+      _stage3Params.cpuBasisTable =
+        effStage3?.cpuBasisTable ?? effStage3?.faceMorphBank?.cpuBasisTable ?? null;
+      _stage3Params.isRigidMechanical = isMech;
+      _stage3Params.cranialSquashActive = Boolean(
+        effStage3?.cranialSquashActive ??
+          (!isMech && (Math.abs(sxHeadVal - 1) > 1e-6 || Math.abs(syHeadVal - 1) > 1e-6))
+      );
+      _stage3Params.collarU = effStage3?.collarU ?? (hasF32 ? f32![84] : 0.5);
+      _stage3Params.collarV =
+        effStage3?.collarV ??
+        (hasF32 ? f32![85] : effStage3?.faceMorphBank?.collarV ?? 0.35);
+      _stage3Params.headCenterV =
+        effStage3?.headCenterV ?? (hasF32 ? f32![92] : anatomy.headCenterY);
+      _stage3Params.headRadiusV = effStage3?.headRadiusV ?? (hasF32 ? f32![93] : 0.14);
+      _stage3Params.sxHead = sxHeadVal;
+      _stage3Params.syHead = syHeadVal;
+      _stage3Params.hasSingleViewWrap = hasWrap;
+      _stage3Params.psiEffRad = psiEffVal;
+      _stage3Params.wrapCenterU = effStage3?.wrapCenterU ?? (hasF32 ? f32![89] : 0.5);
+      _stage3Params.wrapCenterV =
+        effStage3?.wrapCenterV ?? (hasF32 ? f32![90] : anatomy.headCenterY);
+      _stage3Params.wrapRadiusU = effStage3?.wrapRadiusU ?? (hasF32 ? f32![91] : 0.25);
+      _stage3Params.wrapRadiusV = effStage3?.wrapRadiusV ?? (hasF32 ? f32![94] : 0.2);
+      _stage3Params.wrapDepthScale = effStage3?.wrapDepthScale ?? (hasF32 ? f32![95] : 1.0);
+      _stage3Params.untangleDeltaX = 0;
+      _stage3Params.untangleDeltaY = 0;
+    }
+
+    const applyStage3Parallax = useStage3Unified
+      ? (effStage3?.applyHeadParallax ?? !Boolean(_stage3Params.hasSingleViewWrap))
+      : true;
 
     for (let vi = 0; vi < vCount; vi++) {
       const u = restUV[vi * 2];
@@ -1740,26 +2325,85 @@ export function evaluateConformingSkinnedMesh(
         corY = _corShoulderScratch.y;
       }
 
-      evaluatePolarCoRPoint2D(
-        px,
-        py,
-        corX,
-        corY,
-        validCor,
-        gpuBones,
-        b0,
-        b1,
-        b2,
-        b3,
-        w0,
-        w1,
-        w2,
-        w3,
-        _corScratch
-      );
+      let localX: number;
+      let localY: number;
 
-      let localX = _corScratch.x;
-      let localY = _corScratch.y;
+      if (useStage3Unified) {
+        _stage3Params.restU = u;
+        _stage3Params.restV = v;
+        _stage3Params.hasValidCor = validCor;
+        _stage3Params.corPxX = corX;
+        _stage3Params.corPxY = corY;
+        _stage3Params.b0 = b0;
+        _stage3Params.b1 = b1;
+        _stage3Params.b2 = b2;
+        _stage3Params.b3 = b3;
+        _stage3Params.w0 = w0;
+        _stage3Params.w1 = w1;
+        _stage3Params.w2 = w2;
+        _stage3Params.w3 = w3;
+        if (hasK8) {
+          _stage3Params.b4 = bIdx2![o4];
+          _stage3Params.b5 = bIdx2![o4 + 1];
+          _stage3Params.b6 = bIdx2![o4 + 2];
+          _stage3Params.b7 = bIdx2![o4 + 3];
+          _stage3Params.w4 = bW2![o4];
+          _stage3Params.w5 = bW2![o4 + 1];
+          _stage3Params.w6 = bW2![o4 + 2];
+          _stage3Params.w7 = bW2![o4 + 3];
+        } else {
+          _stage3Params.w4 = 0;
+          _stage3Params.w5 = 0;
+          _stage3Params.w6 = 0;
+          _stage3Params.w7 = 0;
+        }
+        _stage3Params.headVertIdPlus1 = hasFaceMeta ? faceMeta![vi * 2] : 0;
+        _stage3Params.facePartRole = hasFaceMeta ? (faceMeta![vi * 2 + 1] & 7) : 0;
+
+        let bulgeScalar = 0;
+        if (hasPsdData && w0 > 1e-6 && w1 > 1e-6 && b0 < activeBoneCount && b1 < activeBoneCount) {
+          _stage3Params.rEdtIso = psdData![o4];
+          _stage3Params.signedBellWeight = psdData![o4 + 1];
+          _stage3Params.nPerpRestX = psdData![o4 + 2];
+          _stage3Params.nPerpRestY = psdData![o4 + 3];
+          const t0 = _boneThetaTmp[b0];
+          const t1 = unwrapAngleNear(_boneThetaTmp[b1], t0);
+          const pairBendRad = Math.abs(t1 - t0);
+          if (pairBendRad > 0.35) {
+            const tBend = Math.min(1, (pairBendRad - 0.35) / 1.45);
+            bulgeScalar = tBend * tBend * (3 - 2 * tBend);
+          }
+        } else {
+          _stage3Params.rEdtIso = 0;
+          _stage3Params.signedBellWeight = 0;
+        }
+        _stage3Params.bulgeScalar = bulgeScalar;
+        _stage3Params.scaleBarY = undefined;
+
+        evaluateStage3UnifiedPoint2D(_stage3Params, _stage3Out);
+        localX = _stage3Out.x;
+        localY = _stage3Out.y;
+      } else {
+        evaluatePolarCoRPoint2D(
+          px,
+          py,
+          corX,
+          corY,
+          validCor,
+          gpuBones,
+          b0,
+          b1,
+          b2,
+          b3,
+          w0,
+          w1,
+          w2,
+          w3,
+          _corScratch
+        );
+        localX = _corScratch.x;
+        localY = _corScratch.y;
+      }
 
       // Smooth shoulder-pivot Polar CoR blend during high overhead lifts (0.000000 px w0->1 boundary!)
       if (!validCor) {
@@ -1795,25 +2439,34 @@ export function evaluateConformingSkinnedMesh(
             const dqsMix = tHigh * tHigh * (3 - 2 * tHigh) * 0.62;
             const pivX = isLeftArm ? shLPivX : shRPivX;
             const pivY = isLeftArm ? shLPivY : shRPivY;
-            evaluatePolarCoRPoint2D(
-              px,
-              py,
-              pivX,
-              pivY,
-              true,
-              gpuBones,
-              b0,
-              b1,
-              b2,
-              b3,
-              w0,
-              w1,
-              w2,
-              w3,
-              _corShoulderScratch
-            );
-            localX = localX * (1 - dqsMix) + _corShoulderScratch.x * dqsMix;
-            localY = localY * (1 - dqsMix) + _corShoulderScratch.y * dqsMix;
+            if (useStage3Unified) {
+              _stage3Params.hasValidCor = true;
+              _stage3Params.corPxX = pivX;
+              _stage3Params.corPxY = pivY;
+              evaluateStage3UnifiedPoint2D(_stage3Params, _stage3ShOut);
+              localX = localX * (1 - dqsMix) + _stage3ShOut.x * dqsMix;
+              localY = localY * (1 - dqsMix) + _stage3ShOut.y * dqsMix;
+            } else {
+              evaluatePolarCoRPoint2D(
+                px,
+                py,
+                pivX,
+                pivY,
+                true,
+                gpuBones,
+                b0,
+                b1,
+                b2,
+                b3,
+                w0,
+                w1,
+                w2,
+                w3,
+                _corShoulderScratch
+              );
+              localX = localX * (1 - dqsMix) + _corShoulderScratch.x * dqsMix;
+              localY = localY * (1 - dqsMix) + _corShoulderScratch.y * dqsMix;
+            }
           }
         }
       }
@@ -1824,11 +2477,17 @@ export function evaluateConformingSkinnedMesh(
         (b1 === 2 ? w1 : 0) +
         (b2 === 2 ? w2 : 0) +
         (b3 === 2 ? w3 : 0);
-      if (headWt > 1e-5) {
-        if (hasFaceParallax && v >= anatomy.headCenterY - 0.08 && v <= anatomy.headEndV - 0.02) {
-          const rx = Math.abs(u - anatomy.headCenterX) / 0.16;
-          if (rx < 1) {
-            const depth = Math.sqrt(Math.max(0, 1 - rx * rx));
+      if (applyStage3Parallax && headWt > 1e-5) {
+        if (hasFaceParallax) {
+          const rx = Math.min(1, Math.abs(u - anatomy.headCenterX) / 0.22);
+          const ht = Math.max(0, Math.min(1, (rx - 0.25) / 0.75));
+          const hMask = (1 - ht * ht * (3 - 2 * ht)) * (1 - 0.35 * rx * rx);
+          const tt = Math.max(0, Math.min(1, (v - (anatomy.headCenterY - 0.13)) / 0.08));
+          const vTop = tt * tt * (3 - 2 * tt);
+          const tb = Math.max(0, Math.min(1, (v - (anatomy.headEndV - 0.055)) / 0.07));
+          const vBot = 1 - tb * tb * (3 - 2 * tb);
+          const depth = hMask * vTop * vBot;
+          if (depth > 1e-5) {
             const shift = faceParallaxAmp * depth * headWt;
             localX += shift * ch;
             localY += shift * sh;
@@ -1854,27 +2513,36 @@ export function evaluateConformingSkinnedMesh(
       if (outY > maxY) maxY = outY;
     }
 
-    const maxBulgeApplied = evaluateCreaseVolumeBulge2D(
-      mesh.creaseJointData,
-      gpuBones,
-      positions,
-      vCount,
-      W,
-      H,
-      bIdx,
-      restUV
-    );
+    const { maxHipBendRad, maxJointBendRad } = computeUntangleGateBends(gpuBones);
+    const runUntangleGate = shouldRunCreaseUntangle(maxHipBendRad, maxJointBendRad, sqY);
 
-    const didUntangle = untangleInvertedMeshTrianglesZeroGC(
-      mesh,
-      vCount,
-      restUV,
-      bW,
-      mesh.triangles,
-      positions,
-      W,
-      H
-    );
+    const maxBulgeApplied = useStage3Unified && hasPsdData
+      ? 1e-3
+      : runUntangleGate
+        ? evaluateCreaseVolumeBulge2D(
+            mesh.creaseJointData,
+            gpuBones,
+            positions,
+            vCount,
+            W,
+            H,
+            bIdx,
+            restUV
+          )
+        : 0;
+
+    const didUntangle = runUntangleGate
+      ? untangleInvertedMeshTrianglesZeroGC(
+          mesh,
+          vCount,
+          restUV,
+          bW,
+          mesh.triangles,
+          positions,
+          W,
+          H
+        )
+      : false;
 
     if (maxBulgeApplied > 1e-4 || didUntangle) {
       minX = Infinity;
@@ -1982,6 +2650,16 @@ export function evaluateConformingSkinnedMesh(
   slot.biomechanics.leftToePitchDeg = legLToePitchDeg;
   slot.biomechanics.rightToePitchDeg = legRToePitchDeg;
 
+  const hs = slot.handSockets;
+  setVec2World(hs.left.wristPos, armLWristX, armLWristY, facingLeft, pelvisX);
+  setVec2World(hs.left.tipPos, armLTipX, armLTipY, facingLeft, pelvisX);
+  hs.left.rotRad = facingLeft ? -armLDHand : armLDHand;
+  setVec2World(hs.right.wristPos, armRWristX, armRWristY, facingLeft, pelvisX);
+  setVec2World(hs.right.tipPos, armRTipX, armRTipY, facingLeft, pelvisX);
+  hs.right.rotRad = facingLeft ? -armRDHand : armRDHand;
+  hs.twoHandMid.x = (hs.left.tipPos.x + hs.right.tipPos.x) * 0.5;
+  hs.twoHandMid.y = (hs.left.tipPos.y + hs.right.tipPos.y) * 0.5;
+
   const res = slot.result;
   res.positions = positions;
   res.gpuBones = gpuBones;
@@ -1990,6 +2668,7 @@ export function evaluateConformingSkinnedMesh(
   res.pelvisY = pelvisY;
   res.torsoLen = torsoLen;
   res.liveBones = hasV3Bones ? slot.liveBonesFull : slot.liveBones11;
+  res.handSockets = hs;
   return res;
 }
 
@@ -2050,8 +2729,9 @@ export function evaluateArchetypeSilhouetteMesh(
   const bx = Number.isFinite(bounds.x) ? bounds.x : 0;
   const by = Number.isFinite(bounds.y) ? bounds.y : 0;
   const facingLeft = pose.facing < 0;
-  const sqY = Math.max(0.86, Math.min(1.16, pose.squashY));
-  const sqX = 1 / Math.sqrt(sqY);
+  const rawSqY = Number.isFinite(pose.squashY) ? pose.squashY : 1;
+  const sqY = Math.max(SQUASH_SPEC.MIN_Y, Math.min(SQUASH_SPEC.MAX_Y, rawSqY));
+  const sqX = Math.pow(sqY, SQUASH_SPEC.WIDTH_EXPONENT);
   const groundY = by + anatomy.groundV * H;
   const pelvisX = bx + anatomy.centerX * W + pose.hipShiftX * W;
   const pelvisY = by + anatomy.hipV * H - pose.hipLiftY * H;

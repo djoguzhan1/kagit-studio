@@ -231,7 +231,7 @@ export default function LayerReferenceRail({
       }
       addReference({
         id: makeId('ref'),
-        name: file.name.replace(/\.[^.]+$/, '') || 'Referans',
+        name: file.name.replace(/\.[^.]+$/, '') || t('refDefaultName'),
         blobKey,
         swatches,
       });

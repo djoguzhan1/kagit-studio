@@ -29,7 +29,34 @@ export interface WebGL2CapabilitySnapshot {
   softwareRenderer: boolean;
   maxSamples: number;
   maxTextureSize: number;
+  maxRenderbufferSize: number;
+  maxUniformBlockSize: number;
+  maxVertexUniformVectors: number;
+  hasFloatFbo: boolean;
+  hasHalfFloatFbo: boolean;
+  hasFloatLinear: boolean;
+  isAppleGpu: boolean;
   rendererString: string;
+}
+
+export interface DeviceTierResourceCaps {
+  readonly maxFboDim: number;
+  readonly fboColorFormat: 'rgba8' | 'rgba16f';
+  readonly level2MsaaSamples: number;
+  readonly maxCharTexDim: 512 | 768 | 1024;
+  readonly maxGpuCharacterHandles: 6 | 12 | 24;
+  readonly maxSourcePixelsCacheBytes: number;
+  readonly worldCacheSlots: 1 | 2 | 4;
+  readonly worldVramMaxSlots: 1 | 2 | 4;
+  readonly worldVramBytes: number;
+  readonly vfxPoolSlots: 2048;
+  readonly vfxMaxActiveParticles: 180 | 300 | 700;
+  readonly vfxExportMaxParticles: 500;
+  readonly vfxShaftResScale: 0.125 | 0.25;
+  readonly vfxShaftTaps: 12 | 16 | 24;
+  readonly vfxLocalPracticalLimit: 0 | 2 | 3;
+  readonly vfxShadowDim: 0 | 640 | 960;
+  readonly meshMaxVerts: 3500 | 5000 | 8000;
 }
 
 export interface DeviceRuntimeProfile {
@@ -41,6 +68,8 @@ export interface DeviceRuntimeProfile {
   particleScale: 0.5 | 0.65 | 0.75 | 1;
   reducedMotion: boolean;
   softwareRenderer: boolean;
+  isAppleGpu: boolean;
+  caps: DeviceTierResourceCaps;
   /** Lossless backend selector: WebGL2 hardware GPU vertex-skinning vs Zero-GC CPU scanline rasterizer */
   renderBackend: SkinnedRenderBackend;
   /** 21-bone skeleton, Reverse-Foot IK & zero-merge mesh are ALWAYS locked at 100% */
@@ -68,12 +97,20 @@ export const WEBGL2_RETRY_MAX_MS = 15_000;
 const PERF_PREF_KEY = 'kagit:perf-pref:v1';
 const SOFTWARE_GPU_REGEX =
   /swiftshader|llvmpipe|softpipe|software|microsoft basic render|mesa offscreen|angle.*warp/i;
+const APPLE_GPU_REGEX = /Apple\s+GPU|Apple\s+M\d/i;
 
 const NODE_HEADLESS_SNAPSHOT: WebGL2CapabilitySnapshot = Object.freeze({
   supported: false,
   softwareRenderer: false,
   maxSamples: 0,
   maxTextureSize: 0,
+  maxRenderbufferSize: 0,
+  maxUniformBlockSize: 0,
+  maxVertexUniformVectors: 0,
+  hasFloatFbo: false,
+  hasHalfFloatFbo: false,
+  hasFloatLinear: false,
+  isAppleGpu: false,
   rendererString: '',
 });
 
@@ -82,6 +119,13 @@ const TRANSIENT_CPU_FALLBACK_SNAPSHOT: WebGL2CapabilitySnapshot = Object.freeze(
   softwareRenderer: true,
   maxSamples: 0,
   maxTextureSize: 0,
+  maxRenderbufferSize: 0,
+  maxUniformBlockSize: 0,
+  maxVertexUniformVectors: 0,
+  hasFloatFbo: false,
+  hasHalfFloatFbo: false,
+  hasFloatLinear: false,
+  isAppleGpu: false,
   rendererString: '',
 });
 
@@ -112,6 +156,21 @@ export function savePerformancePref(pref: PerformancePref): void {
 export function isSoftwareGpuRendererString(renderer: string | null | undefined): boolean {
   if (!renderer) return false;
   return SOFTWARE_GPU_REGEX.test(renderer);
+}
+
+export function isAppleGpuRendererString(renderer: string | null | undefined): boolean {
+  if (!renderer) return false;
+  return APPLE_GPU_REGEX.test(renderer);
+}
+
+export function isMobileOrTouchTabletNav(
+  nav: Pick<Navigator, 'userAgent' | 'maxTouchPoints'> | null | undefined
+): boolean {
+  if (!nav) return false;
+  const ua = nav.userAgent ?? '';
+  if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return true;
+  if (/Macintosh/i.test(ua) && (nav.maxTouchPoints ?? 0) > 1) return true;
+  return false;
 }
 
 let cachedWebGL2Caps: WebGL2CapabilitySnapshot | null = null;
@@ -180,6 +239,13 @@ export function probeWebGL2Capabilities(): WebGL2CapabilitySnapshot {
       softwareRenderer: true,
       maxSamples: 0,
       maxTextureSize: 0,
+      maxRenderbufferSize: 0,
+      maxUniformBlockSize: 0,
+      maxVertexUniformVectors: 0,
+      hasFloatFbo: false,
+      hasHalfFloatFbo: false,
+      hasFloatLinear: false,
+      isAppleGpu: false,
       rendererString: '',
     };
     return cachedWebGL2Caps;
@@ -210,23 +276,50 @@ export function probeWebGL2Capabilities(): WebGL2CapabilitySnapshot {
       return TRANSIENT_CPU_FALLBACK_SNAPSHOT;
     }
 
-    const debugExt = gl.getExtension('WEBGL_debug_renderer_info');
-    const renderer = debugExt
-      ? String(gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) ?? '')
-      : String(gl.getParameter(gl.RENDERER) ?? '');
-    const maxSamples = Number(gl.getParameter(gl.MAX_SAMPLES) ?? 0) | 0;
-    const maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE) ?? 2048) | 0;
+    const getExtension = typeof gl.getExtension === 'function' ? gl.getExtension.bind(gl) : null;
+    const getParameter = typeof gl.getParameter === 'function' ? gl.getParameter.bind(gl) : null;
+
+    const debugExt = getExtension ? getExtension('WEBGL_debug_renderer_info') : null;
+    const renderer = getParameter
+      ? debugExt
+        ? String(getParameter(debugExt.UNMASKED_RENDERER_WEBGL) ?? '')
+        : String(getParameter(gl.RENDERER ?? 0x1f01) ?? '')
+      : '';
+    const maxSamples = getParameter
+      ? Number(getParameter(gl.MAX_SAMPLES ?? 0x8d57) ?? 0) | 0
+      : 0;
+    const rawMaxTextureSize = getParameter
+      ? Number(getParameter(gl.MAX_TEXTURE_SIZE ?? 0x0d33) ?? 2048) | 0
+      : 2048;
+    const rawMaxRbo = getParameter
+      ? Number(getParameter(gl.MAX_RENDERBUFFER_SIZE ?? 0x84e8) ?? 0) | 0
+      : 0;
+    const rawMaxUbo = getParameter
+      ? Number(getParameter(gl.MAX_UNIFORM_BLOCK_SIZE ?? 0x8a30) ?? 0) | 0
+      : 0;
+    const rawMaxVertVec = getParameter
+      ? Number(getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS ?? 0x8dfb) ?? 0) | 0
+      : 0;
+    const hasFloatFbo = Boolean(getExtension?.('EXT_color_buffer_float'));
+    const hasHalfFloatFbo = Boolean(getExtension?.('EXT_color_buffer_half_float'));
+    const hasFloatLinear = Boolean(getExtension?.('OES_texture_float_linear'));
     const lostDuringQuery = typeof gl.isContextLost === 'function' && gl.isContextLost();
 
-    const lose = gl.getExtension('WEBGL_lose_context');
+    const lose = getExtension ? getExtension('WEBGL_lose_context') : null;
     lose?.loseContext();
     c.width = 0;
     c.height = 0;
 
-    if (lostDuringQuery || maxTextureSize <= 0) {
+    if (lostDuringQuery || rawMaxTextureSize <= 0) {
       recordTransientProbeFailure();
       return TRANSIENT_CPU_FALLBACK_SNAPSHOT;
     }
+
+    const maxTextureSize = Math.max(1024, rawMaxTextureSize);
+    const maxRenderbufferSize =
+      rawMaxRbo > 0 ? Math.max(1024, rawMaxRbo) : Math.max(1024, maxTextureSize);
+    const maxUniformBlockSize = rawMaxUbo > 0 ? rawMaxUbo : 16_384;
+    const maxVertexUniformVectors = rawMaxVertVec > 0 ? rawMaxVertVec : 256;
 
     _probeFailCount = 0;
     _probeRetryAfterMs = 0;
@@ -234,7 +327,14 @@ export function probeWebGL2Capabilities(): WebGL2CapabilitySnapshot {
       supported: true,
       softwareRenderer: isSoftwareGpuRendererString(renderer),
       maxSamples: Math.max(0, maxSamples),
-      maxTextureSize: Math.max(1024, maxTextureSize),
+      maxTextureSize,
+      maxRenderbufferSize,
+      maxUniformBlockSize,
+      maxVertexUniformVectors,
+      hasFloatFbo,
+      hasHalfFloatFbo,
+      hasFloatLinear,
+      isAppleGpu: isAppleGpuRendererString(renderer),
       rendererString: renderer,
     };
     return cachedWebGL2Caps;
@@ -261,17 +361,93 @@ export function prefersReducedMotion(): boolean {
   }
 }
 
+export function resolveDeviceTierResourceCaps(
+  tier: DeviceTier,
+  caps?: WebGL2CapabilitySnapshot
+): DeviceTierResourceCaps {
+  const maxRbo = caps && caps.maxRenderbufferSize > 0 ? caps.maxRenderbufferSize : 0;
+  const maxTex = caps && caps.maxTextureSize > 0 ? caps.maxTextureSize : 0;
+
+  if (tier === 0) {
+    return Object.freeze({
+      maxFboDim: Math.min(1280, maxRbo || 1280, maxTex || 1280),
+      fboColorFormat: 'rgba8',
+      level2MsaaSamples: 0,
+      maxCharTexDim: 512,
+      maxGpuCharacterHandles: 6,
+      maxSourcePixelsCacheBytes: 24 * 1024 * 1024,
+      worldCacheSlots: 1,
+      worldVramMaxSlots: 1,
+      worldVramBytes: 16 * 1024 * 1024,
+      vfxPoolSlots: 2048,
+      vfxMaxActiveParticles: 180,
+      vfxExportMaxParticles: 500,
+      vfxShaftResScale: 0.125,
+      vfxShaftTaps: 12,
+      vfxLocalPracticalLimit: 0,
+      vfxShadowDim: 0,
+      meshMaxVerts: 3500,
+    });
+  }
+
+  if (tier === 1) {
+    return Object.freeze({
+      maxFboDim: Math.min(1536, maxRbo || 1536, maxTex || 1536),
+      fboColorFormat: 'rgba8',
+      level2MsaaSamples: Math.max(0, Math.min(2, caps?.maxSamples ?? 2)),
+      maxCharTexDim: 768,
+      maxGpuCharacterHandles: 12,
+      maxSourcePixelsCacheBytes: 48 * 1024 * 1024,
+      worldCacheSlots: 2,
+      worldVramMaxSlots: 2,
+      worldVramBytes: 36 * 1024 * 1024,
+      vfxPoolSlots: 2048,
+      vfxMaxActiveParticles: 300,
+      vfxExportMaxParticles: 500,
+      vfxShaftResScale: 0.25,
+      vfxShaftTaps: 16,
+      vfxLocalPracticalLimit: 2,
+      vfxShadowDim: 640,
+      meshMaxVerts: 5000,
+    });
+  }
+
+  return Object.freeze({
+    maxFboDim: Math.min(2048, maxRbo || 2048, maxTex || 2048),
+    fboColorFormat: caps?.hasFloatFbo ? 'rgba16f' : 'rgba8',
+    level2MsaaSamples: Math.max(0, Math.min(4, caps?.maxSamples ?? 4)),
+    maxCharTexDim: 1024,
+    maxGpuCharacterHandles: 24,
+    maxSourcePixelsCacheBytes: 128 * 1024 * 1024,
+    worldCacheSlots: 4,
+    worldVramMaxSlots: 4,
+    worldVramBytes: 96 * 1024 * 1024,
+    vfxPoolSlots: 2048,
+    vfxMaxActiveParticles: 700,
+    vfxExportMaxParticles: 500,
+    vfxShaftResScale: 0.25,
+    vfxShaftTaps: 24,
+    vfxLocalPracticalLimit: 3,
+    vfxShadowDim: 960,
+    meshMaxVerts: 8000,
+  });
+}
+
 export function profileForTier(
   tier: DeviceTier,
   meta: {
     reducedMotion: boolean;
     softwareRenderer: boolean;
     reason: DeviceRuntimeProfile['reason'];
+    isAppleGpu?: boolean;
+    caps?: WebGL2CapabilitySnapshot;
   }
 ): DeviceRuntimeProfile {
   const renderBackend: SkinnedRenderBackend = meta.softwareRenderer
     ? 'cpu-scanline'
     : 'webgl-gpu-skinning';
+  const isAppleGpu = Boolean(meta.isAppleGpu ?? meta.caps?.isAppleGpu);
+  const caps = resolveDeviceTierResourceCaps(tier, meta.caps);
 
   if (tier === 0) {
     const fps: 12 | 30 = meta.reducedMotion ? 12 : 30;
@@ -282,9 +458,13 @@ export function profileForTier(
       previewScale: 1,
       universeAnimated: false,
       particleScale: meta.softwareRenderer ? 0.65 : 0.5,
+      reducedMotion: meta.reducedMotion,
+      softwareRenderer: meta.softwareRenderer,
+      isAppleGpu,
+      caps,
       renderBackend,
       characterQualityLocked: true,
-      ...meta,
+      reason: meta.reason,
     };
   }
   if (tier === 1) {
@@ -295,9 +475,13 @@ export function profileForTier(
       previewScale: 1,
       universeAnimated: !meta.reducedMotion,
       particleScale: 0.75,
+      reducedMotion: meta.reducedMotion,
+      softwareRenderer: meta.softwareRenderer,
+      isAppleGpu,
+      caps,
       renderBackend,
       characterQualityLocked: true,
-      ...meta,
+      reason: meta.reason,
     };
   }
   return {
@@ -307,9 +491,13 @@ export function profileForTier(
     previewScale: 1,
     universeAnimated: !meta.reducedMotion,
     particleScale: 1,
+    reducedMotion: meta.reducedMotion,
+    softwareRenderer: meta.softwareRenderer,
+    isAppleGpu,
+    caps,
     renderBackend,
     characterQualityLocked: true,
-    ...meta,
+    reason: meta.reason,
   };
 }
 
@@ -320,16 +508,32 @@ export interface HardwareProbeInput {
   cores?: number;
   memoryGb?: number;
   mobileUa?: boolean;
+  isAppleGpu?: boolean;
+  maxTouchPoints?: number;
+  userAgent?: string;
+  caps?: WebGL2CapabilitySnapshot;
   throttledTierCap?: DeviceTier;
 }
 
 /** Pure deterministic tier resolver (100% unit-testable!) */
 export function resolveDeviceRuntimeProfile(input: HardwareProbeInput): DeviceRuntimeProfile {
+  const effectiveIsAppleGpu = Boolean(input.isAppleGpu ?? input.caps?.isAppleGpu);
+  const effectiveMobileUa = Boolean(
+    input.mobileUa ||
+      (input.userAgent &&
+        isMobileOrTouchTabletNav({
+          userAgent: input.userAgent,
+          maxTouchPoints: input.maxTouchPoints ?? 0,
+        }))
+  );
+
   if (input.pref === 'eco') {
     return profileForTier(0, {
       reducedMotion: input.reducedMotion,
       softwareRenderer: input.softwareRenderer,
       reason: 'user-eco',
+      isAppleGpu: effectiveIsAppleGpu,
+      caps: input.caps,
     });
   }
 
@@ -338,6 +542,37 @@ export function resolveDeviceRuntimeProfile(input: HardwareProbeInput): DeviceRu
       reducedMotion: true,
       softwareRenderer: input.softwareRenderer,
       reason: 'reduced-motion',
+      isAppleGpu: effectiveIsAppleGpu,
+      caps: input.caps,
+    });
+  }
+
+  // Apple mobile/iPadOS Jetsam protection MUST run BEFORE `pref === 'high'`
+  if (!input.softwareRenderer && effectiveMobileUa && effectiveIsAppleGpu) {
+    let tier: DeviceTier;
+    let reason: DeviceRuntimeProfile['reason'];
+    if (typeof input.memoryGb !== 'number' || input.memoryGb <= 4) {
+      tier = 0;
+      reason = 'low-hardware';
+    } else if (typeof input.cores === 'number' && input.cores <= 2) {
+      tier = 0;
+      reason = 'low-hardware';
+    } else {
+      tier = 1;
+      reason = input.pref === 'high' ? 'user-high' : 'low-hardware';
+    }
+
+    if (typeof input.throttledTierCap === 'number' && input.throttledTierCap < tier) {
+      tier = input.throttledTierCap;
+      reason = 'adaptive-throttle';
+    }
+
+    return profileForTier(tier, {
+      reducedMotion: false,
+      softwareRenderer: false,
+      reason,
+      isAppleGpu: effectiveIsAppleGpu,
+      caps: input.caps,
     });
   }
 
@@ -346,6 +581,8 @@ export function resolveDeviceRuntimeProfile(input: HardwareProbeInput): DeviceRu
       reducedMotion: false,
       softwareRenderer: input.softwareRenderer,
       reason: 'user-high',
+      isAppleGpu: effectiveIsAppleGpu,
+      caps: input.caps,
     });
   }
 
@@ -362,7 +599,7 @@ export function resolveDeviceRuntimeProfile(input: HardwareProbeInput): DeviceRu
     tier = 0;
     reason = 'low-hardware';
   } else if (
-    input.mobileUa ||
+    effectiveMobileUa ||
     (typeof input.memoryGb === 'number' && input.memoryGb <= 4) ||
     (typeof input.cores === 'number' && input.cores <= 4)
   ) {
@@ -379,6 +616,8 @@ export function resolveDeviceRuntimeProfile(input: HardwareProbeInput): DeviceRu
     reducedMotion: false,
     softwareRenderer: input.softwareRenderer,
     reason,
+    isAppleGpu: effectiveIsAppleGpu,
+    caps: input.caps,
   });
 }
 
@@ -394,15 +633,20 @@ export function getLiveDeviceProfile(
   const nav = typeof navigator !== 'undefined' ? navigator : null;
   const cores = nav?.hardwareConcurrency;
   const memoryGb = (nav as unknown as { deviceMemory?: number } | null)?.deviceMemory;
-  const mobileUa = nav ? /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent) : false;
+  const caps = probeWebGL2Capabilities();
+  const mobileUa = isMobileOrTouchTabletNav(nav);
 
   return resolveDeviceRuntimeProfile({
     pref,
     reducedMotion: prefersReducedMotion(),
-    softwareRenderer: probeSoftwareRenderer(),
+    softwareRenderer: caps.softwareRenderer,
     cores,
     memoryGb,
     mobileUa,
+    isAppleGpu: caps.isAppleGpu,
+    maxTouchPoints: nav?.maxTouchPoints,
+    userAgent: nav?.userAgent,
+    caps,
     throttledTierCap: dynamicTierCap,
   });
 }

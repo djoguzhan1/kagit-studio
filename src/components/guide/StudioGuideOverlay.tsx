@@ -520,7 +520,7 @@ export default function StudioGuideOverlay() {
         ref={cardRef}
         data-tour-card="true"
         style={{ left: cardX, top: cardY, width: cardW }}
-        className="fixed pointer-events-auto rounded-3xl bg-desk-surface/98 backdrop-blur-md border-2 border-ink-brass shadow-2xl p-3.5 sm:p-4 transition-all duration-200"
+        className="fixed pointer-events-auto rounded-3xl bg-desk-panel border-2 border-ink-brass shadow-2xl p-3.5 sm:p-4 transition-all duration-200"
       >
         <div className="flex items-start gap-2.5 sm:gap-3">
           <GuideMascotSvg

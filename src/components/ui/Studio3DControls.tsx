@@ -58,9 +58,9 @@ function useMechTilt(maxDeg = 10) {
 export function Clapperboard3DButton({
   title,
   subtitle,
-  sceneStamp = 'SAHNE 01',
+  sceneStamp,
   active = false,
-  activeBadge = 'AYAR',
+  activeBadge,
   settingsTitle,
   onClick,
   onSettingsClick,
@@ -77,6 +77,8 @@ export function Clapperboard3DButton({
   onHover?: () => void;
 }) {
   const t = useT();
+  const resolvedSceneStamp = sceneStamp ?? `${t('clapperTake')} 01`;
+  const resolvedActiveBadge = activeBadge ?? t('clapperOpen');
   const resolvedSettingsTitle = settingsTitle ?? t('sceneSettingsTitle');
   const { ref, onPointerMove, onPointerLeave } = useMechTilt(9);
   const [snapping, setSnapping] = useState(false);
@@ -119,8 +121,8 @@ export function Clapperboard3DButton({
               <div className="min-w-0 pr-12">
                 <div className="flex items-center gap-2 font-mono text-[11px] tracking-wider uppercase text-ink-brass font-bold">
                   <span className="hardware-led" data-on="vermilion" />
-                  <span className="truncate">{sceneStamp}</span>
-                  {active && <span className="text-desk-text/80">· {activeBadge}</span>}
+                  <span className="truncate">{resolvedSceneStamp}</span>
+                  {active && <span className="text-desk-text/80">· {resolvedActiveBadge}</span>}
                 </div>
                 <div className="text-[16px] font-extrabold tracking-tight mt-0.5 text-desk-text">
                   {title}
@@ -266,7 +268,7 @@ export function ShutterLens3DButton({
 export function Marionette3DButton({
   title,
   subtitle,
-  badge = '10 SN CANLANDIR',
+  badge,
   compact = false,
   onClick,
   onHover,
@@ -278,6 +280,8 @@ export function Marionette3DButton({
   onClick: () => void;
   onHover?: () => void;
 }) {
+  const t = useT();
+  const resolvedBadge = badge ?? t('puppetCardTag');
   const { ref, onPointerMove, onPointerLeave } = useMechTilt(10);
 
   const marionetteSvg = (
@@ -323,7 +327,7 @@ export function Marionette3DButton({
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-ink-brass font-bold">
                 <span className="w-1.5 h-1.5 rounded-full bg-ink-emerald shrink-0" />
-                <span className="truncate">{badge}</span>
+                <span className="truncate">{resolvedBadge}</span>
               </div>
               <div className={`${compact ? 'text-[14px]' : 'text-sm'} font-extrabold tracking-tight mt-1 text-desk-text leading-snug`}>
                 {title}

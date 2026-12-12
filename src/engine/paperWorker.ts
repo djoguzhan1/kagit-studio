@@ -770,6 +770,13 @@ export function processPaperScan(params: PaperProcessParams): {
       const linearAlpha = clamp01((signal / 0.26) * strengthGain);
       const alphaNorm = clamp01(linearAlpha * (1.12 - 0.12 * linearAlpha));
       const alpha = Math.round(alphaNorm * 255);
+      if (params.transparentBg && alpha === 0) {
+        out[oi] = 0;
+        out[oi + 1] = 0;
+        out[oi + 2] = 0;
+        out[oi + 3] = 0;
+        continue;
+      }
 
       sumX += x * alphaNorm;
       sumY += y * alphaNorm;
@@ -781,9 +788,24 @@ export function processPaperScan(params: PaperProcessParams): {
         const ng = Math.min(255, Math.max(0, Math.round(g * normFactor)));
         const nb = Math.min(255, Math.max(0, Math.round(b * normFactor)));
         if (params.transparentBg) {
-          out[oi] = nr;
-          out[oi + 1] = ng;
-          out[oi + 2] = nb;
+          let ur = nr;
+          let ug = ng;
+          let ub = nb;
+          if (alpha < 255) {
+            // Solve out normalized paper color (250) on translucent border pixels so dark scenes don't show white glow
+            const lumNorm = 0.299 * nr + 0.587 * ng + 0.114 * nb;
+            const unmixCov =
+              satNorm < 0.18 && alpha < 240
+                ? Math.min(Math.max(0.06, alphaNorm), Math.max(0.08, (250 - lumNorm) / 218))
+                : Math.max(0.08, alphaNorm);
+            const invCov = 1 - unmixCov;
+            ur = Math.min(255, Math.max(0, Math.round((nr - invCov * 250) / unmixCov)));
+            ug = Math.min(255, Math.max(0, Math.round((ng - invCov * 250) / unmixCov)));
+            ub = Math.min(255, Math.max(0, Math.round((nb - invCov * 250) / unmixCov)));
+          }
+          out[oi] = ur;
+          out[oi + 1] = ug;
+          out[oi + 2] = ub;
           out[oi + 3] = alpha;
         } else {
           out[oi] = Math.round(250 * (1 - alphaNorm) + nr * alphaNorm);
@@ -840,22 +862,73 @@ export function smartFloodFill(params: FloodFillParams): Uint8ClampedArray {
   const sx = Math.max(0, Math.min(w - 1, Math.round(startX)));
   const sy = Math.max(0, Math.min(h - 1, Math.round(startY)));
 
+  const startIdx = sy * w + sx;
+  const startOff = startIdx * 4;
+  const sr = targetRgba[startOff];
+  const sg = targetRgba[startOff + 1];
+  const sb = targetRgba[startOff + 2];
+  const sa = targetRgba[startOff + 3];
+  const seedLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+
+  const isCrispInkPx = (idx: number): boolean => {
+    const o = idx * 4;
+    const a = targetRgba[o + 3];
+    if (a <= 40) return false;
+    const lum = 0.299 * targetRgba[o] + 0.587 * targetRgba[o + 1] + 0.114 * targetRgba[o + 2];
+    if (sa < 40) return lum < 132;
+    return seedLum > 165 && lum < Math.min(132, seedLum - 45);
+  };
+
+  let rawBarrierMask: Uint8Array | null = null;
   let barrierMask: Uint8Array | null = null;
+  let isSameLayerBarrier = false;
   if (barrierRgba) {
-    barrierMask = new Uint8Array(w * h);
+    rawBarrierMask = new Uint8Array(w * h);
+    let barrierInkCount = 0;
+    let allBarrierMatchTarget = barrierRgba.length === targetRgba.length;
     for (let i = 0; i < w * h; i++) {
-      if (barrierRgba[i * 4 + 3] > 80) barrierMask[i] = 1;
+      const o = i * 4;
+      if (barrierRgba[o + 3] > 80) {
+        rawBarrierMask[i] = 1;
+        barrierInkCount++;
+        if (
+          allBarrierMatchTarget &&
+          (barrierRgba[o] !== targetRgba[o] ||
+            barrierRgba[o + 1] !== targetRgba[o + 1] ||
+            barrierRgba[o + 2] !== targetRgba[o + 2] ||
+            barrierRgba[o + 3] !== targetRgba[o + 3])
+        ) {
+          allBarrierMatchTarget = false;
+        }
+      }
     }
+    isSameLayerBarrier = barrierRgba === targetRgba || (barrierInkCount > 0 && allBarrierMatchTarget);
+    // On same-layer fills where the user clicked inside an existing colored/semi-transparent shape (sa >= 24),
+    // pixels matching the seed color within tolerance are fillable target pixels rather than barriers!
+    if (isSameLayerBarrier && sa >= 24) {
+      const tolSum = tolerance * 4;
+      for (let i = 0; i < w * h; i++) {
+        if (!rawBarrierMask[i] || isCrispInkPx(i)) continue;
+        const o = i * 4;
+        const diff =
+          Math.abs(targetRgba[o] - sr) +
+          Math.abs(targetRgba[o + 1] - sg) +
+          Math.abs(targetRgba[o + 2] - sb) +
+          Math.abs(targetRgba[o + 3] - sa);
+        if (diff <= tolSum) rawBarrierMask[i] = 0;
+      }
+    }
+    barrierMask = rawBarrierMask;
     const r = Math.max(0, Math.min(4, Math.round(gapClosePx)));
     if (r > 0) {
       const horiz = new Uint8Array(w * h);
       for (let y = 0; y < h; y++) {
         const row = y * w;
         let count = 0;
-        for (let x = 0; x < Math.min(w, r); x++) count += barrierMask[row + x];
+        for (let x = 0; x < Math.min(w, r); x++) count += rawBarrierMask[row + x];
         for (let x = 0; x < w; x++) {
-          if (x + r < w) count += barrierMask[row + x + r];
-          if (x - r - 1 >= 0) count -= barrierMask[row + x - r - 1];
+          if (x + r < w) count += rawBarrierMask[row + x + r];
+          if (x - r - 1 >= 0) count -= rawBarrierMask[row + x - r - 1];
           if (count > 0) horiz[row + x] = 1;
         }
       }
@@ -873,13 +946,6 @@ export function smartFloodFill(params: FloodFillParams): Uint8ClampedArray {
     }
   }
 
-  const startIdx = sy * w + sx;
-  const startOff = startIdx * 4;
-  const sr = targetRgba[startOff];
-  const sg = targetRgba[startOff + 1];
-  const sb = targetRgba[startOff + 2];
-  const sa = targetRgba[startOff + 3];
-
   if (barrierMask && barrierMask[startIdx]) {
     return out;
   }
@@ -891,6 +957,7 @@ export function smartFloodFill(params: FloodFillParams): Uint8ClampedArray {
 
   const matchesSeed = (idx: number): boolean => {
     if (barrierMask && barrierMask[idx]) return false;
+    if (isCrispInkPx(idx)) return false;
     const o = idx * 4;
     const dr = Math.abs(targetRgba[o] - sr);
     const dg = Math.abs(targetRgba[o + 1] - sg);
@@ -937,6 +1004,9 @@ export function smartFloodFill(params: FloodFillParams): Uint8ClampedArray {
       for (let x = 1; x < w - 1; x++) {
         const idx = row + x;
         if (finalMask[idx]) continue;
+        // Never erode solid ink barriers on same-layer fills or crisp opaque dark ink outlines
+        if (isSameLayerBarrier && rawBarrierMask && rawBarrierMask[idx]) continue;
+        if (targetRgba[idx * 4 + 3] > 80 && isCrispInkPx(idx)) continue;
         if (finalMask[idx - 1] || finalMask[idx + 1] || finalMask[idx - w] || finalMask[idx + w]) {
           next[idx] = 1;
         }
@@ -946,13 +1016,47 @@ export function smartFloodFill(params: FloodFillParams): Uint8ClampedArray {
   }
 
   const [fr, fg, fb, fa] = fillColor;
+  const sA = fa / 255;
   for (let i = 0; i < w * h; i++) {
     if (!finalMask[i]) continue;
     const o = i * 4;
-    out[o] = fr;
-    out[o + 1] = fg;
-    out[o + 2] = fb;
-    out[o + 3] = fa;
+    const dA = out[o + 3] / 255;
+    if (dA === 0) {
+      out[o] = fr;
+      out[o + 1] = fg;
+      out[o + 2] = fb;
+      out[o + 3] = fa;
+      continue;
+    }
+    // Expanded border pixels touching semi-transparent AA ink fringe blend BEHIND the ink (`destination-over`),
+    // while in-region fills (`opacity < 1` or re-tints) blend cleanly `source-over` onto existing pixels!
+    if (!filled[i] && (isCrispInkPx(i) || (out[o + 3] <= 128 && 0.299 * out[o] + 0.587 * out[o + 1] + 0.114 * out[o + 2] < 140))) {
+      const outA = dA + sA * (1 - dA);
+      if (outA <= 0) {
+        out[o] = 0;
+        out[o + 1] = 0;
+        out[o + 2] = 0;
+        out[o + 3] = 0;
+      } else {
+        out[o] = Math.min(255, Math.round((out[o] * dA + fr * sA * (1 - dA)) / outA));
+        out[o + 1] = Math.min(255, Math.round((out[o + 1] * dA + fg * sA * (1 - dA)) / outA));
+        out[o + 2] = Math.min(255, Math.round((out[o + 2] * dA + fb * sA * (1 - dA)) / outA));
+        out[o + 3] = Math.min(255, Math.round(outA * 255));
+      }
+    } else {
+      const outA = sA + dA * (1 - sA);
+      if (outA <= 0) {
+        out[o] = 0;
+        out[o + 1] = 0;
+        out[o + 2] = 0;
+        out[o + 3] = 0;
+      } else {
+        out[o] = Math.min(255, Math.round((fr * sA + out[o] * dA * (1 - sA)) / outA));
+        out[o + 1] = Math.min(255, Math.round((fg * sA + out[o + 1] * dA * (1 - sA)) / outA));
+        out[o + 2] = Math.min(255, Math.round((fb * sA + out[o + 2] * dA * (1 - sA)) / outA));
+        out[o + 3] = Math.min(255, Math.round(outA * 255));
+      }
+    }
   }
   return out;
 }

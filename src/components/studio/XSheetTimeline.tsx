@@ -164,6 +164,10 @@ export default function XSheetTimeline() {
   const displayFrameIdx = playbackFrameIndex ?? activeFrameIndex;
   const activeFrame = project.frames[activeFrameIndex];
   const scenes = project.scenes ?? [];
+  const activeScene = scenes.find((s) => s.id === project.activeSceneId) ?? scenes[0];
+  const canUndoDeleteInActiveScene =
+    lastDeletedFrame?.projectId === project.id &&
+    lastDeletedFrame?.sceneId === (activeScene?.id ?? project.activeSceneId);
   const totalExposures = project.frames.reduce((s, f) => s + Math.max(1, f.hold), 0);
   const totalSec = (totalExposures / project.fps).toFixed(2);
 
@@ -707,7 +711,7 @@ export default function XSheetTimeline() {
               <Trash2 className="w-3.5 h-3.5 text-ink-vermilion" />
             </KeycapButton>
 
-            {lastDeletedFrame?.projectId === project.id && (
+            {canUndoDeleteInActiveScene && (
               <KeycapButton
                 size="sm"
                 variant="brass"
@@ -879,7 +883,7 @@ export default function XSheetTimeline() {
                     </button>
                   </div>
 
-                  {lastDeletedFrame?.projectId === project.id && (
+                  {canUndoDeleteInActiveScene && (
                     <button
                       type="button"
                       onClick={() => {

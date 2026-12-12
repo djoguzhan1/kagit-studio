@@ -51,7 +51,6 @@ import {
   analyzeCanvasAnatomy,
   createAnatomyPins,
   defaultDrawingAnatomy,
-  drawCartoonMouth,
   evaluateCartoonDancePose,
   evaluateCartoonTalkPose,
   evaluateCartoonWorldPose,
@@ -66,6 +65,7 @@ import {
   type SpringPinState,
   type StorybookWorldId,
 } from '../../engine/cartoonMotionEngine';
+import { dispatchLegacyPuppetMouthActing } from '../../engine/facialActingEngine';
 import {
   buildRiggedCharacterPack,
   buildRiggedCharacterPackAsync,
@@ -85,7 +85,16 @@ import {
   type ShareStrokeRecord,
   type StagePropId,
 } from '../../engine/shareCodec';
-import { useStudioStore } from '../../store/useStudioStore';
+import * as studioStoreModule from '../../store/useStudioStore';
+const { useStudioStore } = studioStoreModule;
+
+type PendingDeskDestination = 'draw' | 'paper' | 'puppet' | 'film';
+
+type StoreWithPendingDeskSketch = typeof studioStoreModule & {
+  registerPendingDeskSketchHandler?: (
+    handler: ((dest: PendingDeskDestination) => Promise<boolean> | boolean) | null
+  ) => void;
+};
 import { localizeActorName, translate, useT, useTFmt, type TranslationKey } from '../../i18n/translations';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
 import { getLiveDeviceProfile, probeSoftwareRenderer, reportRenderFrameTime } from '../../engine/deviceTierEngine';
@@ -217,6 +226,9 @@ interface InstantAliveStageProps {
     destination: 'draw' | 'puppet' | 'film',
     title?: string
   ) => Promise<void>;
+  onRegisterPendingSketch?: (
+    handler: ((dest: PendingDeskDestination) => Promise<boolean> | boolean) | null
+  ) => void;
   onOpenBlankDesk: () => void;
 }
 
@@ -1070,25 +1082,29 @@ function renderAliveToyFrame(
       const anc = useMultiViewHero
         ? renderMasterRigCharacter(ctx, opts.masterRigCache!, p, ps, bd, {
             boilTick,
+            timeSec: tSec,
             nightLampPos: metrics.isDark ? metrics.lampPos : null,
             smearVelX: mood === 'sprint' || world === 'escape' ? 1.15 : 0,
             yawDeg: opts.heroYawDeg ?? (ps.facing < 0 ? -75 : 75),
           }).anchors
         : renderMultiLayerRiggedCharacter(ctx, p, ps, bd, {
             boilTick,
+            timeSec: tSec,
             nightLampPos: metrics.isDark ? metrics.lampPos : null,
             smearVelX: mood === 'sprint' || world === 'escape' ? 1.15 : 0,
           });
-      if (ps.mouthOpen > 0.15) {
-        drawCartoonMouth(
-          ctx,
-          anc.mouthScreen.x,
-          anc.mouthScreen.y,
-          p.anatomy.mouthScale * (bd.w / 215),
-          ps.viseme,
-          ps.mouthOpen,
-          ps.headTiltRad
-        );
+      if (!p.skinnedMesh && !p.silhouetteMesh && !p.useGpuFacePipeline && !p.hasGpuFaceMorphs && ps.mouthOpen > 0.15) {
+        dispatchLegacyPuppetMouthActing(ctx, {
+          x: anc.mouthScreen.x,
+          y: anc.mouthScreen.y,
+          scale: p.anatomy.mouthScale * (bd.w / 215),
+          viseme: ps.viseme,
+          mouthOpen: ps.mouthOpen,
+          tiltRad: ps.headTiltRad,
+          maskUnderlayColor: p.faceFillColor,
+          hasDrawnMouth: p.hasDrawnMouth,
+          inkColor: p.inkColor,
+        });
       }
       if (prop === 'umbrella' && isHero) {
         drawSmartCartoonUmbrella(ctx, p, anc, bd, tSec, ps.torsoLeanRad, world === 'rainy');
@@ -1360,16 +1376,20 @@ function renderAliveToyFrame(
     ctx.ellipse(heroX + pose1.hipShiftX * heroSz.w, floorY + 2, heroSz.w * 0.36, 11, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    const anc1 = renderMultiLayerRiggedCharacter(ctx, pack, pose1, bounds1, { boilTick });
-    drawCartoonMouth(
-      ctx,
-      anc1.mouthScreen.x,
-      anc1.mouthScreen.y,
-      anatomy.mouthScale * (heroSz.w / 210),
-      pose1.viseme,
-      pose1.mouthOpen,
-      pose1.headTiltRad + pose1.torsoLeanRad * 0.45
-    );
+    const anc1 = renderMultiLayerRiggedCharacter(ctx, pack, pose1, bounds1, { boilTick, timeSec: tSec });
+    if (!pack.skinnedMesh && !pack.silhouetteMesh && !pack.useGpuFacePipeline && !pack.hasGpuFaceMorphs) {
+      dispatchLegacyPuppetMouthActing(ctx, {
+        x: anc1.mouthScreen.x,
+        y: anc1.mouthScreen.y,
+        scale: anatomy.mouthScale * (heroSz.w / 210),
+        viseme: pose1.viseme,
+        mouthOpen: pose1.mouthOpen,
+        tiltRad: pose1.headTiltRad + pose1.torsoLeanRad * 0.45,
+        maskUnderlayColor: pack.faceFillColor,
+        hasDrawnMouth: pack.hasDrawnMouth,
+        inkColor: pack.inkColor,
+      });
+    }
 
     if (buddyPack) {
       const bSz = fitActorSize(buddyPack, W, H, true, 0.53);
@@ -1392,17 +1412,26 @@ function renderAliveToyFrame(
         buddyPack,
         pose2,
         { x: bX - bSz.w * buddyPack.anatomy.centerX, y: floorY - bSz.h * buddyPack.anatomy.groundV, w: bSz.w, h: bSz.h },
-        { boilTick }
+        { boilTick, timeSec: tSec }
       );
-      drawCartoonMouth(
-        ctx,
-        anc2.mouthScreen.x,
-        anc2.mouthScreen.y,
-        buddyPack.anatomy.mouthScale * (bSz.w / 210),
-        pose2.viseme,
-        pose2.mouthOpen,
-        pose2.headTiltRad
-      );
+      if (
+        !buddyPack.skinnedMesh &&
+        !buddyPack.silhouetteMesh &&
+        !buddyPack.useGpuFacePipeline &&
+        !buddyPack.hasGpuFaceMorphs
+      ) {
+        dispatchLegacyPuppetMouthActing(ctx, {
+          x: anc2.mouthScreen.x,
+          y: anc2.mouthScreen.y,
+          scale: buddyPack.anatomy.mouthScale * (bSz.w / 210),
+          viseme: pose2.viseme,
+          mouthOpen: pose2.mouthOpen,
+          tiltRad: pose2.headTiltRad,
+          maskUnderlayColor: buddyPack.faceFillColor,
+          hasDrawnMouth: buddyPack.hasDrawnMouth,
+          inkColor: buddyPack.inkColor,
+        });
+      }
     }
     return;
   }
@@ -1533,24 +1562,28 @@ function renderAliveToyFrame(
   const heroAnc = useMultiViewDance
     ? renderMasterRigCharacter(ctx, opts.masterRigCache!, pack, pose, bounds, {
         boilTick,
+        timeSec: tSec,
         smearVelX: smearX,
         yawDeg: opts.heroYawDeg ?? Math.max(-95, Math.min(95, opts.lookX * 95)),
       }).anchors
     : renderMultiLayerRiggedCharacter(ctx, pack, pose, bounds, {
         boilTick,
+        timeSec: tSec,
         smearVelX: smearX,
       });
 
-  if (pose.mouthOpen > 0.15) {
-    drawCartoonMouth(
-      ctx,
-      heroAnc.mouthScreen.x,
-      heroAnc.mouthScreen.y,
-      anatomy.mouthScale * (heroSz.w / 210),
-      pose.viseme,
-      pose.mouthOpen,
-      pose.headTiltRad
-    );
+  if (!pack.skinnedMesh && !pack.silhouetteMesh && !pack.useGpuFacePipeline && !pack.hasGpuFaceMorphs && pose.mouthOpen > 0.15) {
+    dispatchLegacyPuppetMouthActing(ctx, {
+      x: heroAnc.mouthScreen.x,
+      y: heroAnc.mouthScreen.y,
+      scale: anatomy.mouthScale * (heroSz.w / 210),
+      viseme: pose.viseme,
+      mouthOpen: pose.mouthOpen,
+      tiltRad: pose.headTiltRad,
+      maskUnderlayColor: pack.faceFillColor,
+      hasDrawnMouth: pack.hasDrawnMouth,
+      inkColor: pack.inkColor,
+    });
   }
 
   if (prop === 'umbrella') {
@@ -1610,6 +1643,7 @@ export function InstantAliveStage({
   hoveredDoor = null,
   paused = false,
   onSendToStudio,
+  onRegisterPendingSketch,
   onOpenBlankDesk,
 }: InstantAliveStageProps) {
   const t = useT();
@@ -1619,6 +1653,8 @@ export function InstantAliveStage({
   const performancePref = useStudioStore((s) => s.performancePref);
 
   const [phase, setPhase] = useState<'draw' | 'alive'>('draw');
+  const phaseRef = useRef<'draw' | 'alive'>('draw');
+  phaseRef.current = phase;
   const [drawTarget, setDrawTarget] = useState<'hero' | 'buddy'>('hero');
   const [toy, setToy] = useState<AliveToyMode>('dance');
   const [world, setWorld] = useState<StorybookWorldId>('rainy');
@@ -1711,6 +1747,8 @@ export function InstantAliveStage({
   const exportAbortRef = useRef<AbortController | null>(null);
   const pendingDownloadUrlsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
+  const committingPendingSketchRef = useRef(false);
+  const sketchSentToStudioRef = useRef(false);
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const micDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
@@ -2122,6 +2160,8 @@ export function InstantAliveStage({
       voiceEchoAbortRef.current?.abort();
       voiceEchoAbortRef.current = null;
       stopMic();
+      masterRigCacheRef.current?.dispose();
+      masterRigCacheRef.current = null;
       for (const pendingUrl of pendingDownloadUrlsRef.current) {
         try {
           URL.revokeObjectURL(pendingUrl);
@@ -2446,6 +2486,7 @@ export function InstantAliveStage({
   const onDrawDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     safeSetPointerCapture(e.currentTarget, e.pointerId);
     setGhostDismissed(true);
+    sketchSentToStudioRef.current = false;
     const pt = toCanvasCoords(e);
     drawingRef.current = true;
     lastPtRef.current = pt;
@@ -2523,6 +2564,9 @@ export function InstantAliveStage({
       soundEngine.click(0.92);
       list.pop();
       const hasUnderlay = drawTarget === 'hero' && Boolean(heroUnderlayRef.current);
+      if (drawTarget === 'hero' && list.length === 0 && !hasUnderlay) {
+        rigPackRef.current = null;
+      }
       setStrokeCount(list.length + (hasUnderlay ? 1 : 0));
       redrawAllStrokes();
       return;
@@ -2530,6 +2574,7 @@ export function InstantAliveStage({
     if (drawTarget === 'hero' && heroUnderlayRef.current) {
       soundEngine.click(0.92);
       heroUnderlayRef.current = null;
+      rigPackRef.current = null;
       setStrokeCount(0);
       redrawAllStrokes();
     }
@@ -2537,11 +2582,18 @@ export function InstantAliveStage({
 
   const handleClear = () => {
     soundEngine.paperFlip();
+    sketchSentToStudioRef.current = false;
     if (drawTarget === 'buddy') {
       buddyStrokesRef.current = [];
     } else {
       heroStrokesRef.current = [];
       heroUnderlayRef.current = null;
+      rigPackRef.current = null;
+      masterRigCacheRef.current?.dispose();
+      masterRigCacheRef.current = null;
+      setHeroMasterRig(null);
+      setHeroYawManual(null);
+      useStudioStore.getState().setActiveMasterRig(null);
     }
     setStrokeCount(0);
     redrawAllStrokes();
@@ -2554,6 +2606,7 @@ export function InstantAliveStage({
 
   const handleQuickSample = async () => {
     soundEngine.paperFlip();
+    sketchSentToStudioRef.current = false;
     setGhostDismissed(true);
     setPromptIdx(null);
     if (drawTarget === 'buddy') {
@@ -2618,6 +2671,11 @@ export function InstantAliveStage({
     dustPuffsRef.current = [];
     ripplesRef.current = [];
     sparksRef.current = [];
+    masterRigCacheRef.current?.dispose();
+    masterRigCacheRef.current = null;
+    setHeroMasterRig(null);
+    setHeroYawManual(null);
+    useStudioStore.getState().setActiveMasterRig(null);
     repositionHeroForLane(Boolean(buddyPackRef.current));
     soundEngine.magicAwaken();
     setMood('natural');
@@ -2714,6 +2772,7 @@ export function InstantAliveStage({
 
           heroStrokesRef.current = [];
           heroUnderlayRef.current = frontEntry.canvas;
+          sketchSentToStudioRef.current = false;
           setStrokeCount(1);
           setGhostDismissed(true);
           rigPackRef.current = pack;
@@ -2774,6 +2833,7 @@ export function InstantAliveStage({
 
         heroStrokesRef.current = [];
         heroUnderlayRef.current = prepared.canvas;
+        sketchSentToStudioRef.current = false;
         setStrokeCount(1);
         setGhostDismissed(true);
         rigPackRef.current = pack;
@@ -2786,6 +2846,7 @@ export function InstantAliveStage({
         setHeroYawManual(null);
         setHeroMasterRig(null);
         useStudioStore.getState().setActiveMasterRig(null);
+        masterRigCacheRef.current?.dispose();
         masterRigCacheRef.current = null;
         repositionHeroForLane(Boolean(buddyPackRef.current));
         soundEngine.magicAwaken();
@@ -2916,6 +2977,7 @@ export function InstantAliveStage({
             meshOptions: {
               customSlitLines: saved.customSlitLines,
               jointOverrides: saved.jointOverrides,
+              weightStrokes: saved.weightStrokes,
             },
           });
           if (!mountedRef.current) {
@@ -3497,13 +3559,44 @@ export function InstantAliveStage({
     }
   };
 
+  const captureHeroSketchCanvas = (): {
+    sketch: HTMLCanvasElement | null;
+    tempCanvases: HTMLCanvasElement[];
+  } => {
+    const hasHeroSketch =
+      heroStrokesRef.current.length > 0 || Boolean(heroUnderlayRef.current);
+    const tempCanvases: HTMLCanvasElement[] = [];
+
+    if (phaseRef.current === 'draw' && drawCanvasRef.current && hasHeroSketch) {
+      const cropped = cropSketchCanvas(drawCanvasRef.current);
+      if (cropped !== drawCanvasRef.current) tempCanvases.push(cropped);
+      return { sketch: cropped, tempCanvases };
+    }
+    if (rigPackRef.current?.sourceCanvas) {
+      return { sketch: rigPackRef.current.sourceCanvas, tempCanvases };
+    }
+    if (hasHeroSketch) {
+      const off = document.createElement('canvas');
+      off.width = 1280;
+      off.height = 720;
+      tempCanvases.push(off);
+      const octx = off.getContext('2d');
+      if (octx) {
+        paintStrokesOnCanvas(octx, heroStrokesRef.current, heroUnderlayRef.current);
+        const cropped = cropSketchCanvas(off);
+        if (cropped !== off) tempCanvases.push(cropped);
+        return { sketch: cropped, tempCanvases };
+      }
+    }
+    return { sketch: null, tempCanvases };
+  };
+
   const handleSendToStudio = async (destOverride?: 'draw' | 'puppet' | 'film') => {
-    if (sendingStudio) return;
+    if (sendingStudio || committingPendingSketchRef.current) return;
+    committingPendingSketchRef.current = true;
     setSendingStudio(true);
+    const { sketch, tempCanvases } = captureHeroSketchCanvas();
     try {
-      const sketch =
-        rigPackRef.current?.sourceCanvas ??
-        (drawCanvasRef.current ? cropSketchCanvas(drawCanvasRef.current) : null);
       if (!sketch) {
         onOpenBlankDesk();
         return;
@@ -3511,10 +3604,60 @@ export function InstantAliveStage({
       const dest: 'draw' | 'puppet' | 'film' =
         destOverride ?? (toy === 'film' ? 'film' : toy === 'pull' || toy === 'talk' ? 'puppet' : 'draw');
       await onSendToStudio(sketch, dest, activePrompt ? t(activePrompt.labelKey) : undefined);
+      sketchSentToStudioRef.current = true;
     } finally {
+      for (const tc of tempCanvases) releaseCanvasMemory(tc);
+      committingPendingSketchRef.current = false;
       setSendingStudio(false);
     }
   };
+
+  const commitPendingDeskSketchRef = useRef<(dest: PendingDeskDestination) => Promise<boolean>>(
+    async () => false
+  );
+  commitPendingDeskSketchRef.current = async (
+    dest: PendingDeskDestination
+  ): Promise<boolean> => {
+    if (committingPendingSketchRef.current || sketchSentToStudioRef.current || sendingStudio) {
+      return false;
+    }
+    const hasHeroSketch =
+      heroStrokesRef.current.length > 0 || Boolean(heroUnderlayRef.current);
+    if (!hasHeroSketch) return false;
+
+    committingPendingSketchRef.current = true;
+    const { sketch, tempCanvases } = captureHeroSketchCanvas();
+    try {
+      if (!sketch) return false;
+      const mappedDest: 'draw' | 'puppet' | 'film' =
+        dest === 'puppet' ? 'puppet' : dest === 'film' ? 'film' : 'draw';
+      await onSendToStudio(
+        sketch,
+        mappedDest,
+        activePrompt ? t(activePrompt.labelKey) : undefined
+      );
+      sketchSentToStudioRef.current = true;
+      if (dest === 'paper') {
+        useStudioStore.getState().setMode('paper');
+      }
+      return true;
+    } finally {
+      for (const tc of tempCanvases) releaseCanvasMemory(tc);
+      committingPendingSketchRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    const handler = (dest: PendingDeskDestination) => commitPendingDeskSketchRef.current(dest);
+    const registerInStore = (studioStoreModule as StoreWithPendingDeskSketch)
+      .registerPendingDeskSketchHandler;
+    onRegisterPendingSketch?.(handler);
+    registerInStore?.(handler);
+    return () => {
+      onRegisterPendingSketch?.(null);
+      registerInStore?.(null);
+    };
+  }, [onRegisterPendingSketch]);
 
   const toyHint =
     toy === 'dance'
@@ -3577,184 +3720,184 @@ export function InstantAliveStage({
           <span className="w-2.5 h-2.5 rounded-full bg-neutral-800/80 shadow-inner" />
         </div>
 
-        <div
-          data-tour="desk-canvas"
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOverUpload(true);
-          }}
-          onDragLeave={() => setDragOverUpload(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOverUpload(false);
-            const files = Array.from(e.dataTransfer.files ?? []);
-            if (files.length > 0) void handleUploadImageFiles(files);
-          }}
-          className={`relative aspect-[16/9] w-full rounded-2xl overflow-hidden border transition-all duration-300 ${
-            dragOverUpload ? 'ring-2 ring-ink-vermilion' : ''
-          }`}
-          style={{
-            backgroundColor: '#F7F3E9',
-            borderColor: dragOverUpload ? '#E54D2E' : 'rgba(217,155,38,0.45)',
-            boxShadow:
-              theme === 'night'
-                ? `inset 0 0 36px rgba(255,244,214,${(0.32 * lightboxDim).toFixed(2)}), 0 0 ${Math.round(32 * lightboxDim)}px rgba(217,155,38,${(0.18 * lightboxDim).toFixed(2)})`
-                : 'inset 0 1px 0 rgba(255,255,255,0.9), 0 12px 30px rgba(28,25,23,0.1)',
-          }}
-        >
-          {dragOverUpload && (
-            <div className="absolute inset-0 z-30 bg-neutral-950/65 backdrop-blur-[2px] flex items-center justify-center pointer-events-none">
-              <div className="px-4 py-2 rounded-full bg-ink-vermilion text-white text-xs font-extrabold shadow-xl">
-                {t('aliveDropAnglesHint')}
-              </div>
-            </div>
-          )}
-
-          {phase === 'draw' ? (
-            /* ====== DRAW PHASE: LIVING INK PAPER + ZERO SAAS EMPTY BOX ====== */
-            <>
-              <canvas
-                ref={guideCanvasRef}
-                width={1280}
-                height={720}
-                className="absolute inset-0 w-full h-full pointer-events-none"
-              />
-
-              {strokeCount === 0 && drawTarget === 'buddy' && (
-                <div className="absolute inset-0 flex items-center justify-center pointer-events-none px-6 text-center">
-                  <span className="font-sans text-lg font-extrabold text-stone-700/80">
-                    {t('buddyDrawTitle')}
-                  </span>
+        <div className="relative">
+          <div
+            data-tour="desk-canvas"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOverUpload(true);
+            }}
+            onDragLeave={() => setDragOverUpload(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOverUpload(false);
+              const files = Array.from(e.dataTransfer.files ?? []);
+              if (files.length > 0) void handleUploadImageFiles(files);
+            }}
+            className={`relative aspect-[16/9] w-full rounded-2xl overflow-hidden border transition-all duration-300 ${
+              dragOverUpload ? 'ring-2 ring-ink-vermilion' : ''
+            }`}
+            style={{
+              backgroundColor: '#F7F3E9',
+              borderColor: dragOverUpload ? '#E54D2E' : 'rgba(217,155,38,0.45)',
+              boxShadow:
+                theme === 'night'
+                  ? `inset 0 0 36px rgba(255,244,214,${(0.32 * lightboxDim).toFixed(2)}), 0 0 ${Math.round(32 * lightboxDim)}px rgba(217,155,38,${(0.18 * lightboxDim).toFixed(2)})`
+                  : 'inset 0 1px 0 rgba(255,255,255,0.9), 0 12px 30px rgba(28,25,23,0.1)',
+            }}
+          >
+            {dragOverUpload && (
+              <div className="absolute inset-0 z-30 bg-neutral-950/65 backdrop-blur-[2px] flex items-center justify-center pointer-events-none">
+                <div className="px-4 py-2 rounded-full bg-ink-vermilion text-white text-xs font-extrabold shadow-xl">
+                  {t('aliveDropAnglesHint')}
                 </div>
-              )}
+              </div>
+            )}
 
-              <canvas
-                ref={drawCanvasRef}
-                width={1280}
-                height={720}
-                onPointerDown={onDrawDown}
-                onPointerMove={onDrawMove}
-                onPointerUp={onDrawUp}
-                onPointerCancel={onDrawUp}
-                className="absolute inset-0 w-full h-full cursor-crosshair touch-none z-10"
-              />
+            {phase === 'draw' ? (
+              /* ====== DRAW PHASE: LIVING INK PAPER + ZERO SAAS EMPTY BOX ====== */
+              <>
+                <canvas
+                  ref={guideCanvasRef}
+                  width={1280}
+                  height={720}
+                  className="absolute inset-0 w-full h-full pointer-events-none"
+                />
 
-              <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 pointer-events-none z-20">
-                {drawTarget === 'buddy' ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDrawTarget('hero');
-                      setPhase('alive');
-                    }}
-                    className="pointer-events-auto stage-floating-pill px-3 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    {t('aliveBackToScene')}
-                  </button>
-                ) : (
-                  <div className="pointer-events-auto flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={handleSurpriseIdea}
-                      className="stage-floating-pill px-3 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5 transition-transform active:scale-95"
-                    >
-                      <Dices className="w-3.5 h-3.5 text-ink-brass shrink-0" />
-                      <span className="truncate max-w-[150px] sm:max-w-[230px]">
-                        {activePrompt ? t(activePrompt.labelKey) : t('magicSurpriseBtn')}
-                      </span>
-                    </button>
-                    {activePrompt && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          soundEngine.click(0.9);
-                          setPromptIdx(null);
-                        }}
-                        className="stage-floating-pill p-1.5 rounded-full hover:bg-ink-vermilion hover:text-white transition-colors"
-                        title={t('aliveHideGuide')}
-                        aria-label={t('aliveHideGuide')}
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    )}
+                {strokeCount === 0 && drawTarget === 'buddy' && (
+                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none px-6 text-center">
+                    <span className="font-sans text-lg font-extrabold text-stone-700/80">
+                      {t('buddyDrawTitle')}
+                    </span>
                   </div>
                 )}
 
-                <div className="pointer-events-auto stage-floating-pill flex items-center gap-1.5 px-2.5 py-1 rounded-full">
-                  {INK_SWATCHES.map((sw) => (
+                <canvas
+                  ref={drawCanvasRef}
+                  width={1280}
+                  height={720}
+                  onPointerDown={onDrawDown}
+                  onPointerMove={onDrawMove}
+                  onPointerUp={onDrawUp}
+                  onPointerCancel={onDrawUp}
+                  className="absolute inset-0 w-full h-full cursor-crosshair touch-none z-10"
+                />
+
+                <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 pointer-events-none z-20">
+                  {drawTarget === 'buddy' ? (
                     <button
-                      key={sw.hex}
                       type="button"
                       onClick={() => {
-                        soundEngine.click(1.08);
-                        setInkColor(sw.hex);
+                        setDrawTarget('hero');
+                        setPhase('alive');
                       }}
-                      className={`w-4 h-4 rounded-full border transition-transform ${
-                        inkColor === sw.hex ? 'border-ink-brass scale-110 ring-1 ring-ink-brass' : 'border-black/25'
-                      }`}
-                      style={{ backgroundColor: sw.hex }}
-                      title={t(sw.labelKey)}
-                      aria-label={t(sw.labelKey)}
-                    />
-                  ))}
-
-                  <span className="w-px h-3.5 bg-current opacity-20 mx-0.5" />
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      soundEngine.click(1.04);
-                      setNibBold(false);
-                    }}
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-bold transition-colors ${
-                      !nibBold ? 'bg-ink-brassBright text-[#1c1405]' : 'opacity-75 hover:opacity-100'
-                    }`}
-                  >
-                    {t('thinNib')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      soundEngine.click(1.04);
-                      setNibBold(true);
-                    }}
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-bold transition-colors ${
-                      nibBold ? 'bg-ink-brassBright text-[#1c1405]' : 'opacity-75 hover:opacity-100'
-                    }`}
-                  >
-                    {t('thickNib')}
-                  </button>
-
-                  {strokeCount > 0 && (
-                    <>
-                      <span className="w-px h-3.5 bg-current opacity-20 mx-0.5" />
+                      className="pointer-events-auto stage-floating-pill px-3 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      {t('aliveBackToScene')}
+                    </button>
+                  ) : (
+                    <div className="pointer-events-auto flex items-center gap-1">
                       <button
                         type="button"
-                        onClick={handleUndo}
-                        className="p-0.5 rounded-full opacity-85 hover:text-ink-brass transition-colors"
-                        title={t('undoShort')}
-                        aria-label={t('undoShort')}
+                        onClick={handleSurpriseIdea}
+                        className="stage-floating-pill px-3 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5 transition-transform active:scale-95"
                       >
-                        <Undo2 className="w-3.5 h-3.5" />
+                        <Dices className="w-3.5 h-3.5 text-ink-brass shrink-0" />
+                        <span className="truncate max-w-[150px] sm:max-w-[230px]">
+                          {activePrompt ? t(activePrompt.labelKey) : t('magicSurpriseBtn')}
+                        </span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={handleClear}
-                        className="p-0.5 rounded-full opacity-85 hover:text-ink-vermilion transition-colors"
-                        title={t('drawClear')}
-                        aria-label={t('drawClear')}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </>
+                      {activePrompt && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            soundEngine.click(0.9);
+                            setPromptIdx(null);
+                          }}
+                          className="stage-floating-pill p-1.5 rounded-full hover:bg-ink-vermilion hover:text-white transition-colors"
+                          title={t('aliveHideGuide')}
+                          aria-label={t('aliveHideGuide')}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
                   )}
+
+                  <div className="pointer-events-auto stage-floating-pill flex items-center gap-1.5 px-2.5 py-1 rounded-full">
+                    {INK_SWATCHES.map((sw) => (
+                      <button
+                        key={sw.hex}
+                        type="button"
+                        onClick={() => {
+                          soundEngine.click(1.08);
+                          setInkColor(sw.hex);
+                        }}
+                        className={`w-4 h-4 rounded-full border transition-transform ${
+                          inkColor === sw.hex ? 'border-ink-brass scale-110 ring-1 ring-ink-brass' : 'border-black/25'
+                        }`}
+                        style={{ backgroundColor: sw.hex }}
+                        title={t(sw.labelKey)}
+                        aria-label={t(sw.labelKey)}
+                      />
+                    ))}
+
+                    <span className="w-px h-3.5 bg-current opacity-20 mx-0.5" />
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundEngine.click(1.04);
+                        setNibBold(false);
+                      }}
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold transition-colors ${
+                        !nibBold ? 'bg-ink-brassBright text-[#1c1405]' : 'opacity-75 hover:opacity-100'
+                      }`}
+                    >
+                      {t('thinNib')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundEngine.click(1.04);
+                        setNibBold(true);
+                      }}
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold transition-colors ${
+                        nibBold ? 'bg-ink-brassBright text-[#1c1405]' : 'opacity-75 hover:opacity-100'
+                      }`}
+                    >
+                      {t('thickNib')}
+                    </button>
+
+                    {strokeCount > 0 && (
+                      <>
+                        <span className="w-px h-3.5 bg-current opacity-20 mx-0.5" />
+                        <button
+                          type="button"
+                          onClick={handleUndo}
+                          className="p-0.5 rounded-full opacity-85 hover:text-ink-brass transition-colors"
+                          title={t('undoShort')}
+                          aria-label={t('undoShort')}
+                        >
+                          <Undo2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleClear}
+                          className="p-0.5 rounded-full opacity-85 hover:text-ink-vermilion transition-colors"
+                          title={t('drawClear')}
+                          aria-label={t('drawClear')}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
-            </>
-          ) : (
-            /* ====== ALIVE PHASE: CLEAN 2-PILL TOP HUD (ZERO BOTTOM CANVAS OVERLAP!) ====== */
-            <>
+              </>
+            ) : (
+              /* ====== ALIVE PHASE: CANVAS INSIDE ROUNDED OVERFLOW-HIDDEN STAGE ====== */
               <canvas
                 ref={aliveCanvasRef}
                 width={960}
@@ -3776,225 +3919,227 @@ export function InstantAliveStage({
                       : 'cursor-default'
                 }`}
               />
+            )}
 
-              {/* Top Bar: Left = Single World/Voice Selector Pill | Right = Single Cast & 360° Pill */}
-              <div
-                className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 pointer-events-none z-20"
-                onClick={(e) => e.stopPropagation()}
-              >
-                {toy === 'film' ? (
-                  <div className="relative pointer-events-auto">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        soundEngine.click(1.1);
-                        setOpenAliveMenu((m) => (m === 'world' ? null : 'world'));
-                      }}
-                      data-over-dark={world !== 'meadow' ? 'true' : undefined}
-                      className="stage-floating-pill px-3 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5"
-                    >
-                      <Film className="w-3.5 h-3.5 text-ink-brass shrink-0" />
-                      <span>
-                        {world === 'rainy'
-                          ? t('worldRainy')
-                          : world === 'meadow'
-                            ? t('worldMeadow')
-                            : world === 'space'
-                              ? t('worldSpace')
-                              : world === 'concert'
-                                ? t('worldConcert')
-                                : t('worldEscape')}
-                      </span>
-                      <ChevronDown className="w-3.5 h-3.5 opacity-75" />
-                    </button>
+            <div
+              className={`absolute inset-0 paper-grain-overlay pointer-events-none z-10 ${
+                phase === 'alive' && toy === 'film' ? 'opacity-15' : 'opacity-40'
+              }`}
+            />
+          </div>
 
-                    {openAliveMenu === 'world' && (
-                      <div className="toast-pop-in absolute left-0 top-[calc(100%+6px)] w-48 rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-1.5 space-y-0.5 z-30">
-                        {(
-                          [
-                            { id: 'rainy', Icon: CloudRain, label: t('worldRainy') },
-                            { id: 'meadow', Icon: Sun, label: t('worldMeadow') },
-                            { id: 'space', Icon: Rocket, label: t('worldSpace') },
-                            { id: 'concert', Icon: Music2, label: t('worldConcert') },
-                            { id: 'escape', Icon: Flame, label: t('worldEscape') },
-                          ] as const
-                        ).map((w) => {
-                          const WIcon = w.Icon;
-                          return (
-                            <button
-                              key={w.id}
-                              type="button"
-                              onClick={() => {
-                                soundEngine.click(1.12);
-                                setWorld(w.id);
-                                setOpenAliveMenu(null);
-                              }}
-                              className={`w-full px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-2 transition-colors ${
-                                world === w.id
-                                  ? 'bg-ink-vermilion text-white'
-                                  : 'text-desk-text hover:bg-desk-surface'
-                              }`}
-                            >
-                              <WIcon className="w-3.5 h-3.5 shrink-0" />
-                              <span>{w.label}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ) : toy === 'talk' ? (
-                  <div className="relative pointer-events-auto">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        soundEngine.click(1.1);
-                        setOpenAliveMenu((m) => (m === 'world' ? null : 'world'));
-                      }}
-                      className="stage-floating-pill px-3 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5"
-                    >
-                      {micActive ? (
-                        <Mic className="w-3.5 h-3.5 text-ink-emerald shrink-0" />
-                      ) : (
-                        <MicOff className="w-3.5 h-3.5 text-ink-brass shrink-0" />
-                      )}
-                      <span>
-                        {voiceFx === 'natural'
-                          ? t('voiceNatural')
-                          : voiceFx === 'chipmunk'
-                            ? t('voiceChipmunk')
-                            : voiceFx === 'giant'
-                              ? t('voiceGiant')
-                              : t('voiceRobot')}
-                      </span>
-                      <ChevronDown className="w-3.5 h-3.5 opacity-75" />
-                    </button>
-
-                    {openAliveMenu === 'world' && (
-                      <div className="toast-pop-in absolute left-0 top-[calc(100%+6px)] w-44 rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-1.5 space-y-0.5 z-30">
-                        {(
-                          [
-                            { id: 'natural', label: t('voiceNatural') },
-                            { id: 'chipmunk', label: t('voiceChipmunk') },
-                            { id: 'giant', label: t('voiceGiant') },
-                            { id: 'robot', label: t('voiceRobot') },
-                          ] as const
-                        ).map((vf) => (
-                          <button
-                            key={vf.id}
-                            type="button"
-                            onClick={() => {
-                              soundEngine.click(1.14);
-                              setVoiceFx(vf.id);
-                              setOpenAliveMenu(null);
-                            }}
-                            className={`w-full px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-left transition-colors ${
-                              voiceFx === vf.id
-                                ? 'bg-ink-brassBright text-[#1c1405]'
-                                : 'text-desk-text hover:bg-desk-surface'
-                            }`}
-                          >
-                            {vf.label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="stage-floating-pill min-w-0 px-3 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1.5 max-w-[58%]">
-                    <span className="hardware-led shrink-0" data-on="emerald" />
-                    <span className="truncate">{toyHint}</span>
-                  </div>
-                )}
-
-                {/* Single Unified Cast & 360° Rig Trigger */}
-                <div className="relative pointer-events-auto shrink-0">
+          {/* ALIVE PHASE TOP FLOATING PILL MENUS (Outside overflow-hidden so mobile dropdowns NEVER clip!) */}
+          {phase === 'alive' && (
+            <div
+              className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 pointer-events-none z-30"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {toy === 'film' ? (
+                <div className="relative pointer-events-auto">
                   <button
                     type="button"
                     onClick={() => {
                       soundEngine.click(1.1);
-                      setOpenAliveMenu((m) => (m === 'cast' ? null : 'cast'));
+                      setOpenAliveMenu((m) => (m === 'world' ? null : 'world'));
                     }}
-                    data-over-dark={toy === 'film' && world !== 'meadow' ? 'true' : undefined}
-                    className="stage-floating-pill px-3 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                    data-over-dark={world !== 'meadow' ? 'true' : undefined}
+                    className="stage-floating-pill px-3 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5"
                   >
-                    <UserPlus className="w-3.5 h-3.5 text-ink-brass shrink-0" />
+                    <Film className="w-3.5 h-3.5 text-ink-brass shrink-0" />
                     <span>
-                      {hasBuddy
-                        ? t('aliveTwoActorsBadge')
-                        : `${t('addBuddy')} · ${t('aliveSingleAnglesSuffix')}`}
+                      {world === 'rainy'
+                        ? t('worldRainy')
+                        : world === 'meadow'
+                          ? t('worldMeadow')
+                          : world === 'space'
+                            ? t('worldSpace')
+                            : world === 'concert'
+                              ? t('worldConcert')
+                              : t('worldEscape')}
                     </span>
                     <ChevronDown className="w-3.5 h-3.5 opacity-75" />
                   </button>
 
-                  {openAliveMenu === 'cast' && (
-                    <div className="toast-pop-in absolute right-0 top-[calc(100%+6px)] w-56 rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-2 space-y-1 z-30">
+                  {openAliveMenu === 'world' && (
+                    <div className="toast-pop-in absolute left-0 top-[calc(100%+6px)] w-48 max-w-[calc(100vw-2rem)] max-h-[min(280px,60dvh)] overflow-y-auto rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-1.5 space-y-0.5 z-40">
+                      {(
+                        [
+                          { id: 'rainy', Icon: CloudRain, label: t('worldRainy') },
+                          { id: 'meadow', Icon: Sun, label: t('worldMeadow') },
+                          { id: 'space', Icon: Rocket, label: t('worldSpace') },
+                          { id: 'concert', Icon: Music2, label: t('worldConcert') },
+                          { id: 'escape', Icon: Flame, label: t('worldEscape') },
+                        ] as const
+                      ).map((w) => {
+                        const WIcon = w.Icon;
+                        return (
+                          <button
+                            key={w.id}
+                            type="button"
+                            onClick={() => {
+                              soundEngine.click(1.12);
+                              setWorld(w.id);
+                              setOpenAliveMenu(null);
+                            }}
+                            className={`w-full px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-2 transition-colors ${
+                              world === w.id
+                                ? 'bg-ink-vermilion text-white'
+                                : 'text-desk-text hover:bg-desk-surface'
+                            }`}
+                          >
+                            <WIcon className="w-3.5 h-3.5 shrink-0" />
+                            <span>{w.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : toy === 'talk' ? (
+                <div className="relative pointer-events-auto">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundEngine.click(1.1);
+                      setOpenAliveMenu((m) => (m === 'world' ? null : 'world'));
+                    }}
+                    className="stage-floating-pill px-3 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5"
+                  >
+                    {micActive ? (
+                      <Mic className="w-3.5 h-3.5 text-ink-emerald shrink-0" />
+                    ) : (
+                      <MicOff className="w-3.5 h-3.5 text-ink-brass shrink-0" />
+                    )}
+                    <span>
+                      {voiceFx === 'natural'
+                        ? t('voiceNatural')
+                        : voiceFx === 'chipmunk'
+                          ? t('voiceChipmunk')
+                          : voiceFx === 'giant'
+                            ? t('voiceGiant')
+                            : t('voiceRobot')}
+                    </span>
+                    <ChevronDown className="w-3.5 h-3.5 opacity-75" />
+                  </button>
+
+                  {openAliveMenu === 'world' && (
+                    <div className="toast-pop-in absolute left-0 top-[calc(100%+6px)] w-44 max-w-[calc(100vw-2rem)] max-h-[min(280px,60dvh)] overflow-y-auto rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-1.5 space-y-0.5 z-40">
+                      {(
+                        [
+                          { id: 'natural', label: t('voiceNatural') },
+                          { id: 'chipmunk', label: t('voiceChipmunk') },
+                          { id: 'giant', label: t('voiceGiant') },
+                          { id: 'robot', label: t('voiceRobot') },
+                        ] as const
+                      ).map((vf) => (
+                        <button
+                          key={vf.id}
+                          type="button"
+                          onClick={() => {
+                            soundEngine.click(1.14);
+                            setVoiceFx(vf.id);
+                            setOpenAliveMenu(null);
+                          }}
+                          className={`w-full px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-left transition-colors ${
+                            voiceFx === vf.id
+                              ? 'bg-ink-brassBright text-[#1c1405]'
+                              : 'text-desk-text hover:bg-desk-surface'
+                          }`}
+                        >
+                          {vf.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="stage-floating-pill min-w-0 px-3 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1.5 max-w-[58%]">
+                  <span className="hardware-led shrink-0" data-on="emerald" />
+                  <span className="truncate">{toyHint}</span>
+                </div>
+              )}
+
+              {/* Single Unified Cast & 360° Rig Trigger */}
+              <div className="relative pointer-events-auto shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.click(1.1);
+                    setOpenAliveMenu((m) => (m === 'cast' ? null : 'cast'));
+                  }}
+                  data-over-dark={toy === 'film' && world !== 'meadow' ? 'true' : undefined}
+                  className="stage-floating-pill px-3 py-1 rounded-full text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <UserPlus className="w-3.5 h-3.5 text-ink-brass shrink-0" />
+                  <span>
+                    {hasBuddy
+                      ? t('aliveTwoActorsBadge')
+                      : `${t('addBuddy')} · ${t('aliveSingleAnglesSuffix')}`}
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 opacity-75" />
+                </button>
+
+                {openAliveMenu === 'cast' && (
+                  <div className="toast-pop-in absolute right-0 top-[calc(100%+6px)] w-56 max-w-[calc(100vw-2rem)] max-h-[min(280px,60dvh)] overflow-y-auto rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-2 space-y-1 z-40">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenAliveMenu(null);
+                        handleOpenMasterAngles();
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-desk-text hover:bg-desk-surface flex items-center justify-between"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-ink-brass" />
+                        {t('v4AnglesPill')}
+                      </span>
+                      <span className="font-mono text-[11px] text-ink-brass">
+                        {countRigViews(heroMasterRig)}/4
+                      </span>
+                    </button>
+
+                    {!hasBuddy ? (
                       <button
                         type="button"
                         onClick={() => {
                           setOpenAliveMenu(null);
-                          handleOpenMasterAngles();
+                          handleInstantAddBuddy();
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-desk-text hover:bg-desk-surface flex items-center justify-between"
+                        className="w-full px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-desk-text hover:bg-desk-surface flex items-center gap-1.5"
                       >
-                        <span className="inline-flex items-center gap-1.5">
-                          <Sparkles className="w-3.5 h-3.5 text-ink-brass" />
-                          {t('v4AnglesPill')}
-                        </span>
-                        <span className="font-mono text-[11px] text-ink-brass">
-                          {countRigViews(heroMasterRig)}/4
-                        </span>
+                        <UserPlus className="w-3.5 h-3.5 text-ink-emerald" />
+                        {t('addBuddy')}
                       </button>
-
-                      {!hasBuddy ? (
+                    ) : (
+                      <div className="flex items-center gap-1 pt-1 border-t border-desk-border">
                         <button
                           type="button"
                           onClick={() => {
                             setOpenAliveMenu(null);
-                            handleInstantAddBuddy();
+                            handleOpenDrawBuddy();
                           }}
-                          className="w-full px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-desk-text hover:bg-desk-surface flex items-center gap-1.5"
+                          className="flex-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-desk-text hover:bg-desk-surface inline-flex items-center gap-1.5"
                         >
-                          <UserPlus className="w-3.5 h-3.5 text-ink-emerald" />
-                          {t('addBuddy')}
+                          <Pencil className="w-3.5 h-3.5 text-ink-emerald" />
+                          {t('editBuddy')}
                         </button>
-                      ) : (
-                        <div className="flex items-center gap-1 pt-1 border-t border-desk-border">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenAliveMenu(null);
-                              handleOpenDrawBuddy();
-                            }}
-                            className="flex-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-desk-text hover:bg-desk-surface inline-flex items-center gap-1.5"
-                          >
-                            <Pencil className="w-3.5 h-3.5 text-ink-emerald" />
-                            {t('editBuddy')}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenAliveMenu(null);
-                              handleRemoveBuddy();
-                            }}
-                            className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-ink-vermilion hover:bg-ink-vermilion/15"
-                          >
-                            {t('removeBuddy')}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenAliveMenu(null);
+                            handleRemoveBuddy();
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-ink-vermilion hover:bg-ink-vermilion/15"
+                        >
+                          {t('removeBuddy')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-            </>
+            </div>
           )}
-
-          <div
-            className={`absolute inset-0 paper-grain-overlay pointer-events-none z-10 ${
-              phase === 'alive' && toy === 'film' ? 'opacity-15' : 'opacity-40'
-            }`}
-          />
         </div>
       </div>
 
@@ -4114,7 +4259,7 @@ export function InstantAliveStage({
               </button>
 
               {openAliveMenu === 'fx' && (
-                <div className="toast-pop-in absolute left-0 bottom-[calc(100%+8px)] w-72 rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-3 space-y-2.5 z-40">
+                <div className="toast-pop-in absolute left-0 bottom-[calc(100%+8px)] w-72 max-w-[calc(100vw-2rem)] rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-3 space-y-2.5 z-40">
                   {(toy === 'dance' || toy === 'film') && (
                     <>
                       <div className="space-y-1">
@@ -4288,7 +4433,7 @@ export function InstantAliveStage({
               </KeycapButton>
 
               {openAliveMenu === 'export' && (
-                <div className="toast-pop-in absolute right-0 bottom-[calc(100%+8px)] w-56 rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-2 space-y-1 z-40">
+                <div className="toast-pop-in absolute right-0 bottom-[calc(100%+8px)] w-56 max-w-[calc(100vw-2rem)] rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl p-2 space-y-1 z-40">
                   {(gifExporting || videoExporting) && (
                     <button
                       type="button"
@@ -4390,7 +4535,7 @@ export function InstantAliveStage({
               onClick={() => setHeroYawManual(null)}
               className="text-[11px] text-desk-muted hover:text-ink-brass font-bold"
             >
-              Auto
+              {t('rigAutoBadge')}
             </button>
           )}
         </div>

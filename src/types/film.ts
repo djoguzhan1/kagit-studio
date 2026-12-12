@@ -26,10 +26,12 @@ export type WorldSetId =
   | 'rainy-alley'
   | 'golden-hill'
   | 'moonlit-forest'
-  | 'forest'
+  | 'forest' // backward-compat alias preserved
   | 'cosmic-nebula'
   | 'concert-stage'
   | 'canyon-chase'
+  | 'cozy-living-room'
+  | 'school-hallway'
   | 'custom';
 
 export type WorldTimeOfDay = 'day' | 'sunset' | 'night';
@@ -48,7 +50,45 @@ export type CinemaLookId =
 
 export type ShotFraming = 'wide' | 'medium' | 'closeup' | 'low-angle';
 export type ShotSizeAlias = ShotFraming | 'close-up';
-export type ShotTimingMode = 'on2s-12fps' | 'hybrid-12-24' | 'smooth-24fps';
+export type ShotGrammarId =
+  | 'ews'
+  | 'ws'
+  | 'ms'
+  | 'mcu'
+  | 'cu'
+  | 'ecu'
+  | 'ots'
+  | 'two-shot'
+  | 'pov'
+  | 'high-angle'
+  | 'low-angle'
+  | 'dutch-tilt';
+
+export type ShotTimingMode =
+  | 'on2s-12fps'
+  | 'on3s-8fps'
+  | 'hybrid-12-24'
+  | 'rhythm-auto'
+  | 'smooth-24fps';
+
+export type SnapHoldMode = 'dead-freeze' | 'moving-hold';
+
+export type FilmTransitionKind =
+  | 'cut'
+  | 'dissolve'
+  | 'whip_pan'
+  | 'iris_wipe'
+  | 'slide_wipe'
+  | 'flash_impact'
+  | 'match_cut'
+  | 'dip_to_black';
+
+export type MotionPathProfile =
+  | 'easeInOut'
+  | 'linear'
+  | 'easeInOnly'
+  | 'easeOutOnly'
+  | 'matchMomentum';
 
 export type FilmActionId =
   | 'walk-tired'
@@ -70,6 +110,271 @@ export type FilmEmotionId =
   | 'angry';
 
 export type FilmPropId = 'none' | 'glowing-letter' | 'lantern' | 'umbrella';
+
+export type CatalogPropId =
+  | 'none'
+  | 'phone'
+  | 'book'
+  | 'mug'
+  | 'sword'
+  | 'stick'
+  | 'cane'
+  | 'ball'
+  | 'bag'
+  | 'key'
+  | 'crown'
+  | 'food'
+  | 'microphone'
+  | 'paper'
+  | 'glowing-letter'
+  | 'lantern'
+  | 'umbrella'
+  | `custom:${string}`;
+
+export type TimingCurveId =
+  | 'linear'
+  | 'ease-in-out'
+  | 'snap-out'
+  | 'overshoot-settle'
+  | 'linear-impact'
+  | 'slow-in-slow-out';
+
+export type TimingBeatAction =
+  | 'impulse'
+  | 'anticipation'
+  | 'shock_take'
+  | 'turn'
+  | 'stop'
+  | 'walk_step'
+  | 'recover';
+
+export type StanceGaitId =
+  | 'stand-neutral'
+  | 'stand-heroic'
+  | 'stand-slouched'
+  | 'stand-alert'
+  | 'walk-casual'
+  | 'walk-confident'
+  | 'walk-tired'
+  | 'walk-sneak'
+  | 'run-sprint'
+  | 'run-panic'
+  | 'jump-launch'
+  | 'jump-air'
+  | 'sit-on-prop'
+  | 'sit-slouched'
+  | 'kneel-crouch'
+  | 'lean-wall'
+  | 'lean-forward'
+  | 'fly-hover'
+  | 'quad-trot'
+  | 'quad-gallop';
+
+export type GestureOverlayId =
+  | 'point-at-target'
+  | 'shrug'
+  | 'crossed-arms'
+  | 'facepalm'
+  | 'head-scratch'
+  | 'startled-recoil'
+  | 'bow'
+  | 'fall-comedic'
+  | 'wave-greet'
+  | 'hands-up'
+  | 'clap'
+  | 'fist-pump'
+  | 'think-chin'
+  | 'peek-around'
+  | 'salute'
+  | 'beckon'
+  | 'push-away'
+  | 'celebrate'
+  | 'shiver'
+  | 'pant-exhausted'
+  | 'adjust-glasses'
+  | 'tip-hat'
+  | 'wing-point'
+  | 'wing-flap'
+  | 'wing-tuck'
+  | 'beak-peck'
+  | 'double-take-snap'
+  | 'wipe-brow'
+  | 'recoil-step';
+
+export type PersonalityTrait =
+  | 'energetic'
+  | 'melancholic'
+  | 'pompous'
+  | 'nervous'
+  | 'stoic'
+  | 'mischievous'
+  | 'klutzy';
+
+export type ListenerReactionId =
+  | 'listen-attentive'
+  | 'listen-nod'
+  | 'listen-skeptical'
+  | 'listen-bored'
+  | 'listen-flinch'
+  | 'listen-gasp'
+  | 'listen-chuckle'
+  | 'listen-glare';
+
+export type PropSocketId =
+  | 'hand_r'
+  | 'hand_l'
+  | 'two_hand'
+  | 'head_crown'
+  | 'beak_socket'
+  | 'muzzle_socket'
+  | 'body_cushion'
+  | 'world_ground'
+  | 'world_air';
+
+export type ContactPrimitiveId =
+  | 'handshake'
+  | 'high_five'
+  | 'hug'
+  | 'push_knockback'
+  | 'shoulder_pat'
+  | 'bump_recoil'
+  | 'tug_of_war'
+  | 'handover_prop';
+
+export type SceneColliderKind =
+  | 'seat'
+  | 'lean-surface'
+  | 'peek-occluder'
+  | 'doorway-portal';
+
+export interface TimingEnvelopeSample {
+  u: number;
+  uLag: number;
+  squashDelta: number;
+  arcLift: number;
+  phase: 1 | 2 | 3 | 4 | 5;
+  inHitStop: boolean;
+  inSnapHold: boolean;
+  stillnessMask: number;
+  movingHoldTremorPx: number;
+}
+
+export interface FacialCueSpec {
+  blinkMode?: 'auto' | 'single' | 'double';
+  gazeLockMode?: 'auto' | 'target-locked';
+  sigh?: boolean;
+  eyeWide?: number; // 0..1
+  browTilt?: number; // -1..1
+}
+
+export interface BeatTimingSpec {
+  action: TimingBeatAction;
+  curve: TimingCurveId;
+  steppedFps: 8 | 12 | 24;
+  snapHoldMode?: SnapHoldMode;
+  hitStopFrames?: number; // 0..6 @ 24fps
+  stillnessMask?: number; // 0..1
+  anticipationSec?: number;
+  impulseSec?: number;
+  overshootSec?: number;
+  settleSec?: number;
+  overshootRatio?: number;
+  dampingZeta?: number;
+}
+
+export interface BeatPropSpec {
+  propId: CatalogPropId;
+  op: 'hold' | 'grab' | 'throw' | 'catch' | 'drop' | 'handover';
+  socket: PropSocketId;
+  targetActorId?: string;
+  throwVelocityNorm?: { x: number; y: number };
+  propMassKg?: number;
+}
+
+export interface BeatInteractionSpec {
+  primitive: ContactPrimitiveId;
+  sourceActorId: string;
+  targetActorId: string;
+  knockbackHeightNorm?: number;
+  minSeparationNorm?: number;
+}
+
+export interface BeatEvent {
+  id: string;
+  actorId: string;
+  startSec: number;
+  endSec: number;
+  gesture?: GestureOverlayId;
+  stance?: StanceGaitId;
+  listenerReaction?: ListenerReactionId;
+  valence?: number;
+  arousal?: number;
+  timingSpec?: BeatTimingSpec;
+  faceCue?: FacialCueSpec;
+  propSpec?: BeatPropSpec;
+  interactionSpec?: BeatInteractionSpec;
+  stingerId?: string;
+  cameraCue?: ShotGrammarId;
+}
+
+export interface SceneColliderSpec {
+  id: string;
+  kind: SceneColliderKind;
+  groundX: number;
+  groundY: number;
+  widthNorm: number;
+  heightNorm: number;
+  seatTopY?: number;
+  backrestX?: number;
+  seatFrontX?: number;
+  seatBackX?: number;
+  armrestY?: number;
+  wallNormalX?: number;
+  portalClipRect?: { x: number; y: number; w: number; h: number };
+  doorOpenRatio?: number;
+}
+
+export interface ArticulatedPoseSnapshot {
+  groundX: number;
+  groundY: number;
+  facing: 1 | -1;
+  hipLiftY: number;
+  squashY: number;
+  squashX: number;
+  torsoLeanRad: number;
+  chestCounterRad: number;
+  headTiltRad: number;
+  headTurnX: number;
+  leftArmAngle: number;
+  rightArmAngle: number;
+  leftLegStride: number;
+  rightLegStride: number;
+  leftFootLift: number;
+  rightFootLift: number;
+  viewYawRad?: number;
+}
+
+export interface ExtendedPropContinuitySnapshot {
+  propId: CatalogPropId;
+  ownerActorId: string | null;
+  socket: PropSocketId;
+  worldX: number;
+  worldY: number;
+  worldZ: number;
+  vx: number;
+  vy: number;
+  rotRad: number;
+  tCatchSec: number | null;
+  attachAlpha: number;
+}
+
+export interface SceneBoundaryState {
+  sceneIdx: number;
+  sceneSeed: number;
+  prevShotEndPoseByActor: Record<string, ArticulatedPoseSnapshot>;
+  propContinuity: Record<string, ExtendedPropContinuitySnapshot>;
+  depthOrderTieBreak: string[];
+}
 
 export interface FilmCameraTrack {
   fromX: number; // normalized pan -0.45..0.45
@@ -167,6 +472,13 @@ export interface ShotActorTrack {
   lookAtActorId?: string | null;
   prop?: FilmPropId;
   dialogue?: string;
+  stance?: StanceGaitId;
+  personality?: PersonalityTrait;
+  gesture?: GestureOverlayId;
+  listenerReaction?: ListenerReactionId;
+  propId?: CatalogPropId;
+  propSocket?: PropSocketId;
+  gazeLockMode?: 'auto' | 'target-locked';
 }
 
 export interface FilmShot {
@@ -176,7 +488,10 @@ export interface FilmShot {
   framing: ShotFraming;
   /** Optional shot-size alias ('close-up' | 'closeup' | 'medium' | 'wide' | 'low-angle') */
   shotSize?: ShotSizeAlias;
+  shotGrammar?: ShotGrammarId;
   timingMode: ShotTimingMode;
+  snapHoldMode?: SnapHoldMode;
+  motionPathProfile?: MotionPathProfile;
   action: FilmActionId;
   /** Optional V4 expanded creature-aware action */
   universalAction?: UniversalActionId;
@@ -200,8 +515,13 @@ export interface FilmShot {
   actorTracks?: Record<string, ShotActorTrack>;
   /** Optional dramatic lightning flash timestamp inside this shot (seconds) */
   lightningAtSec: number | null;
+  /** Optional per-shot world/lighting continuity override */
+  worldOverride?: Partial<FilmWorldConfig>;
   camera: FilmCameraTrack;
-  transition: 'cut' | 'dissolve';
+  transition: FilmTransitionKind;
+  beatEvents?: BeatEvent[];
+  sceneColliders?: SceneColliderSpec[];
+  seed?: number;
 }
 
 export type DecomposedPartRole =

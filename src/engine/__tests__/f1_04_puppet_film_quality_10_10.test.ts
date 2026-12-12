@@ -19,9 +19,9 @@ import { computeDepthAndNormalRGBA } from '../normalMapEngine';
 import {
   analyzeDrawingAnatomyFromPixels,
   defaultDrawingAnatomy,
-  drawCartoonMouth,
   evaluateCartoonRainWalkPose,
 } from '../cartoonMotionEngine';
+import { dispatchLegacyPuppetMouthActing } from '../facialActingEngine';
 import {
   getLastArapCacheStats,
   resetArapCacheStats,
@@ -428,7 +428,13 @@ describe('F1-04 10/10 Puppet, Rigging, 2.5D Film, Mocap, Klatt TTS, Foley & 9:16
         if (img === fakeMouthImg) drewCustomSprite = true;
       },
     } as unknown as CanvasRenderingContext2D;
-    drawCartoonMouth(mockCtx, 100, 100, 1, 'AA', 0.8, 0, {
+    dispatchLegacyPuppetMouthActing(mockCtx, {
+      x: 100,
+      y: 100,
+      scale: 1,
+      viseme: 'AA',
+      mouthOpen: 0.8,
+      tiltRad: 0,
       customMouths: { A: fakeMouthImg },
     });
     expect(drewCustomSprite).toBe(true);
@@ -551,10 +557,24 @@ describe('F1-04 10/10 Puppet, Rigging, 2.5D Film, Mocap, Klatt TTS, Foley & 9:16
       },
     } as unknown as CanvasRenderingContext2D;
 
-    drawCartoonMouth(mockCtx, 100, 100, 1, 'AA', 0.85, 0, { hasDrawnMouth: false });
+    dispatchLegacyPuppetMouthActing(mockCtx, {
+      x: 100,
+      y: 100,
+      scale: 1,
+      viseme: 'AA',
+      mouthOpen: 0.85,
+      tiltRad: 0,
+      hasDrawnMouth: false,
+    });
     const baseFills = fillCalls;
     fillCalls = 0;
-    drawCartoonMouth(mockCtx, 100, 100, 1, 'AA', 0.85, 0, {
+    dispatchLegacyPuppetMouthActing(mockCtx, {
+      x: 100,
+      y: 100,
+      scale: 1,
+      viseme: 'AA',
+      mouthOpen: 0.85,
+      tiltRad: 0,
       hasDrawnMouth: true,
       maskUnderlayColor: '#F2DAC0',
     });

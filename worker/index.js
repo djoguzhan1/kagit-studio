@@ -2562,6 +2562,43 @@ function sanitizeDirectedScreenplay(raw, actors, fallbackTitle) {
   };
 }
 
+const AI_SIDE_GUIDE_TIMEOUT_MS = 14_000;
+
+async function fetchWithBoundedTimeout(targetUrl, init, timeoutMs = AI_SIDE_GUIDE_TIMEOUT_MS) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timer = null;
+  try {
+    return await Promise.race([
+      fetch(targetUrl, ctrl ? { ...init, signal: ctrl.signal } : init),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          try {
+            ctrl?.abort();
+          } catch {
+            // ignore
+          }
+          const timeoutErr = new Error('AI_REQUEST_TIMEOUT');
+          timeoutErr.code = 'ai_timeout';
+          reject(timeoutErr);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function isAiTimeoutError(err) {
+  return (
+    err?.code === 'ai_timeout' ||
+    err?.name === 'AbortError' ||
+    err?.name === 'TimeoutError' ||
+    String(err?.message || '').includes('TIMEOUT')
+  );
+}
+
 async function handleAi(request, url, env) {
   const path = url.pathname;
 
@@ -2599,11 +2636,18 @@ async function handleAi(request, url, env) {
   // POST /api/ai/direct-film — Single-Command Multi-Actor 2.5D Film Director (0 pixels altered!)
   if (request.method === 'POST' && path === '/api/ai/direct-film') {
     const body = await readBoundedJson(request, 36_000);
+    const locale = body?.locale === 'en' ? 'en' : 'tr';
     const prompt = String(body?.prompt || '').trim().slice(0, 900);
     if (prompt.length < 3) {
-      return json({ ok: false, error: 'Lütfen kısa bir sahne fikri yaz.' }, 400);
+      return json(
+        {
+          ok: false,
+          code: 'invalid_prompt',
+          error: locale === 'en' ? 'Please write a short scene idea.' : 'Lütfen kısa bir sahne fikri yaz.',
+        },
+        400
+      );
     }
-    const locale = body?.locale === 'en' ? 'en' : 'tr';
     const rawActors = Array.isArray(body?.actors) ? body.actors.slice(0, 6) : [];
     const actors =
       rawActors.length > 0
@@ -2636,28 +2680,108 @@ Schema:
 
     // Optional BYOK path ($0 server cost, key is NEVER stored or logged!)
     if (byokKey.length >= 20) {
-      const gRes = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': byokKey,
-          'Api-Revision': '2026-05-20',
-        },
-        body: JSON.stringify({
-          model: 'gemini-3.8-flash-lite',
-          input: `${systemPrompt}\n\nUSER STORY:\n${prompt}`,
-        }),
-      });
-      if (!gRes.ok) {
-        return json({ ok: false, code: 'byok_error', error: 'Kişisel yapay zekâ anahtarı yanıt vermedi.' }, 502);
+      let gRes;
+      try {
+        gRes = await fetchWithBoundedTimeout(
+          'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': byokKey,
+            },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: 'user',
+                  parts: [{ text: `${systemPrompt}\n\nUSER STORY:\n${prompt}` }],
+                },
+              ],
+              generationConfig: {
+                responseMimeType: 'application/json',
+              },
+            }),
+          },
+          AI_SIDE_GUIDE_TIMEOUT_MS
+        );
+      } catch (byokErr) {
+        if (isAiTimeoutError(byokErr)) {
+          return json(
+            {
+              ok: false,
+              code: 'ai_timeout',
+              error:
+                locale === 'en'
+                  ? 'AI director request timed out. Please try again.'
+                  : 'AI yönetmen isteği zaman aşımına uğradı. Lütfen tekrar dene.',
+            },
+            504
+          );
+        }
+        return json(
+          {
+            ok: false,
+            code: 'byok_error',
+            error:
+              locale === 'en'
+                ? 'Personal AI key did not respond.'
+                : 'Kişisel yapay zekâ anahtarı yanıt vermedi.',
+          },
+          502
+        );
       }
-      const gJson = await gRes.json();
+      if (!gRes.ok) {
+        return json(
+          {
+            ok: false,
+            code: 'byok_error',
+            error:
+              locale === 'en'
+                ? 'Personal AI key did not respond.'
+                : 'Kişisel yapay zekâ anahtarı yanıt vermedi.',
+          },
+          502
+        );
+      }
+      let gJson = null;
+      try {
+        gJson = await gRes.json();
+      } catch {
+        return json(
+          {
+            ok: false,
+            code: 'parse_error',
+            error:
+              locale === 'en'
+                ? 'Screenplay could not be formatted.'
+                : 'Senaryo biçimlendirilemedi.',
+          },
+          502
+        );
+      }
+      const candidateParts = gJson?.candidates?.[0]?.content?.parts;
       const textOut =
+        (Array.isArray(candidateParts)
+          ? candidateParts
+              .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+              .filter(Boolean)
+              .join('\n')
+          : '') ||
         gJson?.outputs?.find((o) => typeof o?.text === 'string')?.text ||
         JSON.stringify(gJson);
       const parsed = extractFirstJsonObject(textOut);
       if (!parsed || !Array.isArray(parsed.shots) || parsed.shots.length === 0) {
-        return json({ ok: false, code: 'parse_error', error: 'Senaryo biçimlendirilemedi.' }, 502);
+        return json(
+          {
+            ok: false,
+            code: 'parse_error',
+            error:
+              locale === 'en'
+                ? 'Screenplay could not be formatted.'
+                : 'Senaryo biçimlendirilemedi.',
+          },
+          502
+        );
       }
       return json({
         ok: true,
@@ -2704,14 +2828,26 @@ Schema:
 
     let aiResp = null;
     try {
-      aiResp = await env.AI.run(AI_MODEL_DIRECTOR, {
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: prompt },
-        ],
-        max_tokens: 1400,
-        temperature: 0.45,
-      });
+      let aiTimer = null;
+      try {
+        aiResp = await Promise.race([
+          env.AI.run(AI_MODEL_DIRECTOR, {
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: prompt },
+            ],
+            max_tokens: 1400,
+            temperature: 0.45,
+          }),
+          new Promise((_, reject) => {
+            aiTimer = setTimeout(() => reject(new Error('AI_DIRECTOR_TIMEOUT')), 5_000);
+          }),
+        ]);
+      } finally {
+        if (aiTimer !== null) {
+          clearTimeout(aiTimer);
+        }
+      }
     } catch {
       return json(
         {
@@ -2772,9 +2908,20 @@ Schema:
   // POST /api/ai/side-guide — Strictly OPTIONAL Side/Back Guide (FLUX.2 Klein 9B + SHA-256 Cache + $19 Cap!)
   if (request.method === 'POST' && path === '/api/ai/side-guide') {
     const body = await readBoundedJson(request, 760_000);
+    const locale = body?.locale === 'en' ? 'en' : 'tr';
     const imgParsed = parseDataUrlBytes(body?.imageDataUrl);
     if (!imgParsed) {
-      return json({ ok: false, error: 'Geçerli bir karakter görseli gerekli.' }, 400);
+      return json(
+        {
+          ok: false,
+          code: 'invalid_image',
+          error:
+            locale === 'en'
+              ? 'A valid character image is required.'
+              : 'Geçerli bir karakter görseli gerekli.',
+        },
+        400
+      );
     }
     const creatureClass = String(body?.creatureClass || 'humanoid').slice(0, 28);
     const targetAngle = ['side', 'back', 'threeQuarter'].includes(String(body?.targetAngle))
@@ -2827,33 +2974,94 @@ Schema:
       const nanoPrompt = byokFullTurnaround
         ? `Create a 4-panel horizontal character turnaround sheet (Front, Three-Quarter Right, Right Side Profile, Back) of this EXACT hand-drawn character, preserving every line, color, and proportion identically on pure white background with matching head and foot alignment.`
         : guidePrompt;
-      const gRes = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': byokKey,
-          'Api-Revision': '2026-05-20',
-        },
-        body: JSON.stringify({
-          model: 'gemini-nano-banana-2.1',
-          input: [
-            { type: 'image', data: imgParsed.b64, mime_type: imgParsed.mime },
-            { type: 'text', text: nanoPrompt },
-          ],
-          response_format: {
-            type: 'image',
-            aspect_ratio: byokFullTurnaround ? '4:1' : '1:1',
-            image_size: byokFullTurnaround ? '2K' : '1K',
+      let gRes;
+      try {
+        gRes = await fetchWithBoundedTimeout(
+          'https://generativelanguage.googleapis.com/v1beta/interactions',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': byokKey,
+              'Api-Revision': '2026-05-20',
+            },
+            body: JSON.stringify({
+              model: 'gemini-nano-banana-2.1',
+              input: [
+                { type: 'image', data: imgParsed.b64, mime_type: imgParsed.mime },
+                { type: 'text', text: nanoPrompt },
+              ],
+              response_format: {
+                type: 'image',
+                aspect_ratio: byokFullTurnaround ? '4:1' : '1:1',
+                image_size: byokFullTurnaround ? '2K' : '1K',
+              },
+            }),
           },
-        }),
-      });
-      if (!gRes.ok) {
-        return json({ ok: false, code: 'byok_error', error: 'Kişisel yapay zekâ görsel anahtarı yanıt vermedi.' }, 502);
+          AI_SIDE_GUIDE_TIMEOUT_MS
+        );
+      } catch (byokErr) {
+        if (isAiTimeoutError(byokErr)) {
+          return json(
+            {
+              ok: false,
+              code: 'ai_timeout',
+              error:
+                locale === 'en'
+                  ? 'AI side-guide request timed out. Please try again.'
+                  : 'AI taslak isteği zaman aşımına uğradı. Lütfen tekrar dene.',
+            },
+            504
+          );
+        }
+        return json(
+          {
+            ok: false,
+            code: 'byok_error',
+            error:
+              locale === 'en'
+                ? 'Personal AI image key did not respond.'
+                : 'Kişisel yapay zekâ görsel anahtarı yanıt vermedi.',
+          },
+          502
+        );
       }
-      const gJson = await gRes.json();
+      if (!gRes.ok) {
+        return json(
+          {
+            ok: false,
+            code: 'byok_error',
+            error:
+              locale === 'en'
+                ? 'Personal AI image key did not respond.'
+                : 'Kişisel yapay zekâ görsel anahtarı yanıt vermedi.',
+          },
+          502
+        );
+      }
+      let gJson = null;
+      try {
+        gJson = await gRes.json();
+      } catch {
+        return json(
+          {
+            ok: false,
+            code: 'empty_image',
+            error: locale === 'en' ? 'Could not obtain draft image.' : 'Görsel taslak alınamadı.',
+          },
+          502
+        );
+      }
       const imgOut = (gJson?.outputs || []).find((o) => o?.type === 'image' && o?.data);
       if (!imgOut?.data) {
-        return json({ ok: false, code: 'empty_image', error: 'Görsel taslak alınamadı.' }, 502);
+        return json(
+          {
+            ok: false,
+            code: 'empty_image',
+            error: locale === 'en' ? 'Could not obtain draft image.' : 'Görsel taslak alınamadı.',
+          },
+          502
+        );
       }
       const safeByokMime =
         imgOut.mime_type === 'image/jpeg' || imgOut.mime_type === 'image/webp'
@@ -2868,8 +3076,18 @@ Schema:
       });
     }
 
-    if (!env.AI) {
-      return json({ ok: false, code: 'ai_unavailable', error: 'AI taslak servisi şu an çevrimdışı.' }, 503);
+    if (!env.AI || typeof env.AI.run !== 'function') {
+      return json(
+        {
+          ok: false,
+          code: 'ai_unavailable',
+          error:
+            locale === 'en'
+              ? 'AI side-guide service is currently offline.'
+              : 'AI taslak servisi şu an çevrimdışı.',
+        },
+        503
+      );
     }
 
     // 3) Secondary per-IP daily defence + atomic $19.00 circuit breaker reservation BEFORE env.AI.run!
@@ -2886,7 +3104,10 @@ Schema:
         {
           ok: false,
           code: 'daily_limit',
-          error: 'Günlük AI taslak hakkı doldu. Elle çizim, çoklu poz ve film motoru sınırsız açık!',
+          error:
+            locale === 'en'
+              ? 'Daily AI guide allowance reached. Hand drawing, multi-angle & film studio stay unlimited!'
+              : 'Günlük AI taslak hakkı doldu. Elle çizim, çoklu poz ve film motoru sınırsız açık!',
         },
         429
       );
@@ -2905,7 +3126,10 @@ Schema:
         {
           ok: false,
           code: guard.reason,
-          error: 'Günlük AI taslak hakkı doldu. Elle çizim, çoklu poz ve film motoru sınırsız açık!',
+          error:
+            locale === 'en'
+              ? 'Daily AI guide allowance reached. Hand drawing, multi-angle & film studio stay unlimited!'
+              : 'Günlük AI taslak hakkı doldu. Elle çizim, çoklu poz ve film motoru sınırsız açık!',
         },
         429
       );
@@ -2918,12 +3142,60 @@ Schema:
     form.append('width', '1024');
     form.append('height', '1024');
     const formRes = new Response(form);
-    const aiResp = await env.AI.run(AI_MODEL_SIDE_GUIDE, {
-      multipart: {
-        body: formRes.body,
-        contentType: formRes.headers.get('content-type'),
-      },
-    });
+    let aiResp = null;
+    let aiTimer = null;
+    try {
+      aiResp = await Promise.race([
+        (async () => {
+          const raw = await env.AI.run(AI_MODEL_SIDE_GUIDE, {
+            multipart: {
+              body: formRes.body,
+              contentType: formRes.headers.get('content-type'),
+            },
+          });
+          if (raw && typeof raw.getReader === 'function') {
+            return new Uint8Array(await new Response(raw).arrayBuffer());
+          }
+          return raw;
+        })(),
+        new Promise((_, reject) => {
+          aiTimer = setTimeout(() => {
+            const timeoutErr = new Error('AI_SIDE_GUIDE_TIMEOUT');
+            timeoutErr.code = 'ai_timeout';
+            reject(timeoutErr);
+          }, AI_SIDE_GUIDE_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (aiErr) {
+      if (isAiTimeoutError(aiErr)) {
+        return json(
+          {
+            ok: false,
+            code: 'ai_timeout',
+            error:
+              locale === 'en'
+                ? 'AI side-guide request timed out. Please try again.'
+                : 'AI taslak isteği zaman aşımına uğradı. Lütfen tekrar dene.',
+          },
+          504
+        );
+      }
+      return json(
+        {
+          ok: false,
+          code: 'ai_unavailable',
+          error:
+            locale === 'en'
+              ? 'AI side-guide service is temporarily unavailable.'
+              : 'AI taslak servisi şu an geçici olarak kullanılamıyor.',
+        },
+        503
+      );
+    } finally {
+      if (aiTimer !== null) {
+        clearTimeout(aiTimer);
+      }
+    }
 
     let outB64 = '';
     let outMime = 'image/png';
@@ -2934,14 +3206,18 @@ Schema:
       const u8 = aiResp instanceof Uint8Array ? aiResp : new Uint8Array(aiResp);
       outB64 = bytesToBase64(u8);
       outMime = u8[0] === 0xff && u8[1] === 0xd8 ? 'image/jpeg' : 'image/png';
-    } else if (aiResp && typeof aiResp.getReader === 'function') {
-      const buf = new Uint8Array(await new Response(aiResp).arrayBuffer());
-      outB64 = bytesToBase64(buf);
-      outMime = buf[0] === 0xff && buf[1] === 0xd8 ? 'image/jpeg' : 'image/png';
     }
 
     if (!outB64) {
-      return json({ ok: false, code: 'empty_image', error: 'AI taslak üretilemedi.' }, 502);
+      return json(
+        {
+          ok: false,
+          code: 'empty_image',
+          error:
+            locale === 'en' ? 'Could not generate AI draft image.' : 'AI taslak üretilemedi.',
+        },
+        502
+      );
     }
 
     // Cache compactly in D1 if <= 680 KB base64 (well under D1's 1 MB row limit!)

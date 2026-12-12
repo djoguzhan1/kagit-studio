@@ -26,7 +26,7 @@ import {
 } from './videoExportEngine';
 import { renderAudioTrackOffline } from './audioEngine';
 import { translate, type TranslationKey } from '../i18n/translations';
-import { useStudioStore } from '../store/useStudioStore';
+import { hasProjectDrawableContent, useStudioStore } from '../store/useStudioStore';
 import {
   SAFE_IMPORT_MIMES,
   createProjectShareLink,
@@ -346,6 +346,26 @@ function collectRenderItems(
   return items;
 }
 
+function assertHasDrawableExportItems(
+  project: StudioProject,
+  items: { scene: StudioScene; frame: CelFrame; indexInScene: number }[],
+  allScenes: boolean,
+  loc: StudioLocale
+): void {
+  if (items.length === 0) {
+    throw new Error(translate(loc, 'exportErrEmptyFrames'));
+  }
+  const hasContent =
+    hasProjectDrawableContent(
+      project,
+      items.map((it) => it.frame)
+    ) ||
+    (allScenes && items.some((it) => Boolean(it.scene.backgroundBlobKey)));
+  if (!hasContent) {
+    throw new Error(translate(loc, 'exportErrEmptyFrames'));
+  }
+}
+
 /**
  * 1. Real Video Export (WebCodecs H.264 fastStart MP4 primary path, MediaRecorder fallback ONLY when WebCodecs unavailable)
  * - O(1) Streaming Frame Composition (< 35 MB RAM even on 200+ frame HD movies!)
@@ -378,7 +398,10 @@ export async function exportVideoWithAudio(
     aspectPreset
   );
 
-  const items = collectRenderItems(project, options.allScenes ?? false);
+  const allScenes = options.allScenes ?? false;
+  const items = collectRenderItems(project, allScenes);
+  assertHasDrawableExportItems(project, items, allScenes, loc);
+
   const exposureToItemIdx: number[] = [];
   for (let i = 0; i < items.length; i++) {
     const hold = Math.max(1, items[i].frame.hold);
@@ -386,15 +409,16 @@ export async function exportVideoWithAudio(
       exposureToItemIdx.push(i);
     }
   }
-  if (items.length === 0 || exposureToItemIdx.length === 0) {
+  if (exposureToItemIdx.length === 0) {
     throw new Error(translate(loc, 'exportErrEmptyFrames'));
   }
 
+  const encodeFps = Math.max(6, Math.min(60, Math.round(project.fps)));
   const totalExposures = exposureToItemIdx.length;
-  const minPlayableFrames = Math.max(6, Math.ceil(project.fps * 0.5));
+  const minPlayableFrames = Math.max(6, Math.ceil(encodeFps * 0.5));
   const effectiveEncodedFrames = Math.max(totalExposures, minPlayableFrames);
   const sealFrames = options.includeSeal
-    ? Math.min(effectiveEncodedFrames, Math.max(3, Math.round(project.fps * 0.45)))
+    ? Math.min(effectiveEncodedFrames, Math.max(3, Math.round(encodeFps * 0.45)))
     : 0;
   const sealStartIdx = Math.max(0, effectiveEncodedFrames - sealFrames);
 
@@ -456,7 +480,7 @@ export async function exportVideoWithAudio(
             .catch(() => null);
           throwIfExportAborted(options.signal, options.shouldAbort, loc);
           if (rawDecoded) {
-            const clipDurationSec = effectiveEncodedFrames / project.fps;
+            const clipDurationSec = effectiveEncodedFrames / encodeFps;
             processedAudio = await renderAudioTrackOffline({
               sourceBuffer: rawDecoded,
               durationSec: clipDurationSec,
@@ -482,8 +506,8 @@ export async function exportVideoWithAudio(
         mp4Blob = await encodeFramesToMp4WebCodecs({
           width: w,
           height: h,
-          fps: project.fps,
-          totalFrames: totalExposures,
+          fps: encodeFps,
+          totalFrames: effectiveEncodedFrames,
           audioBuffer: processedAudio,
           audioVolume: 1,
           signal: options.signal,
@@ -657,7 +681,7 @@ export async function exportBeforeAfterReel(
   throwIfExportAborted(signal, shouldAbort, loc);
 
   const frames = project.frames;
-  if (!Array.isArray(frames) || frames.length === 0) {
+  if (!Array.isArray(frames) || frames.length === 0 || !hasProjectDrawableContent(project, frames)) {
     throw new Error(translate(loc, 'exportErrEmptyFrames'));
   }
 
@@ -895,10 +919,9 @@ export async function exportAnimatedGif(
   const loc = getActiveLocale(options.locale);
   throwIfExportAborted(options.signal, options.shouldAbort, loc);
 
-  const items = collectRenderItems(project, options.allScenes ?? false);
-  if (items.length === 0) {
-    throw new Error(translate(loc, 'exportErrEmptyFrames'));
-  }
+  const allScenes = options.allScenes ?? false;
+  const items = collectRenderItems(project, allScenes);
+  assertHasDrawableExportItems(project, items, allScenes, loc);
 
   const maxW = options.maxWidth ?? 640;
   const rawTarget = resolveExportDimensions(
@@ -973,10 +996,9 @@ export async function exportPngSequenceZip(
   const loc = getActiveLocale(options.locale);
   throwIfExportAborted(options.signal, options.shouldAbort, loc);
 
-  const items = collectRenderItems(project, options.allScenes ?? false);
-  if (items.length === 0) {
-    throw new Error(translate(loc, 'exportErrEmptyFrames'));
-  }
+  const allScenes = options.allScenes ?? false;
+  const items = collectRenderItems(project, allScenes);
+  assertHasDrawableExportItems(project, items, allScenes, loc);
 
   const entries: ZipEntryInput[] = [];
   const base = sanitizeName(project.name);
@@ -1034,11 +1056,10 @@ export async function exportSpriteSheetZip(
   const loc = getActiveLocale(options.locale);
   throwIfExportAborted(options.signal, options.shouldAbort, loc);
 
-  const items = collectRenderItems(project, options.allScenes ?? false);
+  const allScenes = options.allScenes ?? false;
+  const items = collectRenderItems(project, allScenes);
+  assertHasDrawableExportItems(project, items, allScenes, loc);
   const count = items.length;
-  if (count === 0) {
-    throw new Error(translate(loc, 'exportErrEmptyFrames'));
-  }
 
   const cellW = options.cellWidth ?? Math.min(512, project.width);
   const cellH = Math.max(16, Math.round((project.height / Math.max(1, project.width)) * cellW));
@@ -1140,10 +1161,9 @@ export async function exportPrintableFlipbookPdf(
   const loc = getActiveLocale(options.locale);
   throwIfExportAborted(options.signal, options.shouldAbort, loc);
 
-  const items = collectRenderItems(project, options.allScenes ?? false);
-  if (items.length === 0) {
-    throw new Error(translate(loc, 'exportErrEmptyFrames'));
-  }
+  const allScenes = options.allScenes ?? false;
+  const items = collectRenderItems(project, allScenes);
+  assertHasDrawableExportItems(project, items, allScenes, loc);
 
   const canvases: HTMLCanvasElement[] = [];
   const holds: number[] = [];

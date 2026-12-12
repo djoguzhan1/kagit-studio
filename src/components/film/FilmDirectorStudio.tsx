@@ -32,8 +32,29 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { useStudioStore } from '../../store/useStudioStore';
-import { localizeActorName, localizeProjectName, localizeSceneOrNote, toBcp47Locale, useT, useTFmt, type TranslationKey } from '../../i18n/translations';
+import {
+  hasNonStarterUserFrames,
+  hasUserArtworkForStudio,
+  isSampleHeroMeshRig,
+  pickPreferredMeshRig,
+  useStudioStore,
+} from '../../store/useStudioStore';
+import * as translationsMod from '../../i18n/translations';
+import {
+  TRANSLATIONS,
+  localizeActorName,
+  localizePinOrPartLabel,
+  localizeProjectName,
+  localizeSceneOrNote,
+  toBcp47Locale,
+  useT,
+  useTFmt,
+  type TranslationKey,
+} from '../../i18n/translations';
+import type { StudioLocale } from '../../types/studio';
+import { analyzeAutoRigRGBA } from '../../engine/autoRigSetupEngine';
+import type { UniversalCreatureClass } from '../../engine/conformingMeshEngine';
+import type { DrawingAnatomy } from '../../engine/cartoonMotionEngine';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
 import { useModalA11y } from '../../hooks/useModalA11y';
 import type {
@@ -201,6 +222,103 @@ const CINEMA_LOOK_SWATCHES: Record<CinemaLookId, string> = {
 };
 
 const MAX_UNDO_HISTORY = 30;
+const EXPORT_UI_PROGRESS_THROTTLE_MS = 120;
+
+const UNIVERSAL_ACTION_LABELS: Record<UniversalActionId, Record<StudioLocale, string>> = {
+  'walk-natural': { tr: 'Doğal Yürü', en: 'Natural Walk' },
+  trot: { tr: 'Tırıs Koşu', en: 'Trot' },
+  gallop: { tr: 'Dörtnal', en: 'Gallop' },
+  sprint: { tr: 'Hızlı Koş', en: 'Sprint' },
+  'sneak-tiptoe': { tr: 'Parmak Ucu', en: 'Sneak Tiptoe' },
+  'fly-flap': { tr: 'Kanat Çırp', en: 'Wing Flap' },
+  'soar-glide': { tr: 'Süzül', en: 'Soar & Glide' },
+  dive: { tr: 'Dalış', en: 'Dive' },
+  'swim-cruise': { tr: 'Yüz', en: 'Swim' },
+  slither: { tr: 'Sürün', en: 'Slither' },
+  'roll-drive': { tr: 'Yuvarlan / Sür', en: 'Roll & Drive' },
+  'sit-rest': { tr: 'Otur & Dinlen', en: 'Sit & Rest' },
+  'pounce-leap': { tr: 'Atıl & Sıçra', en: 'Pounce Leap' },
+  'startle-jump': { tr: 'İrkil & Zıpla', en: 'Startle Jump' },
+  'roar-angry': { tr: 'Kükre', en: 'Roar' },
+  'laugh-joy': { tr: 'Kahkaha', en: 'Laugh' },
+  'cry-sad': { tr: 'Üzül', en: 'Cry' },
+  'talk-expressive': { tr: 'Konuş', en: 'Talk' },
+  'listen-nod': { tr: 'Baş Salla', en: 'Listen & Nod' },
+  'wave-greet': { tr: 'El Salla', en: 'Wave' },
+  'turn-around-360': { tr: '360° Dön', en: 'Turn 360°' },
+  'pickup-prop': { tr: 'Eşyayı Al', en: 'Pick Up' },
+  'hand-over-prop': { tr: 'Uzat', en: 'Hand Over' },
+  'high-five-hug': { tr: 'Beşlik / Sarıl', en: 'High-Five' },
+  'fall-comedic': { tr: 'Komik Düş', en: 'Comedic Fall' },
+  'sleep-breathe': { tr: 'Uyu', en: 'Sleep' },
+};
+
+export function formatUniversalActionLabel(action: UniversalActionId, locale: StudioLocale): string {
+  const maybeFn = (translationsMod as Record<string, unknown>).localizeUniversalAction;
+  if (typeof maybeFn === 'function') {
+    const localized = (maybeFn as (a: UniversalActionId, loc: StudioLocale) => string)(action, locale);
+    if (localized && localized !== action) return localized;
+  }
+  return UNIVERSAL_ACTION_LABELS[action]?.[locale] ?? action.replace(/-/g, ' ');
+}
+
+export function formatPartsReadyBadge(
+  count: number,
+  t: (key: TranslationKey) => string,
+  locale: StudioLocale
+): string {
+  const dict = TRANSLATIONS[locale] as unknown as Record<string, string>;
+  const dynamicTpl = dict?.['filmPartsReadyCount'];
+  if (dynamicTpl) {
+    const formatted = dynamicTpl.split('{count}').join(String(count));
+    return count === 1 ? formatted.replace(/\bParts\b/, 'Part') : formatted;
+  }
+  if (count === 6) return t('filmPartsReady');
+  if (locale === 'tr') return `${count} Hareketli Parça Hazır`;
+  const base = t('filmPartsReady');
+  return count === 1
+    ? base.replace(/^6\b/, '1').replace(/\bParts\b/, 'Part')
+    : base.replace(/^6\b/, String(count));
+}
+
+export function detectCreatureClassFromCanvas(
+  canvas: HTMLCanvasElement,
+  anatomy?: DrawingAnatomy,
+  fallback: UniversalCreatureClass = 'humanoid'
+): UniversalCreatureClass {
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx || canvas.width < 12 || canvas.height < 12) return fallback;
+    const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    return analyzeAutoRigRGBA(rgba, canvas.width, canvas.height, { anatomy }).quality
+      .detectedCreatureClass;
+  } catch {
+    return fallback;
+  }
+}
+
+export function computeShotSeekState(
+  shots: ReadonlyArray<FilmShot>,
+  idx: number
+): { safeIdx: number; seekSec: number } {
+  if (shots.length === 0) return { safeIdx: 0, seekSec: 0 };
+  const safeIdx = Math.max(0, Math.min(shots.length - 1, idx));
+  let acc = 0;
+  for (let i = 0; i < safeIdx; i++) acc += Math.max(0.5, shots[i].durationSec);
+  const totalDur = shots.reduce((sum, s) => sum + Math.max(0.5, s.durationSec), 0);
+  const seekSec = Math.min(Math.max(0, totalDur - 0.05), acc + 0.05);
+  return { safeIdx, seekSec };
+}
+
+let _transparentActorPlaceholder: HTMLCanvasElement | null = null;
+function getTransparentActorPlaceholderCanvas(): HTMLCanvasElement {
+  if (_transparentActorPlaceholder) return _transparentActorPlaceholder;
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 64;
+  _transparentActorPlaceholder = c;
+  return c;
+}
 
 export default function FilmDirectorStudio() {
   const t = useT();
@@ -220,6 +338,15 @@ export default function FilmDirectorStudio() {
   } = useStudioStore();
 
   const project = projects.find((p) => p.id === activeProjectId);
+  const pendingUserRig = useMemo(() => {
+    if (project?.filmGraph?.actor?.sourceBlobKey) return null;
+    const pref = pickPreferredMeshRig(project?.meshRigs);
+    return pref && pref.sourceBlobKey && !isSampleHeroMeshRig(pref) ? pref : null;
+  }, [project?.filmGraph?.actor?.sourceBlobKey, project?.meshRigs]);
+  const hasPendingUserRig = Boolean(pendingUserRig);
+  const hasPendingUserRigRef = useRef(hasPendingUserRig);
+  hasPendingUserRigRef.current = hasPendingUserRig;
+
   const graph: FilmProjectGraph = useMemo(
     () => project?.filmGraph ?? compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt),
     [project?.filmGraph]
@@ -342,6 +469,7 @@ export default function FilmDirectorStudio() {
   // Undo / Redo History Stacks
   const historyPastRef = useRef<FilmProjectGraph[]>([]);
   const historyFutureRef = useRef<FilmProjectGraph[]>([]);
+  const dialogueUndoSessionRef = useRef<{ shotId: string } | null>(null);
   const [historyCounts, setHistoryCounts] = useState({ past: 0, future: 0 });
 
   // Export & Baking State
@@ -430,12 +558,20 @@ export default function FilmDirectorStudio() {
   const extraActorBitmapsRef = useRef<Map<string, HTMLCanvasElement | ImageBitmap>>(new Map());
   const actorMasterCachesRef = useRef<Map<string, MasterRigRuntimeCache>>(new Map());
   const [masterModalOpen, setMasterModalOpen] = useState(false);
+  const [masterModalActorId, setMasterModalActorId] = useState<string | null>(null);
   const [masterModalInitialRig, setMasterModalInitialRig] = useState<CharacterMasterRig | null>(null);
   const pkgImportRef = useRef<HTMLInputElement | null>(null);
   const voiceFileRef = useRef<HTMLInputElement | null>(null);
 
   const bitmapLeaseBagRef = useRef<KeyedBitmapLeaseBag | null>(null);
-  const actorBitmapRef = useRef<HTMLCanvasElement | ImageBitmap>(getDefaultHeroActorCanvas());
+  const initialActorBlobKey = graph.actor.sourceBlobKey ?? pendingUserRig?.sourceBlobKey ?? null;
+  const actorBitmapRef = useRef<HTMLCanvasElement | ImageBitmap>(
+    initialActorBlobKey
+      ? getTransparentActorPlaceholderCanvas()
+      : getDefaultHeroActorCanvas()
+  );
+  const loadingActorBlobKeyRef = useRef<string | null>(initialActorBlobKey);
+  const compileAbortRef = useRef<AbortController | null>(null);
   const customBgBitmapRef = useRef<ImageBitmap | null>(null);
   const decomposedPartsMapRef = useRef<Map<string, ImageBitmap>>(new Map());
   const bgPlanesMapRef = useRef<Map<string, ImageBitmap>>(new Map());
@@ -497,41 +633,60 @@ export default function FilmDirectorStudio() {
     [graph.shots]
   );
   const hasDrawnCel = useMemo(
-    () =>
-      Boolean(
-        project?.frames.some((f) => f.layers.some((l) => Boolean(l.blobKey)))
-      ),
-    [project?.frames]
+    () => hasUserArtworkForStudio(project),
+    [project]
   );
+
+  // Reset undo/redo history and timeline cursor whenever active project switches
+  useEffect(() => {
+    historyPastRef.current = [];
+    historyFutureRef.current = [];
+    dialogueUndoSessionRef.current = null;
+    setHistoryCounts({ past: 0, future: 0 });
+    setSelectedShotIdx(0);
+    globalSecRef.current = 0;
+    setGlobalSec(0);
+    setPlaying(false);
+    setSelectedActorId(graphRef.current.actor.id);
+    setMasterModalOpen(false);
+    setMasterModalActorId(null);
+  }, [project?.id]);
 
   // Sync promptDraft when active project or prompt changes externally
   useEffect(() => {
     setPromptDraft(localizeSceneOrNote(graph.prompt, locale));
   }, [project?.id, graph.prompt, locale]);
 
-  // Persist initial default filmGraph if project opened straight into film mode
+  // Persist initial default filmGraph if project opened straight into film mode,
+  // unless a user MeshWarpRig is actively seeding filmGraph asynchronously
   useEffect(() => {
-    if (project && !project.filmGraph) {
+    if (project && !project.filmGraph && !hasPendingUserRig) {
       updateFilmGraph(graph);
     }
-  }, [project, graph, updateFilmGraph]);
+  }, [project, graph, hasPendingUserRig, updateFilmGraph]);
 
   // Undo-aware graph commit
+  const pushUndoSnapshot = useCallback((snapshot: FilmProjectGraph = graphRef.current) => {
+    historyPastRef.current = [...historyPastRef.current.slice(-(MAX_UNDO_HISTORY - 1)), snapshot];
+    historyFutureRef.current = [];
+    setHistoryCounts({ past: historyPastRef.current.length, future: 0 });
+  }, []);
+
   const commitGraph = useCallback(
     (next: FilmProjectGraph, recordHistory = true) => {
       if (recordHistory) {
-        historyPastRef.current = [...historyPastRef.current.slice(-(MAX_UNDO_HISTORY - 1)), graphRef.current];
-        historyFutureRef.current = [];
-        setHistoryCounts({ past: historyPastRef.current.length, future: 0 });
+        dialogueUndoSessionRef.current = null;
+        pushUndoSnapshot(graphRef.current);
       }
       updateFilmGraph(next);
     },
-    [updateFilmGraph]
+    [pushUndoSnapshot, updateFilmGraph]
   );
 
   const handleUndo = useCallback(() => {
     const past = historyPastRef.current;
     if (past.length === 0) return;
+    dialogueUndoSessionRef.current = null;
     const prev = past[past.length - 1];
     historyPastRef.current = past.slice(0, -1);
     historyFutureRef.current = [graphRef.current, ...historyFutureRef.current.slice(0, MAX_UNDO_HISTORY - 1)];
@@ -543,6 +698,7 @@ export default function FilmDirectorStudio() {
   const handleRedo = useCallback(() => {
     const future = historyFutureRef.current;
     if (future.length === 0) return;
+    dialogueUndoSessionRef.current = null;
     const next = future[0];
     historyFutureRef.current = future.slice(1);
     historyPastRef.current = [...historyPastRef.current, graphRef.current];
@@ -564,7 +720,7 @@ export default function FilmDirectorStudio() {
   // Repaint automatically the instant the official Baron mascot PNG finishes decoding on cold mount
   useEffect(() => {
     return onSampleHeroReady(() => {
-      if (!graphRef.current.actor.sourceBlobKey) {
+      if (!graphRef.current.actor.sourceBlobKey && !hasPendingUserRigRef.current) {
         actorBitmapRef.current = getDefaultHeroActorCanvas();
         setAssetVersion((v) => v + 1);
       }
@@ -579,14 +735,31 @@ export default function FilmDirectorStudio() {
     }
     const bag = bitmapLeaseBagRef.current;
 
+    const effectiveLeadBlobKey =
+      graph.actor.sourceBlobKey ?? pendingUserRig?.sourceBlobKey ?? null;
+    if (effectiveLeadBlobKey) {
+      if (loadingActorBlobKeyRef.current !== effectiveLeadBlobKey) {
+        actorBitmapRef.current = getTransparentActorPlaceholderCanvas();
+      }
+      loadingActorBlobKeyRef.current = effectiveLeadBlobKey;
+    } else {
+      loadingActorBlobKeyRef.current = null;
+      actorBitmapRef.current = getDefaultHeroActorCanvas();
+    }
+
     (async () => {
       const activeBlobKeys = new Set<string>();
 
-      if (graph.actor.sourceBlobKey) {
-        activeBlobKeys.add(graph.actor.sourceBlobKey);
-        const bmp = await bag.acquireKey(graph.actor.sourceBlobKey);
-        if (!cancelled) actorBitmapRef.current = bmp ?? getDefaultHeroActorCanvas();
+      if (effectiveLeadBlobKey) {
+        activeBlobKeys.add(effectiveLeadBlobKey);
+        const bmp = await bag.acquireKey(effectiveLeadBlobKey);
+        if (!cancelled) {
+          loadingActorBlobKeyRef.current = null;
+          actorBitmapRef.current = bmp ?? getTransparentActorPlaceholderCanvas();
+          setAssetVersion((v) => v + 1);
+        }
       } else {
+        loadingActorBlobKeyRef.current = null;
         actorBitmapRef.current = getDefaultHeroActorCanvas();
       }
 
@@ -667,6 +840,7 @@ export default function FilmDirectorStudio() {
     };
   }, [
     graph.actor.sourceBlobKey,
+    pendingUserRig?.sourceBlobKey,
     graph.actor.decomposed,
     graph.actor.masterRig,
     graph.actors,
@@ -682,8 +856,15 @@ export default function FilmDirectorStudio() {
       const ctx = canvas.getContext('2d');
       if (!ctx) return null;
       const curGraph = graphRef.current;
+      const actorLoading = Boolean(
+        hasPendingUserRigRef.current ||
+          (curGraph.actor.sourceBlobKey &&
+            loadingActorBlobKeyRef.current === curGraph.actor.sourceBlobKey)
+      );
       const opts = {
-        actorSource: actorBitmapRef.current,
+        actorSource: actorLoading
+          ? getTransparentActorPlaceholderCanvas()
+          : actorBitmapRef.current,
         extraActorSources: extraActorBitmapsRef.current,
         actorMasterCaches: actorMasterCachesRef.current,
         decomposedPartBitmaps: decomposedPartsMapRef.current,
@@ -851,6 +1032,8 @@ export default function FilmDirectorStudio() {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      compileAbortRef.current?.abort();
+      compileAbortRef.current = null;
       intakeAbortRef.current?.abort();
       intakeAbortRef.current = null;
       exportAbortRef.current = true;
@@ -909,7 +1092,7 @@ export default function FilmDirectorStudio() {
       ? resolveFilmTimeline(graph.shots, globalSec).localSec
       : globalSec % Math.max(0.5, activeShot.durationSec);
     const pose = evaluateCharacterPose25D(activeShot, localSec, graph.world.horizonY, liveOverrideRef.current);
-    const cam = computeFilmCameraState(graph, activeShot, pose, localSec);
+    const cam = computeFilmCameraState(graph, activeShot, pose, localSec, canvas.width, canvas.height);
     return { canvas, cam };
   };
 
@@ -926,6 +1109,7 @@ export default function FilmDirectorStudio() {
     if (activeShot.lookAt) {
       const lp = projectWorldToScreen(activeShot.lookAt.x, activeShot.lookAt.y, cam, canvas.width, canvas.height);
       if (Math.hypot(sx - lp.x, sy - lp.y) < hitRadius) {
+        pushUndoSnapshot(graphRef.current);
         dragTargetRef.current = { kind: 'lookAt' };
         safeSetPointerCapture(e.currentTarget, e.pointerId);
         return;
@@ -941,6 +1125,7 @@ export default function FilmDirectorStudio() {
         canvas.height
       );
       if (Math.hypot(sx - sp.x, sy - sp.y) < hitRadius) {
+        pushUndoSnapshot(graphRef.current);
         dragTargetRef.current = { kind: 'waypoint', idx: i };
         safeSetPointerCapture(e.currentTarget, e.pointerId);
         return;
@@ -986,6 +1171,9 @@ export default function FilmDirectorStudio() {
   const handleCompilePrompt = async (customPrompt?: string, forcePresetWorld = false) => {
     const text = (customPrompt ?? promptDraft).trim();
     if (!text) return;
+    compileAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    compileAbortRef.current = ctrl;
     setPlaying(false);
     setCompilingRemote(true);
     try {
@@ -1010,8 +1198,8 @@ export default function FilmDirectorStudio() {
       let next = compileDirectorPromptToFilmGraph(text, graph.actor, worldSeed);
       next = { ...next, actors: cast };
 
-      // V4 Single-Command Live AI Film Director (Llama 3.3 70B FP8 Fast — ~2.88s, 0 pixels touched!)
-      // Silently falls back to instant $0 local director if offline or quota capped.
+      // V4 Single-Command Live AI Film Director (Llama 3.3 70B FP8 Fast — bounded <=4.5s, 0 pixels touched!)
+      // Silently falls back to instant $0 local director if slow, offline, or quota capped.
       let directedViaAi = false;
       if (!forcePresetWorld) {
         const aiRes = await requestAiDirectedFilm({
@@ -1023,11 +1211,20 @@ export default function FilmDirectorStudio() {
             creatureClass: a.creatureClass ?? 'humanoid',
             viewCount: countRigViews(a.masterRig),
           })),
+          timeoutMs: 4_500,
+          signal: ctrl.signal,
         });
+        if (ctrl.signal.aborted || unmountedRef.current || compileAbortRef.current !== ctrl) {
+          return;
+        }
         if (aiRes.ok && aiRes.screenplay && aiRes.screenplay.shots.length > 0) {
           next = applyDirectedScreenplayToFilmGraph(aiRes.screenplay, { ...next, prompt: text });
           directedViaAi = true;
         }
+      }
+
+      if (ctrl.signal.aborted || unmountedRef.current || compileAbortRef.current !== ctrl) {
+        return;
       }
 
       commitGraph(next);
@@ -1041,7 +1238,12 @@ export default function FilmDirectorStudio() {
           : tf('filmStagedSingleToast', { shots: next.shots.length })
       );
     } finally {
-      setCompilingRemote(false);
+      if (compileAbortRef.current === ctrl) {
+        compileAbortRef.current = null;
+        if (!unmountedRef.current) {
+          setCompilingRemote(false);
+        }
+      }
     }
   };
 
@@ -1189,6 +1391,15 @@ export default function FilmDirectorStudio() {
               const ph = prepared.height;
               const headEndV = prepared.anatomy.headEndV;
               const archetype = prepared.archetype;
+              const detectedCreature = detectCreatureClassFromCanvas(
+                prepared.canvas,
+                prepared.anatomy,
+                archetype === 'quadruped'
+                  ? 'quadruped'
+                  : archetype === 'floater'
+                    ? 'amorphous_vehicle'
+                    : 'humanoid'
+              );
               releaseCanvasMemory(preparedCanvas);
               preparedCanvas = null;
 
@@ -1201,11 +1412,12 @@ export default function FilmDirectorStudio() {
               }
 
               const sourceBlobKey = await lease.saveLeasedBlob(blob);
+              const actorWord = { tr: 'Oyuncu', en: 'Actor' }[locale];
               builtActors.push({
                 id: makeId('act'),
                 name:
                   file.name.replace(/\.[^.]+$/, '').slice(0, 18) ||
-                  `Oyuncu ${cast.length + builtActors.length + 1}`,
+                  `${actorWord} ${cast.length + builtActors.length + 1}`,
                 sourceBlobKey,
                 sourceW: pw,
                 sourceH: ph,
@@ -1213,12 +1425,7 @@ export default function FilmDirectorStudio() {
                 rigidHeadEndY: headEndV,
                 secondaryPhysics: false,
                 scale: 0.96,
-                creatureClass:
-                  archetype === 'quadruped'
-                    ? 'quadruped'
-                    : archetype === 'floater'
-                      ? 'amorphous_vehicle'
-                      : 'humanoid',
+                creatureClass: detectedCreature,
               });
             } catch (itemErr) {
               if (
@@ -1347,6 +1554,7 @@ export default function FilmDirectorStudio() {
   const handleOpenActorMasterModal = async () => {
     soundEngine.click(1.12);
     const target = selectedActor;
+    setMasterModalActorId(target.id);
     if (target.masterRig?.views?.front?.dataUrl) {
       setMasterModalInitialRig(target.masterRig);
       setMasterModalOpen(true);
@@ -1379,8 +1587,9 @@ export default function FilmDirectorStudio() {
   };
 
   const handleSaveActorMasterRig = (saved: CharacterMasterRig) => {
-    const targetId = selectedActor.id;
+    const targetId = masterModalActorId ?? selectedActor.id;
     const cast = getGraphActors(graph);
+    const targetActor = cast.find((a) => a.id === targetId) ?? selectedActor;
     const nextCast = cast.map((a) =>
       a.id === targetId ? { ...a, creatureClass: saved.creatureClass, masterRig: saved } : a
     );
@@ -1393,10 +1602,11 @@ export default function FilmDirectorStudio() {
     if (existingCache) existingCache.syncRig(saved);
     else actorMasterCachesRef.current.set(targetId, new MasterRigRuntimeCache(saved));
     setMasterModalOpen(false);
+    setMasterModalActorId(null);
     setMasterModalInitialRig(saved);
     setAssetVersion((v) => v + 1);
     const vc = countRigViews(saved);
-    notify(tf('filmActorAnglesUpdated', { name: localizeActorName(selectedActor.name, locale), count: vc }));
+    notify(tf('filmActorAnglesUpdated', { name: localizeActorName(targetActor.name, locale), count: vc }));
   };
 
   const patchSelectedActorInShot = (patch: {
@@ -1474,6 +1684,15 @@ export default function FilmDirectorStudio() {
       }
 
       const dna = extractStyleDNAFromCanvas(prepared.canvas);
+      const detectedLeadCreature = detectCreatureClassFromCanvas(
+        prepared.canvas,
+        prepared.anatomy,
+        prepared.archetype === 'quadruped'
+          ? 'quadruped'
+          : prepared.archetype === 'floater'
+            ? 'amorphous_vehicle'
+            : 'humanoid'
+      );
       const { blob } = await encodeCanvasToCloudSafeBlob(prepared.canvas, {
         hasAlpha: true,
       });
@@ -1512,13 +1731,14 @@ export default function FilmDirectorStudio() {
 
       const nextLead: FilmActor = {
         ...curGraph.actor,
-        name: file.name.replace(/\.[^.]+$/, '').slice(0, 26) || 'Oyuncu',
+        name: file.name.replace(/\.[^.]+$/, '').slice(0, 26) || { tr: 'Oyuncu', en: 'Actor' }[locale],
         sourceBlobKey: key,
         sourceW: pw,
         sourceH: ph,
         rigidHeadEndY: headEndV,
         secondaryPhysics: false,
         styleDna: dna,
+        creatureClass: detectedLeadCreature,
         masterRig: undefined,
         decomposed: null,
       };
@@ -1568,13 +1788,67 @@ export default function FilmDirectorStudio() {
 
   const handleUseActiveDrawingAsActor = async () => {
     if (!project) return;
-    const frame = project.frames[activeFrameIndex] ?? project.frames[0];
-    if (!frame) return;
+    const hasUserFrames = hasNonStarterUserFrames(project);
+    const activeFrame = project.frames[activeFrameIndex] ?? project.frames[0];
+    const userFrame = hasUserFrames
+      ? activeFrame?.layers.some((l) => Boolean(l.blobKey))
+        ? activeFrame
+        : project.frames.find((f) => f.layers.some((l) => Boolean(l.blobKey))) ?? null
+      : null;
+
+    if (!userFrame) {
+      const preferredRig = pickPreferredMeshRig(project.meshRigs);
+      if (preferredRig?.sourceBlobKey && !isSampleHeroMeshRig(preferredRig)) {
+        if (!bitmapLeaseBagRef.current) {
+          bitmapLeaseBagRef.current = new KeyedBitmapLeaseBag();
+        }
+        const bmp = await bitmapLeaseBagRef.current.acquireKey(preferredRig.sourceBlobKey);
+        if (bmp && !unmountedRef.current) {
+          const dna = extractStyleDNAFromCanvas(bmp);
+          const curGraph = graphRef.current;
+          const headPin = preferredRig.pins.find((p) => p.role === 'head');
+          const nextLead: FilmActor = {
+            ...curGraph.actor,
+            name: preferredRig.name || localizeProjectName(project.name, locale),
+            sourceBlobKey: preferredRig.sourceBlobKey,
+            sourceW: bmp.width || preferredRig.sourceW,
+            sourceH: bmp.height || preferredRig.sourceH,
+            rigidHeadEndY: headPin ? Math.max(0.18, Math.min(0.55, headPin.y + 0.14)) : curGraph.actor.rigidHeadEndY,
+            secondaryPhysics: false,
+            styleDna: dna,
+            creatureClass: preferredRig.creatureClass ?? curGraph.actor.creatureClass,
+            masterRig: undefined,
+            decomposed: null,
+          };
+          const nextActors = curGraph.actors
+            ? curGraph.actors.map((a, idx) =>
+                idx === 0 || a.id === curGraph.actor.id ? nextLead : a
+              )
+            : undefined;
+          commitGraph({
+            ...curGraph,
+            actor: nextLead,
+            ...(nextActors ? { actors: nextActors } : {}),
+          });
+          soundEngine.clapperSnap();
+          notify(t('filmActiveCroppedToast'));
+          return;
+        }
+      }
+      if (graphRef.current.actor.sourceBlobKey) {
+        soundEngine.clapperSnap();
+        notify(t('filmActiveCroppedToast'));
+        return;
+      }
+      notify(t('puppetBlankFrameInfo'), 'info');
+      return;
+    }
+
     const capturedScope = getActiveStorageScope();
     let raw: HTMLCanvasElement | null = null;
     let preparedCanvas: HTMLCanvasElement | null = null;
     try {
-      raw = await renderFrameComposite(project, frame, {
+      raw = await renderFrameComposite(project, userFrame, {
         width: 960,
         height: Math.round((project.height / project.width) * 960),
         hideRoughBlue: true,
@@ -1591,6 +1865,15 @@ export default function FilmDirectorStudio() {
       }
 
       const dna = extractStyleDNAFromCanvas(prepared.canvas);
+      const detectedLeadCreature = detectCreatureClassFromCanvas(
+        prepared.canvas,
+        prepared.anatomy,
+        prepared.archetype === 'quadruped'
+          ? 'quadruped'
+          : prepared.archetype === 'floater'
+            ? 'amorphous_vehicle'
+            : 'humanoid'
+      );
       const { blob } = await encodeCanvasToCloudSafeBlob(prepared.canvas, {
         hasAlpha: true,
       });
@@ -1614,6 +1897,7 @@ export default function FilmDirectorStudio() {
         rigidHeadEndY: headEndV,
         secondaryPhysics: false,
         styleDna: dna,
+        creatureClass: detectedLeadCreature,
         masterRig: undefined,
         decomposed: null,
       };
@@ -1657,6 +1941,7 @@ export default function FilmDirectorStudio() {
       sourceH: hero.height,
       rigidHeadEndY: 0.31,
       secondaryPhysics: false,
+      creatureClass: 'humanoid',
       masterRig: undefined,
       decomposed: null,
     };
@@ -2490,9 +2775,33 @@ export default function FilmDirectorStudio() {
   };
 
   const prewarmCastRigsForExport = async (signal: AbortSignal) => {
-    for (const act of getGraphActors(graphRef.current)) {
+    if (!bitmapLeaseBagRef.current) {
+      bitmapLeaseBagRef.current = new KeyedBitmapLeaseBag();
+    }
+    const bag = bitmapLeaseBagRef.current;
+    const curGraph = graphRef.current;
+    if (curGraph.actor.sourceBlobKey) {
+      const leadBmp = await bag.acquireKey(curGraph.actor.sourceBlobKey);
       if (signal.aborted || exportAbortRef.current) {
         throw new ExportCancelledError();
+      }
+      if (leadBmp && !unmountedRef.current) {
+        loadingActorBlobKeyRef.current = null;
+        actorBitmapRef.current = leadBmp;
+      }
+    }
+    for (const act of getGraphActors(curGraph)) {
+      if (signal.aborted || exportAbortRef.current) {
+        throw new ExportCancelledError();
+      }
+      if (act.id !== curGraph.actor.id && act.sourceBlobKey) {
+        const actBmp = await bag.acquireKey(act.sourceBlobKey);
+        if (signal.aborted || exportAbortRef.current) {
+          throw new ExportCancelledError();
+        }
+        if (actBmp && !unmountedRef.current) {
+          extraActorBitmapsRef.current.set(act.id, actBmp);
+        }
       }
       if (act.masterRig) {
         const cache = await prewarmMasterRigViewsAsync(
@@ -2547,6 +2856,23 @@ export default function FilmDirectorStudio() {
       const chosen = pickBestMediaRecorderFormat(wantAudio);
       const safeName = (project?.name || 'inktrope_film').replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_');
       const aspectSuffix = exportAspect === '9:16' ? '_9x16' : exportAspect === '1:1' ? '_1x1' : '';
+      let lastPctPushAt = 0;
+      let lastLabelPushAt = 0;
+      const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      const pushExportPctThrottled = (pct: number, force = false) => {
+        if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) return;
+        const ts = nowMs();
+        if (!force && ts - lastPctPushAt < EXPORT_UI_PROGRESS_THROTTLE_MS) return;
+        lastPctPushAt = ts;
+        setExportPct(pct);
+      };
+      const pushExportLabelThrottled = (label: string, force = false) => {
+        if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) return;
+        const ts = nowMs();
+        if (!force && ts - lastLabelPushAt < EXPORT_UI_PROGRESS_THROTTLE_MS) return;
+        lastLabelPushAt = ts;
+        setExportLabel(label);
+      };
 
       const offlineFilmAudio = wantAudio
         ? await renderFilmSoundtrackOffline({
@@ -2566,59 +2892,47 @@ export default function FilmDirectorStudio() {
       const support = detectVideoExportSupport();
       if (support.webCodecsMp4) {
         const totalSteps = Math.max(12, Math.round(totalDuration * fps));
-        let mp4Blob: Blob | null = null;
-        try {
-          mp4Blob = await encodeFramesToMp4WebCodecs({
-            width: W,
-            height: H,
-            fps,
-            totalFrames: totalSteps + 1,
-            audioBuffer: wantAudio ? offlineFilmAudio : null,
-            audioVolume: 1,
-            signal: abortCtrl.signal,
-            shouldAbort: () =>
-              exportAbortRef.current || abortCtrl.signal.aborted || unmountedRef.current,
-            onProgress: (done, total) => {
-              if (!abortCtrl.signal.aborted && !exportAbortRef.current && !unmountedRef.current) {
-                setExportPct(Math.min(97, Math.round((done / Math.max(1, total)) * 94) + 3));
-              }
-            },
-            drawFrame: (fctx, idx) => {
-              if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
-                throw new ExportCancelledError();
-              }
-              const gSec = Math.min(totalDuration - 0.001, (idx / totalSteps) * totalDuration);
-              const res = render25DFilmFrameAtGlobalTime(fctx, graph, gSec, W, H, {
-                actorSource: actorBitmapRef.current,
-                extraActorSources: extraActorBitmapsRef.current,
-                actorMasterCaches: actorMasterCachesRef.current,
-                decomposedPartBitmaps: decomposedPartsMapRef.current,
-                customBgSource: customBgBitmapRef.current,
-                bgPlaneBitmaps: bgPlanesMapRef.current,
-                showDirectorGizmos: false,
-                showLetterbox: showBars,
-              });
-              if (idx >= totalSteps - Math.round(fps * 0.55)) {
-                const alpha = (idx - (totalSteps - Math.round(fps * 0.55))) / (fps * 0.55);
-                drawKagitSealStamp(fctx, W, H, Math.min(1, alpha));
-              }
-              setExportLabel(
-                `${t('filmShotWord')} ${res.shotIndex + 1}/${graph.shots.length} · ${Math.round((idx / totalSteps) * 100)}%`
-              );
-            },
-          });
-        } catch (wcErr) {
-          // VETO-S3-08: NEVER fall back to MediaRecorder when user cancelled / aborted!
-          if (
-            isExportCancelledError(wcErr) ||
-            abortCtrl.signal.aborted ||
-            exportAbortRef.current ||
-            unmountedRef.current
-          ) {
-            throw wcErr;
-          }
-          mp4Blob = null;
-        }
+        const mp4Blob = await encodeFramesToMp4WebCodecs({
+          width: W,
+          height: H,
+          fps,
+          totalFrames: totalSteps + 1,
+          audioBuffer: wantAudio ? offlineFilmAudio : null,
+          audioVolume: 1,
+          signal: abortCtrl.signal,
+          shouldAbort: () =>
+            exportAbortRef.current || abortCtrl.signal.aborted || unmountedRef.current,
+          onProgress: (done, total) => {
+            pushExportPctThrottled(
+              Math.min(97, Math.round((done / Math.max(1, total)) * 94) + 3),
+              done >= total
+            );
+          },
+          drawFrame: (fctx, idx) => {
+            if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
+              throw new ExportCancelledError();
+            }
+            const gSec = Math.min(totalDuration - 0.001, (idx / totalSteps) * totalDuration);
+            const res = render25DFilmFrameAtGlobalTime(fctx, graph, gSec, W, H, {
+              actorSource: actorBitmapRef.current,
+              extraActorSources: extraActorBitmapsRef.current,
+              actorMasterCaches: actorMasterCachesRef.current,
+              decomposedPartBitmaps: decomposedPartsMapRef.current,
+              customBgSource: customBgBitmapRef.current,
+              bgPlaneBitmaps: bgPlanesMapRef.current,
+              showDirectorGizmos: false,
+              showLetterbox: showBars,
+            });
+            if (idx >= totalSteps - Math.round(fps * 0.55)) {
+              const alpha = (idx - (totalSteps - Math.round(fps * 0.55))) / (fps * 0.55);
+              drawKagitSealStamp(fctx, W, H, Math.min(1, alpha));
+            }
+            pushExportLabelThrottled(
+              `${t('filmShotWord')} ${res.shotIndex + 1}/${graph.shots.length} · ${Math.round((idx / totalSteps) * 100)}%`,
+              idx === 0 || idx >= totalSteps
+            );
+          },
+        });
 
         if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
           throw new ExportCancelledError();
@@ -2635,11 +2949,13 @@ export default function FilmDirectorStudio() {
       if (abortCtrl.signal.aborted || exportAbortRef.current || unmountedRef.current) {
         throw new ExportCancelledError();
       }
-      if (!chosen || typeof off.captureStream !== 'function') {
+      const effectiveChosen = chosen ?? (wantAudio ? pickBestMediaRecorderFormat(false) : null);
+      const recordWithAudio = Boolean(chosen && wantAudio);
+      if (!effectiveChosen || typeof off.captureStream !== 'function') {
         notify(t('exportWebViewFallbackToast'), 'info');
         return;
       }
-      const mime = chosen.mime;
+      const mime = effectiveChosen.mime;
 
       const videoStream = off.captureStream(fps);
       exportVideoStream = videoStream;
@@ -2647,7 +2963,7 @@ export default function FilmDirectorStudio() {
 
       // monitorToSpeakers = false so background export NEVER blasts speakers!
       exportFoley = new FilmFoleyEngine({ monitorToSpeakers: false });
-      const audioStream = wantAudio ? exportFoley.attachStreamDestination() : null;
+      const audioStream = recordWithAudio ? exportFoley.attachStreamDestination() : null;
       exportAudioStream = audioStream;
       if (audioStream) tracks.push(...audioStream.getAudioTracks());
       exportTracks = tracks;
@@ -2671,8 +2987,12 @@ export default function FilmDirectorStudio() {
       });
       exportRecorder = recorder;
       const chunks: Blob[] = [];
+      let recorderErr: unknown = null;
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onerror = (ev) => {
+        recorderErr = (ev as { error?: unknown }).error ?? new Error('MediaRecorder failed');
       };
 
       const onAbortSignal = () => {
@@ -2750,8 +3070,14 @@ export default function FilmDirectorStudio() {
             drawKagitSealStamp(ctx, W, H, Math.min(1, alpha));
           }
 
-          setExportPct(Math.min(95, Math.round((i / totalSteps) * 92) + 3));
-          setExportLabel(`${t('filmShotWord')} ${res.shotIndex + 1}/${graph.shots.length} · ${Math.round((i / totalSteps) * 100)}%`);
+          pushExportPctThrottled(
+            Math.min(95, Math.round((i / totalSteps) * 92) + 3),
+            i === 0 || i >= totalSteps
+          );
+          pushExportLabelThrottled(
+            `${t('filmShotWord')} ${res.shotIndex + 1}/${graph.shots.length} · ${Math.round((i / totalSteps) * 100)}%`,
+            i === 0 || i >= totalSteps
+          );
           await new Promise<void>((resolve) => {
             const timer = window.setTimeout(() => {
               abortCtrl.signal.removeEventListener('abort', onEarlyWake);
@@ -2794,7 +3120,14 @@ export default function FilmDirectorStudio() {
         throw new ExportCancelledError();
       }
 
+      if (recorderErr) {
+        throw recorderErr instanceof Error ? recorderErr : new Error(String(recorderErr));
+      }
+
       const rawBlob = new Blob(chunks, { type: mime });
+      if (rawBlob.size < 256) {
+        throw new Error('exportErrOutputTooSmall');
+      }
       const ext = mime.includes('mp4') ? 'mp4' : 'webm';
 
       if (cloudStatus.online) {
@@ -2804,7 +3137,7 @@ export default function FilmDirectorStudio() {
           if (exportAbortRef.current || abortCtrl.signal.aborted || unmountedRef.current) {
             throw new ExportCancelledError();
           }
-          triggerDownload(mp4Blob, `${safeName}_film.mp4`);
+          triggerDownload(mp4Blob, `${safeName}${aspectSuffix}_film.mp4`);
           soundEngine.clapperSnap();
           notify(t('filmMp4Downloaded'));
           setFilmExportOpen(false);
@@ -2820,7 +3153,7 @@ export default function FilmDirectorStudio() {
         }
       }
 
-      triggerDownload(rawBlob, `${safeName}_film.${ext}`);
+      triggerDownload(rawBlob, `${safeName}${aspectSuffix}_film.${ext}`);
       soundEngine.clapperSnap();
       notify(t('filmVideoDownloaded'));
       setFilmExportOpen(false);
@@ -2837,7 +3170,17 @@ export default function FilmDirectorStudio() {
         return;
       }
       if (!unmountedRef.current) {
-        notify(t('filmErrVideoExport'), 'error');
+        const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+        const errKey: TranslationKey = /outputTooSmall|truncated|<\s*256/i.test(rawMsg)
+          ? 'exportErrOutputTooSmall'
+          : /emptyFrames|totalFrames/i.test(rawMsg)
+            ? 'exportErrEmptyFrames'
+            : /timed out|timeout/i.test(rawMsg)
+              ? 'workerErrTimeout'
+              : /NotSupportedError|captureStream|MediaRecorder/i.test(rawMsg)
+                ? 'exportWebViewFallbackToast'
+                : 'filmErrVideoExport';
+        notify(t(errKey), 'error');
       }
     } finally {
       if (exportAbortCtrlRef.current === abortCtrl) {
@@ -3102,15 +3445,13 @@ export default function FilmDirectorStudio() {
   // SHOT TIMELINE HELPERS (REORDER, DUPLICATE, CLEAN ADD)
   // =========================================================================
   const selectShotAndSeek = useCallback(
-    (idx: number) => {
-      const curShots = graphRef.current.shots;
-      const safe = Math.max(0, Math.min(curShots.length - 1, idx));
-      setSelectedShotIdx(safe);
-      let acc = 0;
-      for (let i = 0; i < safe; i++) acc += Math.max(0.5, curShots[i].durationSec);
-      const nextTime = acc + 0.05;
-      globalSecRef.current = nextTime;
-      setGlobalSec(nextTime);
+    (idx: number, shotsOverride?: FilmShot[]) => {
+      const curShots = shotsOverride ?? graphRef.current.shots;
+      if (curShots.length === 0) return;
+      const { safeIdx, seekSec } = computeShotSeekState(curShots, idx);
+      setSelectedShotIdx(safeIdx);
+      globalSecRef.current = seekSec;
+      setGlobalSec(seekSec);
     },
     []
   );
@@ -3122,7 +3463,7 @@ export default function FilmDirectorStudio() {
     const [moved] = nextShots.splice(idx, 1);
     nextShots.splice(target, 0, moved);
     commitGraph({ ...graph, shots: nextShots });
-    selectShotAndSeek(target);
+    selectShotAndSeek(target, nextShots);
     soundEngine.click(1.04);
   };
 
@@ -3140,7 +3481,7 @@ export default function FilmDirectorStudio() {
     const nextShots = [...graph.shots];
     nextShots.splice(idx + 1, 0, copy);
     commitGraph({ ...graph, shots: nextShots });
-    selectShotAndSeek(idx + 1);
+    selectShotAndSeek(idx + 1, nextShots);
     soundEngine.click(1.08);
   };
 
@@ -3178,8 +3519,9 @@ export default function FilmDirectorStudio() {
       },
       transition: 'cut',
     };
-    commitGraph({ ...graph, shots: [...graph.shots, nextShot] });
-    selectShotAndSeek(graph.shots.length);
+    const nextShots = [...graph.shots, nextShot];
+    commitGraph({ ...graph, shots: nextShots });
+    selectShotAndSeek(nextShots.length - 1, nextShots);
     soundEngine.click(1.1);
   };
 
@@ -3504,7 +3846,9 @@ export default function FilmDirectorStudio() {
                       ))}
                     </div>
                     <span className="font-mono text-[11px] text-desk-muted ml-auto">
-                      {graph.actor.decomposed ? t('filmPartsReady') : t('filmSinglePiece')}
+                      {graph.actor.decomposed
+                        ? formatPartsReadyBadge(graph.actor.decomposed.parts.length, t, locale)
+                        : t('filmSinglePiece')}
                     </span>
                   </div>
 
@@ -3576,22 +3920,25 @@ export default function FilmDirectorStudio() {
                   {graph.actor.decomposed && (
                     <div className="p-2 rounded-xl console-well border border-ink-emerald/40 space-y-1.5">
                       <div className="flex items-center justify-between font-mono text-[11px] text-ink-emerald">
-                        <span>● {t('filmPartsReady')}</span>
+                        <span>● {formatPartsReadyBadge(graph.actor.decomposed.parts.length, t, locale)}</span>
                       </div>
                       <div className="grid grid-cols-6 gap-1">
-                        {graph.actor.decomposed.parts.map((pt) => (
-                          <div
-                            key={pt.id}
-                            className="aspect-square rounded-md bg-black/25 border border-desk-border overflow-hidden flex items-center justify-center p-0.5"
-                            title={pt.label}
-                          >
-                            <BlobImage
-                              blobKey={pt.blobKey}
-                              alt={pt.label}
-                              className="w-full h-full object-contain"
-                            />
-                          </div>
-                        ))}
+                        {graph.actor.decomposed.parts.map((pt) => {
+                          const localizedPartLabel = localizePinOrPartLabel(pt.label, locale);
+                          return (
+                            <div
+                              key={pt.id}
+                              className="aspect-square rounded-md bg-black/25 border border-desk-border overflow-hidden flex items-center justify-center p-0.5"
+                              title={localizedPartLabel}
+                            >
+                              <BlobImage
+                                blobKey={pt.blobKey}
+                                alt={localizedPartLabel}
+                                className="w-full h-full object-contain"
+                              />
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -3655,6 +4002,8 @@ export default function FilmDirectorStudio() {
                             world: {
                               ...graph.world,
                               setId: s.id as unknown as WorldSetId,
+                              customBgBlobKey: null,
+                              decomposedBg: null,
                               weather: s.weather,
                               weatherIntensity:
                                 s.weather === 'none'
@@ -4359,7 +4708,7 @@ export default function FilmDirectorStudio() {
                                   : 'border-desk-border text-desk-muted hover:text-desk-text'
                               }`}
                             >
-                              {ua.replace(/-/g, ' ')}
+                              {formatUniversalActionLabel(ua, locale)}
                             </button>
                           );
                         })}
@@ -4748,9 +5097,22 @@ export default function FilmDirectorStudio() {
                   <input
                     type="text"
                     value={localizeSceneOrNote(activeShot.dialogue, locale)}
-                    onChange={(e) =>
-                      patchActiveShot((sh) => ({ ...sh, dialogue: e.target.value }), false)
-                    }
+                    onFocus={() => {
+                      dialogueUndoSessionRef.current = null;
+                    }}
+                    onChange={(e) => {
+                      const needSnap =
+                        !dialogueUndoSessionRef.current ||
+                        dialogueUndoSessionRef.current.shotId !== activeShot.id;
+                      if (needSnap) {
+                        pushUndoSnapshot(graphRef.current);
+                        dialogueUndoSessionRef.current = { shotId: activeShot.id };
+                      }
+                      patchActiveShot((sh) => ({ ...sh, dialogue: e.target.value }), false);
+                    }}
+                    onBlur={() => {
+                      dialogueUndoSessionRef.current = null;
+                    }}
                     placeholder={t('filmDialoguePlaceholder')}
                     className="w-full rounded-lg console-well border border-desk-border px-2.5 py-1.5 text-[11px] text-desk-text focus:outline-none focus:border-ink-vermilion"
                   />
@@ -5084,7 +5446,7 @@ export default function FilmDirectorStudio() {
                             e.stopPropagation();
                             const nextShots = graph.shots.filter((_, i) => i !== idx);
                             commitGraph({ ...graph, shots: nextShots });
-                            setSelectedShotIdx(Math.max(0, idx - 1));
+                            selectShotAndSeek(Math.max(0, idx - 1), nextShots);
                           }}
                           aria-label={t('filmDeleteShot')}
                           title={t('filmDeleteShot')}
@@ -5384,13 +5746,20 @@ export default function FilmDirectorStudio() {
         <ModalErrorBoundary
           moduleKey="CharacterMasterModal"
           locale={locale}
-          onClose={() => setMasterModalOpen(false)}
+          onClose={() => {
+            setMasterModalOpen(false);
+            setMasterModalActorId(null);
+          }}
           title={t('v4ModalTitle')}
         >
           <CharacterMasterModal
             open={masterModalOpen}
             initialRig={masterModalInitialRig}
-            onClose={() => setMasterModalOpen(false)}
+            bindToProjectHero={(masterModalActorId ?? selectedActor.id) === graph.actor.id}
+            onClose={() => {
+              setMasterModalOpen(false);
+              setMasterModalActorId(null);
+            }}
             onSave={handleSaveActorMasterRig}
           />
         </ModalErrorBoundary>

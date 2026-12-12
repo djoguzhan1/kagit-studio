@@ -244,22 +244,53 @@ async function waitForEncoderDrain(
   encoder: VideoEncoder,
   maxQueue = 6,
   signal?: AbortSignal,
-  shouldAbort?: () => boolean
+  shouldAbort?: () => boolean,
+  getEncoderError?: () => Error | null
 ): Promise<void> {
-  while (encoder.state === 'configured' && encoder.encodeQueueSize > maxQueue) {
+  while (
+    encoder.state === 'configured' &&
+    encoder.encodeQueueSize > maxQueue &&
+    !getEncoderError?.()
+  ) {
     throwIfAborted(signal, shouldAbort);
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let attachedEventListener = false;
+      let attachedOnDequeue = false;
+      const prevOnDequeue = encoder.ondequeue;
+
       const cleanup = (): void => {
-        try {
-          encoder.removeEventListener('dequeue', onReady);
-        } catch {
-          // ignore
+        if (attachedEventListener) {
+          try {
+            encoder.removeEventListener('dequeue', onReady);
+          } catch {
+            // ignore
+          }
+          attachedEventListener = false;
+        }
+        if (attachedOnDequeue) {
+          try {
+            if (encoder.ondequeue === onReady) {
+              encoder.ondequeue = prevOnDequeue ?? null;
+            }
+          } catch {
+            // ignore
+          }
+          attachedOnDequeue = false;
         }
         if (signal) {
           signal.removeEventListener('abort', onAbort);
         }
-        clearTimeout(timer);
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (fallbackTimer !== null) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
       };
       const onReady = (): void => {
         if (settled) return;
@@ -273,7 +304,8 @@ async function waitForEncoderDrain(
         cleanup();
         reject(new ExportCancelledError());
       };
-      const timer = setTimeout(onReady, 40);
+
+      timer = setTimeout(onReady, 25);
       if (signal) {
         if (signal.aborted) {
           onAbort();
@@ -281,11 +313,24 @@ async function waitForEncoderDrain(
         }
         signal.addEventListener('abort', onAbort, { once: true });
       }
-      try {
-        encoder.addEventListener('dequeue', onReady, { once: true });
-      } catch {
-        cleanup();
-        setTimeout(resolve, 4);
+      if (typeof encoder.addEventListener === 'function') {
+        try {
+          encoder.addEventListener('dequeue', onReady, { once: true });
+          attachedEventListener = true;
+        } catch {
+          attachedEventListener = false;
+        }
+      }
+      if (!attachedEventListener) {
+        try {
+          encoder.ondequeue = onReady;
+          attachedOnDequeue = true;
+        } catch {
+          attachedOnDequeue = false;
+        }
+        if (!attachedOnDequeue) {
+          fallbackTimer = setTimeout(onReady, 4);
+        }
       }
     });
   }
@@ -503,6 +548,106 @@ export async function encodeFramesToMp4WebCodecs(opts: {
   const { ArrayBufferTarget, Muxer } = await import('mp4-muxer');
   throwIfAborted(opts.signal, opts.shouldAbort);
 
+  // Encode audio FIRST (into buffered chunks) before configuring Muxer so ANY AudioEncoder
+  // constructor/configure/runtime/flush failure cleanly degrades to a valid silent MP4!
+  let bufferedAudioChunks: Parameters<InstanceType<typeof Muxer>['addAudioChunk']>[] = [];
+  if (muxAudioCodec && audioConfig) {
+    let preAudioEncoder: AudioEncoder | null = null;
+    let preOpenAudioData: AudioData | null = null;
+    let audioEncodeFailed = false;
+    try {
+      const totalSec = totalEncodedFrames / fps;
+      const sr = audioConfig.sampleRate;
+      const ch = audioConfig.numberOfChannels;
+      const maxAvailableSec = opts.audioBuffer!.duration;
+      const encodeSec = Math.min(maxAvailableSec, totalSec);
+      const totalSamples = Math.max(0, Math.round(encodeSec * sr));
+
+      if (totalSamples > 0) {
+        preAudioEncoder = new AudioEncoder({
+          output: (chunk, meta) => {
+            if (isAbortTriggered(opts.signal, opts.shouldAbort) || audioEncodeFailed) return;
+            bufferedAudioChunks.push([chunk, meta]);
+          },
+          error: () => {
+            audioEncodeFailed = true;
+          },
+        });
+        preAudioEncoder.configure(audioConfig);
+
+        const chBuffers: Float32Array[] = [];
+        for (let c = 0; c < ch; c++) {
+          chBuffers.push(
+            extractChannelWithGainAndSampleRate(opts.audioBuffer!, c, sr, totalSamples, audioGain)
+          );
+        }
+        const chunkSamples = muxAudioCodec === 'opus' ? 960 : 4096;
+        for (let offset = 0; offset < totalSamples; offset += chunkSamples) {
+          throwIfAborted(opts.signal, opts.shouldAbort);
+          if (audioEncodeFailed) break;
+          const count = Math.min(chunkSamples, totalSamples - offset);
+          const planar = new Float32Array(count * ch);
+          for (let c = 0; c < ch; c++) {
+            planar.set(chBuffers[c].subarray(offset, offset + count), c * count);
+          }
+          const audioData = new AudioData({
+            format: 'f32-planar',
+            sampleRate: sr,
+            numberOfFrames: count,
+            numberOfChannels: ch,
+            timestamp: Math.round((offset / sr) * 1_000_000),
+            data: planar,
+          });
+          preOpenAudioData = audioData;
+          try {
+            preAudioEncoder.encode(audioData);
+          } finally {
+            audioData.close();
+            preOpenAudioData = null;
+          }
+        }
+        if (!audioEncodeFailed) {
+          await flushEncoderWithTimeout(
+            preAudioEncoder,
+            'AudioEncoder',
+            ENCODER_FLUSH_TIMEOUT_MS,
+            opts.signal,
+            opts.shouldAbort
+          );
+        }
+      }
+      if (audioEncodeFailed || bufferedAudioChunks.length === 0) {
+        muxAudioCodec = null;
+        audioConfig = null;
+        bufferedAudioChunks = [];
+      }
+    } catch (audioErr) {
+      if (isExportCancelledError(audioErr) || isAbortTriggered(opts.signal, opts.shouldAbort)) {
+        throw isExportCancelledError(audioErr) ? audioErr : new ExportCancelledError();
+      }
+      // Degrade cleanly to silent MP4 if AudioEncoder fails or lacks runtime support
+      muxAudioCodec = null;
+      audioConfig = null;
+      bufferedAudioChunks = [];
+    } finally {
+      if (preOpenAudioData) {
+        try {
+          preOpenAudioData.close();
+        } catch {
+          // ignore
+        }
+        preOpenAudioData = null;
+      }
+      if (preAudioEncoder) {
+        try {
+          if (preAudioEncoder.state !== 'closed') preAudioEncoder.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
     target,
@@ -537,20 +682,6 @@ export async function encodeFramesToMp4WebCodecs(opts: {
   });
   videoEncoder.configure(chosenVideoConfig);
 
-  let audioEncoder: AudioEncoder | null = null;
-  if (muxAudioCodec && audioConfig) {
-    audioEncoder = new AudioEncoder({
-      output: (chunk, meta) => {
-        if (isAbortTriggered(opts.signal, opts.shouldAbort)) return;
-        muxer.addAudioChunk(chunk, meta);
-      },
-      error: () => {
-        // Non-fatal: keep video intact if audio encoder fails on quirky hardware
-      },
-    });
-    audioEncoder.configure(audioConfig);
-  }
-
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -561,11 +692,6 @@ export async function encodeFramesToMp4WebCodecs(opts: {
     } catch {
       // ignore
     }
-    try {
-      if (audioEncoder && audioEncoder.state !== 'closed') audioEncoder.close();
-    } catch {
-      // ignore
-    }
     canvas.width = 0;
     canvas.height = 0;
     throw new Error('Failed to acquire 2D canvas context for MP4 WebCodecs export.');
@@ -573,7 +699,6 @@ export async function encodeFramesToMp4WebCodecs(opts: {
 
   const keyFrameInterval = Math.max(12, fps * 2);
   let openVideoFrame: VideoFrame | null = null;
-  let openAudioData: AudioData | null = null;
 
   try {
     for (let i = 0; i < totalEncodedFrames; i++) {
@@ -604,12 +729,18 @@ export async function encodeFramesToMp4WebCodecs(opts: {
       }
 
       if (videoEncoder.encodeQueueSize > 6) {
-        await waitForEncoderDrain(videoEncoder, 6, opts.signal, opts.shouldAbort);
+        await waitForEncoderDrain(
+          videoEncoder,
+          6,
+          opts.signal,
+          opts.shouldAbort,
+          () => encoderError
+        );
       }
 
       throwIfAborted(opts.signal, opts.shouldAbort);
       opts.onProgress?.(i + 1, totalEncodedFrames);
-      if (i % 8 === 0) {
+      if (i > 0 && i % 8 === 0) {
         await new Promise<void>((r) => setTimeout(r, 0));
       }
     }
@@ -617,53 +748,8 @@ export async function encodeFramesToMp4WebCodecs(opts: {
     throwIfAborted(opts.signal, opts.shouldAbort);
     if (encoderError) throw encoderError;
 
-    if (audioEncoder && opts.audioBuffer && audioConfig) {
-      const totalSec = totalEncodedFrames / fps;
-      const sr = audioConfig.sampleRate;
-      const ch = audioConfig.numberOfChannels;
-      const maxAvailableSec = opts.audioBuffer.duration;
-      const encodeSec = Math.min(maxAvailableSec, totalSec);
-      const totalSamples = Math.max(0, Math.round(encodeSec * sr));
-
-      if (totalSamples > 0) {
-        const chBuffers: Float32Array[] = [];
-        for (let c = 0; c < ch; c++) {
-          chBuffers.push(
-            extractChannelWithGainAndSampleRate(opts.audioBuffer, c, sr, totalSamples, audioGain)
-          );
-        }
-        const chunkSamples = muxAudioCodec === 'opus' ? 960 : 4096;
-        for (let offset = 0; offset < totalSamples; offset += chunkSamples) {
-          throwIfAborted(opts.signal, opts.shouldAbort);
-          const count = Math.min(chunkSamples, totalSamples - offset);
-          const planar = new Float32Array(count * ch);
-          for (let c = 0; c < ch; c++) {
-            planar.set(chBuffers[c].subarray(offset, offset + count), c * count);
-          }
-          const audioData = new AudioData({
-            format: 'f32-planar',
-            sampleRate: sr,
-            numberOfFrames: count,
-            numberOfChannels: ch,
-            timestamp: Math.round((offset / sr) * 1_000_000),
-            data: planar,
-          });
-          openAudioData = audioData;
-          try {
-            audioEncoder.encode(audioData);
-          } finally {
-            audioData.close();
-            openAudioData = null;
-          }
-        }
-        await flushEncoderWithTimeout(
-          audioEncoder,
-          'AudioEncoder',
-          ENCODER_FLUSH_TIMEOUT_MS,
-          opts.signal,
-          opts.shouldAbort
-        );
-      }
+    for (const [audioChunk, audioMeta] of bufferedAudioChunks) {
+      muxer.addAudioChunk(audioChunk, audioMeta);
     }
 
     await flushEncoderWithTimeout(
@@ -706,21 +792,8 @@ export async function encodeFramesToMp4WebCodecs(opts: {
       }
       openVideoFrame = null;
     }
-    if (openAudioData) {
-      try {
-        openAudioData.close();
-      } catch {
-        // ignore
-      }
-      openAudioData = null;
-    }
     try {
       if (videoEncoder.state !== 'closed') videoEncoder.close();
-    } catch {
-      // ignore
-    }
-    try {
-      if (audioEncoder && audioEncoder.state !== 'closed') audioEncoder.close();
     } catch {
       // ignore
     }

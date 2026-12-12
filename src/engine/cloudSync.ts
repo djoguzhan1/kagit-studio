@@ -24,6 +24,7 @@ import {
   loadLocalTombstones,
   makeId,
   markBlobClean,
+  markProjectDirtyInTab,
   markProjectsCleanInScope,
   recordLocalTombstone,
   removeLocalTombstone,
@@ -1042,6 +1043,7 @@ export async function syncUserVault(
   const mergedMap = new Map<string, StudioProject>();
   const toPush: StudioProject[] = [];
   const remoteUpdatedProjects: StudioProject[] = [];
+  const pendingLocalTombstones: Array<{ id: string; deletedAt: string }> = [];
   let changedLocally = false;
   let forkedOfflineCopies = 0;
 
@@ -1075,14 +1077,20 @@ export async function syncUserVault(
           };
           mergedMap.set(forkedProject.id, forkedProject);
           toPush.push(forkedProject);
-          stampMemo.delete(id);
-          await recordLocalTombstone(userId, id, remoteDeletedAt || new Date().toISOString());
+          markProjectDirtyInTab(forkedProject.id, userId);
+          // Defer tombstone persistence until upload succeeds (`ok: true`) so `ok: false` never leaves an orphan tombstone!
+          pendingLocalTombstones.push({
+            id,
+            deletedAt: remoteDeletedAt || new Date().toISOString(),
+          });
           forkedOfflineCopies += 1;
           changedLocally = true;
         } else {
-          // Cleanly deleted on another device -> drop locally and record tombstone
-          stampMemo.delete(id);
-          await recordLocalTombstone(userId, id, remoteDeletedAt || new Date().toISOString());
+          // Cleanly deleted on another device -> drop locally and defer tombstone until sync succeeds
+          pendingLocalTombstones.push({
+            id,
+            deletedAt: remoteDeletedAt || new Date().toISOString(),
+          });
           changedLocally = true;
         }
       } else {
@@ -1364,6 +1372,11 @@ export async function syncUserVault(
 
   if (cleanProjectIds.length > 0) {
     markProjectsCleanInScope(userId, cleanProjectIds);
+  }
+
+  for (const dt of pendingLocalTombstones) {
+    stampMemo.delete(dt.id);
+    await recordLocalTombstone(userId, dt.id, dt.deletedAt);
   }
 
   // 5. Best-effort orphaned cloud blob GC when remote holds stale blobs

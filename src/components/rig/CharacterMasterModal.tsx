@@ -84,7 +84,7 @@ import {
   setSavedByokGeminiKey,
 } from '../../engine/aiStudioClient';
 import { soundEngine } from '../../engine/soundEngine';
-import { localizePinOrPartLabel, useT, useTFmt, type TranslationKey } from '../../i18n/translations';
+import { TRANSLATIONS, localizePinOrPartLabel, useT, useTFmt, type TranslationKey } from '../../i18n/translations';
 import { useStudioStore } from '../../store/useStudioStore';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
 import { useModalA11y } from '../../hooks/useModalA11y';
@@ -93,7 +93,8 @@ interface CharacterMasterModalProps {
   open: boolean;
   initialRig: CharacterMasterRig;
   onClose: () => void;
-  onSave: (rig: CharacterMasterRig) => void;
+  onSave: (rig: CharacterMasterRig) => void | Promise<void>;
+  bindToProjectHero?: boolean;
 }
 
 const SAFE_IMAGE_ACCEPT = 'image/png,image/jpeg,image/webp';
@@ -659,6 +660,7 @@ export default function CharacterMasterModal({
   initialRig,
   onClose,
   onSave,
+  bindToProjectHero = true,
 }: CharacterMasterModalProps) {
   const t = useT();
   const tf = useTFmt();
@@ -695,6 +697,10 @@ export default function CharacterMasterModal({
   // Optional AI Side-Guide Drawer state
   const [aiDrawerAngle, setAiDrawerAngle] = useState<Exclude<CharacterViewAngle, 'front'> | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
+  const [approvingAi, setApprovingAi] = useState(false);
+  const approvingAiRef = useRef(false);
+  const aiRequestSeqRef = useRef(0);
+  const userOverrodeCreatureRef = useRef(false);
   const [pendingAiApproval, setPendingAiApproval] = useState<{
     angle: Exclude<CharacterViewAngle, 'front'>;
     rawUrl: string;
@@ -851,6 +857,10 @@ export default function CharacterMasterModal({
       setTracingAngle(null);
       setTraceUnderlayUrl(null);
       setAiDrawerAngle(null);
+      setAiBusy(false);
+      setApprovingAi(false);
+      approvingAiRef.current = false;
+      userOverrodeCreatureRef.current = false;
       setPendingAiApproval(null);
       setNotice(null);
       setAutoRigReport(null);
@@ -939,13 +949,24 @@ export default function CharacterMasterModal({
         // Fast non-blocking worker AutoRigReport preview
         void analyzeAutoRigAsync(rgba, canvas.width, canvas.height, {
           anatomy,
-          creatureClass: snapDraft.creatureClass,
+          creatureClass: userOverrodeCreatureRef.current ? snapDraft.creatureClass : undefined,
           channelKey: 'master-modal-auto-rig',
           signal: abortCtrl.signal,
         })
           .then((rep) => {
             if (!cancelled && isModalOpenRef.current && rep) {
-              setAutoRigReport(rep);
+              const detected = rep.quality.detectedCreatureClass;
+              if (!userOverrodeCreatureRef.current) {
+                setDraft((prev) =>
+                  prev.creatureClass === detected ? prev : { ...prev, creatureClass: detected }
+                );
+                setAutoRigReport(rep);
+              } else {
+                setAutoRigReport({
+                  ...rep,
+                  quality: { ...rep.quality, detectedCreatureClass: snapDraft.creatureClass },
+                });
+              }
             }
           })
           .catch(() => {});
@@ -967,7 +988,21 @@ export default function CharacterMasterModal({
         }
         frontPackRef.current = pack;
         if (pack.autoRigReport) {
-          setAutoRigReport(pack.autoRigReport);
+          const detected = pack.autoRigReport.quality.detectedCreatureClass;
+          if (!userOverrodeCreatureRef.current) {
+            setDraft((prev) =>
+              prev.creatureClass === detected ? prev : { ...prev, creatureClass: detected }
+            );
+            setAutoRigReport(pack.autoRigReport);
+          } else {
+            setAutoRigReport({
+              ...pack.autoRigReport,
+              quality: {
+                ...pack.autoRigReport.quality,
+                detectedCreatureClass: snapDraft.creatureClass,
+              },
+            });
+          }
         }
         rigCacheRef.current?.prewarmAngle('front', pack, frontUrl);
         setDetectedJoints(computeAnatomyJointDefaults(pack.anatomy, pack));
@@ -1178,6 +1213,9 @@ export default function CharacterMasterModal({
         }
 
         updateSlotPreviewUrl(`view:${angle}`, encodedBlob);
+        if (angle === 'front') {
+          userOverrodeCreatureRef.current = false;
+        }
         setDraft((prev) => ({
           ...prev,
           views: { ...prev.views, [angle]: builtSlot },
@@ -1349,6 +1387,9 @@ export default function CharacterMasterModal({
         }
 
         const addedCount = Object.keys(nextUpdates).length;
+        if (nextUpdates.front) {
+          userOverrodeCreatureRef.current = false;
+        }
         setDraft((prev) => ({
           ...prev,
           views: { ...prev.views, ...nextUpdates },
@@ -1441,6 +1482,9 @@ export default function CharacterMasterModal({
           updateSlotPreviewUrl(`view:${ang}`, b);
         }
 
+        if (persistedSlots.some((s) => s.angle === 'front')) {
+          userOverrodeCreatureRef.current = false;
+        }
         setDraft((prev) => {
           const nextViews = { ...prev.views };
           for (const s of persistedSlots) {
@@ -1594,10 +1638,18 @@ export default function CharacterMasterModal({
     }
   };
 
+  const handleCancelAiDraft = useCallback(() => {
+    aiRequestSeqRef.current++;
+    modalIntakeAbortRef.current?.abort();
+    modalIntakeAbortRef.current = new AbortController();
+    setAiBusy(false);
+  }, []);
+
   // Optional AI Side-Profile Guide handler
   const handleRunAiDraft = async (mode: 'trace' | 'style_lock') => {
     const frontUrl = draft.views.front?.dataUrl;
     if (!frontUrl || !aiDrawerAngle) return;
+    const reqSeq = ++aiRequestSeqRef.current;
     const signal = getActiveIntakeSignal();
     setAiBusy(true);
     setNotice(null);
@@ -1611,14 +1663,44 @@ export default function CharacterMasterModal({
         creatureClass: draft.creatureClass,
         targetAngle: aiDrawerAngle,
         byokGeminiKey: byokKey.trim() || undefined,
+        locale,
+        signal,
       });
-      if (!isModalOpenRef.current || signal.aborted) return;
+      if (!isModalOpenRef.current || signal.aborted || aiRequestSeqRef.current !== reqSeq) return;
       if (!res.ok || !res.imageDataUrl) {
+        setShowByokInput(true);
+        const dict = TRANSLATIONS[locale] as unknown as Record<string, string>;
+        if (
+          (res.code === 'missing_key' ||
+            res.code === 'no_api_key' ||
+            res.code === 'unauthorized' ||
+            res.code === 'ai_unavailable' ||
+            res.code === 'http_503') &&
+          dict?.['v4AiMissingKeyNotice']
+        ) {
+          setNotice({ text: dict['v4AiMissingKeyNotice'], tone: 'amber' });
+          return;
+        }
+        const noticeKey: TranslationKey =
+          res.code === 'daily_limit' ||
+          res.code === 'budget_capped' ||
+          res.code === 'monthly_budget_capped' ||
+          res.code === 'daily_quota_exceeded'
+            ? 'v4AiLimitNotice'
+            : res.code === 'network_error'
+              ? 'cloudErrNetworkOffline'
+              : res.code === 'auth_expired'
+                ? 'cloudErrAuthExpired'
+                : res.code === 'session_user_mismatch'
+                  ? 'cloudErrSessionMismatch'
+                  : res.code === 'invalid_image'
+                    ? 'intakeErrCorruptDecode'
+                    : 'cloudErrServerGeneric';
         setNotice({
           text:
-            res.code === 'daily_limit' || res.code === 'budget_capped'
+            noticeKey === 'v4AiLimitNotice'
               ? t('v4AiLimitNotice')
-              : res.error || t('v4AiLimitNotice'),
+              : `${t(noticeKey)} · ${t('rigShowApiKey')}`,
           tone: 'amber',
         });
         return;
@@ -1662,7 +1744,7 @@ export default function CharacterMasterModal({
       if (cleanAi && cleanAi !== aiCanvas) releaseCanvasMemory(cleanAi);
       releaseCanvasMemory(aiCanvas);
       releaseCanvasMemory(frontCanvas);
-      if (isModalOpenRef.current) setAiBusy(false);
+      if (isModalOpenRef.current && aiRequestSeqRef.current === reqSeq) setAiBusy(false);
     }
   };
 
@@ -1898,8 +1980,10 @@ export default function CharacterMasterModal({
         }
       }
       initialBlobKeysRef.current = new Set([...initialKeys, ...finalKeys]);
-      bindMasterRigToStoreAndProject(finalRig, scope, authEpoch);
-      onSave(finalRig);
+      if (bindToProjectHero) {
+        bindMasterRigToStoreAndProject(finalRig, scope, authEpoch);
+      }
+      await Promise.resolve(onSave(finalRig));
     } catch (err) {
       if (isMediaIntakeAbortError(err) || err instanceof StaleScopeEpochError) return;
       if (isModalOpenRef.current) {
@@ -1914,7 +1998,7 @@ export default function CharacterMasterModal({
         setSavingRig(false);
       }
     }
-  }, [getActiveIntakeSignal, onSave, savingRig, t]);
+  }, [bindToProjectHero, getActiveIntakeSignal, onSave, savingRig, t]);
 
   if (!open) return null;
 
@@ -1939,7 +2023,7 @@ export default function CharacterMasterModal({
         aria-labelledby="char-master-modal-title"
         onPaste={handleModalPaste}
         onClick={(e) => e.stopPropagation()}
-        className="relative w-full max-w-3xl max-h-[calc(100dvh-1rem)] flex flex-col rounded-2xl bg-desk-panel/95 border border-ink-brass/40 shadow-2xl overflow-hidden text-desk-ink"
+        className="relative w-full max-w-3xl max-h-[calc(100dvh-1rem)] flex flex-col rounded-2xl bg-desk-panel/95 border border-ink-brass/40 shadow-2xl overflow-hidden text-desk-text"
       >
         {/* 4 Validated Hidden File Inputs */}
         <input
@@ -2018,7 +2102,7 @@ export default function CharacterMasterModal({
             <button
               type="button"
               onClick={handleRequestClose}
-              className="min-w-[40px] min-h-[40px] p-1.5 rounded-lg inline-flex items-center justify-center text-desk-muted hover:text-desk-ink hover:bg-white/5 transition-colors"
+              className="min-w-[40px] min-h-[40px] p-1.5 rounded-lg inline-flex items-center justify-center text-desk-muted hover:text-desk-text hover:bg-white/5 transition-colors"
               aria-label={t('exportCloseAria')}
             >
               <X className="w-4 h-4" />
@@ -2053,7 +2137,7 @@ export default function CharacterMasterModal({
                         className={`px-1.5 py-0.5 rounded text-[11px] font-bold transition-colors ${
                           Math.abs(previewAngleDeg - s.val) <= 8
                             ? 'bg-ink-brass text-neutral-950'
-                            : 'bg-white/5 text-desk-muted hover:text-desk-ink'
+                            : 'bg-white/5 text-desk-muted hover:text-desk-text'
                         }`}
                       >
                         {s.label}
@@ -2085,6 +2169,7 @@ export default function CharacterMasterModal({
                         type="button"
                         onClick={() => {
                           soundEngine.click(1.1);
+                          userOverrodeCreatureRef.current = true;
                           setDraft((prev) => ({
                             ...prev,
                             creatureClass: c.id,
@@ -2094,7 +2179,7 @@ export default function CharacterMasterModal({
                         className={`px-2 py-0.5 rounded-full text-[11px] font-bold inline-flex items-center gap-1 transition-all ${
                           active
                             ? 'bg-ink-brass text-neutral-950 shadow'
-                            : 'bg-white/5 border border-desk-border text-desk-muted hover:text-desk-ink hover:border-ink-brass/40'
+                            : 'bg-white/5 border border-desk-border text-desk-muted hover:text-desk-text hover:border-ink-brass/40'
                         }`}
                       >
                         <span>{c.icon}</span>
@@ -2108,7 +2193,8 @@ export default function CharacterMasterModal({
                     <span>
                       {tf('rigAutoSetupDetails', {
                         creature: t(
-                          CREATURE_OPTIONS.find((o) => o.id === autoRigReport.quality.detectedCreatureClass)?.key ??
+                          CREATURE_OPTIONS.find((o) => o.id === draft.creatureClass)?.key ??
+                            CREATURE_OPTIONS.find((o) => o.id === autoRigReport.quality.detectedCreatureClass)?.key ??
                             'v4CreatureHumanoid'
                         ),
                         chains: autoRigReport.quality.secondaryChainCount,
@@ -2154,7 +2240,7 @@ export default function CharacterMasterModal({
               className={`px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === tab.id
                   ? 'border-ink-brass text-ink-brass'
-                  : 'border-transparent text-desk-muted hover:text-desk-ink'
+                  : 'border-transparent text-desk-muted hover:text-desk-text'
               }`}
             >
               {tab.label}
@@ -2171,7 +2257,7 @@ export default function CharacterMasterModal({
                   ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
                   : notice.tone === 'amber'
                     ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
-                    : 'bg-white/5 border-desk-border text-desk-ink'
+                    : 'bg-white/5 border-desk-border text-desk-text'
               }`}
             >
               <span>{notice.text}</span>
@@ -2363,7 +2449,7 @@ export default function CharacterMasterModal({
                 <button
                   type="button"
                   onClick={() => multiSheetInputRef.current?.click()}
-                  className="py-2 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-desk-border hover:border-ink-brass/45 text-desk-ink text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+                  className="py-2 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-desk-border hover:border-ink-brass/45 text-desk-text text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
                 >
                   <FileSpreadsheet className="w-4 h-4 text-ink-brass shrink-0" />
                   <span>{t('v4BtnMultiPoseShort')}</span>
@@ -2393,12 +2479,25 @@ export default function CharacterMasterModal({
                           type="button"
                           disabled={aiBusy}
                           onClick={() => void handleRunAiDraft('style_lock')}
-                          className="py-2 px-3 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-50 border border-white/20 text-desk-ink text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                          className="py-2 px-3 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-50 border border-white/20 text-desk-text text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
                         >
                           <Sparkles className="w-3.5 h-3.5 text-ink-brass shrink-0" />
                           <span>{aiBusy ? t('v4AiGenerating') : t('v4AiStyleLockBtn')}</span>
                         </button>
                       </div>
+
+                      {aiBusy && (
+                        <div className="flex items-center justify-end">
+                          <button
+                            type="button"
+                            onClick={handleCancelAiDraft}
+                            className="px-3 py-1 rounded-lg bg-white/10 hover:bg-white/15 border border-white/20 text-xs font-bold text-desk-text inline-flex items-center gap-1 transition-colors"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>{t('v4AiRejectBtn')}</span>
+                          </button>
+                        </div>
+                      )}
 
                       <div className="pt-1">
                         <button
@@ -2418,7 +2517,7 @@ export default function CharacterMasterModal({
                               setSavedByokGeminiKey(e.target.value);
                             }}
                             placeholder={t('rigApiKeyPlaceholder')}
-                            className="mt-1.5 w-full px-2.5 py-1.5 rounded-lg bg-black/30 border border-desk-border text-xs text-desk-ink"
+                            className="mt-1.5 w-full px-2.5 py-1.5 rounded-lg bg-black/30 border border-desk-border text-xs text-desk-text"
                           />
                         )}
                       </div>
@@ -2449,17 +2548,22 @@ export default function CharacterMasterModal({
                       <div className="flex items-center justify-end gap-2">
                         <button
                           type="button"
+                          disabled={approvingAi}
                           onClick={() => {
                             updateSlotPreviewUrl('ai:pending', null);
                             setPendingAiApproval(null);
                           }}
-                          className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs font-bold"
+                          className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-50 text-xs font-bold"
                         >
                           {t('v4AiRejectBtn')}
                         </button>
                         <button
                           type="button"
+                          disabled={approvingAi}
                           onClick={() => {
+                            if (approvingAiRef.current || !pendingAiApproval) return;
+                            approvingAiRef.current = true;
+                            setApprovingAi(true);
                             const { angle, styledSlot, styledBlob } = pendingAiApproval;
                             updateSlotPreviewUrl('ai:pending', null);
                             void (async () => {
@@ -2490,10 +2594,13 @@ export default function CharacterMasterModal({
                                 if (!isMediaIntakeAbortError(err) && isModalOpenRef.current) {
                                   setNotice({ text: t(mediaErrorToTranslationKey(err)), tone: 'amber' });
                                 }
+                              } finally {
+                                approvingAiRef.current = false;
+                                if (isModalOpenRef.current) setApprovingAi(false);
                               }
                             })();
                           }}
-                          className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1"
+                          className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1"
                         >
                           <Check className="w-3.5 h-3.5" />
                           {t('v4AiApproveBtn')}
@@ -2533,7 +2640,7 @@ export default function CharacterMasterModal({
                   <button
                     type="button"
                     onClick={() => setTraceNibBold((v) => !v)}
-                    className="px-2 py-1 rounded-lg bg-white/5 text-[11px] font-bold text-desk-muted hover:text-desk-ink"
+                    className="px-2 py-1 rounded-lg bg-white/5 text-[11px] font-bold text-desk-muted hover:text-desk-text"
                   >
                     {traceNibBold ? t('thickNib') : t('thinNib')}
                   </button>
@@ -2544,7 +2651,7 @@ export default function CharacterMasterModal({
                       const ctx = traceCanvasRef.current?.getContext('2d');
                       if (prevImg && ctx) ctx.putImageData(prevImg, 0, 0);
                     }}
-                    className="p-1.5 rounded-lg bg-white/5 text-desk-muted hover:text-desk-ink"
+                    className="p-1.5 rounded-lg bg-white/5 text-desk-muted hover:text-desk-text"
                     title={t('undoShort')}
                   >
                     <Undo2 className="w-3.5 h-3.5" />
@@ -2774,7 +2881,7 @@ export default function CharacterMasterModal({
                     className={`px-2.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
                       jointTool === 'pin'
                         ? 'bg-ink-brass text-neutral-950 shadow'
-                        : 'bg-white/5 text-desk-muted hover:text-desk-ink'
+                        : 'bg-white/5 text-desk-muted hover:text-desk-text'
                     }`}
                   >
                     <Move className="w-3.5 h-3.5" />
@@ -2786,7 +2893,7 @@ export default function CharacterMasterModal({
                     className={`px-2.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
                       jointTool === 'scissors'
                         ? 'bg-rose-500 text-white shadow'
-                        : 'bg-white/5 text-desk-muted hover:text-desk-ink'
+                        : 'bg-white/5 text-desk-muted hover:text-desk-text'
                     }`}
                   >
                     <Scissors className="w-3.5 h-3.5" />
@@ -2798,7 +2905,7 @@ export default function CharacterMasterModal({
                     className={`px-2.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
                       jointTool === 'paint'
                         ? 'bg-emerald-500 text-neutral-950 shadow'
-                        : 'bg-white/5 text-desk-muted hover:text-desk-ink'
+                        : 'bg-white/5 text-desk-muted hover:text-desk-text'
                     }`}
                   >
                     <Paintbrush className="w-3.5 h-3.5" />
@@ -2827,7 +2934,7 @@ export default function CharacterMasterModal({
                             className={`px-2 py-1 rounded-lg text-[11px] font-bold text-left truncate border transition-colors ${
                               isSel
                                 ? 'bg-ink-brass/20 border-ink-brass text-ink-brass'
-                                : 'bg-white/5 border-transparent text-desk-muted hover:text-desk-ink'
+                                : 'bg-white/5 border-transparent text-desk-muted hover:text-desk-text'
                             }`}
                           >
                             {localizePinOrPartLabel(pin.labelTr, locale)}
@@ -2850,8 +2957,8 @@ export default function CharacterMasterModal({
                             onClick={() => setActivePaintRegion(reg.region)}
                             className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-2 border transition-colors ${
                               active
-                                ? 'bg-white/15 border-ink-brass text-desk-ink shadow-sm'
-                                : 'bg-white/5 border-desk-border text-desk-muted hover:text-desk-ink'
+                                ? 'bg-white/15 border-ink-brass text-desk-text shadow-sm'
+                                : 'bg-white/5 border-desk-border text-desk-muted hover:text-desk-text'
                             }`}
                           >
                             <span
@@ -2867,7 +2974,7 @@ export default function CharacterMasterModal({
                     <div>
                       <div className="flex items-center justify-between text-[11px] font-semibold text-desk-muted mb-1">
                         <span>{t('v4PaintBrushSize' as TranslationKey)}</span>
-                        <span className="font-mono text-desk-ink">{Math.round(paintBrushRadius * 100)}%</span>
+                        <span className="font-mono text-desk-text">{Math.round(paintBrushRadius * 100)}%</span>
                       </div>
                       <input
                         type="range"
@@ -2891,7 +2998,7 @@ export default function CharacterMasterModal({
                           updatedAt: Date.now(),
                         }));
                       }}
-                      className="w-full py-1.5 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-desk-border text-[11px] font-bold inline-flex items-center justify-center gap-1.5 text-desk-muted hover:text-desk-ink"
+                      className="w-full py-1.5 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-desk-border text-[11px] font-bold inline-flex items-center justify-center gap-1.5 text-desk-muted hover:text-desk-text"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       {t('v4PaintClear' as TranslationKey)}
@@ -2915,7 +3022,7 @@ export default function CharacterMasterModal({
                       updatedAt: Date.now(),
                     }));
                   }}
-                  className="w-full py-2 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-desk-border text-xs font-bold inline-flex items-center justify-center gap-1.5 text-desk-muted hover:text-desk-ink"
+                  className="w-full py-2 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-desk-border text-xs font-bold inline-flex items-center justify-center gap-1.5 text-desk-muted hover:text-desk-text"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   {t('v4JointReset')}

@@ -91,7 +91,7 @@ export function GuideLauncherButton({ compact = false }: GuideLauncherButtonProp
       {open && (
         <div
           role="menu"
-          className="toast-pop-in fixed left-3 right-3 sm:left-auto sm:right-0 top-[60px] sm:absolute sm:top-full sm:mt-2 sm:w-72 max-h-[calc(100dvh-72px)] overflow-y-auto overscroll-contain rounded-2xl bg-desk-surface/98 backdrop-blur-md border border-desk-border shadow-2xl p-3 z-[85] space-y-2.5 select-none"
+          className="toast-pop-in fixed left-3 right-3 sm:left-auto sm:right-0 top-[60px] sm:absolute sm:top-full sm:mt-2 sm:w-72 max-h-[calc(100dvh-72px)] overflow-y-auto overscroll-contain rounded-2xl bg-desk-panel border border-desk-border shadow-2xl p-3 z-[85] space-y-2.5 select-none"
         >
           {/* Mascot Header */}
           <div className="flex items-center gap-2.5 pb-2 border-b border-desk-border">
@@ -166,8 +166,8 @@ export function GuideLauncherButton({ compact = false }: GuideLauncherButtonProp
                   }}
                   className={`w-full min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center justify-between gap-2 transition-colors ${
                     isCurrent
-                      ? 'bg-desk-panel text-desk-text border border-desk-border'
-                      : 'text-desk-muted hover:text-desk-text hover:bg-desk-panel/60'
+                      ? 'bg-desk-surface text-desk-text border border-desk-border'
+                      : 'text-desk-muted hover:text-desk-text hover:bg-desk-surface/75'
                   }`}
                 >
                   <span className="inline-flex items-center gap-2 truncate">
@@ -198,7 +198,7 @@ export function GuideLauncherButton({ compact = false }: GuideLauncherButtonProp
                 setOpen(false);
                 openLegal('privacy');
               }}
-              className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl hover:bg-desk-panel/80 text-[11px] font-semibold text-desk-muted hover:text-desk-text flex items-center justify-between gap-2 transition-colors"
+              className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl hover:bg-desk-surface/80 text-[11px] font-semibold text-desk-muted hover:text-desk-text flex items-center justify-between gap-2 transition-colors"
             >
               <span className="inline-flex items-center gap-1.5 truncate">
                 <ShieldCheck className="w-3.5 h-3.5 text-ink-emerald shrink-0" />

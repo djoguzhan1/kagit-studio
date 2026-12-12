@@ -22,7 +22,13 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { useStudioStore } from '../../store/useStudioStore';
+import {
+  hasNonStarterUserFrames,
+  hasUserArtworkForStudio,
+  isSampleHeroMeshRig,
+  pickPreferredMeshRig,
+  useStudioStore,
+} from '../../store/useStudioStore';
 import {
   localizeActorName,
   translate,
@@ -338,8 +344,15 @@ export default function MeshWarpStage() {
 
   const project = projects.find((p) => p.id === activeProjectId);
   const meshRigs = project?.meshRigs ?? [];
-  const [activeRigId, setActiveRigId] = useState<string | null>(() => meshRigs[0]?.id ?? null);
-  const activeRig = meshRigs.find((r) => r.id === activeRigId) ?? meshRigs[0] ?? null;
+  const [activeRigId, setActiveRigId] = useState<string | null>(
+    () => pickPreferredMeshRig(meshRigs)?.id ?? null
+  );
+  const activeRig =
+    meshRigs.find((r) => r.id === activeRigId) ?? pickPreferredMeshRig(meshRigs);
+  const prevRigProjectIdRef = useRef<string | null>(project?.id ?? null);
+  const prevNonSampleRigIdsRef = useRef<Set<string>>(
+    new Set(meshRigs.filter((r) => !isSampleHeroMeshRig(r)).map((r) => r.id))
+  );
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -706,6 +719,12 @@ export default function MeshWarpStage() {
   const futureRef = useRef<MeshWarpRig[]>([]);
   const [histCounts, setHistCounts] = useState({ past: 0, future: 0 });
 
+  useEffect(() => {
+    pastRef.current = [];
+    futureRef.current = [];
+    setHistCounts({ past: 0, future: 0 });
+  }, [project?.id, activeRig?.id]);
+
   // Unified Export State (`VETO-S3-08`)
   const [exportingKind, setExportingKind] = useState<null | 'video' | 'gif' | 'draw'>(null);
   const activeTourMode = useStudioStore((st) => st.activeTourMode);
@@ -746,8 +765,8 @@ export default function MeshWarpStage() {
   playSpeedRef.current = playSpeed;
 
   const hasDrawnCel = useMemo(
-    () => Boolean(project?.frames.some((f) => f.layers.some((l) => Boolean(l.blobKey)))),
-    [project?.frames]
+    () => hasUserArtworkForStudio(project),
+    [project]
   );
 
   const motionPresets = useMemo<{ id: MeshPresetId; label: string }[]>(
@@ -794,14 +813,35 @@ export default function MeshWarpStage() {
     [t]
   );
 
-  // Sync activeRigId when rigs are added/removed
+  // Sync activeRigId when rigs are added/removed or project changes (prioritizing user rigs over sample Baron)
   useEffect(() => {
-    if (activeRigId && !meshRigs.some((r) => r.id === activeRigId)) {
-      setActiveRigId(meshRigs[0]?.id ?? null);
-    } else if (!activeRigId && meshRigs[0]) {
-      setActiveRigId(meshRigs[0].id);
+    const curPid = project?.id ?? null;
+    const projectChanged = prevRigProjectIdRef.current !== curPid;
+    prevRigProjectIdRef.current = curPid;
+
+    const nonSampleRigs = meshRigs.filter((r) => !isSampleHeroMeshRig(r));
+    const newlyAddedNonSample = nonSampleRigs.find(
+      (r) => !prevNonSampleRigIdsRef.current.has(r.id)
+    );
+    prevNonSampleRigIdsRef.current = new Set(nonSampleRigs.map((r) => r.id));
+
+    if (projectChanged) {
+      setActiveRigId(pickPreferredMeshRig(meshRigs)?.id ?? null);
+      return;
     }
-  }, [activeRigId, meshRigs]);
+
+    const currentActive = meshRigs.find((r) => r.id === activeRigId) ?? null;
+    if (newlyAddedNonSample && (!currentActive || isSampleHeroMeshRig(currentActive))) {
+      setActiveRigId(newlyAddedNonSample.id);
+      return;
+    }
+
+    if (activeRigId && !currentActive) {
+      setActiveRigId(pickPreferredMeshRig(meshRigs)?.id ?? null);
+    } else if (!activeRigId && meshRigs.length > 0) {
+      setActiveRigId(pickPreferredMeshRig(meshRigs)?.id ?? null);
+    }
+  }, [project?.id, activeRigId, meshRigs]);
 
   const commitRig = useCallback(
     (next: MeshWarpRig, recordHistory = true) => {
@@ -1540,35 +1580,79 @@ export default function MeshWarpStage() {
   const handleLoadFromActiveFrame = async () => {
     if (!project) return;
     let targetProject = project;
-    if (targetProject.starterPendingHydration) {
-      await useStudioStore.getState().ensureStarterProjectHydrated();
-      if (!mountedRef.current) return;
-      const hydratedProject = useStudioStore
-        .getState()
-        .projects.find((p) => p.id === targetProject.id);
-      if (!hydratedProject) return;
-      targetProject = hydratedProject;
-    }
-    const frame = targetProject.frames[activeFrameIndex] ?? targetProject.frames[0];
-    if (!frame || frame.layers.every((l) => !l.blobKey)) {
+    const hasUserFramesBeforeHydrate = hasNonStarterUserFrames(targetProject);
+    const hasFilmActorBeforeHydrate = Boolean(targetProject.filmGraph?.actor?.sourceBlobKey);
+    if (
+      targetProject.starterPendingHydration &&
+      !hasUserFramesBeforeHydrate &&
+      !hasFilmActorBeforeHydrate
+    ) {
       notify(t('puppetBlankFrameInfo'), 'info');
       return;
     }
+
+    const hasUserFrames = hasNonStarterUserFrames(targetProject);
+    const activeFrame = targetProject.frames[activeFrameIndex] ?? targetProject.frames[0];
+    const userFrame = hasUserFrames
+      ? activeFrame?.layers.some((l) => Boolean(l.blobKey))
+        ? activeFrame
+        : targetProject.frames.find((f) => f.layers.some((l) => Boolean(l.blobKey))) ?? null
+      : null;
+
+    const actorFallbackBlobKey = targetProject.filmGraph?.actor?.sourceBlobKey ?? null;
+    const preferredUserRig = pickPreferredMeshRig(targetProject.meshRigs);
+    const rigFallbackBlobKey =
+      preferredUserRig && !isSampleHeroMeshRig(preferredUserRig)
+        ? preferredUserRig.sourceBlobKey
+        : null;
+
+    if (!userFrame && !actorFallbackBlobKey && !rigFallbackBlobKey) {
+      notify(t('puppetBlankFrameInfo'), 'info');
+      return;
+    }
+
     intakeAbortRef.current?.abort();
     const ctrl = new AbortController();
     intakeAbortRef.current = ctrl;
     let c: HTMLCanvasElement | null = null;
     try {
-      c = await renderFrameComposite(targetProject, frame, {
-        transparentBg: true,
-        hideRoughBlue: true,
-      });
+      if (userFrame) {
+        c = await renderFrameComposite(targetProject, userFrame, {
+          transparentBg: true,
+          hideRoughBlue: true,
+        });
+        if (ctrl.signal.aborted) return;
+        await createRigFromCanvas(
+          c,
+          tf('puppetMyDrawingName', { num: activeFrameIndex + 1 }),
+          { stripPaper: false, signal: ctrl.signal }
+        );
+        return;
+      }
+
+      const sourceKey = actorFallbackBlobKey ?? rigFallbackBlobKey;
+      if (!sourceKey) {
+        notify(t('puppetBlankFrameInfo'), 'info');
+        return;
+      }
+      const bmp = await getBitmapBag().acquireKey(sourceKey);
       if (ctrl.signal.aborted) return;
-      await createRigFromCanvas(
-        c,
-        tf('puppetMyDrawingName', { num: activeFrameIndex + 1 }),
-        { stripPaper: false, signal: ctrl.signal }
-      );
+      if (!bmp) {
+        notify(t('puppetBlankFrameInfo'), 'info');
+        return;
+      }
+      c = document.createElement('canvas');
+      c.width = Math.max(32, bmp.width || 512);
+      c.height = Math.max(32, bmp.height || 512);
+      c.getContext('2d', { willReadFrequently: true })?.drawImage(bmp, 0, 0, c.width, c.height);
+      const actorName =
+        targetProject.filmGraph?.actor?.name ||
+        preferredUserRig?.name ||
+        tf('puppetMyDrawingName', { num: 1 });
+      await createRigFromCanvas(c, localizeActorName(actorName, locale), {
+        stripPaper: false,
+        signal: ctrl.signal,
+      });
     } catch (err) {
       if (!isMediaIntakeAbortError(err)) {
         const key: TranslationKey =
@@ -2263,7 +2347,7 @@ export default function MeshWarpStage() {
       }
       const mime = chosen.mime;
 
-      const videoStream = off.captureStream(fps);
+      const videoStream = off.captureStream(exportFps);
       capturedVideoStream = videoStream;
       const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
       capturedTracks.push(...tracks);
@@ -2317,10 +2401,10 @@ export default function MeshWarpStage() {
           showPins: false,
           showMeshGrid: false,
           yawDeg: puppetAngleDeg,
-          fps: project.fps,
+          fps: exportFps,
           customMouths: customMouthImagesRef.current,
         });
-        if (i >= totalSteps - Math.round(fps * 0.5)) {
+        if (i >= totalSteps - Math.round(exportFps * 0.5)) {
           drawKagitSealStamp(ctx, W, H, 0.85);
         }
         setExportPct(Math.min(95, Math.round(((i + 1) / totalSteps) * 90) + 5));
@@ -2564,9 +2648,13 @@ export default function MeshWarpStage() {
           },
         }
       );
-      setPuppetExportOpen(false);
-      soundEngine.clapperSnap();
-      notify(tf('puppetFramesSentDraw', { count: added }));
+      if (added > 0) {
+        setPuppetExportOpen(false);
+        soundEngine.clapperSnap();
+        notify(tf('puppetFramesSentDraw', { count: added }));
+      } else {
+        notify(t('exportErrEmptyFrames'), 'error');
+      }
     } catch (err) {
       if (
         isExportCancelledError(err) ||
@@ -2631,6 +2719,9 @@ export default function MeshWarpStage() {
   // Keyboard Shortcuts (Space, Left/Right, Ctrl+Z/Y, Delete, Escape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (typeof document !== 'undefined' && document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const inInput =
         target &&
@@ -3766,8 +3857,8 @@ export default function MeshWarpStage() {
               open={masterModalOpen}
               initialRig={modalInitialRig}
               onClose={() => setMasterModalOpen(false)}
-              onSave={(saved) => {
-                void persistMasterRigToProject(saved)
+              onSave={(saved) =>
+                persistMasterRigToProject(saved)
                   .then((persisted) => {
                     setModalInitialRig(persisted);
                     setMasterModalOpen(false);
@@ -3789,8 +3880,8 @@ export default function MeshWarpStage() {
                         ? 'storageQuotaExceededDesc'
                         : 'puppetErrReadImage';
                     notify(t(key), 'error');
-                  });
-              }}
+                  })
+              }
             />
           </Suspense>
         </ModalErrorBoundary>

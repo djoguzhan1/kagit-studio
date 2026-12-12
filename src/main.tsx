@@ -23,7 +23,8 @@ import { StudioErrorBoundary } from './components/ui/StudioErrorBoundary';
 
 interface SwLifecycleWindow extends Window {
   __inktropeSwUpdateReady?: boolean;
-  __inktropeApplySwUpdate?: () => void;
+  __inktropeApplySwUpdate?: () => Promise<void>;
+  __inktropeSwReloaded?: boolean;
 }
 
 function setupSafeServiceWorkerLifecycle(): void {
@@ -79,14 +80,36 @@ function setupSafeServiceWorkerLifecycle(): void {
     }
   };
 
+  let swReloadInFlight = false;
+  const triggerReloadOnce = () => {
+    const win = window as SwLifecycleWindow;
+    if (swReloadInFlight || win.__inktropeSwReloaded) return;
+    swReloadInFlight = true;
+    win.__inktropeSwReloaded = true;
+    try {
+      window.location.reload();
+    } catch {
+      // ignore restricted reload environments
+    }
+  };
+
   const announceGentleSwUpdate = (reg: ServiceWorkerRegistration) => {
     const win = window as SwLifecycleWindow;
     win.__inktropeSwUpdateReady = true;
-    win.__inktropeApplySwUpdate = () => {
+    win.__inktropeApplySwUpdate = async () => {
       try {
-        reg.waiting?.postMessage({ type: 'SKIP_WAITING' });
+        const waiting = reg.waiting;
+        if (!waiting) {
+          return;
+        }
+        try {
+          swContainer?.addEventListener('controllerchange', triggerReloadOnce, { once: true });
+        } catch {
+          // ignore
+        }
+        waiting.postMessage({ type: 'SKIP_WAITING' });
       } catch {
-        // ignore
+        // ignore postMessage errors and resolve cleanly
       }
     };
     try {

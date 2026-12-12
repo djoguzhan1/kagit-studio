@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import io
 import json
 import os
 import struct
+import time
 import unittest
 import zlib
 from unittest import mock
@@ -277,6 +280,126 @@ class TestF206FastApiPipelineSecurity(unittest.TestCase):
                 self.assertIn(status, (400, 415, 422))
                 text = resp_body.decode("utf-8", errors="replace")
                 self.assertNotIn("Traceback", text)
+
+    def test_faz3_chunked_transfer_without_content_length_returns_413(self) -> None:
+        async def _send_chunked_over_limit() -> tuple[int, bytes]:
+            raw_headers = [
+                (b"content-type", b"application/json"),
+                (b"transfer-encoding", b"chunked"),
+            ]
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/v1/direct-film",
+                "raw_path": b"/api/v1/direct-film",
+                "query_string": b"",
+                "headers": raw_headers,
+                "client": ("127.0.0.1", 54321),
+                "server": ("127.0.0.1", 8090),
+            }
+            chunk_idx = 0
+            chunks = [
+                b'{"prompt":"' + b"A" * (140 * 1024),
+                b"B" * (140 * 1024) + b'"}',
+            ]
+            status_code = 500
+            resp_chunks: list[bytes] = []
+            response_complete = asyncio.Event()
+
+            async def receive():
+                nonlocal chunk_idx
+                if chunk_idx < len(chunks):
+                    piece = chunks[chunk_idx]
+                    chunk_idx += 1
+                    return {
+                        "type": "http.request",
+                        "body": piece,
+                        "more_body": chunk_idx < len(chunks),
+                    }
+                await response_complete.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = int(message["status"])
+                elif message["type"] == "http.response.body":
+                    resp_chunks.append(message.get("body", b""))
+                    if not message.get("more_body", False):
+                        response_complete.set()
+
+            await pipeline_app.app(scope, receive, send)
+            return status_code, b"".join(resp_chunks)
+
+        with mock.patch.dict(os.environ, {"KAGIT_PIPELINE_TOKEN": ""}, clear=False):
+            status, body = asyncio.run(_send_chunked_over_limit())
+            self.assertEqual(status, 413)
+            self.assertIn(b"payload_too_large", body)
+
+    def test_faz3_tunnel_hmac_and_refine_frame_grain_seed(self) -> None:
+        tunnel_secret = "inktrope_tunnel_hmac_secret_faz3"
+        payload = json.dumps({"prompt": "Yağmurlu sokak."}).encode("utf-8")
+
+        with mock.patch.dict(
+            os.environ,
+            {"KAGIT_PIPELINE_TOKEN": "", "KAGIT_TUNNEL_HMAC_SECRET": tunnel_secret},
+            clear=False,
+        ):
+            # Missing HMAC -> 401
+            st_no_hmac, _, _ = _request(
+                "POST",
+                "/api/v1/direct-film",
+                headers={"Content-Type": "application/json"},
+                body=payload,
+            )
+            self.assertEqual(st_no_hmac, 401)
+
+            # Valid timestamped HMAC -> 200
+            ts_str = str(int(time.time()))
+            sig = hmac.new(
+                tunnel_secret.encode("utf-8"),
+                f"{ts_str}:POST:/api/v1/direct-film".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            st_ok, _, _ = _request(
+                "POST",
+                "/api/v1/direct-film",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Inktrope-Tunnel-Hmac": f"t={ts_str},sig={sig}",
+                },
+                body=payload,
+            )
+            self.assertEqual(st_ok, 200)
+
+        # grain_seed wired cleanly through /api/v1/refine-frame
+        png_bytes = _make_valid_png_bytes(48, 36)
+        with mock.patch.dict(os.environ, {"KAGIT_PIPELINE_TOKEN": "", "KAGIT_TUNNEL_HMAC_SECRET": ""}, clear=False):
+            mp1, ct1 = _build_multipart_body(
+                fields={"look": "noir-35mm", "engine": "gpu-opencv", "grain_seed": "101"},
+                file_field="file",
+                filename="frame.png",
+                content_type="image/png",
+                file_bytes=png_bytes,
+            )
+            mp2, ct2 = _build_multipart_body(
+                fields={"look": "noir-35mm", "engine": "gpu-opencv", "grain_seed": "202"},
+                file_field="file",
+                filename="frame.png",
+                content_type="image/png",
+                file_bytes=png_bytes,
+            )
+            s1, _, b1 = _request("POST", "/api/v1/refine-frame", headers={"Content-Type": ct1}, body=mp1)
+            s2, _, b2 = _request("POST", "/api/v1/refine-frame", headers={"Content-Type": ct2}, body=mp2)
+            self.assertEqual(s1, 200)
+            self.assertEqual(s2, 200)
+            self.assertNotEqual(
+                json.loads(b1.decode("utf-8"))["refined_png_b64"],
+                json.loads(b2.decode("utf-8"))["refined_png_b64"],
+            )
 
 
 if __name__ == "__main__":

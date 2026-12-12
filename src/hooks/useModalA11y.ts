@@ -74,23 +74,39 @@ export function useModalA11y<T extends HTMLElement = HTMLDivElement>({
       }
     }
 
-    // Focus initial element inside dialog
-    const focusTimer = window.setTimeout(() => {
+    // Track pointer interaction outside non-modal popovers/spotlight cards so we never steal focus from the spotlight hole
+    let outsidePointerActive = false;
+    const onPointerDownTrack = (e: PointerEvent) => {
       const dlg = dialogRef.current;
-      if (!dlg) return;
-      if (initialFocusRef?.current) {
-        initialFocusRef.current.focus({ preventScroll: true });
-        return;
+      if (!dlg || modal) return;
+      if (!dlg.contains(e.target as Node)) {
+        outsidePointerActive = true;
       }
-      if (dlg.contains(document.activeElement)) return;
-      const focusables = getFocusableElements(dlg);
-      if (focusables.length > 0) {
-        focusables[0].focus({ preventScroll: true });
-      } else {
-        if (!dlg.hasAttribute('tabindex')) dlg.setAttribute('tabindex', '-1');
-        dlg.focus({ preventScroll: true });
-      }
-    }, 16);
+    };
+    if (!modal) {
+      window.addEventListener('pointerdown', onPointerDownTrack, true);
+    }
+
+    // Focus initial element inside dialog (only steal/move focus automatically for modal dialogs or explicit initialFocusRef when user hasn't interacted outside)
+    const shouldMoveInitialFocus = modal || Boolean(initialFocusRef?.current);
+    const focusTimer = shouldMoveInitialFocus
+      ? window.setTimeout(() => {
+          const dlg = dialogRef.current;
+          if (!dlg || (!modal && outsidePointerActive)) return;
+          if (initialFocusRef?.current) {
+            initialFocusRef.current.focus({ preventScroll: true });
+            return;
+          }
+          if (dlg.contains(document.activeElement)) return;
+          const focusables = getFocusableElements(dlg);
+          if (focusables.length > 0) {
+            focusables[0].focus({ preventScroll: true });
+          } else {
+            if (!dlg.hasAttribute('tabindex')) dlg.setAttribute('tabindex', '-1');
+            dlg.focus({ preventScroll: true });
+          }
+        }, 16)
+      : null;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const dlg = dialogRef.current;
@@ -106,7 +122,7 @@ export function useModalA11y<T extends HTMLElement = HTMLDivElement>({
         return;
       }
 
-      if (e.key === 'Tab') {
+      if (modal && e.key === 'Tab') {
         const focusables = getFocusableElements(dlg);
         if (focusables.length === 0) {
           e.preventDefault();
@@ -133,12 +149,21 @@ export function useModalA11y<T extends HTMLElement = HTMLDivElement>({
     window.addEventListener('keydown', handleKeyDown, true);
 
     return () => {
-      window.clearTimeout(focusTimer);
+      if (focusTimer !== null) window.clearTimeout(focusTimer);
+      if (!modal) window.removeEventListener('pointerdown', onPointerDownTrack, true);
       window.removeEventListener('keydown', handleKeyDown, true);
       for (const el of inertAdjusted) {
         el.removeAttribute('inert');
       }
-      if (previouslyFocused && typeof previouslyFocused.focus === 'function' && document.contains(previouslyFocused)) {
+      const focusWasInsideDialog = Boolean(
+        container && document.activeElement && container.contains(document.activeElement)
+      );
+      if (
+        (modal || focusWasInsideDialog) &&
+        previouslyFocused &&
+        typeof previouslyFocused.focus === 'function' &&
+        document.contains(previouslyFocused)
+      ) {
         try {
           previouslyFocused.focus({ preventScroll: true });
         } catch {

@@ -97,6 +97,8 @@ export async function renderFrameComposite(
     transparentBg?: boolean;
     scene?: StudioScene;
     frameIndexInScene?: number;
+    skipAtmosphere?: boolean;
+    gpuActive?: boolean;
   }
 ): Promise<HTMLCanvasElement> {
   const outW = options?.width ?? project.width;
@@ -192,7 +194,7 @@ export async function renderFrameComposite(
   ctx.restore();
   ctx.restore();
 
-  if (!options?.transparentBg) {
+  if (!options?.transparentBg && !options?.skipAtmosphere && !options?.gpuActive) {
     applySceneAtmosphere(ctx, outW, outH, atmosphere);
   }
 
