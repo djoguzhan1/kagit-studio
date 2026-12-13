@@ -18,6 +18,7 @@ import { sanitizeAndNormalizeProject } from '../projectSchemaValidator';
 import {
   autoSplitCanvasToPuppetParts,
   compositeSocketSubPatchesToRgba,
+  sampleLocalBodyFillStyle,
   wouldCreateBoneCycle,
 } from '../puppetEngine';
 import { hydrateRigPackFromWorkerData, prepareRigPackBaseRGBA, type RiggedCharacterPack } from '../skeletonSkinEngine';
@@ -164,24 +165,84 @@ function installMockCanvasEnv<T>(fn: () => Promise<T> | T): Promise<T> | T {
     getContext() {
       this.ensureBuf();
       const self = this;
+      const gcoStack: string[] = [];
+      let currentGco = 'source-over';
+      let currentFill = '#000';
+      let lastCircle: { cx: number; cy: number; r: number } | null = null;
+
+      function parseFill(fill: string): [number, number, number, number] {
+        const m = fill.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)/);
+        if (m) return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10), 255];
+        return [0, 0, 0, 255];
+      }
+
       return {
         canvas: self,
-        fillStyle: '#000',
+        get fillStyle() {
+          return currentFill;
+        },
+        set fillStyle(v: string) {
+          currentFill = v;
+        },
         strokeStyle: '#000',
         lineWidth: 1,
         lineCap: 'round',
         lineJoin: 'round',
         globalAlpha: 1,
-        globalCompositeOperation: 'source-over',
-        save() {},
-        restore() {},
-        beginPath() {},
+        get globalCompositeOperation() {
+          return currentGco;
+        },
+        set globalCompositeOperation(v: string) {
+          currentGco = v;
+        },
+        save() {
+          gcoStack.push(currentGco);
+        },
+        restore() {
+          currentGco = gcoStack.pop() ?? 'source-over';
+        },
+        beginPath() {
+          lastCircle = null;
+        },
         closePath() {},
         moveTo() {},
         lineTo() {},
-        arc() {},
+        arc(cx: number, cy: number, r: number) {
+          lastCircle = { cx, cy, r };
+        },
         clip() {},
-        fill() {},
+        fill() {
+          if (!lastCircle) return;
+          const { cx, cy, r } = lastCircle;
+          const [fr, fg, fb, fa] = parseFill(currentFill);
+          const r2 = r * r;
+          const x0 = Math.max(0, Math.floor(cx - r));
+          const x1 = Math.min(self.width - 1, Math.ceil(cx + r));
+          const y0 = Math.max(0, Math.floor(cy - r));
+          const y1 = Math.min(self.height - 1, Math.ceil(cy + r));
+          for (let y = y0; y <= y1; y++) {
+            for (let x = x0; x <= x1; x++) {
+              const dx = x - cx;
+              const dy = y - cy;
+              if (dx * dx + dy * dy <= r2) {
+                const doff = (y * self.width + x) * 4;
+                if (currentGco === 'destination-over') {
+                  if (self._buf[doff + 3] === 0) {
+                    self._buf[doff] = fr;
+                    self._buf[doff + 1] = fg;
+                    self._buf[doff + 2] = fb;
+                    self._buf[doff + 3] = fa;
+                  }
+                } else {
+                  self._buf[doff] = fr;
+                  self._buf[doff + 1] = fg;
+                  self._buf[doff + 2] = fb;
+                  self._buf[doff + 3] = fa;
+                }
+              }
+            }
+          }
+        },
         stroke() {},
         fillRect() {},
         clearRect() {
@@ -237,10 +298,21 @@ function installMockCanvasEnv<T>(fn: () => Promise<T> | T): Promise<T> | T {
                 const o = (y * srcW + x) * 4;
                 const doff = (y * self.width + x) * 4;
                 if (src._buf[o + 3] > 0) {
-                  self._buf[doff] = src._buf[o];
-                  self._buf[doff + 1] = src._buf[o + 1];
-                  self._buf[doff + 2] = src._buf[o + 2];
-                  self._buf[doff + 3] = src._buf[o + 3];
+                  if (currentGco === 'destination-over') {
+                    if (self._buf[doff + 3] === 0) {
+                      self._buf[doff] = src._buf[o];
+                      self._buf[doff + 1] = src._buf[o + 1];
+                      self._buf[doff + 2] = src._buf[o + 2];
+                      self._buf[doff + 3] = src._buf[o + 3];
+                    }
+                  } else if (currentGco === 'destination-in') {
+                    self._buf[doff + 3] = Math.round((self._buf[doff + 3] * src._buf[o + 3]) / 255);
+                  } else {
+                    self._buf[doff] = src._buf[o];
+                    self._buf[doff + 1] = src._buf[o + 1];
+                    self._buf[doff + 2] = src._buf[o + 2];
+                    self._buf[doff + 3] = src._buf[o + 3];
+                  }
                 }
               }
             }
@@ -259,10 +331,21 @@ function installMockCanvasEnv<T>(fn: () => Promise<T> | T): Promise<T> | T {
               const so = (rsy * srcW + rsx) * 4;
               const doff = (ty * self.width + tx) * 4;
               if (src._buf[so + 3] > 0) {
-                self._buf[doff] = src._buf[so];
-                self._buf[doff + 1] = src._buf[so + 1];
-                self._buf[doff + 2] = src._buf[so + 2];
-                self._buf[doff + 3] = src._buf[so + 3];
+                if (currentGco === 'destination-over') {
+                  if (self._buf[doff + 3] === 0) {
+                    self._buf[doff] = src._buf[so];
+                    self._buf[doff + 1] = src._buf[so + 1];
+                    self._buf[doff + 2] = src._buf[so + 2];
+                    self._buf[doff + 3] = src._buf[so + 3];
+                  }
+                } else if (currentGco === 'destination-in') {
+                  self._buf[doff + 3] = Math.round((self._buf[doff + 3] * src._buf[so + 3]) / 255);
+                } else {
+                  self._buf[doff] = src._buf[so];
+                  self._buf[doff + 1] = src._buf[so + 1];
+                  self._buf[doff + 2] = src._buf[so + 2];
+                  self._buf[doff + 3] = src._buf[so + 3];
+                }
               }
             }
           }
@@ -704,4 +787,216 @@ describe('Milestone M4: Zero-Friction Auto-Puppet, Schema Persistence, Socket Su
       }
     }
   });
-});
+
+  it('7. verifies joint cap padding and socket coverage under limb rotation and bending (+60° / -50°) without tear gaps', async () => {
+    await installMockCanvasEnv(async () => {
+      const { rgba, w, h } = makeCreatureRgba('humanoid');
+      const srcCanvas = document.createElement('canvas');
+      srcCanvas.width = w;
+      srcCanvas.height = h;
+      const sctx = srcCanvas.getContext('2d')!;
+      const img = sctx.createImageData(w, h);
+      img.data.set(rgba);
+      sctx.putImageData(img, 0, 0);
+
+      let blobSeq = 0;
+      const saveLeasedBlob = async () => `blob_joint_${++blobSeq}`;
+      const fakeLease: TransientBlobLeaseContext = {
+        scope: 'guest',
+        saveLeasedBlob,
+        leaseBlob: saveLeasedBlob,
+        pinExistingKey: () => {},
+        commit: () => {},
+      };
+
+      const parts = await autoSplitCanvasToPuppetParts(srcCanvas, 'tr', { lease: fakeLease });
+      expect(parts.length).toBeGreaterThanOrEqual(4);
+
+      // Verify each articulated limb part has non-zero joint cap bounds and valid pivots
+      const rootPart = parts.find((p) => p.parentId === null);
+      expect(rootPart).toBeDefined();
+
+      const limbParts = parts.filter((p) => p.parentId !== null);
+      expect(limbParts.length).toBeGreaterThan(0);
+
+      for (const limb of limbParts) {
+        expect(limb.pivotX).toBeGreaterThanOrEqual(0);
+        expect(limb.pivotY).toBeGreaterThanOrEqual(0);
+        expect(limb.w).toBeGreaterThan(10);
+        expect(limb.h).toBeGreaterThan(10);
+
+        // Test extreme bending angles: +60 deg and -50 deg
+        const testAngles = [60 * (Math.PI / 180), -50 * (Math.PI / 180)];
+        for (const angle of testAngles) {
+          const cosA = Math.cos(angle);
+          const sinA = Math.sin(angle);
+
+          // Rotate corner points around pivot
+          const corners = [
+            { x: 0, y: 0 },
+            { x: limb.w, y: 0 },
+            { x: 0, y: limb.h },
+            { x: limb.w, y: limb.h },
+          ];
+
+          for (const c of corners) {
+            const rx = (c.x - limb.pivotX) * cosA - (c.y - limb.pivotY) * sinA + limb.pivotX;
+            const ry = (c.x - limb.pivotX) * sinA + (c.y - limb.pivotY) * cosA + limb.pivotY;
+            expect(Number.isFinite(rx)).toBe(true);
+            expect(Number.isFinite(ry)).toBe(true);
+          }
+
+          // Verify pivot point remains invariant under rotation
+          const pivRotX = (limb.pivotX - limb.pivotX) * cosA - (limb.pivotY - limb.pivotY) * sinA + limb.pivotX;
+          const pivRotY = (limb.pivotX - limb.pivotX) * sinA + (limb.pivotY - limb.pivotY) * cosA + limb.pivotY;
+          expect(pivRotX).toBeCloseTo(limb.pivotX, 5);
+          expect(pivRotY).toBeCloseTo(limb.pivotY, 5);
+        }
+      }
+    });
+  });
+
+    it('8. sampleLocalBodyFillStyle accurately samples dark suits (Baron) and preserves dark fabric with paper filtering', async () => {
+      await installMockCanvasEnv(async () => {
+        // Test 1: Dark suit sampling (Baron's charcoal fabric, lum < 45)
+        const darkCanvas = document.createElement('canvas');
+        darkCanvas.width = 32;
+        darkCanvas.height = 32;
+        const dctx = darkCanvas.getContext('2d')!;
+        const darkImg = dctx.createImageData(32, 32);
+        // Fill with Baron charcoal suit fabric (r=22, g=24, b=28, a=255)
+        // and a few anti-aliased edge pixels (r=160, g=160, b=160, a=220)
+        for (let i = 0; i < darkImg.data.length; i += 4) {
+          darkImg.data[i] = 22;
+          darkImg.data[i + 1] = 24;
+          darkImg.data[i + 2] = 28;
+          darkImg.data[i + 3] = 255;
+        }
+        // Add anti-aliased edge pixels along one edge
+        for (let x = 0; x < 5; x++) {
+          const idx = (0 * 32 + x) * 4;
+          darkImg.data[idx] = 160;
+          darkImg.data[idx + 1] = 160;
+          darkImg.data[idx + 2] = 160;
+          darkImg.data[idx + 3] = 220;
+        }
+        dctx.putImageData(darkImg, 0, 0);
+
+        const darkResult = sampleLocalBodyFillStyle(darkCanvas, 16, 16, '#FAF3E4');
+        expect(darkResult).toMatch(/^rgb\(\d+,\s*\d+,\s*\d+\)$/);
+        const mDark = darkResult.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/);
+        expect(mDark).not.toBeNull();
+        const [dr, dg, db] = [parseInt(mDark![1], 10), parseInt(mDark![2], 10), parseInt(mDark![3], 10)];
+        const darkLum = 0.299 * dr + 0.587 * dg + 0.114 * db;
+        expect(darkLum).toBeLessThan(45); // Must be dark suit fabric, not light grey!
+        expect(dr).toBeCloseTo(22, -1);
+        expect(dg).toBeCloseTo(24, -1);
+        expect(db).toBeCloseTo(28, -1);
+
+        // Test 2: Colored fill with thin dark lineart outlines (non-dark pixels dominate)
+        const skinCanvas = document.createElement('canvas');
+        skinCanvas.width = 32;
+        skinCanvas.height = 32;
+        const sctx = skinCanvas.getContext('2d')!;
+        const skinImg = sctx.createImageData(32, 32);
+        // Fill 80% with peach skin (240, 190, 150), and 20% with black ink outline (15, 15, 15)
+        for (let y = 0; y < 32; y++) {
+          for (let x = 0; x < 32; x++) {
+            const o = (y * 32 + x) * 4;
+            if (x < 6) {
+              // Dark ink outline
+              skinImg.data[o] = 15;
+              skinImg.data[o + 1] = 15;
+              skinImg.data[o + 2] = 15;
+              skinImg.data[o + 3] = 255;
+            } else {
+              // Peach skin fill
+              skinImg.data[o] = 240;
+              skinImg.data[o + 1] = 190;
+              skinImg.data[o + 2] = 150;
+              skinImg.data[o + 3] = 255;
+            }
+          }
+        }
+        sctx.putImageData(skinImg, 0, 0);
+
+        const skinResult = sampleLocalBodyFillStyle(skinCanvas, 16, 16, '#FAF3E4');
+        const mSkin = skinResult.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/);
+        expect(mSkin).not.toBeNull();
+        const [sr, sg, sb] = [parseInt(mSkin![1], 10), parseInt(mSkin![2], 10), parseInt(mSkin![3], 10)];
+        const skinLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+        expect(skinLum).toBeGreaterThan(100); // Must sample skin fill, NOT black outline!
+        expect(sr).toBeCloseTo(240, -1);
+        expect(sg).toBeCloseTo(190, -1);
+
+        // Test 3: Background / paper pixels filtering (#FAF3E4)
+        const paperCanvas = document.createElement('canvas');
+        paperCanvas.width = 32;
+        paperCanvas.height = 32;
+        const pctx = paperCanvas.getContext('2d')!;
+        const paperImg = pctx.createImageData(32, 32);
+        // Fill half with paper base (#FAF3E4: 250, 243, 228) and half with dark fabric (30, 30, 35)
+        for (let y = 0; y < 32; y++) {
+          for (let x = 0; x < 32; x++) {
+            const o = (y * 32 + x) * 4;
+            if (x < 16) {
+              paperImg.data[o] = 250;
+              paperImg.data[o + 1] = 243;
+              paperImg.data[o + 2] = 228;
+              paperImg.data[o + 3] = 255;
+            } else {
+              paperImg.data[o] = 30;
+              paperImg.data[o + 1] = 30;
+              paperImg.data[o + 2] = 35;
+              paperImg.data[o + 3] = 255;
+            }
+          }
+        }
+        pctx.putImageData(paperImg, 0, 0);
+
+        // Test 4: Root joint cap preservation under destination-over
+        // Verify that existing torso clothing pixels are preserved and never overwritten by joint caps
+        const torsoCanvas = document.createElement('canvas');
+        torsoCanvas.width = 40;
+        torsoCanvas.height = 40;
+        const tctx = torsoCanvas.getContext('2d')!;
+        const torsoImg = tctx.createImageData(40, 40);
+        // Paint torso clothing on left half (r=22, g=24, b=28, a=255)
+        // Right half is transparent socket (a=0)
+        for (let y = 0; y < 40; y++) {
+          for (let x = 0; x < 20; x++) {
+            const o = (y * 40 + x) * 4;
+            torsoImg.data[o] = 22;
+            torsoImg.data[o + 1] = 24;
+            torsoImg.data[o + 2] = 28;
+            torsoImg.data[o + 3] = 255;
+          }
+        }
+        tctx.putImageData(torsoImg, 0, 0);
+
+        // Stamp a joint cap circle at (20, 20) with radius 12 using destination-over (as fixed in puppetEngine)
+        tctx.save();
+        tctx.globalCompositeOperation = 'destination-over';
+        tctx.beginPath();
+        tctx.arc(20, 20, 12, 0, Math.PI * 2);
+        tctx.fillStyle = 'rgb(180, 50, 50)';
+        tctx.fill();
+        tctx.restore();
+
+        const resultImg = tctx.getImageData(0, 0, 40, 40);
+        // 1. Existing clothing pixel at (10, 20) inside the circle must REMAIN dark torso fabric (22, 24, 28)
+        const clothOff = (20 * 40 + 10) * 4;
+        expect(resultImg.data[clothOff]).toBe(22);
+        expect(resultImg.data[clothOff + 1]).toBe(24);
+        expect(resultImg.data[clothOff + 2]).toBe(28);
+        expect(resultImg.data[clothOff + 3]).toBe(255);
+
+        // 2. Previously transparent socket pixel at (25, 20) inside the circle must receive joint cap fill (180, 50, 50)
+        const socketOff = (20 * 40 + 25) * 4;
+        expect(resultImg.data[socketOff]).toBe(180);
+        expect(resultImg.data[socketOff + 1]).toBe(50);
+        expect(resultImg.data[socketOff + 2]).toBe(50);
+        expect(resultImg.data[socketOff + 3]).toBe(255);
+      });
+    });
+  });

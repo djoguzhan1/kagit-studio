@@ -1891,6 +1891,7 @@ interface SteppedActorSlotCacheEntry {
   screenCropY: number;
   screenCropW: number;
   screenCropH: number;
+  soleBufY: number;
   handRightPt: { x: number; y: number };
   footLeftLocalPt: { x: number; y: number };
   footRightLocalPt: { x: number; y: number };
@@ -2394,8 +2395,6 @@ export function evaluateAndRenderFilmSecondaryChains(
     }
   }
 
-  const isHumanoidPack =
-    (pack.creatureClass ?? pack.autoRigReport?.quality?.detectedCreatureClass ?? 'humanoid') === 'humanoid';
   const chains: AutoSecondaryChainSpec[] = pack.autoRigReport?.secondaryChains ?? [];
   for (let i = 0; i < chains.length; i++) {
     const chain = chains[i];
@@ -2439,7 +2438,7 @@ export function evaluateAndRenderFilmSecondaryChains(
       capsules,
     });
 
-    if (ctx && pts.length >= 2 && (includeStageScarf || !isHumanoidPack)) {
+    if (ctx && pts.length >= 2 && includeStageScarf) {
       const n = pts.length;
       const rootHW = Math.max(2, (chain.halfWidthNorm?.[0] ?? 0.018) * drawW);
       const tipHW = Math.max(1.4, (chain.halfWidthNorm?.[1] ?? 0.01) * drawW);
@@ -2897,7 +2896,12 @@ export function prepare25DActorPassData(
 
   const isHighJump = shot.action === 'jump-joy' || steppedPose.verticalLiftNorm > 0.12;
   const hasUmbrellaProp = effectivePropId === 'umbrella' || shot.prop === 'umbrella';
-  const bufW = Math.round(drawW * (hasUmbrellaProp ? 1.85 : 1.48));
+  const minBufWFromH = Math.round(drawH * (isHighJump ? 1.15 : 0.9));
+  const bufW = Math.max(
+    Math.round(drawW * (hasUmbrellaProp ? 2.0 : 1.75)),
+    drawW + Math.round(drawH * 0.5),
+    minBufWFromH
+  );
   const bufH = Math.round(drawH * (isHighJump ? 1.85 : 1.44));
   const padX = Math.round((bufW - drawW) / 2);
   const padY = Math.round(drawH * (isHighJump ? 0.66 : 0.28));
@@ -2911,15 +2915,14 @@ export function prepare25DActorPassData(
   const charBuf = getScratchCanvas(`actor-char-${slotIdx}-${layerFilter}`, bufW, bufH);
   const cctx = getFastOffscreen2D(charBuf)!;
 
-  // Allocate/blit separate bodyBuf when stage scarf physics OR non-suppressed secondary chains are active!
+  // Allocate/blit separate bodyBuf only when stage scarf/secondaryPhysics is explicitly enabled!
   const creatureCls =
     pack.creatureClass ??
     actor.creatureClass ??
     pack.autoRigReport?.quality?.detectedCreatureClass ??
     'humanoid';
-  const isHumanoidActor = creatureCls === 'humanoid';
   const hasVisibleSecondaryChains =
-    detectedChains.length > 0 && (Boolean(actor.secondaryPhysics) || !isHumanoidActor);
+    detectedChains.length > 0 && Boolean(actor.secondaryPhysics);
   const needSeparateBodyBuf =
     !isArmOnly && Boolean(actor.secondaryPhysics || hasVisibleSecondaryChains);
   const bodyBuf = needSeparateBodyBuf ? getScratchCanvas('actor-body', bufW, bufH) : charBuf;
@@ -2936,7 +2939,7 @@ export function prepare25DActorPassData(
   const ly = Math.sin(lightRad);
 
   const soleBufX = padX + anatomy.centerX * drawW;
-  const soleBufY = padY + anatomy.groundV * drawH;
+  let soleBufY = padY + anatomy.groundV * drawH;
   const liftPx = steppedPose.verticalLiftNorm * drawH;
 
   const liveProfile = getLiveDeviceProfile();
@@ -3216,19 +3219,25 @@ export function prepare25DActorPassData(
   const effScreenZoom = screenSpaceZoom > 0.1 ? screenSpaceZoom : 0;
   const targetBakeZoom =
     effScreenZoom > 0.1 ? Math.min(3.5, Math.ceil(effScreenZoom * 4) / 4) : 0;
-  const tightMarginX = Math.max(12, Math.round(drawW * 0.12));
-  const tightMarginTop = Math.max(16, Math.round(drawH * (isHighJump ? 0.42 : 0.14)));
-  const tightMarginBot = Math.max(12, Math.round(drawH * 0.08));
-  const cropX = effectivePropId === 'none' ? Math.max(0, padX - tightMarginX) : 0;
-  const cropY = effectivePropId === 'none' ? Math.max(0, padY - tightMarginTop) : 0;
-  const cropW =
+  const tightMarginX = Math.max(32, Math.round(drawW * 0.35), Math.round(drawH * 0.25));
+  const tightMarginTop = Math.max(32, Math.round(drawH * (isHighJump ? 0.45 : 0.22)));
+  const tightMarginBot = Math.max(24, Math.round(drawH * 0.15));
+  let cropX = effectivePropId === 'none' ? Math.max(0, padX - tightMarginX) : 0;
+  let cropY = effectivePropId === 'none' ? Math.max(0, padY - tightMarginTop) : 0;
+  let cropW =
     effectivePropId === 'none'
       ? Math.min(bufW - cropX, drawW + tightMarginX * 2)
       : bufW;
-  const cropH =
+  let cropH =
     effectivePropId === 'none'
       ? Math.min(bufH - cropY, drawH + tightMarginTop + tightMarginBot)
       : bufH;
+  if (effectivePropId === 'none' && steppedPose.facing < 0) {
+    const rightMargin = bufW - (cropX + cropW);
+    const safeMargin = Math.min(cropX, rightMargin);
+    cropX = Math.max(0, safeMargin);
+    cropW = Math.min(bufW - cropX, bufW - safeMargin * 2);
+  }
 
   const prevSlotCache =
     canCacheSteppedActorBuf && _steppedCanvasOwnerBySlot.get(slotIdx) === cacheKey
@@ -3284,8 +3293,11 @@ export function prepare25DActorPassData(
     }
     const footX = steppedPose.groundX * stageW;
     const footY = steppedPose.groundY * stageH;
+    const cachedSoleY =
+      prevSlotCache.soleBufY ??
+      Math.max(prevSlotCache.footLeftLocalPt.y, prevSlotCache.footRightLocalPt.y);
     const drawLeft = footX - soleBufX;
-    const drawTop = footY - soleBufY;
+    const drawTop = footY - cachedSoleY;
     return {
       actor,
       shot,
@@ -3308,7 +3320,7 @@ export function prepare25DActorPassData(
       drawLeft,
       drawTop,
       soleBufX,
-      soleBufY,
+      soleBufY: cachedSoleY,
       liftPx,
       handRightX: prevSlotCache.handRightPt.x,
       handRightY: prevSlotCache.handRightPt.y,
@@ -4014,6 +4026,12 @@ export function prepare25DActorPassData(
               minY = evaluatedBbox.minY;
               maxX = evaluatedBbox.maxX;
               maxY = evaluatedBbox.maxY;
+              if (mirrorAxisX !== null) {
+                const mirMinX = 2 * mirrorAxisX - evaluatedBbox.maxX;
+                const mirMaxX = 2 * mirrorAxisX - evaluatedBbox.minX;
+                minX = Math.min(minX, mirMinX);
+                maxX = Math.max(maxX, mirMaxX);
+              }
             } else {
               for (let vi = 0; vi < mesh.vertexCount; vi++) {
                 const rx = positions[vi * 2];
@@ -4147,12 +4165,13 @@ export function prepare25DActorPassData(
                     facialFrameData,
                     faceMorphBank,
                     faceAuxAtlas: mesh.faceAuxAtlas ?? null,
-                    viewProjMatrix: opts?.viewProjMatrix ?? opts?.sceneOptics?.viewProjMatrix ?? null,
-                    modelMatrix: opts?.modelMatrix ?? opts?.sceneOptics?.modelMatrix ?? null,
-                    groundHomographyInv:
-                      opts?.groundHomographyInv ?? opts?.sceneOptics?.groundHomographyInv ?? null,
-                    cameraParams: opts?.sceneOptics?.cameraParams,
-                    dofParams: opts?.sceneOptics?.dofParams,
+                    // Offscreen charBuf FBO renders in local (ox, oy, cw, ch) pixel space;
+                    // full-scene viewProjMatrix / cameraParams.w = 1 belong only to renderSceneGraphPass1To4.
+                    viewProjMatrix: null,
+                    modelMatrix: null,
+                    groundHomographyInv: null,
+                    cameraParams: undefined,
+                    dofParams: undefined,
                     stylizationMode,
                     isLevel2: opts?.isLevel2 ?? stylizationMode >= 2,
                     useK8: opts?.useK8 ?? Boolean(mesh.boneIndices2 && mesh.boneWeights2),
@@ -4317,6 +4336,50 @@ export function prepare25DActorPassData(
     headTopPt = anchors.headTopScreen;
     footLeftLocalPt = anchors.footLeftScreen;
     footRightLocalPt = anchors.footRightScreen;
+    if (
+      anchors.footLeftScreen &&
+      anchors.footRightScreen &&
+      Number.isFinite(anchors.footLeftScreen.y) &&
+      Number.isFinite(anchors.footRightScreen.y)
+    ) {
+      const liveSoleY = Math.max(anchors.footLeftScreen.y, anchors.footRightScreen.y);
+      if (liveSoleY > padY + drawH * 0.3) {
+        soleBufY = liveSoleY;
+      }
+    }
+    if (effectivePropId === 'none') {
+      const padMargin = Math.max(32, Math.round(drawW * 0.25));
+      if (gpuActorDraw) {
+        const effMinX = Math.max(0, Math.floor(gpuActorDraw.screenBbox.minX) - padMargin);
+        const effMaxX = Math.min(bufW, Math.ceil(gpuActorDraw.screenBbox.maxX) + padMargin);
+        cropX = Math.min(cropX, effMinX);
+        cropW = Math.min(bufW - cropX, Math.max(cropW, effMaxX - cropX));
+
+        const mAx = gpuActorDraw.mirrorAxisX;
+        if (mAx !== null && mAx !== undefined) {
+          const mirMinX = Math.max(0, Math.floor(2 * mAx - gpuActorDraw.screenBbox.maxX) - padMargin);
+          const mirMaxX = Math.min(bufW, Math.ceil(2 * mAx - gpuActorDraw.screenBbox.minX) + padMargin);
+          cropX = Math.min(cropX, mirMinX);
+          cropW = Math.min(bufW - cropX, Math.max(cropW, Math.max(effMaxX, mirMaxX) - cropX));
+        }
+      }
+      const allAnchorPts = [
+        anchors.footLeftScreen,
+        anchors.footRightScreen,
+        anchors.headTopScreen,
+        anchors.handLeftScreen,
+        anchors.handRightScreen,
+        anchors.pelvisScreen,
+      ];
+      for (const pt of allAnchorPts) {
+        if (pt && Number.isFinite(pt.x)) {
+          const ptMinX = Math.max(0, Math.floor(pt.x) - padMargin);
+          const ptMaxX = Math.min(bufW, Math.ceil(pt.x) + padMargin);
+          cropX = Math.min(cropX, ptMinX);
+          cropW = Math.min(bufW - cropX, Math.max(cropW, ptMaxX - cropX));
+        }
+      }
+    }
     if (rightBusy && !leftBusy) {
       handRightPt = anchors.handLeftScreen;
     } else if (leftBusy && !rightBusy) {
@@ -4366,7 +4429,16 @@ export function prepare25DActorPassData(
     }
   }
 
-  if (!isArmOnly && !useGpuFacePipeline && steppedPose.viseme !== 'closed' && steppedPose.mouthOpen > 0.08) {
+  const effectiveFacialProfile = pack.skinnedMesh?.facialProfile;
+  const mouthSuppressedByReality =
+    effectiveFacialProfile?.mouthRealityMode === 'C_none_or_occluded' ||
+    (!pack.eyes.found &&
+      !pack.hasDrawnMouth &&
+      !customMouths?.A &&
+      !customMouths?.E &&
+      !customMouths?.O &&
+      !customMouths?.closed);
+  if (!isArmOnly && !useGpuFacePipeline && !mouthSuppressedByReality && steppedPose.viseme !== 'closed' && steppedPose.mouthOpen > 0.08) {
     const mouthScale = Math.max(0.55, Math.min(1.65, (drawW / 245) * anatomy.mouthScale));
     const faceMaskColor = resolveLocalMouthFaceColor(pack, actor);
 
@@ -4418,9 +4490,10 @@ export function prepare25DActorPassData(
         inkColor: actor.styleDna.inkColor,
         paperColor: actor.styleDna.paperBaseColor,
         emotion: shot.emotion,
+        facialProfile: effectiveFacialProfile,
       });
     }
-  } else if (!isArmOnly && !useGpuFacePipeline && customMouths?.closed && !pack.hasDrawnMouth) {
+  } else if (!isArmOnly && !useGpuFacePipeline && !mouthSuppressedByReality && customMouths?.closed && !pack.hasDrawnMouth) {
     const mouthScale = Math.max(0.55, Math.min(1.65, (drawW / 245) * anatomy.mouthScale));
     const sw = Math.max(18, 28 * mouthScale);
     const sh = Math.max(10, 14 * mouthScale);
@@ -4613,6 +4686,7 @@ export function prepare25DActorPassData(
       screenCropY: cropY,
       screenCropW: cropW,
       screenCropH: cropH,
+      soleBufY,
       handRightPt,
       footLeftLocalPt,
       footRightLocalPt,
@@ -4737,32 +4811,79 @@ function drawActorPass2GroundShadows(
   targetCtx: CanvasRenderingContext2D,
   item: Prepared25DActorPassData,
   world: FilmWorldConfig,
-  timeSec: number
+  timeSec: number,
+  screenTransform?: {
+    camZoom: number;
+    pActor: { ox: number; oy: number };
+    width: number;
+    height: number;
+    baseTransform?: DOMMatrix | null;
+  }
 ) {
   const { pose, shot, drawW, drawH, footX, footY, drawLeft, handRightX, flWorldX, frWorldX, lx } = item;
   targetCtx.save();
+
+  const useScreen = Boolean(screenTransform && screenTransform.camZoom > 0);
+  if (useScreen && screenTransform) {
+    if (screenTransform.baseTransform) {
+      targetCtx.setTransform(
+        screenTransform.baseTransform.a ?? 1,
+        screenTransform.baseTransform.b ?? 0,
+        screenTransform.baseTransform.c ?? 0,
+        screenTransform.baseTransform.d ?? 1,
+        screenTransform.baseTransform.e ?? 0,
+        screenTransform.baseTransform.f ?? 0
+      );
+    } else {
+      targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+    }
+  }
+
+  const zoom = useScreen ? screenTransform!.camZoom : 1.0;
+  const pOx = useScreen ? screenTransform!.pActor.ox : 0;
+  const pOy = useScreen ? screenTransform!.pActor.oy : 0;
+  const sW = useScreen ? screenTransform!.width : 0;
+  const sH = useScreen ? screenTransform!.height : 0;
+
+  const effFootX = useScreen
+    ? sW * 0.5 + (footX + pOx - sW * 0.5) * zoom
+    : footX;
+  const effFootY = useScreen
+    ? sH * 0.5 + (footY + pOy - sH * 0.5) * zoom
+    : footY;
+  const effDrawW = drawW * zoom;
+  const effDrawH = drawH * zoom;
+  const effFlWorldX = useScreen
+    ? effFootX + (flWorldX - footX) * zoom
+    : flWorldX;
+  const effFrWorldX = useScreen
+    ? effFootX + (frWorldX - footX) * zoom
+    : frWorldX;
+
   const shadowShrink = Math.max(0.45, 1 - pose.verticalLiftNorm * 1.4);
   const shadowAlpha = Math.max(0.12, 0.36 - pose.verticalLiftNorm * 0.45);
-  const castSkew = -lx * drawW * 0.22;
+  const castSkew = -lx * effDrawW * 0.22;
 
   if (shot.prop === 'lantern') {
-    const lanternWorldX = drawLeft + handRightX;
+    const lanternWorldX = useScreen
+      ? effFootX + (drawLeft + handRightX - footX) * zoom
+      : drawLeft + handRightX;
     const flick = 0.92 + Math.sin(timeSec * 13.7) * 0.08;
-    const rx = drawW * 0.85 * flick;
-    const ry = drawH * 0.14 * flick;
+    const rx = effDrawW * 0.85 * flick;
+    const ry = effDrawH * 0.14 * flick;
     const poolSprite = getSoftRadialSpriteCanvas('rgba(255, 214, 118, 0.44)', 'rgba(245, 166, 54, 0.18)');
     if (poolSprite) {
-      targetCtx.drawImage(poolSprite, lanternWorldX - rx, footY + 4 - ry, rx * 2, ry * 2);
+      targetCtx.drawImage(poolSprite, lanternWorldX - rx, effFootY + 2 * zoom - ry, rx * 2, ry * 2);
     }
   }
 
   targetCtx.fillStyle = `rgba(12, 10, 14, ${(shadowAlpha * 0.48).toFixed(2)})`;
   targetCtx.beginPath();
   targetCtx.ellipse(
-    footX + castSkew,
-    footY + 3,
-    drawW * 0.36 * shadowShrink,
-    drawH * 0.048 * shadowShrink,
+    effFootX + castSkew,
+    effFootY + 2 * zoom,
+    effDrawW * 0.36 * shadowShrink,
+    effDrawH * 0.048 * shadowShrink,
     0,
     0,
     Math.PI * 2
@@ -4773,27 +4894,28 @@ function drawActorPass2GroundShadows(
   const frScale = Math.max(0.45, 1 - pose.rightFootLift * 0.55) * shadowShrink;
   targetCtx.fillStyle = `rgba(8, 7, 10, ${(shadowAlpha * flScale).toFixed(2)})`;
   targetCtx.beginPath();
-  targetCtx.ellipse(flWorldX, footY, drawW * 0.14 * flScale, drawH * 0.025 * flScale, 0, 0, Math.PI * 2);
+  targetCtx.ellipse(effFlWorldX, effFootY, effDrawW * 0.14 * flScale, effDrawH * 0.025 * flScale, 0, 0, Math.PI * 2);
   targetCtx.fill();
   targetCtx.fillStyle = `rgba(8, 7, 10, ${(shadowAlpha * frScale).toFixed(2)})`;
   targetCtx.beginPath();
-  targetCtx.ellipse(frWorldX, footY, drawW * 0.14 * frScale, drawH * 0.025 * frScale, 0, 0, Math.PI * 2);
+  targetCtx.ellipse(effFrWorldX, effFootY, effDrawW * 0.14 * frScale, effDrawH * 0.025 * frScale, 0, 0, Math.PI * 2);
   targetCtx.fill();
-  targetCtx.restore();
 
   drawDeterministicFootstepEffects(
     targetCtx,
     world,
     shot,
     pose,
-    flWorldX,
-    frWorldX,
-    footY,
-    drawW,
-    drawH,
+    effFlWorldX,
+    effFrWorldX,
+    effFootY,
+    effDrawW,
+    effDrawH,
     timeSec,
     Boolean(item.floorSkidTriggered)
   );
+
+  targetCtx.restore();
 }
 
 // Pass 3 of 3: Z-sorted character bodies + directional speed smear lines
@@ -8950,7 +9072,11 @@ export function render25DFilmFrame(
       const footScreenY = height * 0.5 + (it.footY + pActor.oy - height * 0.5) * camZoom;
       if (footScreenY - it.drawH * 0.18 * camZoom > height) continue;
     }
-    drawActorPass2GroundShadows(ctx, it, rawWorld, localSec);
+    const screenTransform =
+      it.screenCharBuf && Math.abs(tiltRad) < 1e-4
+        ? { camZoom, pActor, width, height, baseTransform }
+        : undefined;
+    drawActorPass2GroundShadows(ctx, it, rawWorld, localSec, screenTransform);
   }
 
   const drawPreparedActorPass3 = (item: Prepared25DActorPassData, suppressSmear: boolean) => {

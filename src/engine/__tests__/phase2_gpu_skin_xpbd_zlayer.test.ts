@@ -87,7 +87,9 @@ import {
   build180x220StressVariant,
   buildAll10ArchetypeFixtures,
   buildArchetypeFixture,
+  loadSampleHeroRgba,
 } from './helpers/archetypeFixtures';
+import { prepareRigPackBaseRGBA } from '../skeletonSkinEngine';
 import type { CharacterMasterRig, CustomMouthKey, FacialArchetypeProfile } from '../../types/masterRig';
 import {
   decomposeBonePolarShear2D,
@@ -1818,6 +1820,107 @@ describe('Phase 2 Acceptance & Regression — GPU Skinning, Polar-Shear, UBO/VAO
 
       // Ensure renderConformingMeshWebGLGpuSkinned export exists and handles forceCpuRaster fallback cleanly
       expect(typeof renderConformingMeshWebGLGpuSkinned).toBe('function');
+    });
+  });
+
+  describe('6. Baron Cane Rigid Prop Isolation & CDT Air Gap Pruning (Contract 2.1)', () => {
+    it('enforces 100% strict rigid binding to bone 16, 0 weight leakage to torso/spine, and 0 bridging triangles across cane air gap', () => {
+      const hero = loadSampleHeroRgba();
+      const anatomy = analyzeDrawingAnatomyFromPixels(hero.rgba, hero.width, hero.height);
+      const rigBase = prepareRigPackBaseRGBA(hero.rgba, hero.width, hero.height, anatomy);
+      const mesh = buildConformingSkinnedMeshRGBA(
+        rigBase.filledRgba,
+        rigBase.sw,
+        rigBase.sh,
+        rigBase.anatomy
+      );
+      expect(mesh).not.toBeNull();
+      if (!mesh) return;
+
+      // 1. Rigid prop must be detected on right hand (Baron holds cane)
+      expect(mesh.rightHasRigidProp).toBe(true);
+      expect(mesh.vertPropTag).toBeDefined();
+
+      const vertPropTag = mesh.vertPropTag!;
+      const caneVerts: number[] = [];
+      for (let vi = 0; vi < mesh.vertexCount; vi++) {
+        if (vertPropTag[vi] === 2) {
+          caneVerts.push(vi);
+        }
+      }
+      expect(caneVerts.length).toBeGreaterThanOrEqual(4);
+
+      // 2. Strict 100% rigid weight binding to bone 16 with zero leakage to spine/torso/clavicle
+      const torsoSpineBones = new Set([0, 1, 11, 12, 13, 15]);
+      for (const vi of caneVerts) {
+        const o4 = vi * 4;
+        expect(mesh.boneIndices[o4]).toBe(16);
+        expect(mesh.boneWeights[o4]).toBeCloseTo(1.0, 4);
+        expect(mesh.boneWeights[o4 + 1]).toBe(0);
+        expect(mesh.boneWeights[o4 + 2]).toBe(0);
+        expect(mesh.boneWeights[o4 + 3]).toBe(0);
+
+        for (let s = 0; s < 4; s++) {
+          const b = mesh.boneIndices[o4 + s];
+          const w = mesh.boneWeights[o4 + s];
+          if (torsoSpineBones.has(b)) {
+            expect(w).toBe(0);
+          }
+        }
+      }
+
+      // 3. Absence of bridging triangles across the air gap between hand/torso and cane
+      expect(mesh.airWebbingTriangles).toBe(0);
+      const triCount = Math.floor(mesh.triangles.length / 3);
+      for (let t = 0; t < triCount; t++) {
+        const a = mesh.triangles[t * 3];
+        const b = mesh.triangles[t * 3 + 1];
+        const c = mesh.triangles[t * 3 + 2];
+        const pA = vertPropTag[a];
+        const pB = vertPropTag[b];
+        const pC = vertPropTag[c];
+        const hasProp = pA === 2 || pB === 2 || pC === 2;
+        if (!hasProp) continue;
+
+        // Cane triangle must NEVER connect to torso (1), legs (4, 5), head (0), or left arm (2)
+        const rA = mesh.vertexRegion[a];
+        const rB = mesh.vertexRegion[b];
+        const rC = mesh.vertexRegion[c];
+        expect([0, 1, 2, 4, 5]).not.toContain(rA);
+        expect([0, 1, 2, 4, 5]).not.toContain(rB);
+        expect([0, 1, 2, 4, 5]).not.toContain(rC);
+      }
+
+      // 4. Deformation evaluation: Cane remains perfectly rigid without stretch distortion
+      const neutralPose = makeNeutralPose({ rightArmAngle: 0.65 });
+      const bounds = { x: 0, y: 0, w: hero.width, h: hero.height };
+      const ev = evaluateConformingSkinnedMesh(mesh, anatomy, neutralPose, bounds);
+      expect(ev.positions.length).toBe(mesh.vertexCount * 2);
+
+      // Verify cane points remain straight (0 bend)
+      const first = caneVerts[0];
+      const mid = caneVerts[Math.floor(caneVerts.length / 2)];
+      const last = caneVerts[caneVerts.length - 1];
+      const rA1 = Math.atan2(
+        (mesh.restUV[mid * 2 + 1] - mesh.restUV[first * 2 + 1]) * bounds.h,
+        (mesh.restUV[mid * 2] - mesh.restUV[first * 2]) * bounds.w
+      );
+      const rA2 = Math.atan2(
+        (mesh.restUV[last * 2 + 1] - mesh.restUV[mid * 2 + 1]) * bounds.h,
+        (mesh.restUV[last * 2] - mesh.restUV[mid * 2]) * bounds.w
+      );
+      const dA1 = Math.atan2(
+        ev.positions[mid * 2 + 1] - ev.positions[first * 2 + 1],
+        ev.positions[mid * 2] - ev.positions[first * 2]
+      );
+      const dA2 = Math.atan2(
+        ev.positions[last * 2 + 1] - ev.positions[mid * 2 + 1],
+        ev.positions[last * 2] - ev.positions[mid * 2]
+      );
+      const bendDiffDeg =
+        (Math.abs(Math.atan2(Math.sin((dA2 - dA1) - (rA2 - rA1)), Math.cos((dA2 - dA1) - (rA2 - rA1)))) * 180) /
+        Math.PI;
+      expect(bendDiffDeg).toBeLessThan(0.05);
     });
   });
 });

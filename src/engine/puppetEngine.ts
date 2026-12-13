@@ -1113,7 +1113,7 @@ export function extractLassoCutout(
   return { canvas: out, x, y, w, h };
 }
 
-function sampleLocalBodyFillStyle(
+export function sampleLocalBodyFillStyle(
   filledCanvas: HTMLCanvasElement,
   cx: number,
   cy: number,
@@ -1130,27 +1130,55 @@ function sampleLocalBodyFillStyle(
   const bw = Math.min(sw - x0, 17);
   const bh = Math.min(sh - y0, 17);
   const data = ctx.getImageData(x0, y0, bw, bh).data;
+
+  let darkR = 0;
+  let darkG = 0;
+  let darkB = 0;
+  let darkCnt = 0;
+
+  let brightR = 0;
+  let brightG = 0;
+  let brightB = 0;
+  let brightCnt = 0;
+
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] < 200) continue;
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (lum < 45) {
+      darkR += r;
+      darkG += g;
+      darkB += b;
+      darkCnt++;
+    } else {
+      brightR += r;
+      brightG += g;
+      brightB += b;
+      brightCnt++;
+    }
+  }
+
+  // If dark pixels dominate (e.g. Baron's black/charcoal suit), sample dark fabric so joint cap matches.
+  // If non-dark pixels dominate (e.g. skin/colored fabric with dark outline strokes), sample bright pixels.
+  if (darkCnt > 0 && darkCnt >= brightCnt) {
+    return `rgb(${Math.round(darkR / darkCnt)}, ${Math.round(darkG / darkCnt)}, ${Math.round(darkB / darkCnt)})`;
+  }
+  if (brightCnt > 0) {
+    return `rgb(${Math.round(brightR / brightCnt)}, ${Math.round(brightG / brightCnt)}, ${Math.round(brightB / brightCnt)})`;
+  }
+
   let sr = 0;
   let sg = 0;
   let sb = 0;
   let cnt = 0;
   for (let i = 0; i < data.length; i += 4) {
-    if (data[i + 3] < 200) continue;
-    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    if (lum < 45) continue;
+    if (data[i + 3] < 180) continue;
     sr += data[i];
     sg += data[i + 1];
     sb += data[i + 2];
     cnt++;
-  }
-  if (cnt === 0) {
-    for (let i = 0; i < data.length; i += 4) {
-      if (data[i + 3] < 180) continue;
-      sr += data[i];
-      sg += data[i + 1];
-      sb += data[i + 2];
-      cnt++;
-    }
   }
   if (cnt === 0) return fallback;
   return `rgb(${Math.round(sr / cnt)}, ${Math.round(sg / cnt)}, ${Math.round(sb / cnt)})`;
@@ -1689,6 +1717,7 @@ export async function autoSplitCanvasToPuppetParts(
               const fillStyle = sampleLocalBodyFillStyle(pack.filledCanvas, sampleX, sampleY, pack.faceFillColor);
 
               pctx.save();
+              pctx.globalCompositeOperation = 'destination-over';
               pctx.beginPath();
               pctx.arc(cCap.pivX - x0, cCap.pivY - y0, cCap.rJoint * 0.92, 0, Math.PI * 2);
               pctx.clip();
@@ -1697,7 +1726,10 @@ export async function autoSplitCanvasToPuppetParts(
               pctx.restore();
             }
             if (socketCanvas) {
+              pctx.save();
+              pctx.globalCompositeOperation = 'destination-over';
               pctx.drawImage(socketCanvas, x0, y0, pw, ph, 0, 0, pw, ph);
+              pctx.restore();
             }
           }
 

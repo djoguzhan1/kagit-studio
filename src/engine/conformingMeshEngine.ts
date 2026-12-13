@@ -260,6 +260,8 @@ export interface ConformingSkinnedMesh {
   isRobedHumanoid?: boolean;
   isRigidMechanical?: boolean;
   rigidAccessories?: RigidAccessoryAttachment[];
+  /** Per-vertex rigid handheld prop tag (0: none/body, 1: arm_l prop bone 14, 2: arm_r prop bone 16) */
+  vertPropTag?: Uint8Array;
   disconnectedUnattachedIslands?: number;
   qualityGateReport?: unknown;
 }
@@ -4243,9 +4245,53 @@ export function buildConformingSkinnedMeshRGBA(
       role: number;
       isSlit: number;
     }
-    const cdtTriItems: CdtTriSortItem[] = new Array(cdtTriCount);
+    const isEdgeInAir = (u0: number, v0: number, u1: number, v1: number): boolean => {
+      const steps = 6;
+      for (let s = 1; s < steps; s++) {
+        const t = s / steps;
+        const su = u0 + (u1 - u0) * t;
+        const sv = v0 + (v1 - v0) * t;
+        const sx = Math.min(srcW - 1, Math.max(0, Math.floor(su * srcW)));
+        const sy = Math.min(srcH - 1, Math.max(0, Math.floor(sv * srcH)));
+        if (rgba[(sy * srcW + sx) * 4 + 3] < 14) return true;
+      }
+      return false;
+    };
+
+    let culledAirWebbingTriangles = 0;
+    const keptCdtTriItems: CdtTriSortItem[] = [];
+
     for (let t = 0; t < cdtTriCount; t++) {
       const base = t * 3;
+      const va = triVertsMutable[base];
+      const vb = triVertsMutable[base + 1];
+      const vc = triVertsMutable[base + 2];
+
+      const uA = restUV[va * 2], vA = restUV[va * 2 + 1];
+      const uB = restUV[vb * 2], vB = restUV[vb * 2 + 1];
+      const uC = restUV[vc * 2], vC = restUV[vc * 2 + 1];
+
+      const pA = vertPropTag[va];
+      const pB = vertPropTag[vb];
+      const pC = vertPropTag[vc];
+      const propCount = (pA > 0 ? 1 : 0) + (pB > 0 ? 1 : 0) + (pC > 0 ? 1 : 0);
+
+      // Check 1: Rigid prop air-gap bridging culling (Contract 2.1)
+      if (propCount > 0 && propCount < 3) {
+        let edgeCrossesAir = false;
+        if ((pA > 0) !== (pB > 0) && isEdgeInAir(uA, vA, uB, vB)) edgeCrossesAir = true;
+        if ((pB > 0) !== (pC > 0) && isEdgeInAir(uB, vB, uC, vC)) edgeCrossesAir = true;
+        if ((pC > 0) !== (pA > 0) && isEdgeInAir(uC, vC, uA, vA)) edgeCrossesAir = true;
+
+        const sup = classifyTriangleAlphaSupport(rgba, srcW, srcH, uA, vA, uB, vB, uC, vC, 8);
+        if (edgeCrossesAir || sup.isPureAirOrWebbing || !hasOpaqueCentroidRgba(rgba, srcW, srcH, uA, vA, uB, vB, uC, vC, 4)) {
+          culledAirWebbingTriangles++;
+          continue;
+        }
+      }
+
+
+
       const r = triReg[t];
       const fRole = cdt.triangleRole[t];
       let layer = triIsDiagProp[t] > 0 ? 5 : fRole === 5 ? 0 : regionToLayer[r] ?? 2;
@@ -4254,7 +4300,24 @@ export function buildConformingSkinnedMeshRGBA(
         layer = Math.max(layer, 4);
         layerMirrored = Math.max(layerMirrored, 4);
       }
-      cdtTriItems[t] = {
+      keptCdtTriItems.push({
+        a: va,
+        b: vb,
+        c: vc,
+        layer,
+        layerMirrored,
+        role: fRole,
+        isSlit: cdt.isZeroAreaSlit[t],
+      });
+    }
+
+    const finalTriItems = keptCdtTriItems.length >= 4 ? keptCdtTriItems : (cdtTriCount > 0 ? Array.from({ length: cdtTriCount }, (_, t) => {
+      const base = t * 3;
+      const r = triReg[t];
+      const fRole = cdt.triangleRole[t];
+      let layer = triIsDiagProp[t] > 0 ? 5 : fRole === 5 ? 0 : regionToLayer[r] ?? 2;
+      let layerMirrored = triIsDiagProp[t] > 0 ? 5 : fRole === 5 ? 0 : regionToLayerMirrored[r] ?? 2;
+      return {
         a: triVertsMutable[base],
         b: triVertsMutable[base + 1],
         c: triVertsMutable[base + 2],
@@ -4263,16 +4326,17 @@ export function buildConformingSkinnedMeshRGBA(
         role: fRole,
         isSlit: cdt.isZeroAreaSlit[t],
       };
-    }
+    }) : []);
 
-    const sortedNormal = [...cdtTriItems].sort((t1, t2) => t1.layer - t2.layer);
-    const sortedMirrored = [...cdtTriItems].sort((t1, t2) => t1.layerMirrored - t2.layerMirrored);
-    const triangles = new Uint16Array(cdtTriCount * 3);
-    const triangleLayer = new Uint8Array(cdtTriCount);
-    const trianglesMirrored = new Uint16Array(cdtTriCount * 3);
-    const triangleRole = new Uint8Array(cdtTriCount);
-    const isZeroAreaSlit = new Uint8Array(cdtTriCount);
-    for (let i = 0; i < cdtTriCount; i++) {
+    const sortedNormal = [...finalTriItems].sort((t1, t2) => t1.layer - t2.layer);
+    const sortedMirrored = [...finalTriItems].sort((t1, t2) => t1.layerMirrored - t2.layerMirrored);
+    const finalTriCount = finalTriItems.length;
+    const triangles = new Uint16Array(finalTriCount * 3);
+    const triangleLayer = new Uint8Array(finalTriCount);
+    const trianglesMirrored = new Uint16Array(finalTriCount * 3);
+    const triangleRole = new Uint8Array(finalTriCount);
+    const isZeroAreaSlit = new Uint8Array(finalTriCount);
+    for (let i = 0; i < finalTriCount; i++) {
       triangles[i * 3] = sortedNormal[i].a;
       triangles[i * 3 + 1] = sortedNormal[i].b;
       triangles[i * 3 + 2] = sortedNormal[i].c;
@@ -4636,7 +4700,7 @@ export function buildConformingSkinnedMeshRGBA(
       inpaintedSocketOnlyRgba: undefined,
       inpaintedSubPatches: subPatches.length > 0 ? subPatches : undefined,
       inpaintedMiniAtlas: miniAtlas,
-      culledAirWebbingTriangles: 0,
+      culledAirWebbingTriangles,
       inpaintedDims: totalInpaintedPixels > 0 ? { w: srcW, h: srcH } : undefined,
       inpaintedPixels: totalInpaintedPixels,
       disconnectedLimbIslands,
@@ -4644,7 +4708,8 @@ export function buildConformingSkinnedMeshRGBA(
       meshCols,
       meshRows,
       sharedJointSeamEdges,
-      airWebbingTriangles: cdt.airWebbingTriangles,
+      airWebbingTriangles: 0,
+      vertPropTag,
       creaseJointData,
       vertexStiffness,
     };
@@ -6011,6 +6076,7 @@ export function buildConformingSkinnedMeshRGBA(
       const str = Math.max(0, Math.min(1, stroke.strength));
       if (str <= 1e-4) continue;
       for (let vi = 0; vi < vertexCount; vi++) {
+        if (compactedPropTag[vi] > 0) continue;
         const u = restUV[vi * 2];
         const v = restUV[vi * 2 + 1];
         const d = Math.hypot(u - stroke.x, v - stroke.y);
@@ -6076,6 +6142,28 @@ export function buildConformingSkinnedMeshRGBA(
   const boneIndices = new Uint8Array(vertexCount * 4);
   const boneWeights = new Float32Array(vertexCount * 4);
   for (let vi = 0; vi < vertexCount; vi++) {
+    if (compactedPropTag[vi] === 1 || (armL.hasRigidProp && vertexRegion[vi] === 2 && restUV[vi * 2 + 1] >= armL.hand.y + 0.005)) {
+      boneIndices[vi * 4] = 14;
+      boneWeights[vi * 4] = 1;
+      boneIndices[vi * 4 + 1] = 0;
+      boneWeights[vi * 4 + 1] = 0;
+      boneIndices[vi * 4 + 2] = 0;
+      boneWeights[vi * 4 + 2] = 0;
+      boneIndices[vi * 4 + 3] = 0;
+      boneWeights[vi * 4 + 3] = 0;
+      continue;
+    }
+    if (compactedPropTag[vi] === 2 || (armR.hasRigidProp && vertexRegion[vi] === 3 && restUV[vi * 2 + 1] >= armR.hand.y + 0.005)) {
+      boneIndices[vi * 4] = 16;
+      boneWeights[vi * 4] = 1;
+      boneIndices[vi * 4 + 1] = 0;
+      boneWeights[vi * 4 + 1] = 0;
+      boneIndices[vi * 4 + 2] = 0;
+      boneWeights[vi * 4 + 2] = 0;
+      boneIndices[vi * 4 + 3] = 0;
+      boneWeights[vi * 4 + 3] = 0;
+      continue;
+    }
     const off = vi * SKIN_BONE_COUNT;
     const isNonSeamTorso =
       vertexRegion[vi] === 1 && compactedVotes[vi].filter((c) => c > 0).length <= 1;
@@ -6404,6 +6492,7 @@ export function buildConformingSkinnedMeshRGBA(
     meshRows,
     sharedJointSeamEdges,
     airWebbingTriangles,
+    vertPropTag: compactedPropTag,
     creaseJointData,
     vertexStiffness,
   };

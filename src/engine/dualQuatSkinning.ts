@@ -2307,19 +2307,21 @@ export function evaluateConformingSkinnedMesh(
       const px = u * W;
       const py = v * H;
       const o4 = vi * 4;
-      const b0 = bIdx[o4];
-      const b1 = bIdx[o4 + 1];
-      const b2 = bIdx[o4 + 2];
-      const b3 = bIdx[o4 + 3];
-      const w0 = bW[o4];
-      const w1 = bW[o4 + 1];
-      const w2 = bW[o4 + 2];
-      const w3 = bW[o4 + 3];
+      const propTag = mesh.vertPropTag ? mesh.vertPropTag[vi] : 0;
+      const isRigidProp = propTag > 0;
+      const b0 = isRigidProp ? (propTag === 2 ? 16 : 14) : bIdx[o4];
+      const b1 = isRigidProp ? 0 : bIdx[o4 + 1];
+      const b2 = isRigidProp ? 0 : bIdx[o4 + 2];
+      const b3 = isRigidProp ? 0 : bIdx[o4 + 3];
+      const w0 = isRigidProp ? 1.0 : bW[o4];
+      const w1 = isRigidProp ? 0.0 : bW[o4 + 1];
+      const w2 = isRigidProp ? 0.0 : bW[o4 + 2];
+      const w3 = isRigidProp ? 0.0 : bW[o4 + 3];
 
-      let validCor = hasCor && corUV![vi * 2] >= -0.5;
+      let validCor = !isRigidProp && hasCor && corUV![vi * 2] >= -0.5;
       let corX = validCor ? corUV![vi * 2] * W : 0;
       let corY = validCor ? corUV![vi * 2 + 1] * H : 0;
-      if (!validCor && w0 < 0.999999 && w1 > 1e-6 && resolveDistalHingePivotPx(bones, b0, b1, W, H, _corShoulderScratch)) {
+      if (!validCor && !isRigidProp && w0 < 0.999999 && w1 > 1e-6 && resolveDistalHingePivotPx(bones, b0, b1, W, H, _corShoulderScratch)) {
         validCor = true;
         corX = _corShoulderScratch.x;
         corY = _corShoulderScratch.y;
@@ -2361,7 +2363,7 @@ export function evaluateConformingSkinnedMesh(
         _stage3Params.facePartRole = hasFaceMeta ? (faceMeta![vi * 2 + 1] & 7) : 0;
 
         let bulgeScalar = 0;
-        if (hasPsdData && w0 > 1e-6 && w1 > 1e-6 && b0 < activeBoneCount && b1 < activeBoneCount) {
+        if (!isRigidProp && hasPsdData && w0 > 1e-6 && w1 > 1e-6 && b0 < activeBoneCount && b1 < activeBoneCount) {
           _stage3Params.rEdtIso = psdData![o4];
           _stage3Params.signedBellWeight = psdData![o4 + 1];
           _stage3Params.nPerpRestX = psdData![o4 + 2];
@@ -2406,7 +2408,7 @@ export function evaluateConformingSkinnedMesh(
       }
 
       // Smooth shoulder-pivot Polar CoR blend during high overhead lifts (0.000000 px w0->1 boundary!)
-      if (!validCor) {
+      if (!validCor && !isRigidProp) {
         let hasSpineBone = false;
         let armLWeight = 0;
         let armRWeight = 0;
@@ -2472,11 +2474,11 @@ export function evaluateConformingSkinnedMesh(
       }
 
       // Continuous partition-of-unity head parallax & tilted-axis hat follow-through (0.000000 px jump!)
-      const headWt =
+      const headWt = isRigidProp ? 0 : (
         (b0 === 2 ? w0 : 0) +
         (b1 === 2 ? w1 : 0) +
         (b2 === 2 ? w2 : 0) +
-        (b3 === 2 ? w3 : 0);
+        (b3 === 2 ? w3 : 0));
       if (applyStage3Parallax && headWt > 1e-5) {
         if (hasFaceParallax) {
           const rx = Math.min(1, Math.abs(u - anatomy.headCenterX) / 0.22);

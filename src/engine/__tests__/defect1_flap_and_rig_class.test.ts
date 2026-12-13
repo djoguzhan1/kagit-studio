@@ -700,4 +700,155 @@ describe('Defect 1 & Rig Classification M1: Eliminate Ghost Flaps & Dinozor Misd
       expect(countOpaque(passDrawn.charBuf)).toBeGreaterThan(200);
     });
   });
+
+  it('4. evaluateAndRenderFilmSecondaryChains suppresses painting synthetic #FAF3E4 tail flaps on non-humanoid (avian_winged) packs when includeStageScarf=false', () => {
+    withMockCanvasEnv(({ createTrackingCtx }) => {
+      const graph = compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt);
+      const shot = graph.shots[0];
+      const pose = evaluateCharacterPose25D(shot, 0.55, graph.world.horizonY);
+
+      const mockAvianPack = {
+        creatureClass: 'avian_winged',
+        faceFillColor: '#FAF3E4',
+        inkColor: '#1C1917',
+        autoRigReport: {
+          quality: { detectedCreatureClass: 'avian_winged' },
+          bodyCapsulesNorm: [
+            { boneIndex: 1, aUV: { x: 0.5, y: 0.35 }, bUV: { x: 0.5, y: 0.58 }, radiusNorm: 0.08 },
+          ],
+          secondaryChains: [
+            {
+              id: 'avian_tail_crotch_artifact',
+              material: 'tail',
+              anchorUV: { x: 0.5, y: 0.58 },
+              tipUV: { x: 0.54, y: 0.72 },
+              parentBoneIndex: 0,
+              nodeCount: 6,
+              segmentLengthNorm: 0.04,
+              stiffness: 0.65,
+              damping: 0.1,
+              gravityScale: 0.85,
+              mass: 0.7,
+              halfWidthNorm: [0.035, 0.015],
+            },
+          ],
+        },
+      } as unknown as RiggedCharacterPack;
+
+      const off = createTrackingCtx();
+      const resOff = evaluateAndRenderFilmSecondaryChains(
+        off.ctx,
+        mockAvianPack,
+        40,
+        40,
+        200,
+        300,
+        140,
+        330,
+        { x: 140, y: 148 },
+        pose,
+        shot,
+        graph.world,
+        1280,
+        720,
+        0.55,
+        graph.actor.styleDna,
+        false
+      );
+      expect(resOff).toHaveLength(1);
+      expect(off.ops.filter((op) => op === 'fill' || op === 'stroke')).toHaveLength(0);
+      expect(off.fillColors).not.toContain('#FAF3E4');
+    });
+  });
+
+  it('5. analyzeAutoRigRGBA suppresses phantom chain_tail_0 on avian_winged stick figures with empty crotch gap, and CPU fallback suppresses legacy mouth on C_none_or_occluded actors', () => {
+    withMockCanvasEnv(({ makeCanvasFromRgba }) => {
+      const w = 180;
+      const h = 200;
+      const stickRgba = new Uint8ClampedArray(w * h * 4);
+      // Hollow open-loop spiral head (like custom line-art stick figure) + vertical torso + wide outstretched arms + 2 splayed legs
+      for (let a = 0; a < 50; a++) {
+        const t = (a / 64) * Math.PI * 2;
+        const hx = 90 + Math.cos(t) * 28;
+        const hy = 38 + Math.sin(t) * 16;
+        paintCircle(stickRgba, w, h, hx, hy, 2.5, 32, 32, 32);
+      }
+      paintThickLine(stickRgba, w, h, 90, 54, 90, 122, 3, 32, 32, 32);
+      paintThickLine(stickRgba, w, h, 90, 74, 24, 98, 2.5, 32, 32, 32);
+      paintThickLine(stickRgba, w, h, 90, 74, 156, 98, 2.5, 32, 32, 32);
+      paintThickLine(stickRgba, w, h, 90, 122, 54, 178, 3, 32, 32, 32);
+      paintThickLine(stickRgba, w, h, 90, 122, 126, 178, 3, 32, 32, 32);
+
+      const avianReport = analyzeAutoRigRGBA(stickRgba, w, h, {
+        anatomy: analyzeDrawingAnatomyFromPixels(stickRgba, w, h),
+        creatureClass: 'avian_winged',
+      });
+      expect(avianReport.secondaryChains.some((c) => c.id === 'chain_tail_0')).toBe(false);
+
+      // Also verify CPU fallback (useGpuFacePipeline=false, forceCpuRaster=true) on a faceless talking actor
+      // does NOT invoke dispatchLegacyPuppetMouthActing or paint any synthetic mouth/flap shapes on charBuf
+      const graph = compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt);
+      const talkShot = {
+        ...graph.shots[2],
+        emotion: 'happy' as const,
+        prop: 'none' as const,
+      };
+      const talkPose = evaluateCharacterPose25D(talkShot, 0.45, graph.world.horizonY);
+      const stickCanvas = makeCanvasFromRgba(stickRgba, w, h);
+
+      const passCpuNoScarf = prepare25DActorPassData(
+        4,
+        stickCanvas,
+        w,
+        h,
+        { ...graph.actor, id: 'faceless_stick_cpu_noscarf', secondaryPhysics: false },
+        graph.world,
+        talkShot,
+        talkPose,
+        1280,
+        720,
+        0.45,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        0,
+        undefined,
+        { forceCpuRaster: true, useGpuFacePipeline: false }
+      );
+      const charStateNoScarf = passCpuNoScarf.charBuf as unknown as {
+        _ops?: string[];
+        _fillColors?: string[];
+      };
+      const drawnOps = charStateNoScarf._ops ?? [];
+      expect(drawnOps.some((op) => op === 'putImageData' || op === 'drawImage')).toBe(true);
+      expect(drawnOps.filter((op) => op === 'ellipse' || op === 'arc' || op === 'quadraticCurveTo')).toHaveLength(0);
+
+      // Even with secondaryPhysics=true, no #FAF3E4 tail flap is painted
+      const passCpuScarf = prepare25DActorPassData(
+        5,
+        stickCanvas,
+        w,
+        h,
+        { ...graph.actor, id: 'faceless_stick_cpu_scarf', secondaryPhysics: true },
+        graph.world,
+        talkShot,
+        talkPose,
+        1280,
+        720,
+        0.45,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        0,
+        undefined,
+        { forceCpuRaster: true, useGpuFacePipeline: false }
+      );
+      const charStateScarf = passCpuScarf.charBuf as unknown as { _fillColors?: string[] };
+      expect(charStateScarf._fillColors ?? []).not.toContain('#FAF3E4');
+    });
+  });
 });

@@ -1971,17 +1971,60 @@ function detectSecondaryChainsAndDrapes(
         );
       }
     } else if (creatureClass === 'avian_winged') {
-      pushUniqueChain(
-        makeChainSpec(
-          'chain_tail_0',
-          'tail',
-          { x: cx, y: minV + vSpan * 0.64 },
-          { x: cx, y: minV + vSpan * 0.90 },
-          14,
-          0.032,
-          0.016
-        )
+      const tailBranch = branches.find(
+        (b) =>
+          b.anchorUV.y >= minV + vSpan * 0.55 &&
+          b.tipUV.y >= minV + vSpan * 0.68 &&
+          Math.abs(b.anchorUV.x - cx) < uSpan * 0.10 &&
+          Math.abs(b.tipUV.x - cx) < uSpan * 0.12
       );
+      if (tailBranch) {
+        pushUniqueChain(
+          makeChainSpec(
+            'chain_tail_0',
+            'tail',
+            tailBranch.anchorUV,
+            tailBranch.tipUV,
+            14,
+            tailBranch.rootHalfW,
+            tailBranch.tipHalfW
+          )
+        );
+      } else {
+        const { gw, gh, mask } = field;
+        const y0 = Math.max(0, Math.floor((minV + vSpan * 0.72) * (gh - 1)));
+        const y1 = Math.min(gh - 1, Math.ceil((minV + vSpan * 0.88) * (gh - 1)));
+        const cxCol = Math.max(0, Math.min(gw - 1, Math.round(cx * (gw - 1))));
+        const halfTol = Math.max(1, Math.round(uSpan * gw * 0.04));
+        let hitRows = 0;
+        let totalRows = 0;
+        for (let y = y0; y <= y1; y++) {
+          totalRows++;
+          const row = y * gw;
+          let hit = false;
+          for (let dx = -halfTol; dx <= halfTol; dx++) {
+            const x = cxCol + dx;
+            if (x >= 0 && x < gw && mask[row + x]) {
+              hit = true;
+              break;
+            }
+          }
+          if (hit) hitRows++;
+        }
+        if (totalRows > 0 && hitRows / totalRows >= 0.35) {
+          pushUniqueChain(
+            makeChainSpec(
+              'chain_tail_0',
+              'tail',
+              { x: cx, y: minV + vSpan * 0.64 },
+              { x: cx, y: minV + vSpan * 0.90 },
+              14,
+              0.032,
+              0.016
+            )
+          );
+        }
+      }
     }
   }
 

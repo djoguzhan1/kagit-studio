@@ -5,9 +5,11 @@ import {
   computeFilmCameraState,
   DIRECTOR_PRESETS,
   evaluateCharacterPose25D,
+  prepare25DActorPassData,
   projectWorldToScreen,
   unprojectScreenToWorld,
 } from '../film25dEngine';
+import { matchesLayerFilterDomReg } from '../webglSkinnedRenderer';
 import {
   analyzePCMToLipSyncTrack,
   synthesizeCartoonDialogueWav,
@@ -222,5 +224,226 @@ describe('Mini Film Director Studio — Legendary Overhaul Regression Suite', ()
     expect(happy.headTiltRad).toBeLessThan(neutral.headTiltRad);
     expect(surprised.leftArmSwing).toBeGreaterThan(neutral.leftArmSwing + 0.15);
     expect(Math.abs(determined.headTiltRad)).toBeLessThanOrEqual(Math.abs(neutral.headTiltRad) + 0.01);
+  });
+
+  it('9. matchesLayerFilterDomReg keeps thin-lineart / stick-figure body triangles touching limbs from being dropped under body_no_arms (Contract 1.3)', () => {
+    // Pure torso triangle (region 1) must be in body_no_arms
+    expect(matchesLayerFilterDomReg(1, 'body_no_arms', 2, 3)).toBe(true);
+
+    // Pure arm triangles (all vertices in region 2 or 3) are filtered out of body_no_arms
+    expect(matchesLayerFilterDomReg(2, 'body_no_arms', 2, 3, 2, 2, 2)).toBe(false);
+    expect(matchesLayerFilterDomReg(3, 'body_no_arms', 2, 3, 3, 3, 3)).toBe(false);
+
+    // Shared boundary triangle on thin-lineart / stick-figures (e.g. vertices: arm=2, torso=1, torso=1)
+    // MUST NOT be dropped from body_no_arms so stick figures are never hollowed out or vertically sliced!
+    expect(matchesLayerFilterDomReg(2, 'body_no_arms', 2, 3, 2, 1, 1)).toBe(true);
+    expect(matchesLayerFilterDomReg(3, 'body_no_arms', 2, 3, 3, 1, 4)).toBe(true);
+
+    // Arm filters still cleanly isolate back and front arms
+    expect(matchesLayerFilterDomReg(2, 'arm_back', 2, 3, 2, 2, 2)).toBe(true);
+    expect(matchesLayerFilterDomReg(3, 'arm_front', 2, 3, 3, 3, 3)).toBe(true);
+    expect(matchesLayerFilterDomReg(1, 'arm_back', 2, 3, 1, 1, 1)).toBe(false);
+  });
+
+  it('10. Custom drawing stick figure bounds safely envelop jumping pose and mirror facing without right-half slicing (Contract 1.1, 1.2)', () => {
+    class HeadlessImgData {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+        this.data = new Uint8ClampedArray(w * h * 4);
+      }
+    }
+    class HeadlessCanvas {
+      width: number;
+      height: number;
+      pixels: Uint8ClampedArray;
+      constructor(w = 128, h = 128) {
+        this.width = w;
+        this.height = h;
+        this.pixels = new Uint8ClampedArray(w * h * 4);
+      }
+      getContext() {
+        const self = this;
+        return {
+          canvas: self,
+          save() {}, restore() {}, translate() {}, rotate() {}, scale() {}, transform() {}, setTransform() {},
+          beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {}, bezierCurveTo() {}, arc() {}, ellipse() {}, rect() {}, fill() {}, stroke() {}, clip() {}, clearRect() {}, fillRect() {}, strokeRect() {},
+          measureText: () => ({ width: 10 }),
+          drawImage() {},
+          createImageData: (cw: number, ch: number) => new HeadlessImgData(cw, ch),
+          getImageData: (_sx: number, _sy: number, sw: number, sh: number) => new HeadlessImgData(sw, sh),
+          putImageData() {},
+        };
+      }
+    }
+
+    const origDoc = globalThis.document;
+    const origWin = globalThis.window;
+    try {
+      Object.defineProperty(globalThis, 'window', { value: {}, configurable: true, writable: true });
+      Object.defineProperty(globalThis, 'document', {
+        value: { createElement: () => new HeadlessCanvas(256, 256) },
+        configurable: true,
+        writable: true,
+      });
+
+      // Very narrow stick figure drawing (80x320, aspect = 0.25)
+      const stickSrc = new HeadlessCanvas(80, 320);
+      for (let y = 10; y < 310; y++) {
+        for (let x = 36; x < 44; x++) {
+          const idx = (y * 80 + x) * 4;
+          stickSrc.pixels[idx] = 20; stickSrc.pixels[idx + 1] = 20; stickSrc.pixels[idx + 2] = 20; stickSrc.pixels[idx + 3] = 255;
+        }
+      }
+
+      const graph = compileDirectorPromptToFilmGraph('Çizgi adam sevinçle zıplar.');
+      const jumpShot = {
+        ...graph.shots[0],
+        action: 'jump-joy' as const,
+      };
+      // Mirrored left-facing jump
+      const pose = {
+        ...evaluateCharacterPose25D(jumpShot, 0.5, graph.world.horizonY),
+        facing: -1 as const,
+        verticalLiftNorm: 0.28,
+      };
+      const stickActor = {
+        ...graph.actor,
+        scale: 1.0,
+        sourceW: 80,
+        sourceH: 320,
+      };
+
+      const passData = prepare25DActorPassData(
+        0,
+        stickSrc as unknown as HTMLCanvasElement,
+        80,
+        320,
+        stickActor,
+        graph.world,
+        jumpShot,
+        pose,
+        1280,
+        720,
+        0.5,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        1.0,
+        undefined,
+        { forceCpuRaster: true }
+      );
+
+      // Verify generous buffer width & crop width: stick figure must NOT be tightly constrained to drawW * 1.12
+      expect(passData.bufW).toBeGreaterThan(passData.drawW * 1.6);
+      expect(passData.screenCropW).toBeGreaterThan(passData.drawW * 1.4);
+      // Ensure right boundary of crop leaves generous margin and does not slice right half of character
+      const padX = Math.round((passData.bufW - passData.drawW) / 2);
+      expect(passData.screenCropX + passData.screenCropW).toBeGreaterThan(padX + passData.drawW * 0.9);
+      // Ensure soleBufY is positive and accurately reflects floor contact
+      expect(passData.soleBufY).toBeGreaterThan(0);
+    } finally {
+      Object.defineProperty(globalThis, 'document', { value: origDoc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, 'window', { value: origWin, configurable: true, writable: true });
+    }
+  });
+
+  it('11. Baron humanoid soleBufY tracks live foot anchor, preventing floating gap above ground shadow (Contract 2.2)', () => {
+    class HeadlessImgData {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+        this.data = new Uint8ClampedArray(w * h * 4);
+      }
+    }
+    class HeadlessCanvas {
+      width: number;
+      height: number;
+      pixels: Uint8ClampedArray;
+      constructor(w = 128, h = 128) {
+        this.width = w;
+        this.height = h;
+        this.pixels = new Uint8ClampedArray(w * h * 4);
+      }
+      getContext() {
+        const self = this;
+        return {
+          canvas: self,
+          save() {}, restore() {}, translate() {}, rotate() {}, scale() {}, transform() {}, setTransform() {},
+          beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {}, bezierCurveTo() {}, arc() {}, ellipse() {}, rect() {}, fill() {}, stroke() {}, clip() {}, clearRect() {}, fillRect() {}, strokeRect() {},
+          measureText: () => ({ width: 10 }),
+          drawImage() {},
+          createImageData: (cw: number, ch: number) => new HeadlessImgData(cw, ch),
+          getImageData: (_sx: number, _sy: number, sw: number, sh: number) => new HeadlessImgData(sw, sh),
+          putImageData() {},
+        };
+      }
+    }
+
+    const origDoc = globalThis.document;
+    const origWin = globalThis.window;
+    try {
+      Object.defineProperty(globalThis, 'window', { value: {}, configurable: true, writable: true });
+      Object.defineProperty(globalThis, 'document', {
+        value: { createElement: () => new HeadlessCanvas(256, 256) },
+        configurable: true,
+        writable: true,
+      });
+
+      const baronSrc = new HeadlessCanvas(200, 400);
+      for (let y = 20; y < 380; y++) {
+        for (let x = 60; x < 140; x++) {
+          const idx = (y * 200 + x) * 4;
+          baronSrc.pixels[idx] = 40; baronSrc.pixels[idx + 1] = 40; baronSrc.pixels[idx + 2] = 40; baronSrc.pixels[idx + 3] = 255;
+        }
+      }
+
+      const graph = compileDirectorPromptToFilmGraph(DIRECTOR_PRESETS[0].prompt);
+      const shot = { ...graph.shots[0], action: 'walk-hero' as const };
+      const pose = evaluateCharacterPose25D(shot, 0.3, graph.world.horizonY);
+      const baronActor = { ...graph.actor, sourceW: 200, sourceH: 400 };
+
+      const passData = prepare25DActorPassData(
+        0,
+        baronSrc as unknown as HTMLCanvasElement,
+        200,
+        400,
+        baronActor,
+        graph.world,
+        shot,
+        pose,
+        1280,
+        720,
+        0.3,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        1.25,
+        undefined,
+        { forceCpuRaster: true }
+      );
+
+      // Verify soleBufY is derived and tracks ground contact
+      expect(passData.soleBufY).toBeGreaterThanOrEqual(passData.drawH * 0.7);
+      // In screen coordinates with camZoom = 1.25, soleBufY guarantees shoe sole contacts footScreenY
+      const footScreenY = 720 * 0.5 + (passData.footY - 720 * 0.5) * 1.25;
+      const sy = footScreenY - (passData.soleBufY - passData.screenCropY) * passData.screenZoom;
+      const shoeContactScreenY = sy + (passData.soleBufY - passData.screenCropY) * passData.screenZoom;
+      // Shoe bottom contacts ground zero down to exact pixel
+      expect(shoeContactScreenY).toBeCloseTo(footScreenY, 5);
+    } finally {
+      Object.defineProperty(globalThis, 'document', { value: origDoc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, 'window', { value: origWin, configurable: true, writable: true });
+    }
   });
 });

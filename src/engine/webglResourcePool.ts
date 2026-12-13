@@ -808,9 +808,29 @@ export function bindStaticGpuSkinVaoAttributes(
 
     gl.enableVertexAttribArray(GPU_SKIN_ATTR.JOINTS2);
     gl.vertexAttribIPointer(GPU_SKIN_ATTR.JOINTS2, 4, gl.UNSIGNED_SHORT, stride, k8Base + 16);
-  } else if (typeof gl.disableVertexAttribArray === 'function') {
-    gl.disableVertexAttribArray(GPU_SKIN_ATTR.WEIGHTS2);
-    gl.disableVertexAttribArray(GPU_SKIN_ATTR.JOINTS2);
+  } else {
+    if (typeof gl.disableVertexAttribArray === 'function') {
+      gl.disableVertexAttribArray(GPU_SKIN_ATTR.WEIGHTS2);
+      gl.disableVertexAttribArray(GPU_SKIN_ATTR.JOINTS2);
+    }
+    if (typeof gl.vertexAttrib4f === 'function') {
+      gl.vertexAttrib4f(GPU_SKIN_ATTR.WEIGHTS2, 0, 0, 0, 0);
+    }
+    // WebGL2 Attribute 10 (`a_joints2`) Integer Attribute Init:
+    // When useK8 is false, attribute 10 is disabled. The shader declares uvec4 a_joints2.
+    // In WebGL2, if an integer attribute array is disabled and the current generic vertex attribute
+    // is float (the default), glDrawElements raises GL_INVALID_OPERATION (1282).
+    // Setting vertexAttribI4ui guarantees that generic attribute 10 is integer.
+    if (typeof gl.vertexAttribI4ui === 'function') {
+      gl.vertexAttribI4ui(GPU_SKIN_ATTR.JOINTS2, 0, 0, 0, 0);
+    }
+  }
+
+  // Generic integer attribute defaults for all other integer attributes (FACE_META loc 8, JOINTS loc 3, REGION_FLAGS loc 4)
+  if (typeof gl.vertexAttribI4ui === 'function') {
+    gl.vertexAttribI4ui(GPU_SKIN_ATTR.FACE_META, 0, 0, 0, 0);
+    gl.vertexAttribI4ui(GPU_SKIN_ATTR.JOINTS, 0, 0, 0, 0);
+    gl.vertexAttribI4ui(GPU_SKIN_ATTR.REGION_FLAGS, 0, 0, 0, 0);
   }
 
   // Conditional `loc 11` (`a_untangleDelta`): bound at vboUntangle and disabled when inactive (`FR-02`)

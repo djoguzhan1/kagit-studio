@@ -202,6 +202,7 @@ export interface LegacyPuppetMouthDispatchParams {
   inkColor?: string;
   paperColor?: string;
   emotion?: FilmEmotionId;
+  facialProfile?: FacialArchetypeProfile | null;
 }
 
 export interface LegacyPuppetMouthDispatchResult {
@@ -1572,6 +1573,37 @@ export function evaluateFaceRuntimeStateZeroGC(
   return state.quantizedFaceMorphHash;
 }
 
+export function colorToRgbTriplet(colorStr: string): { r: number; g: number; b: number } {
+  if (!colorStr) return { r: 250, g: 243, b: 228 };
+  const s = colorStr.trim().toLowerCase();
+  if (s.startsWith('#')) {
+    const hex = s.slice(1);
+    if (hex.length === 3) {
+      return {
+        r: parseInt(hex[0] + hex[0], 16) || 250,
+        g: parseInt(hex[1] + hex[1], 16) || 243,
+        b: parseInt(hex[2] + hex[2], 16) || 228,
+      };
+    }
+    if (hex.length >= 6) {
+      return {
+        r: parseInt(hex.slice(0, 2), 16) || 250,
+        g: parseInt(hex.slice(2, 4), 16) || 243,
+        b: parseInt(hex.slice(4, 6), 16) || 228,
+      };
+    }
+  }
+  const rgbMatch = s.match(/rgba?\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+  if (rgbMatch) {
+    return {
+      r: parseInt(rgbMatch[1], 10),
+      g: parseInt(rgbMatch[2], 10),
+      b: parseInt(rgbMatch[3], 10),
+    };
+  }
+  return { r: 250, g: 243, b: 228 };
+}
+
 /**
  * Legacy Cutout Puppet Fallback Helper (`FR-07`, `FR-09`) replacing retired `drawCartoonMouth`
  * sticker stamping in `puppetEngine.ts`. Zero catchlight blobs, enforces `M/B/P` bilabial lock,
@@ -1593,7 +1625,20 @@ export function dispatchLegacyPuppetMouthActing(
     customMouths,
     inkColor = '#1C1917',
     emotion = 'neutral',
+    facialProfile,
   } = params;
+
+  if (facialProfile?.mouthRealityMode === 'C_none_or_occluded') {
+    return {
+      dispatched: false,
+      viseme,
+      mouthOpen: 0,
+      maskUnderlayColor,
+      hasDrawnMouth,
+      usedCustomSprite: false,
+      selectedCustomKey: 'closed',
+    };
+  }
 
   const isBilabial = viseme === 'closed' || mouthOpen < 0.06;
   const effectiveOpen = isBilabial ? 0 : clamp01(mouthOpen);
@@ -1624,14 +1669,32 @@ export function dispatchLegacyPuppetMouthActing(
   ctx.rotate(Number.isFinite(tiltRad) ? tiltRad : 0);
   const s = clamp(Number.isFinite(scale) ? scale : 1, 0.65, 1.45);
 
-  // Underlay masking only if caller explicitly flagged an existing static drawn mouth
+  // Soft antialiased feathered radial blend underlay (eliminating harsh white sticker ellipse)
   if (hasDrawnMouth && maskUnderlayColor && (effectiveOpen > 0.08 || Boolean(customSprite))) {
     const rx = (18 + effectiveOpen * 6) * s;
     const ry = (12 + effectiveOpen * 7) * s;
-    ctx.fillStyle = maskUnderlayColor;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-    ctx.fill();
+    const rgb = colorToRgbTriplet(maskUnderlayColor);
+
+    if (typeof ctx.createRadialGradient === 'function' && typeof ctx.scale === 'function') {
+      ctx.save();
+      ctx.beginPath();
+      const aspect = ry / Math.max(1e-4, rx);
+      ctx.scale(1, aspect);
+      const grad = ctx.createRadialGradient(0, 0, rx * 0.35, 0, 0, rx);
+      grad.addColorStop(0, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.98)`);
+      grad.addColorStop(0.65, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.85)`);
+      grad.addColorStop(0.88, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.35)`);
+      grad.addColorStop(1, `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0)`);
+      ctx.fillStyle = grad;
+      ctx.arc(0, 0, rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else {
+      ctx.fillStyle = maskUnderlayColor;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   if (customSprite) {
@@ -1651,10 +1714,18 @@ export function dispatchLegacyPuppetMouthActing(
   }
 
   // Clean style-matched ink contour mouth (zero white catchlight blobs)
+  // Fed by facialProfile stylePalette if available
+  const resolvedInkColor = facialProfile?.stylePalette?.inkRgba
+    ? `rgba(${facialProfile.stylePalette.inkRgba.join(',')})`
+    : inkColor;
+  const resolvedCavityColor = facialProfile?.stylePalette?.cavityRgba
+    ? `rgba(${facialProfile.stylePalette.cavityRgba.join(',')})`
+    : resolvedInkColor;
+
   const w = (viseme === 'OO' ? 9 : viseme === 'OH' ? 12 : 16) * s;
   const h = (viseme === 'AA' ? 11 : viseme === 'OH' ? 10 : 7) * effectiveOpen * s;
-  ctx.fillStyle = inkColor;
-  ctx.strokeStyle = inkColor;
+  ctx.fillStyle = resolvedCavityColor;
+  ctx.strokeStyle = resolvedInkColor;
   ctx.lineWidth = Math.max(1.6, 2.2 * s);
   ctx.lineCap = 'round';
   ctx.beginPath();
@@ -1665,6 +1736,7 @@ export function dispatchLegacyPuppetMouthActing(
   } else {
     ctx.ellipse(0, 0, Math.max(3, w * 0.65), Math.max(2, h), 0, 0, Math.PI * 2);
     ctx.fill();
+    ctx.stroke();
   }
   ctx.restore();
 

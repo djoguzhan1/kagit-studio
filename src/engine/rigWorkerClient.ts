@@ -52,6 +52,7 @@ let _worker: Worker | null = null;
 let _workerUnsupported = false;
 let _consecutiveFailures = 0;
 let _cooldownUntil = 0;
+let _isTerminating = false;
 let _idleTimer: ReturnType<typeof setTimeout> | null = null;
 let _watchdogTimer: ReturnType<typeof setTimeout> | null = null;
 let _nextId = 1;
@@ -89,6 +90,46 @@ function makeAbortError(): Error {
   return err;
 }
 
+export function isAbortOrNavigationalFailure(reasonOrError: unknown): boolean {
+  if (!reasonOrError) return false;
+  if (typeof reasonOrError === 'string') {
+    const s = reasonOrError.toLowerCase();
+    return (
+      s.includes('err_aborted') ||
+      s.includes('status: 0') ||
+      s.includes('status 0') ||
+      s.includes('abort') ||
+      s.includes('cancel') ||
+      s.includes('terminate') ||
+      s.includes('interrupted') ||
+      s.includes('navigation') ||
+      s.includes('navigating')
+    );
+  }
+  if (typeof reasonOrError === 'object') {
+    const err = reasonOrError as Record<string, unknown>;
+    if (err.name === 'AbortError') return true;
+    if (err.status === 0 || err.statusCode === 0) return true;
+    if (typeof err.message === 'string' && isAbortOrNavigationalFailure(err.message)) return true;
+  }
+  return false;
+}
+
+function isTabHiddenOrNavigating(): boolean {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    return true;
+  }
+  return false;
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      _cooldownUntil = 0;
+    }
+  });
+}
+
 function makeWorkerTimeoutError(): Error {
   const err = new Error('workerErrTimeout');
   err.name = 'TimeoutError';
@@ -100,7 +141,8 @@ function isAbortOrTimeoutError(err: unknown): boolean {
   return (
     err.name === 'AbortError' ||
     err.name === 'TimeoutError' ||
-    err.message === 'workerErrTimeout'
+    err.message === 'workerErrTimeout' ||
+    isAbortOrNavigationalFailure(err)
   );
 }
 
@@ -191,18 +233,21 @@ function disposeWorkerHandle(w: Worker | null): void {
 
 /** Explicitly terminates the idle or active RigWorker instance (auto-respawns on next request) */
 export function terminateRigWorkerNow(): void {
-  clearIdleTimer();
-  clearWatchdogTimer();
-  const prev = _worker;
-  _worker = null;
-  disposeWorkerHandle(prev);
-  if (_inFlightJob) {
-    const cur = _inFlightJob;
-    clearInFlightTracking(cur);
-    settleJobReject(
-      cur,
-      cur.cancelled || cur.signal?.aborted ? makeAbortError() : new Error('RigWorker terminated')
-    );
+  _isTerminating = true;
+  try {
+    clearIdleTimer();
+    clearWatchdogTimer();
+    const prev = _worker;
+    _worker = null;
+    disposeWorkerHandle(prev);
+    if (_inFlightJob) {
+      const cur = _inFlightJob;
+      cur.cancelled = true;
+      clearInFlightTracking(cur);
+      settleJobReject(cur, makeAbortError());
+    }
+  } finally {
+    _isTerminating = false;
   }
 }
 
@@ -229,7 +274,11 @@ function armInFlightWatchdog(activeWorker: Worker, job: QueuedRigJob): void {
   (_watchdogTimer as unknown as { unref?: () => void }).unref?.();
 }
 
-function handleWorkerCrash(crashedWorker: Worker, reason: string): void {
+function handleWorkerCrash(
+  crashedWorker: Worker,
+  reason: string,
+  errEvent?: Event | ErrorEvent
+): void {
   if (_worker === crashedWorker) {
     _worker = null;
   }
@@ -237,19 +286,31 @@ function handleWorkerCrash(crashedWorker: Worker, reason: string): void {
   clearWatchdogTimer();
   disposeWorkerHandle(crashedWorker);
 
-  _consecutiveFailures++;
-  if (_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-    _cooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+  const curJob = _inFlightJob;
+  const jobCancelledOrAborted = curJob
+    ? curJob.cancelled ||
+      Boolean(curJob.signal?.aborted) ||
+      Boolean(curJob.channelKey && (_latestChannelReqId.get(curJob.channelKey) ?? 0) > curJob.id)
+    : false;
+
+  const isIntentionalOrNav =
+    _isTerminating ||
+    jobCancelledOrAborted ||
+    isTabHiddenOrNavigating() ||
+    isAbortOrNavigationalFailure(reason) ||
+    Boolean(errEvent && 'error' in errEvent && isAbortOrNavigationalFailure(errEvent.error));
+
+  if (!isIntentionalOrNav) {
+    _consecutiveFailures++;
+    if (_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+      _cooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+      _workerUnsupported = true;
+    }
   }
 
-  if (_inFlightJob) {
-    const cur = _inFlightJob;
-    clearInFlightTracking(cur);
-    const aborted =
-      cur.cancelled ||
-      Boolean(cur.signal?.aborted) ||
-      Boolean(cur.channelKey && (_latestChannelReqId.get(cur.channelKey) ?? 0) > cur.id);
-    settleJobReject(cur, aborted ? makeAbortError() : new Error(reason));
+  if (curJob) {
+    clearInFlightTracking(curJob);
+    settleJobReject(curJob, isIntentionalOrNav ? makeAbortError() : new Error(reason));
   }
 
   if (_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
@@ -302,20 +363,30 @@ function getOrSpawnRigWorker(): Worker | null {
       // Immediately dispatch any coalesced `pendingLatestByChannel` job onto the warm Worker!
       pumpQueue();
     };
-    w.onerror = (evt) => {
-      handleWorkerCrash(w, evt?.message || 'RigWorker runtime error');
+    w.onerror = (evt: ErrorEvent | Event) => {
+      const msg = ('message' in evt && evt.message) ? evt.message : '';
+      const errObj = ('error' in evt && evt.error) ? evt.error : null;
+      const reason = msg || (errObj instanceof Error ? errObj.message : '') || 'RigWorker runtime error';
+      handleWorkerCrash(w, reason, evt);
     };
     w.onmessageerror = () => {
       handleWorkerCrash(w, 'RigWorker structured clone deserialization error');
     };
     _worker = w;
     return w;
-  } catch {
-    _consecutiveFailures++;
-    if (_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-      _workerUnsupported = true;
-    } else {
-      _cooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+  } catch (err) {
+    const isNavOrCancel =
+      _isTerminating ||
+      isTabHiddenOrNavigating() ||
+      isAbortOrNavigationalFailure(err);
+
+    if (!isNavOrCancel) {
+      _consecutiveFailures++;
+      if (_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+        _workerUnsupported = true;
+      } else {
+        _cooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+      }
     }
     return null;
   }

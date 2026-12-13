@@ -73,6 +73,7 @@ import {
   type Level2StylizationResources,
 } from './level2StylizationPass';
 import {
+  GPU_SKIN_ATTR,
   computeCreaseUntangleDeltaIfFolded,
   getActiveGpuCharacterHandleCount,
   getOrCreateGpuCharacterHandle,
@@ -2567,6 +2568,19 @@ function buildEpochResources(gl: WebGL2RenderingContext): GlEpochResources | nul
     return null;
   }
 
+  // WebGL2 generic integer attribute initialization:
+  // Initialize generic integer attributes (especially GPU_SKIN_ATTR.JOINTS2 loc 10 and FACE_META loc 8)
+  // to avoid GL_INVALID_OPERATION 1282 when drawing shaders expecting integer attributes with disabled arrays.
+  if (typeof gl.vertexAttribI4ui === 'function') {
+    gl.vertexAttribI4ui(GPU_SKIN_ATTR.JOINTS2, 0, 0, 0, 0);
+    gl.vertexAttribI4ui(GPU_SKIN_ATTR.FACE_META, 0, 0, 0, 0);
+    gl.vertexAttribI4ui(GPU_SKIN_ATTR.JOINTS, 0, 0, 0, 0);
+    gl.vertexAttribI4ui(GPU_SKIN_ATTR.REGION_FLAGS, 0, 0, 0, 0);
+  }
+  if (typeof gl.vertexAttrib4f === 'function') {
+    gl.vertexAttrib4f(GPU_SKIN_ATTR.WEIGHTS2, 0, 0, 0, 0);
+  }
+
   const gpuSkinProg = linkEs300Program(gl, VERT_GPU_SKIN_ES300_SRC, FRAG_MESH_ES300_SRC, true);
   const dynMeshProg = linkEs300Program(gl, VERT_DYN_MESH_ES300_SRC, FRAG_MESH_ES300_SRC, true);
   const socketProg = linkEs300Program(gl, VERT_SOCKET_ES300_SRC, FRAG_MESH_ES300_SRC, true);
@@ -3774,14 +3788,25 @@ const _layerFilterIboCache = new WeakMap<
   Map<string, FilteredLayerCacheEntry>
 >();
 
-function matchesLayerFilterDomReg(
+export function matchesLayerFilterDomReg(
   domReg: number,
   layerFilter: Exclude<LayerFilterMode, 'all'>,
   backReg: 2 | 3,
-  frontReg: 2 | 3
+  frontReg: 2 | 3,
+  r0?: number,
+  r1?: number,
+  r2?: number
 ): boolean {
   if (layerFilter === 'arm_back') return domReg === backReg;
   if (layerFilter === 'arm_front') return domReg === frontReg;
+  // For 'body_no_arms': ensure stick-figures and thin lineart don't drop body triangles touching limb vertices
+  if (r0 !== undefined && r1 !== undefined && r2 !== undefined) {
+    const hasBodyVert =
+      (r0 !== 2 && r0 !== 3) || (r1 !== 2 && r1 !== 3) || (r2 !== 2 && r2 !== 3);
+    if (hasBodyVert && (r0 !== r1 || r0 !== r2 || r1 !== r2)) {
+      return true;
+    }
+  }
   return domReg !== 2 && domReg !== 3;
 }
 
@@ -3823,7 +3848,7 @@ function getFilteredLayerIndices(
     const r1 = vReg[i1];
     const r2 = vReg[i2];
     const domReg = r0 === r1 || r0 === r2 ? r0 : r1 === r2 ? r1 : r0;
-    if (matchesLayerFilterDomReg(domReg, layerFilter, backReg, frontReg)) {
+    if (matchesLayerFilterDomReg(domReg, layerFilter, backReg, frontReg, r0, r1, r2)) {
       if (firstMatchTri === -1) {
         firstMatchTri = t;
       } else if (t !== lastMatchTri + 1) {
@@ -3853,7 +3878,7 @@ function getFilteredLayerIndices(
         const r1 = vReg[i1];
         const r2 = vReg[i2];
         const domReg = r0 === r1 || r0 === r2 ? r0 : r1 === r2 ? r1 : r0;
-        if (matchesLayerFilterDomReg(domReg, layerFilter, backReg, frontReg)) {
+        if (matchesLayerFilterDomReg(domReg, layerFilter, backReg, frontReg, r0, r1, r2)) {
           indices[dst++] = i0;
           indices[dst++] = i1;
           indices[dst++] = i2;
@@ -4027,11 +4052,23 @@ export function renderConformingMeshWebGLGpuSkinned(
     const targetW = targetCanvas ? targetCanvas.width : 4096;
     const targetH = targetCanvas ? targetCanvas.height : 4096;
 
+    const mirrorAxisX = opts?.mirrorAxisX ?? null;
+    const hasMirror = mirrorAxisX !== null && mirrorAxisX !== undefined;
+
+    let sMinX = screenBbox.minX;
+    let sMaxX = screenBbox.maxX;
+    if (hasMirror && mirrorAxisX !== null) {
+      const mirMinX = 2 * mirrorAxisX - screenBbox.maxX;
+      const mirMaxX = 2 * mirrorAxisX - screenBbox.minX;
+      sMinX = Math.min(sMinX, mirMinX);
+      sMaxX = Math.max(sMaxX, mirMaxX);
+    }
+
     const useHalo = Boolean(opts?.nightHalo);
     const pad = useHalo ? 10 : 4;
-    const ox = Math.max(0, Math.floor(screenBbox.minX) - pad);
+    const ox = Math.max(0, Math.floor(sMinX) - pad);
     const oy = Math.max(0, Math.floor(screenBbox.minY) - pad);
-    const ex = Math.min(targetW, Math.ceil(screenBbox.maxX) + pad);
+    const ex = Math.min(targetW, Math.ceil(sMaxX) + pad);
     const ey = Math.min(targetH, Math.ceil(screenBbox.maxY) + pad);
     const cw = ex - ox;
     const ch = ey - oy;
@@ -4042,8 +4079,6 @@ export function renderConformingMeshWebGLGpuSkinned(
     const { fboW, fboH, fboScale, bufH, usedMsaa } = fboSetup;
 
     const klausResolved = resolveKlausLightParams(opts?.klausLight, _klausScratch);
-    const mirrorAxisX = opts?.mirrorAxisX ?? null;
-    const hasMirror = mirrorAxisX !== null && mirrorAxisX !== undefined;
 
     let effectivePrevBones = opts?.prevGpuBones;
     if (opts?.actorId !== undefined) {
