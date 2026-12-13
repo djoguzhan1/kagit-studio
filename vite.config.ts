@@ -228,6 +228,13 @@ const CHUNK_GROUPS: Record<string, readonly string[]> = {
   'storybook-worlds': [
     '/src/engine/storybookWorlds.ts',
   ],
+  'three-webgl2-runtime': [
+    '/src/engine/cel3d/threeDqsSolver.ts',
+    '/src/engine/cel3d/shaders/CelBodyMaterial.ts',
+    '/src/engine/cel3d/shaders/InvertedHullMaterial.ts',
+    '/src/engine/cel3d/shaders/SobelEdgePass.ts',
+    '/src/engine/cel3d/three3dRigRuntime.ts',
+  ],
   'studio-ui-kit': [
     '/src/components/ui/KeycapButton.tsx',
     '/src/components/ui/Studio3DControls.tsx',
@@ -256,6 +263,9 @@ function resolveManualChunk(rawId: string): string | undefined {
     }
     if (id.includes('/node_modules/mp4-muxer/')) {
       return 'mp4-vendor';
+    }
+    if (id.includes('/node_modules/three/')) {
+      return 'three-webgl2-runtime';
     }
     return undefined;
   }

@@ -1,4 +1,9 @@
 import type { StudioMode } from '../types/studio';
+import { is3dRigEnabled } from '../config/featureFlags';
+import type {
+  ThreeCharacter3DRuntime,
+  ThreeCharacter3DRuntimeOptions,
+} from './cel3d/three3dRigRuntime';
 import { lazyWithRetry, preloadLazyModule } from './lazyWithRetry';
 
 type ActiveWorkspaceMode = Exclude<StudioMode, 'desk'>;
@@ -54,9 +59,26 @@ export function preloadStudioModule(target: StudioMode): Promise<boolean> {
   if (target === 'desk') {
     return Promise.resolve(true);
   }
+  if (target === 'puppet' && is3dRigEnabled()) {
+    void import('./cel3d/three3dRigRuntime').catch(() => null);
+  }
   try {
     return preloadLazyModule(STUDIO_WORKSPACE_MODULE_KEYS[target]).catch(() => false);
   } catch {
     return Promise.resolve(false);
   }
+}
+
+/**
+ * Strangler Fig lazy seam for Phase 4 Three.js WebGL2 Character 3D Runtime.
+ * Returns `null` without loading `three-webgl2-runtime` when `USE_3D_RIG === false`.
+ */
+export async function loadCharacter3DRuntime(
+  options?: ThreeCharacter3DRuntimeOptions
+): Promise<ThreeCharacter3DRuntime | null> {
+  if (!is3dRigEnabled()) {
+    return null;
+  }
+  const mod = await import('./cel3d/three3dRigRuntime');
+  return new mod.ThreeCharacter3DRuntime(options);
 }
