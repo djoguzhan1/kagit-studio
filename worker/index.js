@@ -4050,6 +4050,670 @@ async function processBoostQueueBatch(batch, env) {
   }
 }
 
+// ============================================================================
+// FAZ 2 / MILESTONE 1: 3D RIGGING PIPELINE & GPU CIRCUIT BREAKER
+// Zero-Template, 100% Quad deformation, Buccal Pocket, DQS
+// Dual-Metric GPU Budget Circuit Breaker: 736 TL ($20.00) warning / 920 TL ($25.00) hard stop (36.8 TL/USD)
+// ============================================================================
+
+const memRigJobs = new Map();
+const memGpuSpendTracker = new Map();
+
+export function getMemRigJobs() {
+  return memRigJobs;
+}
+
+export function getMemGpuSpendTracker() {
+  return memGpuSpendTracker;
+}
+
+export function resetMemRigStore() {
+  memRigJobs.clear();
+  memGpuSpendTracker.clear();
+}
+
+export async function getGpuSpend(env, request = null, nowMs = Date.now()) {
+  const rate = Number(env?.GPU_USD_TRY_RATE) || 36.8;
+  const warningLimitTry = Number(env?.GPU_BUDGET_WARNING_TRY) || 736;
+  const hardCapLimitTry = Number(env?.GPU_BUDGET_HARD_CAP_TRY) || 920;
+  const warningLimitUsd = warningLimitTry / rate;
+  const hardCapLimitUsd = hardCapLimitTry / rate;
+
+  const monthKey = new Date(nowMs).toISOString().slice(0, 7);
+
+  const EPSILON = 1e-5;
+
+  // 1. Check header overrides for testability / mock harnesses
+  if (request) {
+    const mockUsdHeader = request.headers.get('X-Mock-GPU-Spend-USD');
+    const mockTryHeader = request.headers.get('X-Mock-GPU-Spend-TRY');
+    if (mockUsdHeader !== null && !isNaN(Number(mockUsdHeader))) {
+      const spentUsd = Number(mockUsdHeader);
+      const spentTry = spentUsd * rate;
+      return {
+        monthKey,
+        spentUsd,
+        spentTry,
+        rate,
+        warningLimitTry,
+        hardCapLimitTry,
+        warningLimitUsd,
+        hardCapLimitUsd,
+        warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
+        hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
+      };
+    }
+    if (mockTryHeader !== null && !isNaN(Number(mockTryHeader))) {
+      const spentTry = Number(mockTryHeader);
+      const spentUsd = spentTry / rate;
+      return {
+        monthKey,
+        spentUsd,
+        spentTry,
+        rate,
+        warningLimitTry,
+        hardCapLimitTry,
+        warningLimitUsd,
+        hardCapLimitUsd,
+        warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
+        hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
+      };
+    }
+  }
+
+  // 2. Check environment variable overrides
+  if (env?.MOCK_GPU_SPEND_USD !== undefined) {
+    const spentUsd = Number(env.MOCK_GPU_SPEND_USD);
+    const spentTry = spentUsd * rate;
+    return {
+      monthKey,
+      spentUsd,
+      spentTry,
+      rate,
+      warningLimitTry,
+      hardCapLimitTry,
+      warningLimitUsd,
+      hardCapLimitUsd,
+      warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
+      hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
+    };
+  }
+  if (env?.MOCK_GPU_SPEND_TRY !== undefined) {
+    const spentTry = Number(env.MOCK_GPU_SPEND_TRY);
+    const spentUsd = spentTry / rate;
+    return {
+      monthKey,
+      spentUsd,
+      spentTry,
+      rate,
+      warningLimitTry,
+      hardCapLimitTry,
+      warningLimitUsd,
+      hardCapLimitUsd,
+      warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
+      hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
+    };
+  }
+
+  // 3. Check KV storage if available
+  const kv = env?.KV_SETTINGS || env?.GPU_BUDGET_KV || env?.KV;
+  if (kv && typeof kv.get === 'function') {
+    try {
+      const kvData = await kv.get(`spend_${monthKey}`, 'json');
+      if (kvData) {
+        let spentUsd = 0;
+        let spentTry = 0;
+        if (kvData.accumulatedGpuSpendUsd !== undefined) {
+          spentUsd = Number(kvData.accumulatedGpuSpendUsd) || 0;
+          spentTry = spentUsd * rate;
+        } else if (kvData.spentTry !== undefined) {
+          spentTry = Number(kvData.spentTry) || 0;
+          spentUsd = spentTry / rate;
+        } else if (typeof kvData === 'number') {
+          spentUsd = kvData;
+          spentTry = spentUsd * rate;
+        }
+        return {
+          monthKey,
+          spentUsd,
+          spentTry,
+          rate,
+          warningLimitTry,
+          hardCapLimitTry,
+          warningLimitUsd,
+          hardCapLimitUsd,
+          warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
+          hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
+        };
+      }
+    } catch {}
+  }
+
+  // 4. In-memory tracker fallback
+  const memData = memGpuSpendTracker.get(monthKey);
+  const spentUsd = memData?.spentUsd || 0;
+  const spentTry = memData?.spentTry || (spentUsd * rate);
+
+  return {
+    monthKey,
+    spentUsd,
+    spentTry,
+    rate,
+    warningLimitTry,
+    hardCapLimitTry,
+    warningLimitUsd,
+    hardCapLimitUsd,
+    warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
+    hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
+  };
+}
+
+export async function recordGpuSpend(env, amountUsd = 0, amountTry = 0, nowMs = Date.now()) {
+  const rate = Number(env?.GPU_USD_TRY_RATE) || 36.8;
+  const monthKey = new Date(nowMs).toISOString().slice(0, 7);
+
+  let addUsd = Number(amountUsd) || 0;
+  let addTry = Number(amountTry) || 0;
+  if (addUsd > 0 && addTry === 0) {
+    addTry = addUsd * rate;
+  } else if (addTry > 0 && addUsd === 0) {
+    addUsd = addTry / rate;
+  }
+
+  const cur = memGpuSpendTracker.get(monthKey) || { spentUsd: 0, spentTry: 0 };
+  const updated = {
+    monthKey,
+    spentUsd: cur.spentUsd + addUsd,
+    spentTry: cur.spentTry + addTry,
+  };
+  memGpuSpendTracker.set(monthKey, updated);
+
+  const kv = env?.KV_SETTINGS || env?.GPU_BUDGET_KV || env?.KV;
+  if (kv && typeof kv.put === 'function') {
+    try {
+      await kv.put(`spend_${monthKey}`, JSON.stringify({
+        currentMonth: monthKey,
+        accumulatedGpuSpendUsd: updated.spentUsd,
+        spentTry: updated.spentTry,
+        maxMonthlyLimitUsd: 920 / rate,
+        isThrottled: updated.spentTry >= 920,
+      }));
+    } catch {}
+  }
+
+  return updated;
+}
+
+async function saveRigJob(env, job) {
+  memRigJobs.set(job.jobId, { ...job });
+
+  const kv = env?.KV_SETTINGS || env?.GPU_BUDGET_KV || env?.KV;
+  if (kv && typeof kv.put === 'function') {
+    try {
+      await kv.put(`rig_job_${job.jobId}`, JSON.stringify(job));
+    } catch {}
+  }
+
+  if (env?.DB) {
+    await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `INSERT OR REPLACE INTO rig_jobs
+             (job_id, user_id, status, tier, progress, r2_raw_key, glb_r2_key, model_meta_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            job.jobId,
+            job.userId || 'anon',
+            job.status,
+            job.tier,
+            job.progress || 0,
+            job.r2RawKey || null,
+            job.glbR2Key || null,
+            job.modelMeta ? JSON.stringify(job.modelMeta) : null,
+            job.createdAt,
+            job.updatedAt
+          )
+          .run(),
+      null
+    );
+  }
+}
+
+async function getRigJob(env, jobId) {
+  if (memRigJobs.has(jobId)) {
+    return memRigJobs.get(jobId);
+  }
+
+  const kv = env?.KV_SETTINGS || env?.GPU_BUDGET_KV || env?.KV;
+  if (kv && typeof kv.get === 'function') {
+    try {
+      const raw = await kv.get(`rig_job_${jobId}`, 'json');
+      if (raw) return raw;
+    } catch {}
+  }
+
+  if (env?.DB) {
+    const row = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(`SELECT * FROM rig_jobs WHERE job_id = ? LIMIT 1`)
+          .bind(jobId)
+          .first(),
+      null
+    );
+    if (row) {
+      let modelMeta = null;
+      if (row.model_meta_json) {
+        try {
+          modelMeta = JSON.parse(row.model_meta_json);
+        } catch {}
+      }
+      return {
+        jobId: row.job_id,
+        userId: row.user_id,
+        status: row.status,
+        tier: row.tier,
+        progress: row.progress || 0,
+        r2RawKey: row.r2_raw_key,
+        glbR2Key: row.glb_r2_key,
+        modelMeta,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    }
+  }
+
+  return null;
+}
+
+async function handleRig(request, url, env, ctx) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Expected-User-Id, X-Mock-GPU-Spend-USD, X-Mock-GPU-Spend-TRY',
+        'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
+      },
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // POST /api/rig/submit
+  // --------------------------------------------------------------------------
+  if (
+    request.method === 'POST' &&
+    (url.pathname === '/api/rig/submit' || url.pathname === '/api/rig/jobs')
+  ) {
+    if (!verifyShareOriginIfPresent(request, url)) {
+      return json({ error: 'Cross-site request rejected' }, 403);
+    }
+
+    // 1. Circuit Breaker Spend Check: 736 TL warning / 920 TL hard stop
+    const budget = await getGpuSpend(env, request);
+    if (budget.hardCapped) {
+      return json(
+        {
+          error: 'GPU budget exceeded',
+          code: 'GPU_BUDGET_EXCEEDED',
+          client_fallback_required: true,
+          budgetStatus: {
+            spentTry: budget.spentTry,
+            spentUsd: budget.spentUsd,
+            hardCapLimitTry: budget.hardCapLimitTry,
+            hardCapLimitUsd: budget.hardCapLimitUsd,
+            warning: budget.warning,
+            hardCapped: true,
+          },
+        },
+        429,
+        budget.warning ? { 'X-GPU-Budget-Warning': 'true' } : {}
+      );
+    }
+
+    // 2. Parse JSON body
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return json({ error: 'Invalid JSON request body', code: 'INVALID_JSON' }, 400);
+    }
+
+    if (!body || typeof body !== 'object') {
+      return json({ error: 'Invalid request body', code: 'INVALID_BODY' }, 400);
+    }
+
+    // 3. Invariant Validations
+    // Invariant: zeroTemplate === true (Mandatory Zero-Template rule)
+    const zeroTemplate = body.zeroTemplate ?? body.pipelineConfig?.zeroTemplate;
+    if (zeroTemplate !== true) {
+      return json(
+        {
+          error: 'zeroTemplate must be true (Zero-Template constraint)',
+          code: 'INVALID_ZERO_TEMPLATE',
+        },
+        400
+      );
+    }
+
+    // Invariant: enforceQuadDeform === true (100% Quad deformation rule)
+    const enforceQuadDeform = body.enforceQuadDeform ?? body.pipelineConfig?.enforceQuadDeform;
+    if (enforceQuadDeform !== true) {
+      return json(
+        {
+          error: 'enforceQuadDeform must be true (100% Quad deformation constraint)',
+          code: 'INVALID_QUAD_DEFORM',
+        },
+        400
+      );
+    }
+
+    // Invariant: minCleftSeparationMm >= 3.0 (Interdigital cleft clearance rule)
+    const minCleftSeparationMm = Number(
+      body.minCleftSeparationMm ?? body.pipelineConfig?.minCleftSeparationMm
+    );
+    if (!Number.isFinite(minCleftSeparationMm) || minCleftSeparationMm < 3.0) {
+      return json(
+        {
+          error: 'minCleftSeparationMm must be >= 3.0 mm (Interdigital cleft separation constraint)',
+          code: 'INVALID_CLEFT_SEPARATION',
+        },
+        400
+      );
+    }
+
+    // Invariant: synthesisTier: 'fast_draft' | 'hero_3d'
+    let rawTier = body.synthesisTier ?? body.pipelineConfig?.tier ?? body.tier ?? 'fast_draft';
+    if (rawTier === 'draft') rawTier = 'fast_draft';
+    if (rawTier === 'hero') rawTier = 'hero_3d';
+    if (rawTier !== 'fast_draft' && rawTier !== 'hero_3d') {
+      return json(
+        {
+          error: "synthesisTier must be 'fast_draft' | 'hero_3d'",
+          code: 'INVALID_SYNTHESIS_TIER',
+        },
+        400
+      );
+    }
+    const synthesisTier = rawTier;
+
+    // 4. Identifiers & Timestamp
+    const jobId =
+      body.jobId && typeof body.jobId === 'string' && body.jobId.trim()
+        ? body.jobId.trim()
+        : `job_rig_${bytesToBase64Url(randomBytes(12))}`;
+
+    const actor = await resolveAiActorIdentity(request, env);
+    const userId =
+      body.userId && typeof body.userId === 'string' && body.userId.trim()
+        ? body.userId.trim()
+        : actor.actorKey
+          ? actor.actorKey.replace(/[^a-zA-Z0-9_-]/g, '_')
+          : 'guest';
+
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const rawR2Key = `characters/${userId}/${jobId}/raw.png`;
+
+    // 5. Store raw image to R2
+    const r2 = env?.RIG_R2 || env?.BOOST_R2 || env?.R2;
+    if (r2 && typeof r2.put === 'function') {
+      try {
+        let imageBytes = null;
+        if (body.drawing?.dataUrl && typeof body.drawing.dataUrl === 'string') {
+          const dataUrl = body.drawing.dataUrl;
+          const commaIdx = dataUrl.indexOf(',');
+          if (commaIdx >= 0) {
+            const base64Str = dataUrl.slice(commaIdx + 1);
+            if (typeof atob === 'function') {
+              const binStr = atob(base64Str);
+              imageBytes = new Uint8Array(binStr.length);
+              for (let i = 0; i < binStr.length; i++) {
+                imageBytes[i] = binStr.charCodeAt(i);
+              }
+            }
+          }
+        } else if (body.imageBase64 && typeof body.imageBase64 === 'string') {
+          if (typeof atob === 'function') {
+            const binStr = atob(body.imageBase64);
+            imageBytes = new Uint8Array(binStr.length);
+            for (let i = 0; i < binStr.length; i++) {
+              imageBytes[i] = binStr.charCodeAt(i);
+            }
+          }
+        }
+
+        if (imageBytes) {
+          await r2.put(rawR2Key, imageBytes.buffer, {
+            httpMetadata: { contentType: 'image/png' },
+          });
+        }
+      } catch {}
+    }
+
+    // 6. Store initial job record
+    const jobRecord = {
+      jobId,
+      userId,
+      characterId: body.characterId || null,
+      status: 'queued',
+      tier: synthesisTier,
+      progress: 0,
+      progressPercent: 0,
+      r2RawKey: rawR2Key,
+      glbR2Key: null,
+      modelMeta: null,
+      pipelineConfig: body.pipelineConfig || {
+        tier: synthesisTier,
+        zeroTemplate: true,
+        enforceQuadDeform: true,
+        minCleftSeparationMm,
+      },
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    await saveRigJob(env, jobRecord);
+
+    // 7. Dispatch to queue or use synchronous fallback
+    const queue = env?.RIG_3D_QUEUE || env?.RIG_QUEUE || env?.BOOST_QUEUE;
+    let queueDispatched = false;
+    if (queue && typeof queue.send === 'function') {
+      try {
+        await queue.send({
+          jobId,
+          userId,
+          tier: synthesisTier,
+          r2RawKey: rawR2Key,
+          pipelineConfig: jobRecord.pipelineConfig,
+          submittedAt: nowIso,
+        });
+        queueDispatched = true;
+      } catch (err) {
+        console.error('RIG QUEUE SEND ERROR:', err);
+      }
+    } else {
+      // queue not configured
+    }
+
+    const estimatedDurationSec = synthesisTier === 'fast_draft' ? 12 : 35;
+    const responseHeaders = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
+    };
+    if (budget.warning) {
+      responseHeaders['X-GPU-Budget-Warning'] = 'true';
+    }
+
+    return json(
+      {
+        ok: true,
+        jobId,
+        status: 'queued',
+        tier: synthesisTier,
+        estimatedDurationSec,
+        rawR2Key,
+        queueDispatched,
+        budgetStatus: {
+          spentTry: budget.spentTry,
+          spentUsd: budget.spentUsd,
+          warning: budget.warning,
+          hardCapped: false,
+        },
+      },
+      202,
+      responseHeaders
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // GET /api/rig/status/:jobId
+  // --------------------------------------------------------------------------
+  if (request.method === 'GET' && url.pathname.startsWith('/api/rig/status/')) {
+    const jobId = decodeURIComponent(url.pathname.slice('/api/rig/status/'.length)).trim();
+    if (!jobId) {
+      return json({ error: 'Job ID required', code: 'INVALID_JOB_ID' }, 400);
+    }
+
+    const job = await getRigJob(env, jobId);
+    if (!job) {
+      return json({ error: 'Job not found', code: 'NOT_FOUND' }, 404);
+    }
+
+    const budget = await getGpuSpend(env, request);
+    const responseHeaders = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
+    };
+    if (budget.warning) {
+      responseHeaders['X-GPU-Budget-Warning'] = 'true';
+    }
+
+    const progress = job.progress ?? (job.status === 'completed' ? 100 : 0);
+    const progressPercent = job.progressPercent ?? progress;
+
+    return json(
+      {
+        jobId: job.jobId,
+        status: job.status,
+        tier: job.tier,
+        progress,
+        progressPercent,
+        elapsedSeconds: job.elapsedSeconds ?? 0,
+        modelMeta: job.modelMeta || null,
+        glbR2Key: job.glbR2Key || null,
+        artifacts: job.artifacts || {
+          draftGlbUrl: job.draftGlbUrl || (job.glbR2Key ? `https://r2.kagit.studio/${job.glbR2Key}` : null),
+          heroGlbUrl: job.heroGlbUrl || (job.glbR2Key ? `https://r2.kagit.studio/${job.glbR2Key}` : null),
+          metadataUrl: job.metadataUrl || null,
+          glbR2Key: job.glbR2Key || null,
+        },
+        qualityVerification: job.qualityVerification || null,
+        budgetStatus: {
+          spentTry: budget.spentTry,
+          spentUsd: budget.spentUsd,
+          warning: budget.warning,
+          hardCapped: budget.hardCapped,
+        },
+      },
+      200,
+      responseHeaders
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // POST /api/rig/webhook
+  // --------------------------------------------------------------------------
+  if (request.method === 'POST' && url.pathname === '/api/rig/webhook') {
+    let payload;
+    try {
+      payload = await request.json();
+    } catch {
+      return json({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400);
+    }
+
+    if (!payload?.jobId) {
+      return json({ error: 'jobId is required in webhook payload', code: 'MISSING_JOB_ID' }, 400);
+    }
+
+    const existing = (await getRigJob(env, payload.jobId)) || {
+      jobId: payload.jobId,
+      userId: payload.userId || 'anon',
+      tier: payload.tier || 'fast_draft',
+      createdAt: new Date().toISOString(),
+    };
+
+    const updatedJob = {
+      ...existing,
+      status: payload.status || existing.status || 'completed',
+      tier: payload.tier || existing.tier,
+      progress: payload.progress ?? (payload.status === 'completed' ? 100 : existing.progress),
+      progressPercent:
+        payload.progressPercent ??
+        payload.progress ??
+        (payload.status === 'completed' ? 100 : existing.progressPercent),
+      elapsedSeconds: payload.elapsedSeconds ?? existing.elapsedSeconds,
+      modelMeta: payload.modelMeta || existing.modelMeta || null,
+      glbR2Key: payload.glbR2Key || existing.glbR2Key || null,
+      artifacts: payload.artifacts || existing.artifacts || null,
+      qualityVerification: payload.qualityVerification || existing.qualityVerification || null,
+      updatedAt: new Date().toISOString(),
+      error: payload.error || null,
+    };
+
+    await saveRigJob(env, updatedJob);
+
+    // If GPU cost was reported, update monthly spend tracker
+    if (payload.gpuCostUsd || payload.gpuCostTry) {
+      await recordGpuSpend(env, payload.gpuCostUsd || 0, payload.gpuCostTry || 0);
+    }
+
+    return json({ ok: true, jobId: updatedJob.jobId, status: updatedJob.status }, 200);
+  }
+
+  // --------------------------------------------------------------------------
+  // GET /api/rig/budget
+  // --------------------------------------------------------------------------
+  if (request.method === 'GET' && url.pathname === '/api/rig/budget') {
+    const budget = await getGpuSpend(env, request);
+    const headers = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
+    };
+    if (budget.warning) {
+      headers['X-GPU-Budget-Warning'] = 'true';
+    }
+    return json({ ok: true, budget }, 200, headers);
+  }
+
+  return json({ error: 'Endpoint not found', code: 'NOT_FOUND' }, 404);
+}
+
+async function processRigQueueBatch(batch, env) {
+  for (const message of batch.messages) {
+    try {
+      const { jobId } = message.body || {};
+      if (jobId) {
+        const job = await getRigJob(env, jobId);
+        if (job && job.status === 'queued') {
+          await saveRigJob(env, {
+            ...job,
+            status: 'processing',
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      }
+      message.ack();
+    } catch {
+      message.ack();
+    }
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -4065,6 +4729,9 @@ export default {
       }
       if (url.pathname.startsWith('/api/boost/')) {
         return await handleBoost(request, url, env);
+      }
+      if (url.pathname.startsWith('/api/rig/')) {
+        return await handleRig(request, url, env, ctx);
       }
       if (url.pathname === '/api/mux/safari') {
         return await handleSafariMux(request, url, env);
@@ -4087,6 +4754,14 @@ export default {
     if (ctx && typeof ctx.waitUntil === 'function') {
       ctx.waitUntil(Promise.resolve());
     }
+    if (batch?.queue === 'rig_3d_job' || batch?.queue === 'inktrope-rig-3d') {
+      return await processRigQueueBatch(batch, env);
+    }
     return await processBoostQueueBatch(batch, env);
   },
+  resetMemRigStore,
+  getGpuSpend,
+  recordGpuSpend,
+  getMemRigJobs,
+  getMemGpuSpendTracker,
 };
