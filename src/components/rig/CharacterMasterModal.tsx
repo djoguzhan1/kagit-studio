@@ -84,6 +84,11 @@ import {
   setSavedByokGeminiKey,
 } from '../../engine/aiStudioClient';
 import { soundEngine } from '../../engine/soundEngine';
+import type {
+  RuntimeBudgetTelemetry,
+  ThreeCharacter3DRuntime,
+} from '../../engine/cel3d/three3dRigRuntime';
+import type { ModelMeta3D } from '../../types/rig3d';
 import { TRANSLATIONS, localizePinOrPartLabel, useT, useTFmt, type TranslationKey } from '../../i18n/translations';
 import { useStudioStore } from '../../store/useStudioStore';
 import { safeSetPointerCapture } from '../../utils/pointerCapture';
@@ -666,8 +671,21 @@ export default function CharacterMasterModal({
   const tf = useTFmt();
   const locale = useStudioStore((st) => st.locale);
   const [draft, setDraft] = useState<CharacterMasterRig>(initialRig);
-  const [activeTab, setActiveTab] = useState<'angles' | 'joints' | 'face'>('angles');
+  const [activeTab, setActiveTab] = useState<'angles' | 'joints' | 'face' | 'audit3d'>('angles');
   const [previewAngleDeg, setPreviewAngleDeg] = useState<number>(0);
+  const [audit3dRunNonce, setAudit3dRunNonce] = useState(0);
+  const [audit3dState, setAudit3dState] = useState<{
+    loading: boolean;
+    valid: boolean;
+    reason?: string;
+    telemetry: RuntimeBudgetTelemetry | null;
+    meta: ModelMeta3D | null;
+  }>({
+    loading: false,
+    valid: false,
+    telemetry: null,
+    meta: null,
+  });
   const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'amber' | 'info' } | null>(null);
   const [savingRig, setSavingRig] = useState(false);
   const [autoRigReport, setAutoRigReport] = useState<AutoRigReport | null>(null);
@@ -742,6 +760,8 @@ export default function CharacterMasterModal({
 
   // Live 360° Preview Refs
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const audit3dStageRef = useRef<HTMLDivElement | null>(null);
+  const audit3dRuntimeRef = useRef<ThreeCharacter3DRuntime | null>(null);
   const frontPackRef = useRef<RiggedCharacterPack | null>(null);
   const rigCacheRef = useRef<MasterRigRuntimeCache | null>(null);
   const activeRigIdRef = useRef<string>(initialRig.id);
@@ -1041,6 +1061,10 @@ export default function CharacterMasterModal({
         rigCacheRef.current.dispose();
         rigCacheRef.current = null;
       }
+      if (audit3dRuntimeRef.current) {
+        audit3dRuntimeRef.current.dispose();
+        audit3dRuntimeRef.current = null;
+      }
       disposeMasterRigRuntimeCache(rigIdToClean);
       frontPackRef.current = null;
     },
@@ -1060,6 +1084,116 @@ export default function CharacterMasterModal({
       cleanupModalRuntimeResources(activeRigIdRef.current);
     };
   }, [cleanupModalRuntimeResources]);
+
+  // Lazy-load 3D WebGL2 Audit Runtime ONLY when `'audit3d'` tab is active and modal is open
+  useEffect(() => {
+    if (!open || activeTab !== 'audit3d') {
+      if (audit3dRuntimeRef.current) {
+        audit3dRuntimeRef.current.dispose();
+        audit3dRuntimeRef.current = null;
+      }
+      return;
+    }
+
+    let cancelled = false;
+    setAudit3dState((prev) => ({ ...prev, loading: true }));
+
+    void (async () => {
+      try {
+        const [
+          { ThreeCharacter3DRuntime: RuntimeCtor },
+          { buildProceduralCharacterGlbDataUrl },
+          { validateZeroTemplateMeta },
+        ] = await Promise.all([
+          import('../../engine/cel3d/three3dRigRuntime'),
+          import('../../engine/cel3d/proceduralTestGlb'),
+          import('../../engine/cel3d/rig3dContracts'),
+        ]);
+        if (cancelled || !isModalOpenRef.current || activeTabRef.current !== 'audit3d') return;
+
+        if (audit3dRuntimeRef.current) {
+          audit3dRuntimeRef.current.dispose();
+          audit3dRuntimeRef.current = null;
+        }
+
+        const rt = new RuntimeCtor({
+          viewportWidth: 320,
+          viewportHeight: 240,
+        });
+        if (cancelled || !isModalOpenRef.current || activeTabRef.current !== 'audit3d') {
+          rt.dispose();
+          return;
+        }
+        audit3dRuntimeRef.current = rt;
+
+        if (audit3dStageRef.current) {
+          await rt.mount(audit3dStageRef.current);
+          if (cancelled || !isModalOpenRef.current || activeTabRef.current !== 'audit3d') {
+            rt.dispose();
+            if (audit3dRuntimeRef.current === rt) audit3dRuntimeRef.current = null;
+            return;
+          }
+        }
+
+        const st = useStudioStore.getState();
+        const activeProj = st.projects.find((p) => p.id === st.activeProjectId);
+        const storedModel = activeProj?.character3dModels?.[0];
+        let resolvedMeta: ModelMeta3D | undefined = storedModel?.meta;
+        let loadRes = storedModel?.glbUrl
+          ? await rt.loadGlb(storedModel.glbUrl, storedModel.meta)
+          : { success: false };
+
+        if (
+          !loadRes.success &&
+          !cancelled &&
+          isModalOpenRef.current &&
+          activeTabRef.current === 'audit3d'
+        ) {
+          const proc = buildProceduralCharacterGlbDataUrl({ tier: 'fast_draft' });
+          resolvedMeta = proc.meta;
+          loadRes = await rt.loadGlb(proc.glbUrl, proc.meta);
+        }
+
+        if (cancelled || !isModalOpenRef.current || activeTabRef.current !== 'audit3d') {
+          rt.dispose();
+          if (audit3dRuntimeRef.current === rt) audit3dRuntimeRef.current = null;
+          return;
+        }
+
+        rt.setCameraOrbit(0, 10, 3.0);
+        rt.renderFrame(0);
+        const validation = resolvedMeta
+          ? validateZeroTemplateMeta(resolvedMeta)
+          : { valid: loadRes.success, reason: loadRes.error };
+
+        setAudit3dState({
+          loading: false,
+          valid: loadRes.success && validation.valid,
+          reason: validation.reason ?? loadRes.error,
+          telemetry: rt.getTelemetry(),
+          meta: resolvedMeta ?? null,
+        });
+      } catch (err) {
+        if (!cancelled && isModalOpenRef.current) {
+          setAudit3dState({
+            loading: false,
+            valid: false,
+            reason: err instanceof Error ? err.message : String(err),
+            telemetry: null,
+            meta: null,
+          });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (audit3dRuntimeRef.current) {
+        audit3dRuntimeRef.current.dispose();
+        audit3dRuntimeRef.current = null;
+      }
+    };
+  }, [open, activeTab, audit3dRunNonce]);
 
   // Live 360° animated preview loop
   const hasCustomMouthSprites = Boolean(
@@ -2221,18 +2355,20 @@ export default function CharacterMasterModal({
           </div>
         </div>
 
-        {/* 3 CLEAN TABS */}
+        {/* 4 CLEAN TABS */}
         <div className="px-3 sm:px-4 pt-1.5 border-b border-desk-border flex items-center gap-0.5 sm:gap-1 bg-desk-panel overflow-x-auto shrink-0">
           {(
             [
               { id: 'angles', label: t('v4TabAngles') },
               { id: 'joints', label: t('v4TabJoints') },
               { id: 'face', label: t('v4TabFace') },
+              { id: 'audit3d', label: t('rig3dAuditTabLabel') },
             ] as const
           ).map((tab) => (
             <button
               key={tab.id}
               type="button"
+              data-testid={tab.id === 'audit3d' ? 'rig3d-audit-tab' : undefined}
               onClick={() => {
                 soundEngine.click(1.06);
                 setActiveTab(tab.id);
@@ -3131,6 +3267,82 @@ export default function CharacterMasterModal({
                       </div>
                     );
                   })}
+                </div>
+              </div>
+            </div>
+          )}
+          {/* ================= TAB 4: 3D RIG AUDIT ================= */}
+          {activeTab === 'audit3d' && (
+            <div className="space-y-3" data-testid="rig3d-audit-panel">
+              <div className="rounded-xl bg-desk-surface/65 border border-ink-brass/35 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 text-[11px] font-bold">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    {t('rig3dZeroTemplateBadge')}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="rig3d-audit-run-btn"
+                    disabled={audit3dState.loading}
+                    onClick={() => {
+                      soundEngine.click(1.1);
+                      setAudit3dRunNonce((n) => n + 1);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-ink-brass text-neutral-950 text-xs font-extrabold inline-flex items-center gap-1.5 hover:brightness-110 disabled:opacity-60"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {t('rig3dAuditRunBtn')}
+                  </button>
+                </div>
+                <p className="text-xs text-desk-muted leading-relaxed">{t('rig3dAuditSummary')}</p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-[240px_1fr] gap-3 items-start">
+                <div
+                  ref={audit3dStageRef}
+                  data-testid="rig3d-audit-stage"
+                  className="w-full aspect-[4/3] rounded-xl bg-neutral-950 border border-ink-brass/40 overflow-hidden flex items-center justify-center relative"
+                />
+
+                <div className="rounded-xl bg-desk-surface/55 border border-desk-border p-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-desk-muted font-semibold">{t('rig3dHudVram')}</span>
+                    <span className="font-mono font-bold text-desk-text">
+                      {audit3dState.telemetry
+                        ? `${audit3dState.telemetry.vramMb.toFixed(2)} / ${audit3dState.telemetry.maxVramMb} MB`
+                        : '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-desk-muted font-semibold">{t('rig3dHudDrawCalls')}</span>
+                    <span className="font-mono font-bold text-desk-text">
+                      {audit3dState.telemetry
+                        ? `${audit3dState.telemetry.drawCalls} / ${audit3dState.telemetry.maxDrawCalls}`
+                        : '—'}
+                    </span>
+                  </div>
+                  <div className="pt-1 border-t border-desk-border flex flex-wrap items-center gap-2">
+                    <span
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                        audit3dState.valid && (audit3dState.telemetry?.withinBudget ?? true)
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                          : 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
+                      }`}
+                    >
+                      {audit3dState.valid && (audit3dState.telemetry?.withinBudget ?? true)
+                        ? t('rig3dHudBudgetOk')
+                        : t('rig3dHudBudgetOver')}
+                    </span>
+                    {audit3dState.meta && (
+                      <span className="font-mono text-[11px] text-desk-muted">
+                        {audit3dState.meta.meshStats.deformZoneQuadPercent}% Quad ·{' '}
+                        {audit3dState.meta.meshStats.cleftSeparationMm.toFixed(1)} mm
+                      </span>
+                    )}
+                  </div>
+                  {audit3dState.reason && (
+                    <p className="text-[11px] text-amber-200">{audit3dState.reason}</p>
+                  )}
                 </div>
               </div>
             </div>

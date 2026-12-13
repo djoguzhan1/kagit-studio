@@ -66,6 +66,12 @@ export interface GltfLoaderLike {
   ) => void;
 }
 
+export interface RenderPassToggles {
+  cel: boolean;
+  invertedHull: boolean;
+  sobel: boolean;
+}
+
 export interface ThreeCharacter3DRuntimeOptions {
   gltfLoaderOverride?: GltfLoaderLike;
   headlessFallback?: boolean;
@@ -125,6 +131,7 @@ interface CharacterAssetBundle {
   sharedGeometries: Set<THREE.BufferGeometry>;
   uniqueTextures: Set<THREE.Texture>;
   skeletons: THREE.Skeleton[];
+  boneRestQuats: Map<THREE.Bone, THREE.Quaternion>;
   animations: THREE.AnimationClip[];
   mixer: THREE.AnimationMixer | null;
   activeAction: THREE.AnimationAction | null;
@@ -473,6 +480,13 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
   private orbitState = { yawDeg: 0, pitchDeg: 10, distance: 3.0 };
   private celUniformsState: Partial<CelBodyUniforms> = {};
   private hullUniformsState: Partial<InvertedHullUniforms> = {};
+  private passToggles: RenderPassToggles = {
+    cel: true,
+    invertedHull: true,
+    sobel: true,
+  };
+  private baseShadowColor: [number, number, number, number] = [0.18, 0.16, 0.24, 1.0];
+  private ikArmReach: number | null = null;
   private squashScale: Vec3Tuple = [1, 1, 1];
   private morphWeights = new Map<string, number>();
   private activeClipName: string | null = null;
@@ -523,6 +537,8 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       dpr: this.dpr,
       cameraNear: this.camera.near,
       cameraFar: this.camera.far,
+      normalThreshold: 1.5,
+      depthThreshold: 0.08,
     });
   }
 
@@ -800,6 +816,17 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
 
   public setCelShadingUniforms(uniforms: Partial<CelBodyUniforms>): void {
     if (this.disposed) return;
+    if (
+      uniforms.uShadowColor &&
+      uniforms.uShadowColor.every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      this.baseShadowColor = [
+        uniforms.uShadowColor[0],
+        uniforms.uShadowColor[1],
+        uniforms.uShadowColor[2],
+        uniforms.uShadowColor[3],
+      ];
+    }
     this.celUniformsState = {
       ...this.celUniformsState,
       ...uniforms,
@@ -807,8 +834,49 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
 
     const bundle = this.activeBundle;
     if (!bundle) return;
+    const effectivePatch: Partial<CelBodyUniforms> = this.passToggles.cel
+      ? this.celUniformsState
+      : { ...this.celUniformsState, uShadowColor: [1, 1, 1, 1] };
     for (const pair of bundle.pairs) {
-      applyCelUniformsPatch(pair.celMaterial, this.celUniformsState);
+      applyCelUniformsPatch(pair.celMaterial, effectivePatch);
+    }
+  }
+
+  public setRenderPassToggles(toggles: Partial<RenderPassToggles>): void {
+    if (this.disposed) return;
+    this.passToggles = {
+      cel: typeof toggles.cel === 'boolean' ? toggles.cel : this.passToggles.cel,
+      invertedHull:
+        typeof toggles.invertedHull === 'boolean'
+          ? toggles.invertedHull
+          : this.passToggles.invertedHull,
+      sobel: typeof toggles.sobel === 'boolean' ? toggles.sobel : this.passToggles.sobel,
+    };
+    this.applyRenderPassTogglesToActiveState();
+  }
+
+  public getRenderPassToggles(): RenderPassToggles {
+    return { ...this.passToggles };
+  }
+
+  public setIkArmReach(reach01: number | null): void {
+    if (this.disposed) return;
+    if (reach01 === null || !Number.isFinite(reach01)) {
+      const hadIk = this.ikArmReach !== null;
+      this.ikArmReach = null;
+      if (hadIk && this.activeBundle) {
+        this.restoreRestArmPose(this.activeBundle);
+        this.activeBundle.root.updateMatrixWorld(true);
+        this.syncDqsToActiveBundle();
+      }
+      return;
+    }
+
+    this.ikArmReach = clamp(reach01, 0, 1);
+    if (this.activeBundle) {
+      this.applyIkArmPoseOverride(this.activeBundle, this.ikArmReach);
+      this.activeBundle.root.updateMatrixWorld(true);
+      this.syncDqsToActiveBundle();
     }
   }
 
@@ -875,6 +943,9 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       if (this.activeBundle.mixer && clampedDt > 0) {
         this.activeBundle.mixer.update(clampedDt);
       }
+      if (this.ikArmReach !== null) {
+        this.applyIkArmPoseOverride(this.activeBundle, this.ikArmReach);
+      }
       this.activeBundle.root.updateMatrixWorld(true);
       this.syncDqsToActiveBundle();
     }
@@ -924,6 +995,10 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     if (params.boneMatrices && params.boneMatrices.length > 0) {
       this.applyBoneMatricesToMaterials(params.boneMatrices);
     } else {
+      if (this.activeBundle && this.ikArmReach !== null) {
+        this.applyIkArmPoseOverride(this.activeBundle, this.ikArmReach);
+        this.activeBundle.root.updateMatrixWorld(true);
+      }
       this.syncDqsToActiveBundle();
     }
   }
@@ -1065,6 +1140,13 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     }
 
     if (this.renderer) {
+      if (typeof this.renderer.forceContextLoss === 'function') {
+        try {
+          this.renderer.forceContextLoss();
+        } catch {
+          // Ignore headless/mock renderer context-loss errors
+        }
+      }
       this.renderer.dispose();
       this.renderer = null;
     }
@@ -1266,6 +1348,14 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     disposeSourceMaterials(sourceRoot, uniqueTextures);
 
     const skeletons = Array.from(skeletonSet);
+    const boneRestQuats = new Map<THREE.Bone, THREE.Quaternion>();
+    for (const skel of skeletons) {
+      for (const bone of skel.bones) {
+        if (!boneRestQuats.has(bone)) {
+          boneRestQuats.set(bone, bone.quaternion.clone());
+        }
+      }
+    }
     const animations = Array.isArray(gltf.animations) ? [...gltf.animations] : [];
     const mixer = animations.length > 0 || skeletons.length > 0 ? new THREE.AnimationMixer(bundleRoot) : null;
 
@@ -1286,6 +1376,7 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       sharedGeometries,
       uniqueTextures,
       skeletons,
+      boneRestQuats,
       animations,
       mixer,
       activeAction: null,
@@ -1331,9 +1422,13 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     if (!bundle) return;
 
     for (const pair of bundle.pairs) {
-      if (Object.keys(this.celUniformsState).length > 0) {
-        applyCelUniformsPatch(pair.celMaterial, this.celUniformsState);
+      const celPatch: Partial<CelBodyUniforms> = this.passToggles.cel
+        ? this.celUniformsState
+        : { ...this.celUniformsState, uShadowColor: [1, 1, 1, 1] };
+      if (Object.keys(celPatch).length > 0) {
+        applyCelUniformsPatch(pair.celMaterial, celPatch);
       }
+      pair.hullMesh.visible = this.passToggles.invertedHull;
       applyInvertedHullUniformsPatch(pair.hullMaterial, {
         ...this.hullUniformsState,
         viewportWidth: this.viewportWidth,
@@ -1341,6 +1436,7 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       });
     }
 
+    this.applyRenderPassTogglesToActiveState();
     this.applySquashScaleToMaterials();
 
     for (const [name, weight] of this.morphWeights.entries()) {
@@ -1349,6 +1445,191 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
 
     if (this.activeClipName) {
       this.setAnimation(this.activeClipName, this.activeClipLoop);
+    }
+
+    if (this.ikArmReach !== null) {
+      this.applyIkArmPoseOverride(bundle, this.ikArmReach);
+      bundle.root.updateMatrixWorld(true);
+    }
+  }
+
+  private applyRenderPassTogglesToActiveState(): void {
+    if (this.sobelController) {
+      this.sobelController.compositeMaterial.uniforms.uEdgeStrength.value =
+        this.passToggles.sobel ? 1.0 : 0.0;
+    }
+
+    const bundle = this.activeBundle;
+    if (!bundle) return;
+
+    const targetShadowColor: [number, number, number, number] = this.passToggles.cel
+      ? this.baseShadowColor
+      : [1, 1, 1, 1];
+
+    for (const pair of bundle.pairs) {
+      applyCelUniformsPatch(pair.celMaterial, { uShadowColor: targetShadowColor });
+      pair.hullMesh.visible = this.passToggles.invertedHull;
+    }
+  }
+
+  private findBundleBone(bundle: CharacterAssetBundle, name: string): THREE.Bone | null {
+    const targetLower = name.toLowerCase();
+    for (const skel of bundle.skeletons) {
+      for (const bone of skel.bones) {
+        if (bone.name === name || bone.name.toLowerCase() === targetLower) {
+          return bone;
+        }
+      }
+    }
+    return null;
+  }
+
+  private restoreRestArmPose(bundle: CharacterAssetBundle): void {
+    const armBoneNames = [
+      'UpperArm_L',
+      'LowerArm_L',
+      'Hand_L',
+      'UpperArm_R',
+      'LowerArm_R',
+      'Hand_R',
+    ];
+    for (const name of armBoneNames) {
+      const bone = this.findBundleBone(bundle, name);
+      if (!bone) continue;
+      const rest = bundle.boneRestQuats.get(bone);
+      if (rest) {
+        bone.quaternion.copy(rest);
+      }
+    }
+  }
+
+  private applyIkArmPoseOverride(bundle: CharacterAssetBundle, reach01: number): void {
+    if (bundle.skeletons.length === 0) return;
+    const t = clamp(reach01, 0, 1);
+
+    const sides: Array<{ side: 'L' | 'R'; sign: number }> = [
+      { side: 'L', sign: 1 },
+      { side: 'R', sign: -1 },
+    ];
+
+    const vRoot = new THREE.Vector3();
+    const vMidRest = new THREE.Vector3();
+    const vEndRest = new THREE.Vector3();
+    const vMidCurr = new THREE.Vector3();
+    const vEndCurr = new THREE.Vector3();
+    const qWorldRest = new THREE.Quaternion();
+    const qParentWorld = new THREE.Quaternion();
+    const qDelta = new THREE.Quaternion();
+    const qTargetWorld = new THREE.Quaternion();
+
+    for (const { side, sign } of sides) {
+      const upperBone = this.findBundleBone(bundle, `UpperArm_${side}`);
+      const lowerBone = this.findBundleBone(bundle, `LowerArm_${side}`);
+      const handBone = this.findBundleBone(bundle, `Hand_${side}`);
+      if (!upperBone || !lowerBone) continue;
+
+      const restUpper = bundle.boneRestQuats.get(upperBone);
+      const restLower = bundle.boneRestQuats.get(lowerBone);
+      if (restUpper) upperBone.quaternion.copy(restUpper);
+      if (restLower) lowerBone.quaternion.copy(restLower);
+      bundle.root.updateMatrixWorld(true);
+
+      upperBone.getWorldPosition(vRoot);
+      lowerBone.getWorldPosition(vMidRest);
+      if (handBone) {
+        handBone.getWorldPosition(vEndRest);
+      } else {
+        vEndRest.copy(vMidRest).add(vMidRest.clone().sub(vRoot));
+      }
+
+      const upperLen = vRoot.distanceTo(vMidRest);
+      const lowerLen = vMidRest.distanceTo(vEndRest);
+      if (upperLen <= 1e-4 || lowerLen <= 1e-4) continue;
+
+      const totalLen = upperLen + lowerLen;
+      const rootPos: Vec3Tuple = [vRoot.x, vRoot.y, vRoot.z];
+      const relaxedTarget: Vec3Tuple = [
+        vRoot.x + sign * totalLen * 0.25,
+        vRoot.y - totalLen * 0.72,
+        vRoot.z + totalLen * 0.16,
+      ];
+      const extendedTarget: Vec3Tuple = [
+        vRoot.x + sign * totalLen * 0.28,
+        vRoot.y + totalLen * 0.28,
+        vRoot.z + totalLen * 0.88,
+      ];
+      const targetPos: Vec3Tuple = [
+        relaxedTarget[0] + (extendedTarget[0] - relaxedTarget[0]) * t,
+        relaxedTarget[1] + (extendedTarget[1] - relaxedTarget[1]) * t,
+        relaxedTarget[2] + (extendedTarget[2] - relaxedTarget[2]) * t,
+      ];
+      const polePos: Vec3Tuple = [
+        vRoot.x + sign * 0.35,
+        vRoot.y - 0.35,
+        vRoot.z - 0.55,
+      ];
+
+      const ikRes = solveTwoBoneIk3D({
+        rootPos,
+        targetPos,
+        polePos,
+        upperLength: upperLen,
+        lowerLength: lowerLen,
+      });
+      this.lastArmIkResult = ikRes;
+
+      const restUpperDir = vMidRest.clone().sub(vRoot);
+      if (restUpperDir.lengthSq() > 1e-8) {
+        restUpperDir.normalize();
+        const targetUpperDir = new THREE.Vector3(
+          ikRes.midPos[0] - vRoot.x,
+          ikRes.midPos[1] - vRoot.y,
+          ikRes.midPos[2] - vRoot.z
+        );
+        if (targetUpperDir.lengthSq() > 1e-8) {
+          targetUpperDir.normalize();
+          qDelta.setFromUnitVectors(restUpperDir, targetUpperDir);
+          upperBone.getWorldQuaternion(qWorldRest);
+          qTargetWorld.copy(qDelta).multiply(qWorldRest);
+          if (upperBone.parent) {
+            upperBone.parent.getWorldQuaternion(qParentWorld);
+            upperBone.quaternion.copy(qParentWorld.invert().multiply(qTargetWorld)).normalize();
+          } else {
+            upperBone.quaternion.copy(qTargetWorld).normalize();
+          }
+          upperBone.updateMatrixWorld(true);
+        }
+      }
+
+      lowerBone.getWorldPosition(vMidCurr);
+      if (handBone) {
+        handBone.getWorldPosition(vEndCurr);
+      } else {
+        vEndCurr.copy(vMidCurr).add(vMidRest.clone().sub(vRoot));
+      }
+
+      const currLowerDir = vEndCurr.clone().sub(vMidCurr);
+      if (currLowerDir.lengthSq() > 1e-8) {
+        currLowerDir.normalize();
+        const targetLowerDir = new THREE.Vector3(
+          ikRes.endPos[0] - ikRes.midPos[0],
+          ikRes.endPos[1] - ikRes.midPos[1],
+          ikRes.endPos[2] - ikRes.midPos[2]
+        );
+        if (targetLowerDir.lengthSq() > 1e-8) {
+          targetLowerDir.normalize();
+          qDelta.setFromUnitVectors(currLowerDir, targetLowerDir);
+          lowerBone.getWorldQuaternion(qWorldRest);
+          qTargetWorld.copy(qDelta).multiply(qWorldRest);
+          if (lowerBone.parent) {
+            lowerBone.parent.getWorldQuaternion(qParentWorld);
+            lowerBone.quaternion.copy(qParentWorld.invert().multiply(qTargetWorld)).normalize();
+          } else {
+            lowerBone.quaternion.copy(qTargetWorld).normalize();
+          }
+          lowerBone.updateMatrixWorld(true);
+        }
+      }
     }
   }
 

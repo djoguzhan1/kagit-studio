@@ -5,12 +5,15 @@ import {
   type CameraKeyframe,
   type CelFrame,
   type CelLayer,
+  type Character3DModelRef,
   type EasingType,
   type LayerBlendMode,
   type LayerRole,
   type MeshFrameOffsets,
   type MeshPin,
   type MeshWarpRig,
+  type ModelMeta3D,
+  type ModelQualityTier,
   type PaperStyleId,
   type PartTransform,
   type PuppetKeyframe,
@@ -22,6 +25,7 @@ import {
   type StudioLocale,
   type StudioProject,
   type StudioScene,
+  type SynthesisTier,
 } from '../types/studio';
 import type {
   BackgroundPlane25D,
@@ -805,6 +809,187 @@ function sanitizeMeshRig(raw: unknown): MeshWarpRig | null {
   };
 }
 
+function sanitizeSafeModelUrl(raw: unknown, allowDataGlb = true): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 12 * 1024 * 1024) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith('javascript:') ||
+    lower.startsWith('vbscript:') ||
+    lower.startsWith('file:')
+  ) {
+    return null;
+  }
+  if (lower.startsWith('data:')) {
+    if (!allowDataGlb) return null;
+    if (
+      /^data:(?:model\/gltf-binary|model\/gltf\+json|application\/octet-stream|application\/json);base64,[a-z0-9+/=\s]+$/i.test(
+        trimmed
+      )
+    ) {
+      return trimmed.replace(/\s+/g, '');
+    }
+    return null;
+  }
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed.slice(0, 1024);
+  }
+  if (lower.startsWith('https://') || lower.startsWith('http://') || lower.startsWith('blob:')) {
+    return trimmed.slice(0, 1024);
+  }
+  return null;
+}
+
+function sanitizeModelMeta3d(raw: unknown): ModelMeta3D | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const m = raw as Record<string, unknown>;
+  const ms =
+    m.meshStats && typeof m.meshStats === 'object' && !Array.isArray(m.meshStats)
+      ? (m.meshStats as Record<string, unknown>)
+      : null;
+  const sk =
+    m.skeleton && typeof m.skeleton === 'object' && !Array.isArray(m.skeleton)
+      ? (m.skeleton as Record<string, unknown>)
+      : null;
+  const skin =
+    m.skinning && typeof m.skinning === 'object' && !Array.isArray(m.skinning)
+      ? (m.skinning as Record<string, unknown>)
+      : null;
+  const bs =
+    m.blendshapes && typeof m.blendshapes === 'object' && !Array.isArray(m.blendshapes)
+      ? (m.blendshapes as Record<string, unknown>)
+      : null;
+  const sr =
+    m.shaderRequirements &&
+    typeof m.shaderRequirements === 'object' &&
+    !Array.isArray(m.shaderRequirements)
+      ? (m.shaderRequirements as Record<string, unknown>)
+      : null;
+
+  if (!ms || !sk || !skin || !bs || !sr) return undefined;
+
+  const qualityTier: ModelQualityTier =
+    m.qualityTier === 'hero_90_99' ||
+    m.qualityTier === 'camouflaged_75_85' ||
+    m.qualityTier === 'proxy_fallback'
+      ? m.qualityTier
+      : 'camouflaged_75_85';
+
+  const bones = Array.isArray(sk.bones)
+    ? sk.bones
+        .slice(0, 256)
+        .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object' && !Array.isArray(b)))
+        .map((b, idx) => ({
+          id: typeof b.id === 'string' && b.id.trim() ? b.id.trim().slice(0, 64) : `bone_${idx}`,
+          name: typeof b.name === 'string' && b.name.trim() ? b.name.trim().slice(0, 64) : `bone_${idx}`,
+          parentId: typeof b.parentId === 'string' && b.parentId.trim() ? b.parentId.trim().slice(0, 64) : null,
+          head: (Array.isArray(b.head) && b.head.length === 3
+            ? [Number(b.head[0]) || 0, Number(b.head[1]) || 0, Number(b.head[2]) || 0]
+            : [0, 0, 0]) as [number, number, number],
+          tail: (Array.isArray(b.tail) && b.tail.length === 3
+            ? [Number(b.tail[0]) || 0, Number(b.tail[1]) || 0, Number(b.tail[2]) || 0]
+            : [0, 0.1, 0]) as [number, number, number],
+        }))
+    : [];
+
+  const bsNames = Array.isArray(bs.names)
+    ? bs.names.filter((n): n is string => typeof n === 'string').slice(0, 128).map((n) => n.slice(0, 64))
+    : [];
+
+  const outlineClamp =
+    Array.isArray(sr.outlineClampPx) && sr.outlineClampPx.length === 2
+      ? ([
+          Math.max(0.4, Math.min(4, Number(sr.outlineClampPx[0]) || 0.8)),
+          Math.max(0.4, Math.min(6, Number(sr.outlineClampPx[1]) || 2.4)),
+        ] as [number, number])
+      : ([0.8, 2.4] as [number, number]);
+
+  return {
+    formatVersion: '1.0.0',
+    jobId: typeof m.jobId === 'string' && m.jobId.trim() ? m.jobId.trim().slice(0, 96) : localFallbackId('job'),
+    createdAt: typeof m.createdAt === 'string' ? m.createdAt.slice(0, 64) : new Date().toISOString(),
+    qualityTier,
+    ...(typeof m.zeroTemplate === 'boolean' ? { zeroTemplate: m.zeroTemplate } : {}),
+    ...(typeof m.modelId === 'string' ? { modelId: m.modelId.slice(0, 96) } : {}),
+    ...(typeof m.version === 'string' ? { version: m.version.slice(0, 32) } : {}),
+    ...(typeof m.exportTimestamp === 'string' ? { exportTimestamp: m.exportTimestamp.slice(0, 64) } : {}),
+    meshStats: {
+      totalQuads: Math.max(0, Math.round(Number(ms.totalQuads) || 0)),
+      totalTris: Math.max(0, Math.round(Number(ms.totalTris) || 0)),
+      totalVertices: Math.max(0, Math.round(Number(ms.totalVertices) || 0)),
+      deformZoneQuadPercent: Number.isFinite(Number(ms.deformZoneQuadPercent))
+        ? Math.max(0, Math.min(100, Number(ms.deformZoneQuadPercent)))
+        : 100,
+      cleftSeparationMm: Number.isFinite(Number(ms.cleftSeparationMm))
+        ? Math.max(0, Math.min(50, Number(ms.cleftSeparationMm)))
+        : 3.2,
+      isWatertight: Boolean(ms.isWatertight),
+      hasBuccalPocket: Boolean(ms.hasBuccalPocket),
+      ...(Number.isFinite(Number(ms.buccalPocketDepthMm))
+        ? { buccalPocketDepthMm: Math.max(0, Math.min(100, Number(ms.buccalPocketDepthMm))) }
+        : {}),
+    },
+    skeleton: {
+      boneCount: Math.max(0, Math.min(512, Math.round(Number(sk.boneCount) || 0))),
+      has10Fingers: Boolean(sk.has10Fingers),
+      fingerBoneCount: Math.max(0, Math.min(256, Math.round(Number(sk.fingerBoneCount) || 0))),
+      hasTmjJaw: Boolean(sk.hasTmjJaw),
+      rootBoneName:
+        typeof sk.rootBoneName === 'string' && sk.rootBoneName.trim()
+          ? sk.rootBoneName.trim().slice(0, 64)
+          : 'Root',
+      bones,
+    },
+    skinning: {
+      method: 'DualQuaternionSkinning',
+      maxInfluencesPerVertex: Math.max(1, Math.min(8, Math.round(Number(skin.maxInfluencesPerVertex) || 4))),
+      weightsNormalized: Boolean(skin.weightsNormalized),
+      hasPsdMorphs: Boolean(skin.hasPsdMorphs),
+    },
+    blendshapes: {
+      totalCount: Math.max(0, Math.min(256, Math.round(Number(bs.totalCount) || bsNames.length))),
+      names: bsNames,
+      hasFacs64: Boolean(bs.hasFacs64),
+    },
+    shaderRequirements: {
+      celRampSteps: Math.max(1, Math.min(8, Math.round(Number(sr.celRampSteps) || 3))),
+      invertedHullWidthPx: Number.isFinite(Number(sr.invertedHullWidthPx))
+        ? Math.max(0.4, Math.min(6, Number(sr.invertedHullWidthPx)))
+        : 1.8,
+      outlineClampPx: outlineClamp,
+      outlineColorHex:
+        typeof sr.outlineColorHex === 'string' && HEX_COLOR_RE.test(sr.outlineColorHex)
+          ? sr.outlineColorHex
+          : '#111116',
+      requiresSmoothNormalsTexCoord1: Boolean(sr.requiresSmoothNormalsTexCoord1 ?? true),
+    },
+  };
+}
+
+function sanitizeCharacter3dModel(raw: unknown): Character3DModelRef | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  const glbUrl = sanitizeSafeModelUrl(m.glbUrl, true);
+  if (!glbUrl) return null;
+
+  const metaUrl = m.metaUrl !== undefined ? sanitizeSafeModelUrl(m.metaUrl, true) ?? undefined : undefined;
+  const meta = m.meta !== undefined ? sanitizeModelMeta3d(m.meta) : undefined;
+  const activeTier: SynthesisTier = m.activeTier === 'hero_3d' ? 'hero_3d' : 'fast_draft';
+  const nowIso = new Date().toISOString();
+
+  return {
+    id: typeof m.id === 'string' && m.id.trim() ? m.id.trim().slice(0, 96) : localFallbackId('c3d'),
+    name: typeof m.name === 'string' && m.name.trim() ? m.name.trim().slice(0, 80) : '3D Karakter',
+    glbUrl,
+    ...(metaUrl ? { metaUrl } : {}),
+    ...(meta ? { meta } : {}),
+    activeTier,
+    createdAt: typeof m.createdAt === 'string' ? m.createdAt.slice(0, 64) : nowIso,
+    updatedAt: typeof m.updatedAt === 'string' ? m.updatedAt.slice(0, 64) : nowIso,
+  };
+}
+
 function sanitizeAudioTrack(raw: unknown): AudioTrackData | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const a = raw as Record<string, unknown>;
@@ -1146,6 +1331,19 @@ function validateProjectInternal(raw: unknown, locale: StudioLocale = 'tr'): Int
     mutated = true;
   }
 
+  let character3dModels: Character3DModelRef[] | undefined;
+  if (Array.isArray(p.character3dModels)) {
+    const cleanedModels: Character3DModelRef[] = [];
+    for (const rm of p.character3dModels.slice(0, 24)) {
+      const sm = sanitizeCharacter3dModel(rm);
+      if (sm) cleanedModels.push(sm);
+      else mutated = true;
+    }
+    character3dModels = cleanedModels;
+  } else if (p.character3dModels !== undefined) {
+    mutated = true;
+  }
+
   const references: ReferenceItem[] = [];
   if (Array.isArray(p.references)) {
     for (const rref of p.references.slice(0, 48)) {
@@ -1254,6 +1452,7 @@ function validateProjectInternal(raw: unknown, locale: StudioLocale = 'tr'): Int
     atmosphere,
     rigs,
     meshRigs,
+    ...(character3dModels !== undefined ? { character3dModels } : {}),
     ...(masterRig !== undefined ? { masterRig } : {}),
     ...(filmGraph !== undefined ? { filmGraph } : {}),
     audio,

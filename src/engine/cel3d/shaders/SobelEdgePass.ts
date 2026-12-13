@@ -218,31 +218,51 @@ vec3 decodeNormal(vec2 sampleUv) {
   return texture(uNormalTex, sampleUv).xyz * 2.0 - 1.0;
 }
 
+void sampleGbuffer(
+  vec2 sampleUv,
+  float centerDepth,
+  vec3 centerNorm,
+  out float outDepth,
+  out vec3 outNorm
+) {
+  vec4 g = texture(uNormalTex, sampleUv);
+  if (g.a < 0.5) {
+    outDepth = centerDepth;
+    outNorm = centerNorm;
+  } else {
+    outDepth = linearizeDepth(texture(uDepthTex, sampleUv).r);
+    outNorm = g.xyz * 2.0 - 1.0;
+  }
+}
+
 void main() {
+  vec4 baseColor = texture(uColorTex, vUv);
+  vec4 g11 = texture(uNormalTex, vUv);
+  if (g11.a < 0.5) {
+    fragColor = baseColor;
+    return;
+  }
+
+  float d11 = linearizeDepth(texture(uDepthTex, vUv).r);
+  vec3 n11 = g11.xyz * 2.0 - 1.0;
+
   vec2 dx = vec2(uTexelSize.x, 0.0);
   vec2 dy = vec2(0.0, uTexelSize.y);
 
-  float d00 = linearizeDepth(texture(uDepthTex, vUv - dx - dy).r);
-  float d10 = linearizeDepth(texture(uDepthTex, vUv - dy).r);
-  float d20 = linearizeDepth(texture(uDepthTex, vUv + dx - dy).r);
-  float d01 = linearizeDepth(texture(uDepthTex, vUv - dx).r);
-  float d21 = linearizeDepth(texture(uDepthTex, vUv + dx).r);
-  float d02 = linearizeDepth(texture(uDepthTex, vUv - dx + dy).r);
-  float d12 = linearizeDepth(texture(uDepthTex, vUv + dy).r);
-  float d22 = linearizeDepth(texture(uDepthTex, vUv + dx + dy).r);
+  float d00, d10, d20, d01, d21, d02, d12, d22;
+  vec3 n00, n10, n20, n01, n21, n02, n12, n22;
+  sampleGbuffer(vUv - dx - dy, d11, n11, d00, n00);
+  sampleGbuffer(vUv - dy,      d11, n11, d10, n10);
+  sampleGbuffer(vUv + dx - dy, d11, n11, d20, n20);
+  sampleGbuffer(vUv - dx,      d11, n11, d01, n01);
+  sampleGbuffer(vUv + dx,      d11, n11, d21, n21);
+  sampleGbuffer(vUv - dx + dy, d11, n11, d02, n02);
+  sampleGbuffer(vUv + dy,      d11, n11, d12, n12);
+  sampleGbuffer(vUv + dx + dy, d11, n11, d22, n22);
 
   float gxD = -d00 + d20 - 2.0 * d01 + 2.0 * d21 - d02 + d22;
   float gyD = -d00 - 2.0 * d10 - d20 + d02 + 2.0 * d12 + d22;
   float gradDepth = sqrt(gxD * gxD + gyD * gyD);
-
-  vec3 n00 = decodeNormal(vUv - dx - dy);
-  vec3 n10 = decodeNormal(vUv - dy);
-  vec3 n20 = decodeNormal(vUv + dx - dy);
-  vec3 n01 = decodeNormal(vUv - dx);
-  vec3 n21 = decodeNormal(vUv + dx);
-  vec3 n02 = decodeNormal(vUv - dx + dy);
-  vec3 n12 = decodeNormal(vUv + dy);
-  vec3 n22 = decodeNormal(vUv + dx + dy);
 
   vec3 gxN = -n00 + n20 - 2.0 * n01 + 2.0 * n21 - n02 + n22;
   vec3 gyN = -n00 - 2.0 * n10 - n20 + n02 + 2.0 * n12 + n22;
@@ -255,7 +275,6 @@ void main() {
   float normalMask = smoothstep(safeNormalThresh * 0.6, safeNormalThresh * 1.4, gradNormal);
   float edgeFactor = clamp(max(depthMask, normalMask) * uEdgeStrength, 0.0, 1.0);
 
-  vec4 baseColor = texture(uColorTex, vUv);
   vec3 outRgb = mix(baseColor.rgb, uInkColor.rgb, edgeFactor);
   fragColor = vec4(outRgb, baseColor.a);
 }
@@ -673,6 +692,12 @@ export class SobelEdgePassController {
     const prevOverrideMaterial = scene.overrideMaterial;
     const prevAutoClear = renderer.autoClear;
     const prevLayerMask = camera.layers.mask;
+    const prevClearColor =
+      typeof renderer.getClearColor === 'function'
+        ? renderer.getClearColor(new THREE.Color())
+        : null;
+    const prevClearAlpha =
+      typeof renderer.getClearAlpha === 'function' ? renderer.getClearAlpha() : 1;
 
     if (camera instanceof THREE.PerspectiveCamera || camera instanceof THREE.OrthographicCamera) {
       this.compositeMaterial.uniforms.uCameraNear.value = Math.max(1e-4, camera.near);
@@ -697,8 +722,12 @@ export class SobelEdgePassController {
       totalDrawCalls += Math.max(0, (infoRender?.calls ?? 0) - callsBefore1);
 
       // 2. Half-res World-Normal + 24-bit Depth G-Buffer pass (layer 0 only; excludes InvertedHull on layer 1)
+      // Force clear alpha = 0 so background texels are unambiguously distinguished from geometry (alpha = 1).
       scene.overrideMaterial = this.gbufferMaterial;
       camera.layers.set(0);
+      if (typeof renderer.setClearColor === 'function') {
+        renderer.setClearColor(0x000000, 0);
+      }
       renderer.setRenderTarget(this.gbufferTarget);
       renderer.clear(true, true, false);
       const callsBefore2 = autoReset ? 0 : (infoRender?.calls ?? 0);
@@ -706,6 +735,9 @@ export class SobelEdgePassController {
       totalDrawCalls += Math.max(0, (infoRender?.calls ?? 0) - callsBefore2);
       camera.layers.mask = prevLayerMask;
       scene.overrideMaterial = prevOverrideMaterial;
+      if (prevClearColor && typeof renderer.setClearColor === 'function') {
+        renderer.setClearColor(prevClearColor, prevClearAlpha);
+      }
 
       // 3. Fullscreen 3x3 Sobel composite pass
       this.compositeMaterial.uniforms.uColorTex.value = this.colorTarget.texture;
@@ -719,6 +751,9 @@ export class SobelEdgePassController {
       totalDrawCalls += Math.max(0, (infoRender?.calls ?? 0) - callsBefore3);
       this.lastRenderDrawCalls = totalDrawCalls;
     } finally {
+      if (prevClearColor && typeof renderer.setClearColor === 'function') {
+        renderer.setClearColor(prevClearColor, prevClearAlpha);
+      }
       camera.layers.mask = prevLayerMask;
       scene.overrideMaterial = prevOverrideMaterial;
       renderer.setRenderTarget(prevTarget);

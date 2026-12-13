@@ -228,12 +228,17 @@ const CHUNK_GROUPS: Record<string, readonly string[]> = {
   'storybook-worlds': [
     '/src/engine/storybookWorlds.ts',
   ],
+  'rig-3d-character-core': [
+    '/src/engine/cel3d/rig3dApiClient.ts',
+    '/src/engine/cel3d/proceduralTestGlb.ts',
+  ],
   'three-webgl2-runtime': [
     '/src/engine/cel3d/threeDqsSolver.ts',
     '/src/engine/cel3d/shaders/CelBodyMaterial.ts',
     '/src/engine/cel3d/shaders/InvertedHullMaterial.ts',
     '/src/engine/cel3d/shaders/SobelEdgePass.ts',
     '/src/engine/cel3d/three3dRigRuntime.ts',
+    '/src/engine/cel3d/film3dAdapter.ts',
   ],
   'studio-ui-kit': [
     '/src/components/ui/KeycapButton.tsx',

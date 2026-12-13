@@ -15,6 +15,8 @@ export const STUDIO_WORKSPACE_MODULE_KEYS: Record<ActiveWorkspaceMode, string> =
   film: 'workspace:film',
 } as const;
 
+export const CHARACTER_3D_STUDIO_MODULE_KEY = 'workspace:character3d';
+
 const rawWorkspaceFactories = {
   draw: () => import('../components/studio/DrawWorkspace'),
   paper: () => import('../components/paper/PaperCameraStudio'),
@@ -36,6 +38,10 @@ function createResilientLoader<M extends { default: React.ComponentType<any> }>(
   };
 }
 
+export const loadCharacter3DStudioModule = createResilientLoader(
+  () => import('../components/rig/Character3DStudio')
+);
+
 /**
  * Shared lazy studio module loaders extracted at Gate-0 to break the
  * `App.tsx <-> StudioDeskHub.tsx` runtime circular dependency (Tarjan SCC = 0),
@@ -48,6 +54,11 @@ export const studioLoaders = {
   film: createResilientLoader(rawWorkspaceFactories.film),
 } as const;
 
+export const studioModuleLoaders = {
+  ...studioLoaders,
+  character3d: loadCharacter3DStudioModule,
+} as const;
+
 export const lazyStudioWorkspaces = {
   draw: lazyWithRetry(STUDIO_WORKSPACE_MODULE_KEYS.draw, studioLoaders.draw),
   paper: lazyWithRetry(STUDIO_WORKSPACE_MODULE_KEYS.paper, studioLoaders.paper),
@@ -55,11 +66,17 @@ export const lazyStudioWorkspaces = {
   film: lazyWithRetry(STUDIO_WORKSPACE_MODULE_KEYS.film, studioLoaders.film),
 } as const;
 
+export const lazyCharacter3DStudio = lazyWithRetry(
+  CHARACTER_3D_STUDIO_MODULE_KEY,
+  loadCharacter3DStudioModule
+);
+
 export function preloadStudioModule(target: StudioMode): Promise<boolean> {
   if (target === 'desk') {
     return Promise.resolve(true);
   }
   if (target === 'puppet' && is3dRigEnabled()) {
+    void preloadLazyModule(CHARACTER_3D_STUDIO_MODULE_KEY).catch(() => false);
     void import('./cel3d/three3dRigRuntime').catch(() => null);
   }
   try {

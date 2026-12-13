@@ -8,6 +8,7 @@ import {
   type CameraKeyframe,
   type CelFrame,
   type CelLayer,
+  type Character3DModelRef,
   type ExportPrewarmTarget,
   type FieldGuideConfig,
   type GoogleOAuthLinkPromptState,
@@ -1790,6 +1791,7 @@ export interface StudioState {
   deleteRig: (rigId: string) => void;
   upsertMeshRig: (rig: MeshWarpRig) => void;
   deleteMeshRig: (rigId: string) => void;
+  upsertCharacter3dModel: (model: Character3DModelRef) => void;
   bakeCanvasesToFrames: (canvases: HTMLCanvasElement[], replace: boolean) => Promise<void>;
   bakeRenderedShotToFrames: (
     count: number,
@@ -5323,6 +5325,27 @@ export const useStudioStore = create<StudioState>((set, get) => {
           }
         : proj
     );
+    schedulePersist(nextProjects);
+    set({ projects: nextProjects });
+  },
+
+  upsertCharacter3dModel: (model) => {
+    const pid = get().activeProjectId;
+    if (pid) markProjectDirtyInTab(pid);
+    const nextProjects = get().projects.map((proj) => {
+      if (proj.id !== pid) return proj;
+      const list = proj.character3dModels ?? [];
+      const exists = list.some((m) => m.id === model.id);
+      const character3dModels = exists
+        ? list.map((m) => (m.id === model.id ? model : m))
+        : [model, ...list];
+      return {
+        ...proj,
+        isUntouchedStarterDemo: false,
+        character3dModels,
+        updatedAt: nextMonotonicIso(proj.updatedAt),
+      };
+    });
     schedulePersist(nextProjects);
     set({ projects: nextProjects });
   },

@@ -15,10 +15,13 @@ import {
 import { ModalErrorBoundary } from './components/ui/ModalErrorBoundary';
 import { lazyWithRetry } from './engine/lazyWithRetry';
 import {
+  CHARACTER_3D_STUDIO_MODULE_KEY,
   STUDIO_WORKSPACE_MODULE_KEYS,
+  lazyCharacter3DStudio,
   lazyStudioWorkspaces,
   preloadStudioModule,
 } from './engine/studioModuleLoaders';
+import { is3dRigEnabled, setFeatureFlagOverride } from './config/featureFlags';
 import { fetchGoogleOAuthLinkStatus } from './engine/cloudSync';
 import { useT } from './i18n/translations';
 
@@ -38,6 +41,7 @@ const TopConsoleBar = lazyWithRetry(
 const DrawWorkspace = lazyStudioWorkspaces.draw;
 const PaperCameraStudio = lazyStudioWorkspaces.paper;
 const PuppetStudio = lazyStudioWorkspaces.puppet;
+const Character3DStudio = lazyCharacter3DStudio;
 const FilmDirectorStudio = lazyStudioWorkspaces.film;
 
 const ExportModal = lazyWithRetry(
@@ -206,6 +210,44 @@ export default function App() {
   });
   const [swReloading, setSwReloading] = useState(false);
   const swReloadingRef = useRef(false);
+  const [use3dRig, setUse3dRig] = useState<boolean>(() => {
+    if (typeof window !== 'undefined' && window.location.search) {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get('rig3d') === '1') {
+          setFeatureFlagOverride({ USE_3D_RIG: true });
+          return true;
+        }
+      } catch {
+        // ignore URL parse error
+      }
+    }
+    return is3dRigEnabled();
+  });
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.location.search) {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get('rig3d') === '1' && !is3dRigEnabled()) {
+          setFeatureFlagOverride({ USE_3D_RIG: true });
+          setUse3dRig(true);
+        }
+      } catch {
+        // ignore URL parse error
+      }
+    }
+  }, []);
+
+  const handleSwitchTo3dRig = useCallback(() => {
+    setFeatureFlagOverride({ USE_3D_RIG: true });
+    setUse3dRig(true);
+  }, []);
+
+  const handleSwitchTo25dRig = useCallback(() => {
+    setFeatureFlagOverride({ USE_3D_RIG: false });
+    setUse3dRig(false);
+  }, []);
 
   useEffect(() => {
     let initialAuthParam: string | null = null;
@@ -382,7 +424,11 @@ export default function App() {
 
           <WorkspaceErrorBoundary
             mode={mode}
-            moduleKey={STUDIO_WORKSPACE_MODULE_KEYS[mode]}
+            moduleKey={
+              mode === 'puppet' && use3dRig
+                ? CHARACTER_3D_STUDIO_MODULE_KEY
+                : STUDIO_WORKSPACE_MODULE_KEYS[mode]
+            }
             locale={locale}
             onReturnToDesk={handleReturnToDesk}
             onDownloadBackup={handleDownloadEmergencyBackup}
@@ -399,11 +445,28 @@ export default function App() {
               </Suspense>
             )}
 
-            {mode === 'puppet' && (
-              <Suspense fallback={<StudioModuleLoader label={t('loadingPuppet')} />}>
-                <PuppetStudio />
-              </Suspense>
-            )}
+            {mode === 'puppet' &&
+              (use3dRig ? (
+                <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
+                  <Suspense fallback={<StudioModuleLoader label={t('loadingPuppet')} />}>
+                    <Character3DStudio onSwitchTo25d={handleSwitchTo25dRig} />
+                  </Suspense>
+                </div>
+              ) : (
+                <>
+                  <Suspense fallback={<StudioModuleLoader label={t('loadingPuppet')} />}>
+                    <PuppetStudio />
+                  </Suspense>
+                  <button
+                    type="button"
+                    data-testid="canary-switch-to-3d"
+                    onClick={handleSwitchTo3dRig}
+                    className="fixed bottom-20 lg:bottom-4 right-3 sm:right-4 z-[45] px-3 py-1.5 rounded-full bg-desk-panel/95 backdrop-blur-md border border-ink-brass/60 text-ink-brass hover:bg-ink-brass hover:text-neutral-950 text-[11px] font-bold shadow-lg transition-colors inline-flex items-center gap-1.5"
+                  >
+                    <span>{t('rig3dSwitchTo3d')}</span>
+                  </button>
+                </>
+              ))}
 
             {mode === 'film' && (
               <Suspense fallback={<StudioModuleLoader label={t('loadingFilm')} />}>
