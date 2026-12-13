@@ -26,8 +26,10 @@ import math
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, AsyncIterator
+import weakref
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -75,6 +77,14 @@ from pipeline.headless_blender_remesh import (
     simulate_buccal_tube_bridge_loops,
     validate_zero_template_flag,
 )
+from modal_app import (
+    RIG_CONCURRENCY_LIMIT,
+    RIG_VRAM_SAFETY_LIMIT_GB,
+    RigContractError,
+    RigInputValidationError,
+    run_zero_template_rig_pipeline,
+    validate_and_normalize_rig_request,
+)
 
 logger = logging.getLogger("kagit.ai_pipeline")
 
@@ -119,10 +129,25 @@ _SAFE_SCENE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
 PIPELINE_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("KAGIT_MAX_CONCURRENT_JOBS", "2"))))
 _waiting_jobs = 0
 
-RIG_L4_MAX_CONCURRENCY = 2
-RIG_L4_SEMAPHORE = asyncio.Semaphore(RIG_L4_MAX_CONCURRENCY)
-RIG_L4_VRAM_SAFETY_LIMIT_GB = 9.8
-_waiting_rig_jobs = 0
+RIG_L4_MAX_CONCURRENCY = RIG_CONCURRENCY_LIMIT
+RIG_L4_VRAM_SAFETY_LIMIT_GB = RIG_VRAM_SAFETY_LIMIT_GB
+_RIG_L4_LOCK = threading.Lock()
+_RIG_L4_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+_RIG_L4_WAITING: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, int] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_rig_l4_semaphore() -> tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]:
+    loop = asyncio.get_running_loop()
+    with _RIG_L4_LOCK:
+        sem = _RIG_L4_SEMAPHORES.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(RIG_L4_MAX_CONCURRENCY)
+            _RIG_L4_SEMAPHORES[loop] = sem
+        return loop, sem
 
 
 def _get_max_video_bytes() -> int:
@@ -294,7 +319,13 @@ def _sanitize_public_message(detail: Any, fallback: str = "Request could not be 
     if not isinstance(detail, str) or not detail.strip():
         return fallback
     # Never expose internal file paths or Python tracebacks
-    if "Traceback" in detail or "/tmp/" in detail or "/app/" in detail or "File \"" in detail:
+    if (
+        "Traceback" in detail
+        or "/tmp/" in detail
+        or "/app/" in detail
+        or 'File "' in detail
+        or ":\\" in detail
+    ):
         return fallback
     return detail.strip()[:240]
 
@@ -408,17 +439,19 @@ async def _pipeline_slot() -> AsyncIterator[None]:
 
 @asynccontextmanager
 async def _rig_l4_slot() -> AsyncIterator[None]:
-    global _waiting_rig_jobs
-    if RIG_L4_SEMAPHORE.locked() and _waiting_rig_jobs >= MAX_WAITING_JOBS:
-        raise HTTPException(
-            status_code=429,
-            detail="Rig GPU queue is saturated (L4 VRAM concurrency guard: max 2 streams @ 9.8 GB); please retry shortly.",
-        )
-    _waiting_rig_jobs += 1
+    loop, sem = _get_rig_l4_semaphore()
+    with _RIG_L4_LOCK:
+        waiting = _RIG_L4_WAITING.get(loop, 0)
+        if sem.locked() and waiting >= MAX_WAITING_JOBS:
+            raise HTTPException(
+                status_code=429,
+                detail="Rig GPU queue is saturated (L4 VRAM concurrency guard: max 2 streams @ 9.8 GB); please retry shortly.",
+            )
+        _RIG_L4_WAITING[loop] = waiting + 1
     acquired = False
     try:
         try:
-            await asyncio.wait_for(RIG_L4_SEMAPHORE.acquire(), timeout=QUEUE_WAIT_TIMEOUT_SEC)
+            await asyncio.wait_for(sem.acquire(), timeout=QUEUE_WAIT_TIMEOUT_SEC)
             acquired = True
         except asyncio.TimeoutError as exc:
             raise HTTPException(
@@ -427,9 +460,10 @@ async def _rig_l4_slot() -> AsyncIterator[None]:
             ) from exc
         yield
     finally:
-        _waiting_rig_jobs = max(0, _waiting_rig_jobs - 1)
+        with _RIG_L4_LOCK:
+            _RIG_L4_WAITING[loop] = max(0, _RIG_L4_WAITING.get(loop, 1) - 1)
         if acquired:
-            RIG_L4_SEMAPHORE.release()
+            sem.release()
 
 
 def _extract_request_token(request: Request) -> str:
@@ -528,18 +562,29 @@ class BoostRenderRequest(BaseModel):
 
 
 class RigSubmitRequestModel(BaseModel):
-    jobId: str = Field(default_factory=lambda: f"job_rig_{int(time.time() * 1000):x}")
-    userId: str | None = None
-    characterId: str | None = None
-    zeroTemplate: bool = Field(default=True)
-    enforceQuadDeform: bool = Field(default=True)
-    minCleftSeparationMm: float = Field(default=3.0, ge=0.0)
-    synthesisTier: str = Field(default="fast_draft")  # 'fast_draft' | 'hero_3d'
-    drawing: dict[str, Any] | None = None
+    jobId: Any = None
+    userId: Any = None
+    characterId: Any = None
+    clientTimestamp: str | None = None
+    zeroTemplate: Any = True
+    enforceQuadDeform: Any = True
+    minCleftSeparationMm: Any = None
+    synthesisTier: Any = None
+    tier: Any = None
+    drawing: Any = None
+    imageBase64: Any = None
     sourceImageUrl: str | None = None
-    r2RawKey: str | None = None
+    r2RawKey: Any = None
     targetPolyCount: int | None = None
-    pipelineConfig: dict[str, Any] | None = None
+    maxBoneInfluencesPerVertex: int | None = None
+    pipelineConfig: Any = None
+    includeGlbBase64: bool = False
+    digitsPerHand: int | None = None
+    expectedDigits: int | None = None
+    limbCount: int | None = None
+    handCount: int | None = None
+    buccalDepthMm: float | None = None
+    pxPerMm: float | None = None
 
 
 class RigValidateRequestModel(BaseModel):
@@ -822,53 +867,40 @@ async def api_mux_safari(
 @app.post("/api/v1/rig/process", dependencies=[Depends(_verify_pipeline_auth)])
 async def api_rig_process(req: RigSubmitRequestModel) -> dict[str, Any]:
     """
-    Executes 3D character synthesis on NVIDIA L4 GPU.
+    Executes the 5-stage zero-template 3D character rigging pipeline on NVIDIA L4 GPU.
     Enforces:
-    - zeroTemplate === True (rejects 400 if false)
+    - zeroTemplate === True, enforceQuadDeform === True, minCleftSeparationMm >= 3.0, valid tier (HTTP 400 on violation)
+    - Path-traversal / image / dimension security bounds (HTTP 422 with zero traceback leakage)
     - Strict L4 VRAM concurrency guard (max 2 streams @ 9.8 GB/stream)
     - Two-tier synthesis ('fast_draft' vs 'hero_3d')
     """
-    if req.zeroTemplate is False:
+    raw_payload = req.model_dump(exclude_unset=True)
+    try:
+        validate_and_normalize_rig_request(raw_payload)
+    except RigContractError as exc:
         raise HTTPException(
             status_code=400,
-            detail="zeroTemplate invariant violation: model must be synthesized dynamically without a base mesh template",
-        )
+            detail=_sanitize_public_message(str(exc), "Rig pipeline contract invariant violation."),
+        ) from exc
+    except (RigInputValidationError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=_sanitize_public_message(str(exc), "Invalid rig pipeline input payload."),
+        ) from exc
 
-    tier = "hero_3d" if req.synthesisTier in ("hero_3d", "hero") else "fast_draft"
-    min_cleft = max(MIN_CLEFT_SEPARATION_MM, req.minCleftSeparationMm)
-
-    async with _rig_l4_slot():
-        meta = await asyncio.to_thread(
-            run_headless_remesh,
-            job_id=req.jobId,
-            tier=tier,
-            zero_template=True,
-            cleft_separation_mm=min_cleft,
-        )
-
-    return {
-        "jobId": req.jobId,
-        "status": "completed",
-        "tier": tier,
-        "estimatedDurationSec": 14.8 if tier == "fast_draft" else 36.4,
-        "zeroTemplateVerified": True,
-        "concurrencyLimit": RIG_L4_MAX_CONCURRENCY,
-        "vramSafetyLimitGb": RIG_L4_VRAM_SAFETY_LIMIT_GB,
-        "artifacts": {
-            "draftGlbUrl": f"https://r2.kagit.studio/models/{req.jobId}/draft.glb",
-            "heroGlbUrl": f"https://r2.kagit.studio/models/{req.jobId}/hero.glb" if tier == "hero_3d" else None,
-            "metadataUrl": f"https://r2.kagit.studio/models/{req.jobId}/meta.json",
-        },
-        "modelMeta": meta,
-        "qualityVerification": {
-            "zeroTemplateVerified": True,
-            "interdigitalCleftMm": meta["meshStats"]["cleftSeparationMm"],
-            "deformZoneQuadPercentage": meta["meshStats"]["deformZoneQuadPercent"],
-            "buccalPocketWatertight": meta["meshStats"]["isWatertight"],
-            "dqsVolumeRetentionPercentage": 99.4,
-            "clientPeakVramMb": 82.5 if tier == "hero_3d" else 42.0,
-        },
-    }
+    try:
+        async with _rig_l4_slot():
+            return await asyncio.to_thread(run_zero_template_rig_pipeline, raw_payload)
+    except RigContractError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=_sanitize_public_message(str(exc), "Rig pipeline contract invariant violation."),
+        ) from exc
+    except (RigInputValidationError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=_sanitize_public_message(str(exc), "Invalid rig pipeline input payload."),
+        ) from exc
 
 
 @app.post("/api/v1/rig/validate", dependencies=[Depends(_verify_pipeline_auth)])
