@@ -1,6 +1,9 @@
 import type { FilmEmotionId, FilmProjectGraph, VisemeId } from './film';
 import type { CharacterMasterRig } from './masterRig';
 import type { UniversalCreatureClass } from '../engine/conformingMeshEngine';
+import type { ModelMeta3D, SynthesisTier } from './rig3d';
+
+export * from './rig3d';
 
 export type StudioTheme = 'night' | 'day';
 
@@ -325,12 +328,24 @@ export interface StudioProject {
   atmosphere?: SceneAtmosphereId;
   rigs: PuppetRig[];
   meshRigs?: MeshWarpRig[];
+  character3dModels?: Character3DModelRef[];
   masterRig?: CharacterMasterRig | null;
   filmGraph?: FilmProjectGraph | null;
   audio: AudioTrackData | null;
   references: ReferenceItem[];
   palette: string[];
   recentColors?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Character3DModelRef {
+  id: string;
+  name: string;
+  glbUrl: string;
+  metaUrl?: string;
+  meta?: ModelMeta3D;
+  activeTier: SynthesisTier;
   createdAt: string;
   updatedAt: string;
 }
