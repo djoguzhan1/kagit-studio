@@ -131,10 +131,6 @@ describe('F1-02 10/10 Ergonomics, Layout, Tour, State Safety & i18n Regression G
     expect(film).toContain('min-h-[248px]');
     expect(film).toContain("id: 'inspector'");
 
-    const mesh = fsMod.readFileSync(pathMod.join(SRC_ROOT, 'components/puppet/MeshWarpStage.tsx'), 'utf8');
-    expect(mesh).toContain('min-h-[272px]');
-    expect(mesh).toContain('grid-cols-2 sm:grid-cols-4');
-
     const radial = fsMod.readFileSync(pathMod.join(SRC_ROOT, 'components/studio/RadialQuickWheel.tsx'), 'utf8');
     expect(radial).toContain('aria-label={act.label}');
     expect(radial).toContain('-translate-x-1/2 -translate-y-1/2');

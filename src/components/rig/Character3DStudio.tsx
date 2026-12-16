@@ -2,15 +2,21 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  ArrowLeftRight,
   Box,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   Eye,
   Layers,
+  Moon,
+  Palette,
+  Pin,
   RotateCcw,
   ShieldCheck,
   Sliders,
   Sparkles,
+  Sun,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
@@ -30,27 +36,138 @@ import type {
   RuntimeBudgetTelemetry,
   ThreeCharacter3DRuntime,
 } from '../../engine/cel3d/three3dRigRuntime';
-import type { ModelMeta3D, RigDrawingInput, SynthesisTier } from '../../types/rig3d';
+import type {
+  ModelMeta3D,
+  RigDrawingInput,
+  RigEyeMouthHint,
+  RigGuidedAssistHintsV2,
+  RigGuidedViewHint,
+  RigLayerOrderPair,
+  RigMaterialShadowOverride,
+  RigPartPinHint,
+  SynthesisTier,
+} from '../../types/rig3d';
+import {
+  buildFacialSpeechTimelineFromText,
+  CANONICAL_ALL_MORPH_NAMES,
+  CARTOON_EMOTION_IDS,
+  evaluateFacialActing3DFrame,
+  type CanonicalAllMorphName,
+  type CartoonEmotionId,
+} from '../../engine/cel3d/facialActing3dEngine';
 import type { GpuBudgetStatus, RigStatusResponse } from '../../types/rig-pipeline';
 
-export interface Character3DStudioProps {
-  onSwitchTo25d?: () => void;
-}
+export interface Character3DStudioProps {}
+
+export type StageTheme = 'paper' | 'carbon';
 
 const YAW_SNAP_PRESETS = [0, 45, 90, 180, 270, 360] as const;
+const GUIDED_VIEW_ANGLES = [90, 180, 270] as const;
 
-const FACS_MORPH_OPTIONS = [
-  'jawOpen',
-  'mouthSmileLeft',
-  'mouthSmileRight',
-  'eyeBlinkLeft',
-  'eyeBlinkRight',
-  'browInnerUp',
-  'psd_elbow_l_flex',
-  'psd_knee_l_flex',
+const PART_PIN_LABEL_OPTIONS = [
+  { id: 'head', key: 'rig3dAssistPartHead' },
+  { id: 'hat_or_horns', key: 'rig3dAssistPartHat' },
+  { id: 'torso_core', key: 'rig3dAssistPartTorso' },
+  { id: 'coat_tail_L', key: 'rig3dAssistPartCoatL' },
+  { id: 'coat_tail_R', key: 'rig3dAssistPartCoatR' },
+  { id: 'cape_back', key: 'rig3dAssistPartCape' },
+  { id: 'hand_L', key: 'rig3dAssistPartHandL' },
+  { id: 'hand_R', key: 'rig3dAssistPartHandR' },
+  { id: 'held_prop_1', key: 'rig3dAssistPartProp' },
+  { id: 'leg_L', key: 'rig3dAssistPartLegL' },
+  { id: 'leg_R', key: 'rig3dAssistPartLegR' },
+  { id: 'hair_lock_1', key: 'rig3dAssistPartHair' },
 ] as const;
 
-type FacsMorphName = (typeof FACS_MORPH_OPTIONS)[number];
+const MATERIAL_PRESET_OPTIONS = [
+  { id: '', key: 'rig3dAssistMatPresetDefault' },
+  { id: 'warm_skin', key: 'rig3dAssistMatPresetWarmSkin' },
+  { id: 'cool_white', key: 'rig3dAssistMatPresetCoolWhite' },
+  { id: 'dark_cloth', key: 'rig3dAssistMatPresetDarkCloth' },
+  { id: 'matte_paper', key: 'rig3dAssistMatPresetMattePaper' },
+  { id: 'gloss_trim', key: 'rig3dAssistMatPresetGlossTrim' },
+] as const;
+
+function readImageFileAsDrawingInput(file: File): Promise<RigDrawingInput | null> {
+  return new Promise((resolve) => {
+    if (typeof FileReader === 'undefined') {
+      resolve(null);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => resolve(null);
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl.startsWith('data:image/')) {
+        resolve(null);
+        return;
+      }
+      if (typeof Image !== 'undefined') {
+        const img = new Image();
+        img.onload = () => {
+          resolve({
+            dataUrl,
+            width: img.naturalWidth || 512,
+            height: img.naturalHeight || 512,
+            hasAlpha: true,
+            styleHint: 'disney-cel',
+          });
+        };
+        img.onerror = () => {
+          resolve({
+            dataUrl,
+            width: 512,
+            height: 512,
+            hasAlpha: true,
+            styleHint: 'disney-cel',
+          });
+        };
+        img.src = dataUrl;
+      } else {
+        resolve({
+          dataUrl,
+          width: 512,
+          height: 512,
+          hasAlpha: true,
+          styleHint: 'disney-cel',
+        });
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+const FACS_MORPH_OPTIONS = CANONICAL_ALL_MORPH_NAMES;
+type FacsMorphName = CanonicalAllMorphName;
+
+const EMOTION_LABEL_KEYS: Record<
+  CartoonEmotionId,
+  | 'rig3dEmotionNeutral'
+  | 'rig3dEmotionHappy'
+  | 'rig3dEmotionAngry'
+  | 'rig3dEmotionSurprised'
+  | 'rig3dEmotionSad'
+  | 'rig3dEmotionSkeptical'
+  | 'rig3dEmotionSneaky'
+  | 'rig3dEmotionPanicked'
+> = {
+  neutral: 'rig3dEmotionNeutral',
+  happy: 'rig3dEmotionHappy',
+  angry: 'rig3dEmotionAngry',
+  surprised: 'rig3dEmotionSurprised',
+  sad: 'rig3dEmotionSad',
+  skeptical: 'rig3dEmotionSkeptical',
+  sneaky: 'rig3dEmotionSneaky',
+  panicked: 'rig3dEmotionPanicked',
+};
+
+function createZeroAllMorphWeights(): Record<FacsMorphName, number> {
+  const out = {} as Record<FacsMorphName, number>;
+  for (const name of FACS_MORPH_OPTIONS) {
+    out[name] = 0;
+  }
+  return out;
+}
 
 const DEFAULT_TELEMETRY: RuntimeBudgetTelemetry = {
   drawCalls: 0,
@@ -61,7 +178,7 @@ const DEFAULT_TELEMETRY: RuntimeBudgetTelemetry = {
   activeTier: 'fast_draft',
   vertexCount: 0,
   boneCount: 0,
-  morphTargetCount: 8,
+  morphTargetCount: 18,
   isHeadless: false,
 };
 
@@ -131,7 +248,7 @@ function buildClientDrawingPayload(): RigDrawingInput {
   };
 }
 
-export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioProps) {
+export default function Character3DStudio(_props: Character3DStudioProps = {}) {
   const t = useT();
   const notify = useStudioStore((st) => st.notify);
 
@@ -153,12 +270,40 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
     startPitch: number;
   } | null>(null);
 
+  const [stageTheme, setStageTheme] = useState<StageTheme>('paper');
   const [selectedTier, setSelectedTier] = useState<SynthesisTier>('fast_draft');
   const [yawDeg, setYawDeg] = useState(0);
   const [pitchDeg, setPitchDeg] = useState(10);
   const [distance, setDistance] = useState(3.0);
   const orbitRef = useRef({ yawDeg: 0, pitchDeg: 10, distance: 3.0 });
   orbitRef.current = { yawDeg, pitchDeg, distance };
+
+  // Optional 10-15 s RigGuidedAssistHintsV2 drawer state (1-click zero-touch remains default)
+  const [assistDrawerOpen, setAssistDrawerOpen] = useState(false);
+  const [assistEnabled, setAssistEnabled] = useState(false);
+  const [customDrawing, setCustomDrawing] = useState<RigDrawingInput | null>(null);
+  const [partPins, setPartPins] = useState<RigPartPinHint[]>([]);
+  const [pinLabelDraft, setPinLabelDraft] = useState<string>('head');
+  const [pinXDraft, setPinXDraft] = useState<number>(0.5);
+  const [pinYDraft, setPinYDraft] = useState<number>(0.25);
+  const [layerOrderPairs, setLayerOrderPairs] = useState<RigLayerOrderPair[]>([]);
+  const [layerFrontDraft, setLayerFrontDraft] = useState<string>('held_prop_1');
+  const [layerBackDraft, setLayerBackDraft] = useState<string>('torso_core');
+  const [backMode, setBackMode] = useState<'mirror_front' | 'palette' | 'view_180'>('mirror_front');
+  const [backPrimaryHex, setBackPrimaryHex] = useState<string>('#2A2A2B');
+  const [backAccentHex, setBackAccentHex] = useState<string>('#C6A46A');
+  const [backStyleNote, setBackStyleNote] = useState<string>('');
+  const [matPreset, setMatPreset] = useState<string>('');
+  const [matWarmth, setMatWarmth] = useState<number>(0.75);
+  const [matDepth, setMatDepth] = useState<number>(0.45);
+  const [matTerminator, setMatTerminator] = useState<number>(0.04);
+  const [guidedViews, setGuidedViews] = useState<Partial<Record<90 | 180 | 270, RigGuidedViewHint>>>({});
+  const [eyeMouthHint, setEyeMouthHint] = useState<RigEyeMouthHint>({
+    facePresent: true,
+    hasFangs: false,
+    buccalPocketDesired: true,
+    pupilAspectRatio: 1.0,
+  });
 
   const [passToggles, setPassToggles] = useState<RenderPassToggles>({
     cel: true,
@@ -169,16 +314,13 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
 
   const [jawOpen, setJawOpen] = useState(0);
   const [selectedFacs, setSelectedFacs] = useState<FacsMorphName>('psd_elbow_l_flex');
-  const [morphWeights, setMorphWeights] = useState<Record<FacsMorphName, number>>({
-    jawOpen: 0,
-    mouthSmileLeft: 0,
-    mouthSmileRight: 0,
-    eyeBlinkLeft: 0,
-    eyeBlinkRight: 0,
-    browInnerUp: 0,
-    psd_elbow_l_flex: 0,
-    psd_knee_l_flex: 0,
-  });
+  const [morphWeights, setMorphWeights] = useState<Record<FacsMorphName, number>>(() =>
+    createZeroAllMorphWeights()
+  );
+  const [activeEmotion, setActiveEmotion] = useState<CartoonEmotionId>('neutral');
+  const [speechText, setSpeechText] = useState<string>(() => t('rig3dSpeechDefaultLine'));
+  const [speechPlaying, setSpeechPlaying] = useState(false);
+  const speechRafRef = useRef<number | null>(null);
   const [ikArmReach, setIkArmReach] = useState(0);
   const [squashSy, setSquashSy] = useState(1.0);
 
@@ -216,6 +358,31 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
     if (!runtime || !mountedRef.current) return;
     setTelemetry(runtime.getTelemetry());
   }, []);
+
+  const persistCharacter3dModel = useCallback(
+    (
+      glbUrl: string,
+      tier: SynthesisTier,
+      meta?: ModelMeta3D | null,
+      metaUrl?: string
+    ) => {
+      const st = useStudioStore.getState();
+      const activeProj = st.projects.find((p) => p.id === st.activeProjectId);
+      const existing = activeProj?.character3dModels?.[0];
+      const now = new Date().toISOString();
+      st.upsertCharacter3dModel({
+        id: existing?.id ?? 'rig3d-primary',
+        name: existing?.name ?? 'Character 3D',
+        glbUrl,
+        ...(metaUrl ? { metaUrl } : existing?.metaUrl ? { metaUrl: existing.metaUrl } : {}),
+        ...(meta ? { meta } : {}),
+        activeTier: tier,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      });
+    },
+    []
+  );
 
   const applyRuntimeControls = useCallback(
     (
@@ -309,7 +476,30 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
         stroke: 1.8,
       });
 
-      await loadProceduralFallbackModel('fast_draft', runtime);
+      const st = useStudioStore.getState();
+      const activeProj = st.projects.find((p) => p.id === st.activeProjectId);
+      const storedModel = activeProj?.character3dModels?.[0];
+      let loadedStoredModel = false;
+      if (storedModel?.glbUrl) {
+        const swapRes = await runtime.hotSwapGlb(
+          storedModel.glbUrl,
+          storedModel.activeTier ?? 'fast_draft',
+          storedModel.meta
+        );
+        if (cancelled || !mountedRef.current) return;
+        if (swapRes.success) {
+          loadedStoredModel = true;
+          setSelectedTier(storedModel.activeTier ?? 'fast_draft');
+          setActiveMeta(storedModel.meta ?? null);
+          setModelError(null);
+          runtime.setAnimation('Idle', true);
+          runtime.renderFrame(0);
+          syncTelemetrySnapshot(runtime);
+        }
+      }
+      if (!loadedStoredModel) {
+        await loadProceduralFallbackModel('fast_draft', runtime);
+      }
       if (cancelled || !mountedRef.current) return;
 
       if (typeof ResizeObserver !== 'undefined') {
@@ -468,6 +658,134 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
     }
   };
 
+  const buildAssistHintsPayload = useCallback((): RigGuidedAssistHintsV2 | undefined => {
+    const viewList = GUIDED_VIEW_ANGLES.map((ang) => guidedViews[ang]).filter(
+      (v): v is RigGuidedViewHint => Boolean(v)
+    );
+    const hasBackOverride =
+      backMode !== 'mirror_front' || backStyleNote.trim().length > 0;
+    const hasMatOverride = matPreset.trim().length > 0;
+    const hasAnyHint =
+      assistEnabled ||
+      partPins.length > 0 ||
+      layerOrderPairs.length > 0 ||
+      hasBackOverride ||
+      hasMatOverride ||
+      viewList.length > 0;
+
+    if (!hasAnyHint) {
+      return undefined;
+    }
+
+    const materialShadowOverride: RigMaterialShadowOverride | undefined = hasMatOverride
+      ? {
+          preset: matPreset,
+          shadowWarmthShift: matWarmth,
+          shadowDepth: matDepth,
+          terminatorBias: matTerminator,
+        }
+      : undefined;
+
+    return {
+      assistMode: 'guided_15s',
+      ...(partPins.length > 0 ? { partPins: partPins.slice(0, 32) } : {}),
+      ...(layerOrderPairs.length > 0 ? { layerOrderPairs } : {}),
+      ...(hasBackOverride
+        ? {
+            backPaletteOrView: {
+              mode: backMode,
+              primaryHex: backPrimaryHex,
+              accentHex: backAccentHex,
+              ...(backStyleNote.trim() ? { styleNote: backStyleNote.trim() } : {}),
+              ...(guidedViews[180]?.dataUrl ? { dataUrl: guidedViews[180].dataUrl } : {}),
+            },
+          }
+        : {}),
+      ...(materialShadowOverride ? { materialShadowOverride } : {}),
+      ...(viewList.length > 0 ? { guidedViews: viewList } : {}),
+      eyeMouthHint,
+    };
+  }, [
+    assistEnabled,
+    backAccentHex,
+    backMode,
+    backPrimaryHex,
+    backStyleNote,
+    eyeMouthHint,
+    guidedViews,
+    layerOrderPairs,
+    matDepth,
+    matPreset,
+    matTerminator,
+    matWarmth,
+    partPins,
+  ]);
+
+  const handleResetAssistHints = () => {
+    setAssistEnabled(false);
+    setCustomDrawing(null);
+    setPartPins([]);
+    setLayerOrderPairs([]);
+    setBackMode('mirror_front');
+    setBackPrimaryHex('#2A2A2B');
+    setBackAccentHex('#C6A46A');
+    setBackStyleNote('');
+    setMatPreset('');
+    setMatWarmth(0.75);
+    setMatDepth(0.45);
+    setMatTerminator(0.04);
+    setGuidedViews({});
+    setEyeMouthHint({
+      facePresent: true,
+      hasFangs: false,
+      buccalPocketDesired: true,
+      pupilAspectRatio: 1.0,
+    });
+  };
+
+  const handleAddPartPin = () => {
+    if (partPins.length >= 32) return;
+    setAssistEnabled(true);
+    setPartPins((prev) => [
+      ...prev.slice(0, 31),
+      {
+        id: `pin_${prev.length + 1}_${Date.now().toString(36)}`,
+        label: pinLabelDraft,
+        xNorm: Math.max(0, Math.min(1, Number(pinXDraft.toFixed(2)))),
+        yNorm: Math.max(0, Math.min(1, Number(pinYDraft.toFixed(2)))),
+      },
+    ]);
+  };
+
+  const handleAddLayerOrderPair = () => {
+    if (!layerFrontDraft || !layerBackDraft || layerFrontDraft === layerBackDraft) return;
+    setAssistEnabled(true);
+    setLayerOrderPairs((prev) => [...prev, { front: layerFrontDraft, back: layerBackDraft }]);
+  };
+
+  const handleGuidedViewFile = async (angleDeg: 90 | 180 | 270, file: File | null | undefined) => {
+    if (!file) return;
+    const parsed = await readImageFileAsDrawingInput(file);
+    if (!parsed || !mountedRef.current) return;
+    setAssistEnabled(true);
+    setGuidedViews((prev) => ({
+      ...prev,
+      [angleDeg]: {
+        angleDeg,
+        dataUrl: parsed.dataUrl,
+        width: parsed.width,
+        height: parsed.height,
+      },
+    }));
+  };
+
+  const handleCustomDrawingFile = async (file: File | null | undefined) => {
+    if (!file) return;
+    const parsed = await readImageFileAsDrawingInput(file);
+    if (!parsed || !mountedRef.current) return;
+    setCustomDrawing(parsed);
+  };
+
   const handleSubmitJob = async () => {
     soundEngine.click(1.1);
     const runtime = runtimeRef.current;
@@ -483,13 +801,30 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
     setJobPhase('submitting');
     setJobProgress(12);
 
-    const drawing = buildClientDrawingPayload();
+    const drawing = customDrawing ?? buildClientDrawingPayload();
+    const assistHints = buildAssistHintsPayload();
     const submitRes = await submitRigJob({
       synthesisTier: selectedTier,
       zeroTemplate: true,
       enforceQuadDeform: true,
       minCleftSeparationMm: 3.2,
       drawing,
+      ...(assistHints
+        ? {
+            assistMode: 'guided_15s',
+            assistHints,
+            ...(assistHints.partPins ? { partPins: assistHints.partPins } : {}),
+            ...(assistHints.layerOrderPairs ? { layerOrderPairs: assistHints.layerOrderPairs } : {}),
+            ...(assistHints.backPaletteOrView !== undefined
+              ? { backPaletteOrView: assistHints.backPaletteOrView }
+              : {}),
+            ...(assistHints.materialShadowOverride
+              ? { materialShadowOverride: assistHints.materialShadowOverride }
+              : {}),
+            ...(assistHints.guidedViews ? { guidedViews: assistHints.guidedViews } : {}),
+            ...(assistHints.eyeMouthHint ? { eyeMouthHint: assistHints.eyeMouthHint } : {}),
+          }
+        : { assistMode: 'zero_touch' }),
       signal: controller.signal,
     });
 
@@ -540,7 +875,7 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
     const pollRes = await pollRigJobUntilReady(submitRes.jobId, {
       signal: controller.signal,
       intervalMs: 1000,
-      timeoutMs: 60_000,
+      timeoutMs: 150_000,
       onProgress: applyJobStatusBudget,
       onTierUpgrade: async (status) => {
         if (!mountedRef.current || !runtime) return;
@@ -554,6 +889,11 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
           if (res.success && mountedRef.current) {
             setActiveMeta(status.modelMeta ?? null);
             syncTelemetrySnapshot(runtime);
+            persistCharacter3dModel(
+              progressiveUrl,
+              status.tier,
+              status.modelMeta
+            );
           }
         }
       },
@@ -580,6 +920,7 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
       setBudgetInfo(finalJob.budgetStatus);
     }
     const finalGlbUrl = finalJob.artifacts?.heroGlbUrl || finalJob.artifacts?.draftGlbUrl;
+    let swapFailureReason: string | null = null;
     if (finalGlbUrl && runtime) {
       const swapRes = await runtime.hotSwapGlb(
         finalGlbUrl,
@@ -593,17 +934,29 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
         setJobProgress(100);
         runtime.renderFrame(0);
         syncTelemetrySnapshot(runtime);
+        persistCharacter3dModel(
+          finalGlbUrl,
+          finalJob.tier,
+          finalJob.modelMeta
+        );
         notify(t('rig3dJobCompleted'), 'ok');
         return;
       }
+      swapFailureReason = swapRes.error ?? null;
     }
 
-    await loadProceduralFallbackModel(finalJob.tier ?? selectedTier, runtime);
     if (mountedRef.current) {
-      setJobPhase('completed');
-      setJobProgress(100);
-      notify(t('rig3dJobCompleted'), 'ok');
+      const errorMsg = !finalGlbUrl
+        ? 'Completed rig job did not return a GLB artifact URL. Loaded procedural fallback.'
+        : swapFailureReason
+          ? `Failed to load generated GLB (${swapFailureReason}). Loaded procedural fallback.`
+          : 'Failed to load generated GLB. Loaded procedural fallback.';
+      setModelError(errorMsg);
+      setBudgetFallbackActive(true);
+      setJobPhase('fallback');
+      notify(t('rig3dBudgetFallbackNotice'), 'info');
     }
+    await loadProceduralFallbackModel(finalJob.tier ?? selectedTier, runtime);
   };
 
   const updateYaw = useCallback(
@@ -740,19 +1093,124 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
     }
   };
 
+  const stopSpeechPreview = useCallback(() => {
+    if (speechRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(speechRafRef.current);
+    }
+    speechRafRef.current = null;
+    setSpeechPlaying(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (speechRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(speechRafRef.current);
+      }
+      speechRafRef.current = null;
+    };
+  }, []);
+
+  const handleSelectEmotion = (emotion: CartoonEmotionId) => {
+    soundEngine.click(0.95);
+    stopSpeechPreview();
+    setActiveEmotion(emotion);
+    const frame = evaluateFacialActing3DFrame({
+      timeSec: 0,
+      emotion,
+      emotionIntensity: 1.0,
+      disableMicroLife: true,
+    });
+    setJawOpen(Number(frame.morphWeights.jawOpen.toFixed(2)));
+    setMorphWeights((prev) => ({
+      ...prev,
+      ...frame.morphWeights,
+    }));
+    const rt = runtimeRef.current;
+    if (rt) {
+      rt.applyFacialActingFrame(frame);
+      rt.renderFrame(0);
+    }
+  };
+
+  const handleToggleSpeechPreview = () => {
+    if (speechPlaying) {
+      stopSpeechPreview();
+      handleSelectEmotion(activeEmotion);
+      return;
+    }
+    const line = (speechText || '').trim() || t('rig3dSpeechDefaultLine');
+    const timeline = buildFacialSpeechTimelineFromText(line);
+    if (timeline.durationSec <= 0) return;
+
+    soundEngine.click(1.0);
+    setSpeechPlaying(true);
+    const startMs =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+
+    const step = () => {
+      if (!mountedRef.current) return;
+      const nowMs =
+        typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now();
+      const elapsedSec = (nowMs - startMs) / 1000;
+      const rt = runtimeRef.current;
+      if (elapsedSec >= timeline.durationSec) {
+        stopSpeechPreview();
+        const restFrame = evaluateFacialActing3DFrame({
+          timeSec: timeline.durationSec,
+          emotion: activeEmotion,
+          disableMicroLife: true,
+        });
+        if (rt) {
+          rt.applyFacialActingFrame(restFrame);
+          rt.renderFrame(0);
+        }
+        setJawOpen(Number(restFrame.morphWeights.jawOpen.toFixed(2)));
+        setMorphWeights((prev) => ({ ...prev, ...restFrame.morphWeights }));
+        return;
+      }
+
+      const frame = evaluateFacialActing3DFrame({
+        timeSec: elapsedSec,
+        emotion: activeEmotion,
+        speech: timeline,
+      });
+      if (rt) {
+        rt.applyFacialActingFrame(frame);
+        rt.renderFrame(0);
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        speechRafRef.current = requestAnimationFrame(step);
+      } else {
+        stopSpeechPreview();
+      }
+    };
+
+    if (typeof requestAnimationFrame === 'function') {
+      speechRafRef.current = requestAnimationFrame(step);
+    } else {
+      const sampleFrame = evaluateFacialActing3DFrame({
+        timeSec: Math.min(0.25, timeline.durationSec * 0.5),
+        emotion: activeEmotion,
+        speech: timeline,
+      });
+      if (runtimeRef.current) {
+        runtimeRef.current.applyFacialActingFrame(sampleFrame);
+        runtimeRef.current.renderFrame(0);
+      }
+      setSpeechPlaying(false);
+    }
+  };
+
   const handleResetPose = () => {
     soundEngine.click(0.95);
+    stopSpeechPreview();
+    setActiveEmotion('neutral');
     setJawOpen(0);
-    setMorphWeights({
-      jawOpen: 0,
-      mouthSmileLeft: 0,
-      mouthSmileRight: 0,
-      eyeBlinkLeft: 0,
-      eyeBlinkRight: 0,
-      browInnerUp: 0,
-      psd_elbow_l_flex: 0,
-      psd_knee_l_flex: 0,
-    });
+    setMorphWeights(createZeroAllMorphWeights());
     setIkArmReach(0);
     setSquashSy(1.0);
     setYawDeg(0);
@@ -761,6 +1219,13 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
 
     const rt = runtimeRef.current;
     if (rt) {
+      rt.applyFacialActingFrame(
+        evaluateFacialActing3DFrame({
+          timeSec: 0,
+          emotion: 'neutral',
+          disableMicroLife: true,
+        })
+      );
       for (const name of FACS_MORPH_OPTIONS) {
         rt.setMorphTargetWeight(name, 0);
       }
@@ -790,11 +1255,11 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
               <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-desk-text truncate">
                 {t('rig3dStudioTitle')}
               </h1>
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-ink-brass/15 border border-ink-brass/40 text-ink-brass font-mono text-[11px] font-bold">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-ink-brass/15 border border-ink-brass/40 text-ink-brass font-mono text-xs font-bold">
                 <Sparkles className="w-3.5 h-3.5" />
                 {t('rig3dBetaBadge')}
               </span>
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-mono text-[11px] font-semibold">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-mono text-xs font-semibold">
                 <ShieldCheck className="w-3.5 h-3.5" />
                 {t('rig3dZeroTemplateBadge')}
               </span>
@@ -804,17 +1269,23 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {onSwitchTo25d && (
-            <KeycapButton
-              variant="graphite"
-              size="sm"
-              data-testid="rig3d-switch-25d"
-              onClick={onSwitchTo25d}
-            >
-              <ArrowLeftRight className="w-4 h-4 mr-1.5" />
-              {t('rig3dSwitchTo25d')}
-            </KeycapButton>
-          )}
+          <button
+            type="button"
+            data-testid="rig3d-stage-theme-toggle"
+            aria-pressed={stageTheme === 'paper'}
+            onClick={() => setStageTheme((prev) => (prev === 'paper' ? 'carbon' : 'paper'))}
+            className="min-h-[36px] px-3 rounded-xl border border-desk-border bg-desk-well text-desk-text text-xs font-semibold inline-flex items-center gap-1.5 hover:border-ink-brass transition-colors"
+            title={t('rig3dStageThemeToggle')}
+          >
+            {stageTheme === 'paper' ? (
+              <Sun className="w-3.5 h-3.5 text-ink-brass" />
+            ) : (
+              <Moon className="w-3.5 h-3.5 text-ink-brass" />
+            )}
+            <span>
+              {stageTheme === 'paper' ? t('rig3dStageThemePaper') : t('rig3dStageThemeCarbon')}
+            </span>
+          </button>
         </div>
       </header>
 
@@ -951,25 +1422,531 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
             </div>
           )}
 
-          {/* Real WebGL2 Viewport Stage */}
-          <div className="relative rounded-2xl bg-desk-well border border-desk-border overflow-hidden shadow-inner">
+          {/* Optional 10-15s RigGuidedAssistHintsV2 Collapsible Drawer (1-click zero-touch remains default) */}
+          <div className="rounded-2xl bg-desk-surface border border-desk-border overflow-hidden">
+            <button
+              type="button"
+              data-testid="rig3d-assist-toggle"
+              aria-expanded={assistDrawerOpen}
+              onClick={() => setAssistDrawerOpen((prev) => !prev)}
+              className="w-full px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-desk-well/60 transition-colors"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <Pin className="w-4 h-4 text-ink-brass shrink-0" />
+                <span className="text-xs font-bold text-desk-text">{t('rig3dAssistTitle')}</span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-xs font-mono font-semibold border ${
+                    assistEnabled || partPins.length > 0 || layerOrderPairs.length > 0
+                      ? 'bg-ink-brass/15 border-ink-brass/40 text-ink-brass'
+                      : 'bg-desk-well border-desk-border text-desk-muted'
+                  }`}
+                >
+                  {assistEnabled || partPins.length > 0 || layerOrderPairs.length > 0
+                    ? t('rig3dAssistGuidedBadge')
+                    : t('rig3dAssistZeroTouchBadge')}
+                </span>
+              </div>
+              {assistDrawerOpen ? (
+                <ChevronUp className="w-4 h-4 text-desk-muted shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-desk-muted shrink-0" />
+              )}
+            </button>
+
+            {assistDrawerOpen && (
+              <div
+                data-testid="rig3d-assist-drawer"
+                className="border-t border-desk-border p-4 flex flex-col gap-4 bg-desk-well/30"
+              >
+                {/* Custom Source Drawing Picker + Clear Hints */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-desk-border bg-desk-surface text-xs font-semibold text-desk-text cursor-pointer hover:border-ink-brass">
+                    <Upload className="w-3.5 h-3.5 text-ink-brass" />
+                    <span>{t('rig3dAssistCustomDrawingBtn')}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      data-testid="rig3d-assist-drawing-input"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleCustomDrawingFile(e.target.files?.[0]);
+                        e.currentTarget.value = '';
+                      }}
+                    />
+                  </label>
+                  {customDrawing && (
+                    <span className="text-xs font-mono text-emerald-400">
+                      {t('rig3dAssistCustomDrawingActive')}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="rig3d-assist-reset-btn"
+                    onClick={handleResetAssistHints}
+                    className="px-2.5 py-1 rounded-lg border border-desk-border bg-desk-surface text-xs font-semibold text-desk-muted hover:text-desk-text"
+                  >
+                    {t('rig3dAssistResetBtn')}
+                  </button>
+                </div>
+
+                {/* 1. Part Pins (<= 32) & 2. Layer Order Pairs */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="rounded-xl border border-desk-border bg-desk-surface p-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-desk-text flex items-center gap-1.5">
+                        <Pin className="w-3.5 h-3.5 text-ink-brass" />
+                        {t('rig3dAssistPinsTitle')}
+                      </span>
+                      <span className="text-xs font-mono text-desk-muted">{partPins.length} / 32</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <select
+                        value={pinLabelDraft}
+                        aria-label={t('rig3dAssistPinLabel')}
+                        data-testid="rig3d-assist-pin-label"
+                        onChange={(e) => setPinLabelDraft(e.target.value)}
+                        className="col-span-3 sm:col-span-1 rounded-lg bg-desk-well border border-desk-border px-2 py-1.5 text-xs text-desk-text"
+                      >
+                        {PART_PIN_LABEL_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {t(opt.key)}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={pinXDraft}
+                        onChange={(e) => setPinXDraft(Number(e.target.value))}
+                        aria-label="X"
+                        className="rounded-lg bg-desk-well border border-desk-border px-2 py-1.5 text-xs font-mono text-desk-text"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={pinYDraft}
+                        onChange={(e) => setPinYDraft(Number(e.target.value))}
+                        aria-label="Y"
+                        className="rounded-lg bg-desk-well border border-desk-border px-2 py-1.5 text-xs font-mono text-desk-text"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="rig3d-assist-add-pin"
+                        disabled={partPins.length >= 32}
+                        onClick={handleAddPartPin}
+                        className="px-2.5 py-1 rounded-lg bg-ink-brassBright text-[#1c1405] text-xs font-bold disabled:opacity-40"
+                      >
+                        {t('rig3dAssistPinAddBtn')}
+                      </button>
+                      {partPins.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setPartPins([])}
+                          className="px-2 py-1 rounded-lg border border-desk-border text-xs text-desk-muted hover:text-desk-text"
+                        >
+                          {t('rig3dAssistPinClearBtn')}
+                        </button>
+                      )}
+                    </div>
+                    {partPins.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {partPins.map((pin) => (
+                          <span
+                            key={pin.id}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-desk-well border border-desk-border text-xs font-mono text-desk-text"
+                          >
+                            {pin.label} ({pin.xNorm.toFixed(2)},{pin.yNorm.toFixed(2)})
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPartPins((prev) => prev.filter((p) => p.id !== pin.id))
+                              }
+                              className="text-desk-muted hover:text-rose-400"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Layer Order Pairs */}
+                  <div className="rounded-xl border border-desk-border bg-desk-surface p-3 flex flex-col gap-2">
+                    <span className="text-xs font-bold text-desk-text flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-ink-brass" />
+                      {t('rig3dAssistLayersTitle')}
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <select
+                        value={layerFrontDraft}
+                        data-testid="rig3d-assist-layer-front"
+                        onChange={(e) => setLayerFrontDraft(e.target.value)}
+                        className="rounded-lg bg-desk-well border border-desk-border px-2 py-1.5 text-xs text-desk-text"
+                      >
+                        {PART_PIN_LABEL_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {t(opt.key)}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={layerBackDraft}
+                        data-testid="rig3d-assist-layer-back"
+                        onChange={(e) => setLayerBackDraft(e.target.value)}
+                        className="rounded-lg bg-desk-well border border-desk-border px-2 py-1.5 text-xs text-desk-text"
+                      >
+                        {PART_PIN_LABEL_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {t(opt.key)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <button
+                        type="button"
+                        data-testid="rig3d-assist-add-layer"
+                        onClick={handleAddLayerOrderPair}
+                        className="px-2.5 py-1 rounded-lg bg-ink-brassBright text-[#1c1405] text-xs font-bold"
+                      >
+                        {t('rig3dAssistLayerAddBtn')}
+                      </button>
+                    </div>
+                    {layerOrderPairs.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {layerOrderPairs.map((pair, idx) => (
+                          <span
+                            key={`${pair.front}-${pair.back}-${idx}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-desk-well border border-desk-border text-xs font-mono text-desk-text"
+                          >
+                            {pair.front} &gt; {pair.back}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLayerOrderPairs((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="text-desk-muted hover:text-rose-400"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 3. Back Palette/View & 4. Material Shadow Override */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="rounded-xl border border-desk-border bg-desk-surface p-3 flex flex-col gap-2">
+                    <span className="text-xs font-bold text-desk-text flex items-center gap-1.5">
+                      <Palette className="w-3.5 h-3.5 text-ink-brass" />
+                      {t('rig3dAssistBackTitle')}
+                    </span>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['mirror_front', 'palette', 'view_180'] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          data-testid={`rig3d-assist-back-${mode}`}
+                          onClick={() => {
+                            setBackMode(mode);
+                            if (mode !== 'mirror_front') setAssistEnabled(true);
+                          }}
+                          className={`px-2 py-1 rounded-lg text-xs font-semibold border ${
+                            backMode === mode
+                              ? 'bg-ink-brass/20 border-ink-brass text-desk-text'
+                              : 'bg-desk-well border-desk-border text-desk-muted'
+                          }`}
+                        >
+                          {mode === 'mirror_front'
+                            ? t('rig3dAssistBackMirror')
+                            : mode === 'palette'
+                              ? t('rig3dAssistBackPalette')
+                              : t('rig3dAssistBackView180')}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex items-center gap-1 text-xs text-desk-muted">
+                        <span>{t('rig3dAssistBackPrimary')}</span>
+                        <input
+                          type="color"
+                          value={backPrimaryHex}
+                          onChange={(e) => {
+                            setBackPrimaryHex(e.target.value);
+                            setAssistEnabled(true);
+                          }}
+                          className="w-6 h-6 rounded border border-desk-border bg-transparent cursor-pointer"
+                        />
+                      </label>
+                      <label className="inline-flex items-center gap-1 text-xs text-desk-muted">
+                        <span>{t('rig3dAssistBackAccent')}</span>
+                        <input
+                          type="color"
+                          value={backAccentHex}
+                          onChange={(e) => {
+                            setBackAccentHex(e.target.value);
+                            setAssistEnabled(true);
+                          }}
+                          className="w-6 h-6 rounded border border-desk-border bg-transparent cursor-pointer"
+                        />
+                      </label>
+                    </div>
+                    <input
+                      type="text"
+                      value={backStyleNote}
+                      onChange={(e) => {
+                        setBackStyleNote(e.target.value);
+                        if (e.target.value.trim()) setAssistEnabled(true);
+                      }}
+                      placeholder={t('rig3dAssistBackNotePlaceholder')}
+                      className="rounded-lg bg-desk-well border border-desk-border px-2.5 py-1.5 text-xs text-desk-text"
+                    />
+                  </div>
+
+                  {/* Material Shadow Override */}
+                  <div className="rounded-xl border border-desk-border bg-desk-surface p-3 flex flex-col gap-2">
+                    <span className="text-xs font-bold text-desk-text flex items-center gap-1.5">
+                      <Sliders className="w-3.5 h-3.5 text-ink-brass" />
+                      {t('rig3dAssistMatTitle')}
+                    </span>
+                    <select
+                      value={matPreset}
+                      data-testid="rig3d-assist-mat-preset"
+                      onChange={(e) => {
+                        setMatPreset(e.target.value);
+                        if (e.target.value) setAssistEnabled(true);
+                      }}
+                      className="rounded-lg bg-desk-well border border-desk-border px-2.5 py-1.5 text-xs text-desk-text"
+                    >
+                      {MATERIAL_PRESET_OPTIONS.map((opt) => (
+                        <option key={opt.id || 'default'} value={opt.id}>
+                          {t(opt.key)}
+                        </option>
+                      ))}
+                    </select>
+                    <label className="flex flex-col gap-1 text-xs text-desk-muted">
+                      <div className="flex justify-between">
+                        <span>{t('rig3dAssistMatWarmth')}</span>
+                        <span className="font-mono text-desk-text">{matWarmth.toFixed(2)}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={matWarmth}
+                        onChange={(e) => {
+                          setMatWarmth(Number(e.target.value));
+                          setAssistEnabled(true);
+                        }}
+                        className="w-full accent-ink-brassBright"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1 text-xs text-desk-muted">
+                      <div className="flex justify-between">
+                        <span>{t('rig3dAssistMatDepth')}</span>
+                        <span className="font-mono text-desk-text">{matDepth.toFixed(2)}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={matDepth}
+                        onChange={(e) => {
+                          setMatDepth(Number(e.target.value));
+                          setAssistEnabled(true);
+                        }}
+                        className="w-full accent-ink-brassBright"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1 text-xs text-desk-muted">
+                      <div className="flex justify-between">
+                        <span>{t('rig3dAssistMatTerminator')}</span>
+                        <span className="font-mono text-desk-text">{matTerminator.toFixed(2)}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-0.25}
+                        max={0.25}
+                        step={0.01}
+                        value={matTerminator}
+                        onChange={(e) => {
+                          setMatTerminator(Number(e.target.value));
+                          setAssistEnabled(true);
+                        }}
+                        className="w-full accent-ink-brassBright"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {/* 5. Guided Angle Views (90 / 180 / 270) & 6. Eye/Mouth Hint */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="rounded-xl border border-desk-border bg-desk-surface p-3 flex flex-col gap-2">
+                    <span className="text-xs font-bold text-desk-text flex items-center gap-1.5">
+                      <Eye className="w-3.5 h-3.5 text-ink-brass" />
+                      {t('rig3dAssistViewsTitle')}
+                    </span>
+                    <div className="grid grid-cols-3 gap-2">
+                      {GUIDED_VIEW_ANGLES.map((ang) => {
+                        const existing = guidedViews[ang];
+                        return (
+                          <div
+                            key={ang}
+                            className="rounded-lg border border-desk-border bg-desk-well p-2 flex flex-col gap-1 items-center"
+                          >
+                            <span className="text-xs font-mono font-bold text-desk-text">
+                              {ang}°
+                            </span>
+                            <label className="text-xs font-semibold text-ink-brass cursor-pointer hover:underline text-center">
+                              {existing ? t('rig3dAssistViewReady') : t('rig3dAssistViewPick')}
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp"
+                                data-testid={`rig3d-guided-view-${ang}`}
+                                className="hidden"
+                                onChange={(e) => {
+                                  void handleGuidedViewFile(ang, e.target.files?.[0]);
+                                  e.currentTarget.value = '';
+                                }}
+                              />
+                            </label>
+                            {existing && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setGuidedViews((prev) => {
+                                    const next = { ...prev };
+                                    delete next[ang];
+                                    return next;
+                                  })
+                                }
+                                className="text-xs text-rose-400 hover:underline"
+                              >
+                                {t('rig3dAssistViewClear')}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Eye & Mouth Hint */}
+                  <div className="rounded-xl border border-desk-border bg-desk-surface p-3 flex flex-col gap-2">
+                    <span className="text-xs font-bold text-desk-text">
+                      {t('rig3dAssistEyeMouthTitle')}
+                    </span>
+                    <label className="inline-flex items-center gap-2 text-xs text-desk-text cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={eyeMouthHint.facePresent ?? true}
+                        onChange={(e) => {
+                          setEyeMouthHint((prev) => ({ ...prev, facePresent: e.target.checked }));
+                          setAssistEnabled(true);
+                        }}
+                        className="accent-ink-brassBright"
+                      />
+                      <span>{t('rig3dAssistFacePresent')}</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 text-xs text-desk-text cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={eyeMouthHint.hasFangs ?? false}
+                        onChange={(e) => {
+                          setEyeMouthHint((prev) => ({ ...prev, hasFangs: e.target.checked }));
+                          setAssistEnabled(true);
+                        }}
+                        className="accent-ink-brassBright"
+                      />
+                      <span>{t('rig3dAssistHasFangs')}</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 text-xs text-desk-text cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={eyeMouthHint.buccalPocketDesired ?? true}
+                        onChange={(e) => {
+                          setEyeMouthHint((prev) => ({
+                            ...prev,
+                            buccalPocketDesired: e.target.checked,
+                          }));
+                          setAssistEnabled(true);
+                        }}
+                        className="accent-ink-brassBright"
+                      />
+                      <span>{t('rig3dAssistBuccalPocket')}</span>
+                    </label>
+                    <label className="flex flex-col gap-1 text-xs text-desk-muted">
+                      <div className="flex justify-between">
+                        <span>{t('rig3dAssistPupilRatio')}</span>
+                        <span className="font-mono text-desk-text">
+                          {(eyeMouthHint.pupilAspectRatio ?? 1.0).toFixed(1)}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1.0}
+                        max={4.5}
+                        step={0.1}
+                        value={eyeMouthHint.pupilAspectRatio ?? 1.0}
+                        onChange={(e) => {
+                          setEyeMouthHint((prev) => ({
+                            ...prev,
+                            pupilAspectRatio: Number(e.target.value),
+                          }));
+                          setAssistEnabled(true);
+                        }}
+                        className="w-full accent-ink-brassBright"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Real WebGL2 Viewport Stage (Defaults to Paper #FAF6EC, Toggleable to Carbon #09090B) */}
+          <div
+            data-stage-theme={stageTheme}
+            className={`relative rounded-2xl border overflow-hidden shadow-inner transition-colors ${
+              stageTheme === 'paper'
+                ? 'bg-[#FAF6EC] border-[#C6A46A]/40'
+                : 'bg-[#09090B] border-desk-border'
+            }`}
+          >
             <div
               ref={stageContainerRef}
               data-testid="character3d-canvas-stage"
+              data-stage-theme={stageTheme}
               onPointerDown={handleStagePointerDown}
               onPointerMove={handleStagePointerMove}
               onPointerUp={handleStagePointerUpOrCancel}
               onPointerCancel={handleStagePointerUpOrCancel}
-              className="w-full min-h-[360px] sm:min-h-[460px] h-[460px] relative select-none touch-none cursor-grab active:cursor-grabbing bg-[radial-gradient(circle_at_50%_35%,#2b2722_0%,#151412_78%)] [&>canvas]:block [&>canvas]:w-full [&>canvas]:h-full"
+              style={{ backgroundColor: stageTheme === 'paper' ? '#FAF6EC' : '#09090B' }}
+              className={`w-full min-h-[360px] sm:min-h-[460px] h-[460px] relative select-none touch-none cursor-grab active:cursor-grabbing [&>canvas]:block [&>canvas]:w-full [&>canvas]:h-full ${
+                stageTheme === 'paper'
+                  ? 'bg-[#FAF6EC]'
+                  : 'bg-[radial-gradient(circle_at_50%_35%,#2b2722_0%,#09090B_78%)]'
+              }`}
             />
 
-            {/* Floating Angle Readout Pill */}
+            {/* Floating Angle Readout Pill (High-contrast on both Paper #FAF6EC and Carbon #09090B) */}
             <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-2">
-              <span className="px-2.5 py-1 rounded-lg bg-black/65 border border-white/10 font-mono text-xs text-desk-text">
+              <span className="px-2.5 py-1 rounded-lg bg-[#09090B]/80 border border-[#C6A46A]/40 font-mono text-xs text-[#FAF6EC]">
                 {yawDeg}° · {pitchDeg}°
               </span>
               {activeMeta && (
-                <span className="px-2.5 py-1 rounded-lg bg-black/65 border border-white/10 font-mono text-xs text-emerald-300">
+                <span className="px-2.5 py-1 rounded-lg bg-[#09090B]/80 border border-[#C6A46A]/40 font-mono text-xs text-emerald-300">
                   {Math.round(activeMeta.meshStats.deformZoneQuadPercent)}% Quad · {activeMeta.skeleton.boneCount} Bones
                 </span>
               )}
@@ -982,7 +1959,7 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
             className="rounded-2xl bg-desk-surface border border-desk-border p-3.5 grid grid-cols-2 sm:grid-cols-5 gap-3 items-center"
           >
             <div className="flex flex-col gap-0.5">
-              <span className="text-[11px] font-mono uppercase tracking-wider text-desk-muted">
+              <span className="text-xs font-mono uppercase tracking-wider text-desk-muted">
                 {t('rig3dHudVram')}
               </span>
               <span className="text-sm font-mono font-bold text-desk-text">
@@ -991,7 +1968,7 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
             </div>
 
             <div className="flex flex-col gap-0.5">
-              <span className="text-[11px] font-mono uppercase tracking-wider text-desk-muted">
+              <span className="text-xs font-mono uppercase tracking-wider text-desk-muted">
                 {t('rig3dHudDrawCalls')}
               </span>
               <span className="text-sm font-mono font-bold text-desk-text">
@@ -1000,7 +1977,7 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
             </div>
 
             <div className="flex flex-col gap-0.5">
-              <span className="text-[11px] font-mono uppercase tracking-wider text-desk-muted">
+              <span className="text-xs font-mono uppercase tracking-wider text-desk-muted">
                 {t('rig3dHudFps')}
               </span>
               <span className="text-sm font-mono font-bold text-desk-text">
@@ -1009,7 +1986,7 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
             </div>
 
             <div className="flex flex-col gap-0.5">
-              <span className="text-[11px] font-mono uppercase tracking-wider text-desk-muted">
+              <span className="text-xs font-mono uppercase tracking-wider text-desk-muted">
                 {t('rig3dBudgetLabel')}
               </span>
               <span className="text-sm font-mono font-bold text-ink-brass">
@@ -1185,6 +2162,51 @@ export default function Character3DStudio({ onSwitchTo25d }: Character3DStudioPr
                 <RotateCcw className="w-3.5 h-3.5 mr-1" />
                 {t('rig3dResetPoseBtn')}
               </KeycapButton>
+            </div>
+
+            {/* Phase 7A: Facial Acting Emotions & Co-Articulated 3D Lip-Sync Preview */}
+            <div className="flex flex-col gap-2 pt-1 border-t border-desk-border">
+              <span className="text-xs font-semibold text-desk-text">
+                {t('rig3dActingTitle')}
+              </span>
+              <div className="grid grid-cols-4 gap-1.5" data-testid="rig3d-emotion-grid">
+                {CARTOON_EMOTION_IDS.map((emo) => {
+                  const isActive = activeEmotion === emo;
+                  return (
+                    <button
+                      key={emo}
+                      type="button"
+                      data-testid={`rig3d-emotion-${emo}`}
+                      onClick={() => handleSelectEmotion(emo)}
+                      className={`min-h-[30px] rounded-lg px-2 py-1 text-xs font-medium border transition-colors ${
+                        isActive
+                          ? 'bg-ink-brass text-desk-bg border-ink-brass font-bold'
+                          : 'bg-desk-well text-desk-text border-desk-border hover:border-ink-brass'
+                      }`}
+                    >
+                      {t(EMOTION_LABEL_KEYS[emo])}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  data-testid="rig3d-speech-input"
+                  value={speechText}
+                  onChange={(e) => setSpeechText(e.target.value)}
+                  placeholder={t('rig3dSpeechPlaceholder')}
+                  className="flex-1 min-w-0 min-h-[34px] rounded-xl bg-desk-well border border-desk-border px-2.5 py-1 text-xs text-desk-text focus:outline-none focus:border-ink-brass"
+                />
+                <KeycapButton
+                  variant={speechPlaying ? 'brass' : 'graphite'}
+                  size="sm"
+                  data-testid="rig3d-speech-toggle-btn"
+                  onClick={handleToggleSpeechPreview}
+                >
+                  {speechPlaying ? t('rig3dSpeechStopBtn') : t('rig3dSpeechPlayBtn')}
+                </KeycapButton>
+              </div>
             </div>
 
             {/* TMJ Jaw Slider */}

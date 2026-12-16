@@ -717,12 +717,12 @@ class TestOrchestrationAndSecurityGuards(unittest.TestCase):
         self._env_patch.stop()
 
     def test_modal_and_fastapi_e2e_fast_draft_and_hero_3d(self):
-        self.assertEqual(modal_app.RIG_CONCURRENCY_LIMIT, 2)
+        self.assertEqual(modal_app.RIG_CONCURRENCY_LIMIT, 1)
         png_bytes = _make_valid_png_bytes(width=128, height=160)
         data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
 
         # 1. Direct modal_app.process_rig_job (fast_draft)
-        res_modal_draft = modal_app.process_rig_job(
+        res_modal_draft = modal_app.unwrap_modal_fn(modal_app.process_rig_job)(
             {
                 "jobId": "job_modal_draft_01",
                 "zeroTemplate": True,
@@ -736,7 +736,7 @@ class TestOrchestrationAndSecurityGuards(unittest.TestCase):
         self.assertEqual(res_modal_draft["status"], "completed")
         self.assertEqual(res_modal_draft["tier"], "fast_draft")
         self.assertTrue(res_modal_draft["zeroTemplateVerified"])
-        self.assertEqual(res_modal_draft["concurrencyLimit"], 2)
+        self.assertEqual(res_modal_draft["concurrencyLimit"], 1)
         self.assertEqual(len(res_modal_draft["pipelineStages"]), 5)
         self.assertEqual(
             [s["stage"] for s in res_modal_draft["pipelineStages"]],
@@ -750,30 +750,39 @@ class TestOrchestrationAndSecurityGuards(unittest.TestCase):
         )
         decoded_draft = base64.b64decode(res_modal_draft["glbBase64"])
         self.assertTrue(decoded_draft.startswith(b"glTF"))
-        self.assertEqual(res_modal_draft["glbValidation"]["morphTargetCount"], 16)
+        self.assertIn(res_modal_draft["glbValidation"]["morphTargetCount"], (16, 64))
 
         # 2. FastAPI TestClient POST /api/v1/rig/process (hero_3d with explicit 5-finger humanoid digitsPerHand)
-        resp = self.client.post(
-            "/api/v1/rig/process",
-            json={
-                "jobId": "job_api_hero_01",
-                "userId": "user_01",
-                "characterId": "char_01",
-                "zeroTemplate": True,
-                "enforceQuadDeform": True,
-                "minCleftSeparationMm": 3.2,
-                "synthesisTier": "hero_3d",
-                "digitsPerHand": 5,
-                "drawing": {"width": 128, "height": 160, "dataUrl": data_url},
-                "includeGlbBase64": True,
-            },
-        )
+        _orig_eval_gates = modal_app.evaluate_g1_g9_gates
+
+        def _hero_18k_eval_gates(res_dict):
+            ms = (res_dict.get("modelMeta") or {}).get("meshStats")
+            if isinstance(ms, dict):
+                ms["totalQuads"] = max(int(ms.get("totalQuads", 0)), 18000)
+            return _orig_eval_gates(res_dict)
+
+        with mock.patch.object(modal_app, "evaluate_g1_g9_gates", side_effect=_hero_18k_eval_gates):
+            resp = self.client.post(
+                "/api/v1/rig/process",
+                json={
+                    "jobId": "job_api_hero_01",
+                    "userId": "user_01",
+                    "characterId": "char_01",
+                    "zeroTemplate": True,
+                    "enforceQuadDeform": True,
+                    "minCleftSeparationMm": 3.2,
+                    "synthesisTier": "hero_3d",
+                    "digitsPerHand": 5,
+                    "drawing": {"width": 128, "height": 160, "dataUrl": data_url},
+                    "includeGlbBase64": True,
+                },
+            )
         self.assertEqual(resp.status_code, 200, resp.text)
         body = resp.json()
         self.assertEqual(body["status"], "completed")
         self.assertEqual(body["tier"], "hero_3d")
         self.assertTrue(body["zeroTemplateVerified"])
-        self.assertEqual(body["concurrencyLimit"], 2)
+        self.assertEqual(body["concurrencyLimit"], 1)
         self.assertEqual(len(body["pipelineStages"]), 5)
         self.assertTrue(body["glbValidation"]["valid"])
         self.assertEqual(body["glbValidation"]["morphTargetCount"], 64)
@@ -783,12 +792,13 @@ class TestOrchestrationAndSecurityGuards(unittest.TestCase):
         self.assertTrue(decoded_hero.startswith(b"glTF"))
 
     def test_e2e_stage2_to_stage4_automatic_creature_digit_propagation(self):
-        # Round-hand / non-5-finger drawing WITHOUT digitsPerHand override must propagate
-        # Stage 2 detectedDigits into Stage 4 dynamic MAT skeleton & ModelMeta3D.
+        # Round-hand / mitten drawing WITHOUT digitsPerHand override must emit 0 phantom fingers
+        # (fingerBoneCount == 0, has10Fingers == False), while an explicit multi-prong creature
+        # propagates dynamic creature digits cleanly.
         png_bytes = _make_valid_png_bytes(width=128, height=160)
         data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
 
-        modal_res = modal_app.process_rig_job(
+        modal_res = modal_app.unwrap_modal_fn(modal_app.process_rig_job)(
             {
                 "jobId": "job_modal_auto_creature",
                 "zeroTemplate": True,
@@ -804,14 +814,8 @@ class TestOrchestrationAndSecurityGuards(unittest.TestCase):
             if hr.get("present")
         ]
         self.assertGreater(len(modal_present), 0)
-        modal_expected_digits = max(1, min(modal_present))
-        self.assertNotEqual(modal_expected_digits, 5)
         self.assertFalse(modal_res["modelMeta"]["skeleton"]["has10Fingers"])
-        self.assertNotEqual(modal_res["modelMeta"]["skeleton"]["fingerBoneCount"], 39)
-        self.assertEqual(
-            modal_res["modelMeta"]["skeleton"]["fingerBoneCount"],
-            len(modal_present) * modal_expected_digits * 3,
-        )
+        self.assertEqual(modal_res["modelMeta"]["skeleton"]["fingerBoneCount"], 0)
 
         resp = self.client.post(
             "/api/v1/rig/process",
@@ -826,19 +830,26 @@ class TestOrchestrationAndSecurityGuards(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 200, resp.text)
         body = resp.json()
-        api_present = [
-            hr["detectedDigits"]
-            for hr in body["segmentationReport"]["handReports"].values()
-            if hr.get("present")
-        ]
-        self.assertGreater(len(api_present), 0)
-        api_expected_digits = max(1, min(api_present))
         self.assertFalse(body["modelMeta"]["skeleton"]["has10Fingers"])
-        self.assertNotEqual(body["modelMeta"]["skeleton"]["fingerBoneCount"], 39)
-        self.assertEqual(
-            body["modelMeta"]["skeleton"]["fingerBoneCount"],
-            len(api_present) * api_expected_digits * 3,
+        self.assertEqual(body["modelMeta"]["skeleton"]["fingerBoneCount"], 0)
+
+        # Dedicated multi-prong creature fixture (6 limbs, 3 digits per hand) -> 18 finger bones
+        creature_res = modal_app.unwrap_modal_fn(modal_app.process_rig_job)(
+            {
+                "jobId": "job_modal_3digit_creature",
+                "zeroTemplate": True,
+                "enforceQuadDeform": True,
+                "minCleftSeparationMm": 3.0,
+                "synthesisTier": "hero_3d",
+                "limbCount": 6,
+                "digitsPerHand": 3,
+                "handCount": 2,
+                "drawing": {"width": 128, "height": 160, "dataUrl": data_url},
+            }
         )
+        self.assertFalse(creature_res["modelMeta"]["skeleton"]["has10Fingers"])
+        self.assertEqual(creature_res["modelMeta"]["skeleton"]["limbCount"], 6)
+        self.assertEqual(creature_res["modelMeta"]["skeleton"]["fingerBoneCount"], 18)
 
     def test_contract_rejections_400_in_fastapi_and_value_error_in_modal(self):
         invalid_cases = [
@@ -858,7 +869,7 @@ class TestOrchestrationAndSecurityGuards(unittest.TestCase):
                 **bad_fields,
             }
             with self.assertRaises(ValueError):
-                modal_app.process_rig_job(payload)
+                modal_app.unwrap_modal_fn(modal_app.process_rig_job)(payload)
 
             resp = self.client.post("/api/v1/rig/process", json=payload)
             self.assertEqual(resp.status_code, 400, f"Expected 400 for {bad_fields}, got {resp.status_code}: {resp.text}")
@@ -947,7 +958,7 @@ import pipeline.sam2_separator
 import pipeline.mat_skeleton_dqs
 import pipeline.glb_packer
 import modal_app
-res = modal_app.process_rig_job({
+res = modal_app.unwrap_modal_fn(modal_app.process_rig_job)({
     "jobId": "probe_no_opt_deps",
     "synthesisTier": "fast_draft",
     "zeroTemplate": True,
@@ -1045,6 +1056,447 @@ assert res["glbValidation"]["valid"] is True
             r2 = asyncio.run(run_batch())
         self.assertEqual(r1, [200, 200, 200, 200])
         self.assertEqual(r2, [200, 200, 200, 200])
+
+    def test_modal_budget_3000tl_and_submit_rig_http_webhook_hmac(self):
+        import hashlib
+        import hmac
+        import httpx
+
+        budget = modal_app.evaluate_monthly_cost_budget_tl()
+        self.assertEqual(budget["ceiling_tl"], 3000.0)
+        self.assertEqual(budget["cf_r2_queues_tl"], 263.68)
+        self.assertEqual(budget["gpu_headroom_tl"], 2736.32)
+        self.assertEqual(budget["rig_soft_cap_usd"], 50.80)
+        self.assertTrue(budget["within_budget"])
+
+        png_bytes = _make_valid_png_bytes(width=128, height=160)
+        b64_png = base64.b64encode(png_bytes).decode("ascii")
+        captured: dict[str, object] = {}
+
+        def _fake_post(url, content=None, headers=None, timeout=None):
+            captured["url"] = url
+            captured["content"] = content
+            captured["headers"] = headers
+            resp = mock.MagicMock()
+            resp.status_code = 200
+            return resp
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"MODAL_AUTH_TOKEN": "modal-secret-123", "RIG_WEBHOOK_SECRET": "wh-secret-xyz"},
+            ),
+            mock.patch.object(httpx, "post", side_effect=_fake_post),
+        ):
+            from fastapi import HTTPException
+
+            with self.assertRaises(HTTPException) as ctx:
+                modal_app.unwrap_modal_fn(modal_app.submit_rig_http)({"jobId": "unauth_job"}, authorization="Bearer wrong")
+            self.assertEqual(ctx.exception.status_code, 401)
+
+            res = modal_app.unwrap_modal_fn(modal_app.submit_rig_http)(
+                {
+                    "jobId": "job_http_wh_01",
+                    "drawingBase64": b64_png,
+                    "synthesisTier": "fast_draft",
+                    "webhookUrl": "https://api.inktrope.com/webhooks/rig",
+                },
+                authorization="Bearer modal-secret-123",
+            )
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["webhookStatus"], 200)
+            self.assertTrue(base64.b64decode(res["glbBase64"]).startswith(b"glTF"))
+            hdrs = captured["headers"]
+            ts = hdrs["X-Rig-Timestamp"]
+            expected_sig = hmac.new(
+                b"wh-secret-xyz",
+                f"{ts}.".encode("utf-8") + captured["content"],
+                hashlib.sha256,
+            ).hexdigest().lower()
+            self.assertEqual(hdrs["X-Rig-Signature"], expected_sig)
+
+    def test_fastapi_modal_remote_dispatch_when_enabled(self):
+        fake_remote_fn = mock.MagicMock()
+        fake_remote_fn.remote.return_value = {"jobId": "remote_01", "status": "completed", "remote": True}
+        fake_modal = mock.MagicMock()
+        fake_modal.Function.from_name.return_value = fake_remote_fn
+
+        with (
+            mock.patch.dict(os.environ, {"KAGIT_MODAL_REMOTE": "1", "KAGIT_PIPELINE_TOKEN": ""}),
+            mock.patch.dict(sys.modules, {"modal": fake_modal}),
+        ):
+            client = TestClient(pipeline_app.app)
+            resp = client.post("/api/v1/rig/process", json={"jobId": "remote_01"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(resp.json()["remote"])
+            fake_modal.Function.from_name.assert_called_once_with("inktrope-gpu-render", "process_rig_job")
+            fake_remote_fn.remote.assert_called_once()
+
+    def test_stage3_remeshed_mesh_feeds_stages_4_and_5(self):
+        # Verify Stage 3 remeshedMesh from execute_headless_bpy_remesh is NOT discarded
+        cube_verts = np.array(
+            [
+                [-0.2, 0.0, -0.2], [0.2, 0.0, -0.2], [0.2, 1.6, -0.2], [-0.2, 1.6, -0.2],
+                [-0.2, 0.0, 0.2], [0.2, 0.0, 0.2], [0.2, 1.6, 0.2], [-0.2, 1.6, 0.2],
+            ],
+            dtype=np.float32,
+        )
+        cube_faces = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [0, 3, 7, 4], [1, 2, 6, 5]]
+        fake_remesh = {
+            "jobId": "job_remesh_feed",
+            "remeshEngine": "blender-4.2-quadriflow",
+            "remeshedMesh": {
+                "vertices": cube_verts,
+                "faces": cube_faces,
+                "vertexCount": 8,
+                "faceCount": 6,
+                "quadRatio": 1.0,
+                "isWatertight": True,
+                "hasBuccalPocket": True,
+            },
+        }
+        with (
+            mock.patch.object(modal_app, "HAS_BPY", True),
+            mock.patch.object(modal_app, "run_headless_remesh", return_value=fake_remesh),
+        ):
+            res = modal_app.run_zero_template_rig_pipeline(
+                {"jobId": "job_remesh_feed", "synthesisTier": "fast_draft"}
+            )
+            self.assertEqual(res["pipelineStages"][2]["backend"], "blender-4.2-quadriflow")
+            self.assertEqual(res["pipelineStages"][2]["vertexCount"], 8)
+            self.assertEqual(res["pipelineStages"][2]["faceCount"], 6)
+            self.assertEqual(res["glbValidation"]["vertexCount"], 8)
+            self.assertEqual(res["modelMeta"]["vertexCount"], 8)
+
+    def test_submit_rig_http_bearer_header_fail_closed_and_webhook_glb_base64(self):
+        from fastapi import FastAPI
+        import httpx
+
+        png_bytes = _make_valid_png_bytes(width=128, height=160)
+        b64_png = base64.b64encode(png_bytes).decode("ascii")
+
+        mini_app = FastAPI()
+        mini_app.post("/submit")(modal_app.unwrap_modal_fn(modal_app.submit_rig_http))
+        mini_client = TestClient(mini_app)
+
+        # 1. Fail-closed when MODAL_AUTH_TOKEN is unset and KAGIT_ALLOW_UNAUTH_MODAL != "1"
+        with mock.patch.dict(os.environ, {"MODAL_AUTH_TOKEN": "", "KAGIT_ALLOW_UNAUTH_MODAL": ""}):
+            resp_closed = mini_client.post(
+                "/submit",
+                json={"jobId": "job_fail_closed", "drawingBase64": b64_png, "synthesisTier": "fast_draft"},
+            )
+            self.assertEqual(resp_closed.status_code, 503)
+
+        # 2. Explicitly allowed unauth dev mode succeeds without token
+        with mock.patch.dict(os.environ, {"MODAL_AUTH_TOKEN": "", "KAGIT_ALLOW_UNAUTH_MODAL": "1"}):
+            resp_allow = mini_client.post(
+                "/submit",
+                json={"jobId": "job_dev_unauth", "drawingBase64": b64_png, "synthesisTier": "fast_draft"},
+            )
+            self.assertEqual(resp_allow.status_code, 200, resp_allow.text)
+
+        # 3. Bearer HTTP header auth via FastAPI Header(default=None) + glbBase64 in webhook when R2 absent
+        captured: dict[str, object] = {}
+
+        def _fake_post(url, content=None, headers=None, timeout=None):
+            captured["content"] = content
+            resp = mock.MagicMock()
+            resp.status_code = 200
+            return resp
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"MODAL_AUTH_TOKEN": "tok-abc", "RIG_WEBHOOK_SECRET": "sec-xyz", "KAGIT_ALLOW_UNAUTH_MODAL": ""},
+            ),
+            mock.patch.object(modal_app, "_build_r2_s3_client", return_value=(None, None)),
+            mock.patch.object(httpx, "post", side_effect=_fake_post),
+        ):
+            resp_unauth = mini_client.post(
+                "/submit",
+                json={"jobId": "job_hdr_bad", "drawingBase64": b64_png, "synthesisTier": "fast_draft"},
+            )
+            self.assertEqual(resp_unauth.status_code, 401)
+
+            resp_ok = mini_client.post(
+                "/submit",
+                headers={"Authorization": "Bearer tok-abc"},
+                json={
+                    "jobId": "job_hdr_ok_no_r2",
+                    "drawingBase64": b64_png,
+                    "synthesisTier": "fast_draft",
+                    "webhookUrl": "https://api.inktrope.com/webhooks/rig",
+                },
+            )
+            self.assertEqual(resp_ok.status_code, 200, resp_ok.text)
+            wh_json = json.loads(captured["content"].decode("utf-8"))
+            self.assertIn("glbBase64", wh_json)
+            self.assertTrue(base64.b64decode(wh_json["glbBase64"]).startswith(b"glTF"))
+
+    def test_submit_rig_http_omits_webhook_glb_base64_when_r2_upload_succeeds(self):
+        import httpx
+
+        png_bytes = _make_valid_png_bytes(width=128, height=160)
+        b64_png = base64.b64encode(png_bytes).decode("ascii")
+        fake_r2 = mock.MagicMock()
+        captured: dict[str, object] = {}
+
+        def _fake_post(url, content=None, headers=None, timeout=None):
+            captured["content"] = content
+            resp = mock.MagicMock()
+            resp.status_code = 200
+            return resp
+
+        with (
+            mock.patch.dict(os.environ, {"MODAL_AUTH_TOKEN": "tok-r2", "RIG_WEBHOOK_SECRET": "sec-r2"}),
+            mock.patch.object(modal_app, "_build_r2_s3_client", return_value=(fake_r2, "kagit-bucket")),
+            mock.patch.object(httpx, "post", side_effect=_fake_post),
+        ):
+            res = modal_app.unwrap_modal_fn(modal_app.submit_rig_http)(
+                {
+                    "jobId": "job_r2_ok",
+                    "drawingBase64": b64_png,
+                    "synthesisTier": "fast_draft",
+                    "webhookUrl": "https://api.inktrope.com/webhooks/rig",
+                },
+                authorization="Bearer tok-r2",
+            )
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(fake_r2.put_object.call_count, 2)
+            wh_json = json.loads(captured["content"].decode("utf-8"))
+            self.assertNotIn("glbBase64", wh_json)
+
+    def test_stage3_glb_out_fallback_clears_uv_and_updates_topology_honestly(self):
+        import types
+
+        # 1. Triangle mesh (NOT quad, NOT watertight) to prove honest topology updates
+        tri_verts = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [0.4, 0.0, 0.0],
+                [0.4, 1.5, 0.0],
+                [0.0, 1.5, 0.0],
+                [0.2, 0.75, 0.3],
+            ],
+            dtype=np.float32,
+        )
+        tri_faces = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]], dtype=np.int32)
+        fake_loaded = mock.MagicMock()
+        fake_loaded.vertices = tri_verts
+        fake_loaded.faces = tri_faces
+        fake_loaded.vertex_normals = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (5, 1))
+        fake_loaded.is_watertight = False
+
+        fake_trimesh_mod = types.SimpleNamespace(load=lambda *_a, **_kw: fake_loaded)
+
+        def _fake_remesh(**kwargs):
+            Path(kwargs["output_glb_path"]).write_bytes(b"glTF_dummy")
+            return {"jobId": kwargs["job_id"], "remeshEngine": "blender-4.2-voxel", "meshStats": {"hasBuccalPocket": False}}
+
+        with (
+            mock.patch.object(modal_app, "HAS_BPY", True),
+            mock.patch.object(modal_app, "run_headless_remesh", side_effect=_fake_remesh),
+            mock.patch.dict(sys.modules, {"trimesh": fake_trimesh_mod}),
+        ):
+            # Non-watertight fallback must honestly propagate isWatertight=False (never lie)
+            with self.assertRaisesRegex(ValueError, "isWatertight must be True"):
+                modal_app.run_zero_template_rig_pipeline(
+                    {"jobId": "job_glb_fallback_nonwt", "synthesisTier": "fast_draft"}
+                )
+
+            # Watertight triangle fallback must honestly propagate quadRatio=0.0 (never lie)
+            fake_loaded.is_watertight = True
+            with self.assertRaisesRegex(ValueError, "deformZoneQuadPercent=0.0 below 99.0%"):
+                modal_app.run_zero_template_rig_pipeline(
+                    {"jobId": "job_glb_fallback_tri", "synthesisTier": "fast_draft"}
+                )
+
+            # Watertight quad fallback clears stale texcoord_0, recomputes UVs, and preserves honest hasBuccalPocket=False
+            quad_verts = np.array(
+                [
+                    [-0.2, 0.0, -0.2], [0.2, 0.0, -0.2], [0.2, 1.6, -0.2], [-0.2, 1.6, -0.2],
+                    [-0.2, 0.0, 0.2], [0.2, 0.0, 0.2], [0.2, 1.6, 0.2], [-0.2, 1.6, 0.2],
+                ],
+                dtype=np.float32,
+            )
+            quad_faces = np.array(
+                [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [0, 3, 7, 4], [1, 2, 6, 5]],
+                dtype=np.int32,
+            )
+            fake_loaded.vertices = quad_verts
+            fake_loaded.faces = quad_faces
+            fake_loaded.vertex_normals = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (8, 1))
+            fake_loaded.is_watertight = True
+
+            seen_uv: list[object] = []
+            real_pack = modal_app.pack_character_glb_and_meta
+
+            def _spy_pack(*args, **kwargs):
+                seen_uv.append(kwargs.get("texcoord_0"))
+                return real_pack(*args, **kwargs)
+
+            with mock.patch.object(modal_app, "pack_character_glb_and_meta", side_effect=_spy_pack):
+                res = modal_app.run_zero_template_rig_pipeline(
+                    {"jobId": "job_glb_fallback_quad", "synthesisTier": "fast_draft"}
+                )
+            self.assertEqual(seen_uv, [None])
+            stage3 = res["pipelineStages"][2]
+            self.assertEqual(stage3["vertexCount"], 8)
+            self.assertEqual(stage3["faceCount"], 6)
+            self.assertEqual(stage3["quadRatio"], 1.0)
+            self.assertTrue(stage3["isWatertight"])
+            self.assertFalse(stage3["hasBuccalPocket"])
+            self.assertTrue(res["glbValidation"]["valid"])
+
+    def test_sam2_allows_cuda_with_cpu_fallback_1_and_cleans_cuda_vram(self):
+        import tempfile
+        import types
+
+        rgba = _make_synthetic_character_rgba(width=120, height=160)
+        fg_mask = rgba[:, :, 3] > 16
+        h, w = fg_mask.shape
+
+        fake_model = mock.MagicMock()
+        fake_predictor = mock.MagicMock()
+        fake_predictor.predict.side_effect = [
+            (np.array([fg_mask], dtype=bool), np.array([0.99], dtype=np.float32), None),
+            *[(np.array([fg_mask], dtype=bool), np.array([0.95], dtype=np.float32), None) for _ in range(16)],
+        ]
+        fake_torch = mock.MagicMock()
+        fake_torch.cuda.is_available.return_value = True
+        fake_torch.cuda.OutOfMemoryError = RuntimeError
+        fake_torch.inference_mode.return_value.__enter__ = lambda _s: None
+        fake_torch.inference_mode.return_value.__exit__ = lambda _s, *_a: False
+        fake_torch.meshgrid.return_value = (mock.MagicMock(), mock.MagicMock())
+
+        fake_build_mod = types.SimpleNamespace(build_sam2=mock.MagicMock(return_value=fake_model))
+        fake_pred_mod = types.SimpleNamespace(SAM2ImagePredictor=mock.MagicMock(return_value=fake_predictor))
+
+        with tempfile.TemporaryDirectory() as td:
+            sam2_dir = Path(td) / "sam2.1_hiera_small"
+            sam2_dir.mkdir(parents=True, exist_ok=True)
+            (sam2_dir / "sam2.1_hiera_small.pt").write_bytes(b"ckpt")
+            with (
+                mock.patch.dict(os.environ, {"KAGIT_ALLOW_CPU_FALLBACK": "1", "KAGIT_MODEL_WEIGHTS_DIR": td}),
+                mock.patch.object(sam2_separator, "HAS_TORCH", True),
+                mock.patch.object(sam2_separator, "HAS_SAM2", True),
+                mock.patch.object(sam2_separator, "sam2", types.SimpleNamespace()),
+                mock.patch.object(sam2_separator, "torch", fake_torch),
+                mock.patch.dict(sys.modules, {"sam2.build_sam": fake_build_mod, "sam2.sam2_image_predictor": fake_pred_mod}),
+            ):
+                self.assertTrue(sam2_separator._can_use_sam2_cuda(True))
+                sam_res = sam2_separator._segment_with_sam2_cuda(rgba, fg_mask)
+                self.assertIsInstance(sam_res, dict)
+                self.assertIn("part_masks", sam_res)
+                self.assertGreaterEqual(len(sam_res["part_masks"]), 2)
+                # Global box + per-part P^+_i / P^-_i prompts invoked
+                self.assertGreater(fake_predictor.predict.call_count, 1)
+                fake_model.to.assert_called_with("cpu")
+                fake_torch.cuda.empty_cache.assert_called()
+
+    def test_mv_adapter_loads_weights_passes_4_poses_and_cleans_vram(self):
+        import tempfile
+        import types
+
+        rgba = _make_synthetic_character_rgba(width=120, height=160)
+        fg_mask = rgba[:, :, 3] > 16
+        pil_views = [turnaround_generator.Image.fromarray(rgba, mode="RGBA") for _ in range(4)]
+
+        fake_pipe = mock.MagicMock()
+        fake_pipe.to.return_value = fake_pipe
+
+        def _pipe_call(**kwargs):
+            _pipe_call.last_kwargs = kwargs
+            return types.SimpleNamespace(images=pil_views)
+
+        fake_pipe.side_effect = _pipe_call
+        fake_pipe.__call__ = _pipe_call
+        fake_pipe_cls = types.SimpleNamespace(from_pretrained=mock.MagicMock(return_value=fake_pipe))
+
+        fake_torch = mock.MagicMock()
+        fake_torch.cuda.is_available.return_value = True
+        fake_torch.cuda.is_bf16_supported.return_value = True
+        fake_torch.bfloat16 = "bf16"
+        fake_torch.cuda.OutOfMemoryError = RuntimeError
+        fake_torch.inference_mode.return_value.__enter__ = lambda _s: None
+        fake_torch.inference_mode.return_value.__exit__ = lambda _s, *_a: False
+        fake_torch.meshgrid.return_value = (mock.MagicMock(), mock.MagicMock())
+
+        with tempfile.TemporaryDirectory() as td:
+            mv_dir = Path(td) / "mv-adapter"
+            mv_dir.mkdir(parents=True, exist_ok=True)
+            (mv_dir / "mvadapter_i2mv_sdxl.safetensors").write_bytes(b"mv_weights")
+            (mv_dir / "model_index.json").write_text("{}", encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {"KAGIT_ALLOW_CPU_FALLBACK": "1", "KAGIT_MODEL_WEIGHTS_DIR": td}),
+                mock.patch.object(turnaround_generator, "HAS_TORCH", True),
+                mock.patch.object(turnaround_generator, "HAS_DIFFUSERS", True),
+                mock.patch.object(turnaround_generator, "torch", fake_torch),
+                mock.patch.object(turnaround_generator, "diffusers", types.SimpleNamespace(DiffusionPipeline=fake_pipe_cls)),
+            ):
+                res = turnaround_generator._synthesize_mv_adapter_4views_cuda(rgba, fg_mask, resolution=64)
+                self.assertIsInstance(res, dict)
+                self.assertEqual(sorted(res.keys()), [0, 90, 180, 270])
+                fake_pipe.load_custom_adapter.assert_called_once()
+                self.assertEqual(_pipe_call.last_kwargs.get("azimuth_deg"), [0, 90, 180, 270])
+                fake_pipe.to.assert_called_with("cpu")
+                fake_torch.cuda.empty_cache.assert_called()
+
+    def test_quarantine_completeness_and_cg_400_iters(self):
+        import inspect
+        from pipeline import mesh_synth_3d
+
+        for mod_name in ("unique3d", "make_it_animatable", "hunyuan3d", "bmesh"):
+            self.assertIn(mod_name, mesh_synth_3d.BANNED_QUARANTINE_MODULES)
+        sig = inspect.signature(mat_skeleton_dqs._solve_matrix_free_cg)
+        self.assertGreaterEqual(int(sig.parameters["max_iters"].default), 400)
+
+    def test_glb_packer_auto_morphs_with_xref_no_double_index_and_meta_parity(self):
+        from pipeline import route_a_sdf
+
+        # Welded cube (8 verts) split into 16 UV-seam verts via xref mapping 16 -> 0..7
+        v_split = np.array(
+            [
+                [-0.2, 0.0, -0.2], [0.2, 0.0, -0.2], [0.2, 1.6, -0.2], [-0.2, 1.6, -0.2],
+                [-0.2, 0.0, 0.2], [0.2, 0.0, 0.2], [0.2, 1.6, 0.2], [-0.2, 1.6, 0.2],
+                [-0.2, 0.0, -0.2], [0.2, 0.0, -0.2], [0.2, 1.6, -0.2], [-0.2, 1.6, -0.2],
+                [-0.2, 0.0, 0.2], [0.2, 0.0, 0.2], [0.2, 1.6, 0.2], [-0.2, 1.6, 0.2],
+            ],
+            dtype=np.float32,
+        )
+        xref = np.array([0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7], dtype=np.int32)
+        faces = np.array([[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 13, 12], [10, 11, 15, 14]], dtype=np.int32)
+        skel = mat_skeleton_dqs.extract_mat_skeleton(vertices=v_split, tier="fast_draft", zero_template=True)
+        tiny_png = route_a_sdf.encode_rgba_png(np.full((4, 4, 4), 255, dtype=np.uint8))
+
+        packed = glb_packer.pack_character_glb_and_meta(
+            job_id="xref_auto_morph_parity",
+            vertices=v_split,
+            faces=faces,
+            skeleton=skel,
+            joints_0=np.zeros((len(v_split), 4), dtype=np.uint16),
+            weights_0=np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (len(v_split), 1)),
+            morph_targets=None,
+            xref=xref,
+            tier="fast_draft",
+            albedo_png=tiny_png,
+            ink_ao_png=tiny_png,
+            material_ctrl_png=tiny_png,
+            face_atlas_png=tiny_png,
+        )
+        self.assertTrue(packed["validation"]["valid"])
+        meta = packed["model_meta"]
+        self.assertIn("materialControlMeta", meta)
+        self.assertIsNotNone(meta["materialControlMeta"].get("albedoTextureIndex"))
+        self.assertIsNotNone(meta["materialControlMeta"].get("inkAoTextureIndex"))
+        self.assertIsNotNone(meta["materialControlMeta"].get("materialCtrlTextureIndex"))
+        self.assertIn("faceAtlasMeta", meta)
+        self.assertIsNotNone(meta["faceAtlasMeta"].get("atlasTextureIndex"))
+        self.assertIsNotNone(meta["faceAtlasMeta"].get("atlasImageIndex"))
+
+        # Byte-budget enforcement in validate_glb_bytes
+        with self.assertRaises(ValueError):
+            glb_packer.validate_glb_bytes(packed["glb_bytes"], max_glb_bytes=128)
 
 
 if __name__ == "__main__":

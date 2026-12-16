@@ -1,30 +1,123 @@
 """
-2.5D Amodal Character Decomposer:
-- Production Cloud GPU path: Pluggable SAM-2 + Depth-Anything-v2 + ControlNet Amodal Inpainter
-- Built-in Zero-Weight Local CV path: Foreground keying, anatomical multi-part cutouts with
-  overlap-cap amodal shoulder completion, chamfer distance-transform Depth Map & Sobel Normal Map!
+KÂĞIT 2.5D & 3D Part-Aware Character Decomposer:
+- 2.5D Local CV path: Foreground keying, anatomical multi-part cutouts with
+  overlap-cap amodal shoulder completion, chamfer distance-transform Depth Map & Sobel Normal Map.
+- 3D Part-Aware Synthesis Bridge: Whole-core + overlay-only decomposition (`PartAware3DInput`),
+  commercial-safe MV-Adapter + TripoSG / TRELLIS.2 + UniRig Route C orchestration returning
+  `PartAware3DOutput`.
+
+All optional dependencies (`torch`, `PIL`, `trimesh`, `scipy`, `sam2`, `bpy`, `cv2`) are safely guarded.
 """
 
 from __future__ import annotations
 
 from collections import deque
 import base64
+import gc
 import io
 import os
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw
 
-from .mp4_transcoder import find_ffmpeg_binary
-from .style_dna import extract_style_dna
+HAS_NUMPY = True
+
+try:
+    import torch  # type: ignore
+
+    HAS_TORCH = True
+except ImportError:
+    torch = None
+    HAS_TORCH = False
+
+try:
+    import sam2  # type: ignore
+
+    HAS_SAM2 = True
+except ImportError:
+    sam2 = None
+    HAS_SAM2 = False
+
+try:
+    import bpy  # type: ignore
+    import bmesh  # type: ignore
+
+    HAS_BPY = True
+except ImportError:
+    bpy = None
+    bmesh = None
+    HAS_BPY = False
+
+try:
+    import trimesh  # type: ignore
+
+    HAS_TRIMESH = True
+except ImportError:
+    trimesh = None
+    HAS_TRIMESH = False
+
+try:
+    import scipy  # type: ignore
+    import scipy.ndimage  # type: ignore
+
+    HAS_SCIPY = True
+except ImportError:
+    scipy = None
+    HAS_SCIPY = False
+
+try:
+    from PIL import Image, ImageDraw  # type: ignore
+
+    HAS_PIL = True
+except ImportError:
+    Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+    HAS_PIL = False
 
 try:
     import cv2  # type: ignore
 
     HAS_CV2 = True
 except ImportError:
+    cv2 = None
     HAS_CV2 = False
+
+try:
+    from .mp4_transcoder import find_ffmpeg_binary
+except ImportError:
+    def find_ffmpeg_binary() -> str | None:  # type: ignore[misc]
+        return None
+
+try:
+    from .style_dna import extract_style_dna
+except ImportError:
+    def extract_style_dna(_image: Any) -> dict[str, Any]:  # type: ignore[misc]
+        return {
+            "palette": ["#2B2622", "#FAF6EC", "#4A5568"],
+            "inkColor": "#1C1917",
+            "accentColor": "#FAF6EC",
+            "warmTemp": 0.0,
+            "contrast": 0.5,
+            "lineWeightPx": 2.8,
+            "styleTag": "ink-watercolor",
+        }
+
+from .mesh_synth_3d import (
+    CORE_ATTACHED_PARTS,
+    PartAware3DInput,
+    PartAware3DOutput,
+    PartLayer2D,
+    assemble_whole_core_and_overlays,
+    assert_license_quarantine,
+    register_held_prop_k24,
+    run_unirig_route_c_skeleton,
+    synthesize_trellis2_shape,
+    synthesize_triposg_draft,
+)
+from .turnaround_generator import (
+    generate_mv_adapter_turnaround,
+    normalize_silhouette_input,
+)
 
 
 def _img_to_b64_png(img: Image.Image) -> str:
@@ -81,6 +174,8 @@ def _strip_light_paper_bg(img: Image.Image) -> Image.Image:
     from image borders so enclosed interior whites (shirts, eye sclera, highlights)
     are 100% preserved with zero hollowing.
     """
+    if not HAS_PIL or Image is None:
+        raise ImportError("Pillow (PIL) is required for _strip_light_paper_bg.")
     rgba = img.convert("RGBA")
     arr = np.asarray(rgba, dtype=np.uint8).copy()
     h, w, _ = arr.shape
@@ -187,6 +282,8 @@ def compute_depth_and_normal_maps(rgba: Image.Image) -> tuple[Image.Image, Image
     Computes cylindrical 2.5D Depth Map & Sobel RGB tangent-space Surface Normal Map
     with Voronoi nearest-feature exterior normal extrapolation across alpha=0 fringes.
     """
+    if not HAS_PIL or Image is None:
+        raise ImportError("Pillow (PIL) is required for compute_depth_and_normal_maps.")
     w, h = rgba.size
     scale = min(1.0, 256.0 / max(1, w))
     mw = max(32, int(round(w * scale)))
@@ -342,6 +439,8 @@ def decompose_character(image: Image.Image) -> dict[str, Any]:
     Decomposes a single drawing into 6 amodal articulated parts + Depth Map + Surface Normal Map + StyleDNA.
     Matches the KÂĞIT .kagit25d protocol 1:1.
     """
+    if not HAS_PIL or Image is None or ImageDraw is None:
+        raise ImportError("Pillow (PIL) is required for 2.5D decompose_character.")
     caps = detect_hardware_capabilities()
     clean = _strip_light_paper_bg(image)
     w, h = clean.size
@@ -448,3 +547,337 @@ def decompose_character(image: Image.Image) -> dict[str, Any]:
         "normal_png_b64": _img_to_b64_png(normal_img),
         "parts": parts_out,
     }
+
+
+def build_part_aware_3d_input(
+    image: Any = None,
+    *,
+    job_id: str = "job_default",
+    route: str = "route_b_cartoon",
+    segmentation_report: dict[str, Any] | None = None,
+    guided_views: dict[int, Any] | None = None,
+    guided_assist_applied: bool = False,
+) -> PartAware3DInput:
+    """
+    Constructs `PartAware3DInput` following the Whole-Core + Overlay-Only contract:
+      - Attached anatomical limbs (`head`, `torso_core`, `arm/sleeve/forearm/hand`, `leg/boot`)
+        remain unified in `character_body` (`core_deform`) to guarantee zero shoulder/ankle voids.
+      - Only occluding overlays & props (`hat_or_horns`, `held_prop_k`, `coat_tail_L/R`,
+        `cape_back`, `hair_lock_k`) are emitted as separate `PartLayer2D` entries.
+    """
+    rgba, fg = normalize_silhouette_input(image=image)
+    h, w = fg.shape
+    ys, xs = np.nonzero(fg)
+    x0, x1 = (int(xs.min()), int(xs.max())) if xs.size else (0, w - 1)
+    y0, y1 = (int(ys.min()), int(ys.max())) if ys.size else (0, h - 1)
+    bbox_norm = (
+        x0 / max(1.0, float(w)),
+        y0 / max(1.0, float(h)),
+        (x1 - x0 + 1) / max(1.0, float(w)),
+        (y1 - y0 + 1) / max(1.0, float(h)),
+    )
+
+    layers: list[PartLayer2D] = [
+        PartLayer2D(
+            part_id="character_body",
+            canonical_class="character_body",
+            parent_part_id=None,
+            rig_role="core_deform",
+            z_layer_rank=0,
+            raw_mask=fg,
+            inpainted_rgba=rgba,
+            bbox_norm_xywh=bbox_norm,
+            attach_bone_hint="Root",
+            depth_mean=0.5,
+            is_occluded=False,
+            occlusion_confidence=1.0,
+            thin_feature_flag=False,
+            cleft_clearance_mm=3.2,
+        )
+    ]
+
+    if isinstance(segmentation_report, dict):
+        raw_masks = segmentation_report.get("masks")
+        parts_meta = segmentation_report.get("parts")
+        if isinstance(raw_masks, dict):
+            z_rank = 1
+            for pid, pmask in raw_masks.items():
+                if pid in CORE_ATTACHED_PARTS:
+                    continue
+                pm_bool = np.asarray(pmask, dtype=bool)
+                if pm_bool.shape != fg.shape or int(np.count_nonzero(pm_bool)) < 16:
+                    continue
+                pys, pxs = np.nonzero(pm_bool)
+                px0, px1 = int(pxs.min()), int(pxs.max())
+                py0, py1 = int(pys.min()), int(pys.max())
+                pb_norm = (
+                    px0 / max(1.0, float(w)),
+                    py0 / max(1.0, float(h)),
+                    (px1 - px0 + 1) / max(1.0, float(w)),
+                    (py1 - py0 + 1) / max(1.0, float(h)),
+                )
+                crop_rgba = np.zeros_like(rgba)
+                crop_rgba[pm_bool] = rgba[pm_bool]
+                low = pid.lower()
+                if "hat" in low or "horn" in low:
+                    rig_role = "rigid_headgear"
+                    bone_hint = "Head"
+                    parent_id = "head"
+                elif "prop" in low or "cane" in low or "wand" in low or "staff" in low:
+                    rig_role = "rigid_prop"
+                    bone_hint = "Hand_L"
+                    parent_id = "hand_l"
+                elif "hair" in low:
+                    rig_role = "secondary_hair"
+                    bone_hint = "Head"
+                    parent_id = "head"
+                else:
+                    rig_role = "secondary_cloth"
+                    bone_hint = "Root"
+                    parent_id = "torso_core"
+
+                p_meta = parts_meta.get(pid, {}) if isinstance(parts_meta, dict) else {}
+                layers.append(
+                    PartLayer2D(
+                        part_id=pid,
+                        canonical_class=pid,
+                        parent_part_id=parent_id,
+                        rig_role=rig_role,
+                        z_layer_rank=z_rank,
+                        raw_mask=pm_bool,
+                        inpainted_rgba=crop_rgba,
+                        bbox_norm_xywh=pb_norm,
+                        attach_bone_hint=bone_hint,
+                        depth_mean=float(p_meta.get("depthMean", 0.55)),
+                        is_occluded=bool(p_meta.get("isOccluded", False)),
+                        occlusion_confidence=float(p_meta.get("occlusionConfidence", 0.9)),
+                        thin_feature_flag=bool("horn" in low or "brim" in low or "cane" in low),
+                        cleft_clearance_mm=3.2,
+                    )
+                )
+                z_rank += 1
+
+    return PartAware3DInput(
+        job_id=job_id,
+        route=route,
+        composite_fg_rgba=rgba,
+        part_layers=layers,
+        cleft_enforcement_mm={"min_cleft_mm": 3.2},
+        hand_style={},
+        occlusion_ambiguity_score=0.0,
+        guided_assist_applied=guided_assist_applied,
+        guided_views=guided_views,
+    )
+
+
+def _is_cuda_oom_error(exc: BaseException) -> bool:
+    if HAS_TORCH and torch is not None:
+        cuda_mod = getattr(torch, "cuda", None)
+        oom_cls = getattr(cuda_mod, "OutOfMemoryError", None)
+        if isinstance(oom_cls, type) and issubclass(oom_cls, BaseException) and isinstance(exc, oom_cls):
+            return True
+    msg = str(exc).lower()
+    return ("out of memory" in msg and "cuda" in msg) or ("cuda out of memory" in msg)
+
+
+def _flush_cuda_cache() -> None:
+    gc.collect()
+    if HAS_TORCH and torch is not None:
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def decompose_and_synthesize_3d(
+    image: Any = None,
+    *,
+    job_id: str = "job_default",
+    tier: str = "hero_3d",
+    quality_profile: str = "hero_3d",
+    route: str = "route_b_cartoon",
+    segmentation_report: dict[str, Any] | None = None,
+    guided_views: Any = None,
+    back_palette_or_view: Any = None,
+    use_gpu: bool = True,
+) -> PartAware3DOutput:
+    """
+    End-to-end commercial-safe E2 3D synthesis orchestrator:
+      1. `assert_license_quarantine()`
+      2. `build_part_aware_3d_input()` (whole-core + overlay-only split)
+      3. `fast_draft` -> `TripoSG` (`use_rmbg=False`, 12-step RF)
+         `hero_3d` / `ultra_99` -> `MV-Adapter (SDXL + LCM)` 4-view + `TRELLIS.2` (`512³` `shape_slat` 10-step)
+      4. `assemble_whole_core_and_overlays()` -> `PartAware3DOutput`
+      5. Optional `route_c_creature` skeleton check via `run_unirig_route_c_skeleton()`
+    """
+    assert_license_quarantine(process_role="gpu_inference" if use_gpu else None)
+    part_input = build_part_aware_3d_input(
+        image=image,
+        job_id=job_id,
+        route=route,
+        segmentation_report=segmentation_report,
+        guided_assist_applied=bool(guided_views is not None or back_palette_or_view is not None),
+    )
+
+    fg_rgba = part_input.composite_fg_rgba
+    fg_mask = fg_rgba[:, :, 3] > 16
+    norm_tier = "fast_draft" if str(tier).strip().lower() in ("fast_draft", "draft") else "hero_3d"
+
+    ncc_face_back = 0.0
+    legal_notices: list[str] = []
+    allow_cpu_fallback = os.getenv("KAGIT_ALLOW_CPU_FALLBACK", "1").strip() != "0"
+
+    try:
+        if norm_tier == "fast_draft":
+            try:
+                core_res = synthesize_triposg_draft(fg_rgba, use_rmbg=False, use_gpu=use_gpu)
+            except Exception as exc:
+                if _is_cuda_oom_error(exc) and allow_cpu_fallback:
+                    _flush_cuda_cache()
+                    core_res = synthesize_triposg_draft(fg_rgba, use_rmbg=False, use_gpu=False)
+                else:
+                    raise
+            _flush_cuda_cache()
+            backbone_used = str(core_res["backbone"])
+            mv_views: dict[int, np.ndarray] = {0: fg_rgba}
+        else:
+            try:
+                mv_manifest = generate_mv_adapter_turnaround(
+                    image=fg_rgba,
+                    tier="hero_3d",
+                    quality_profile=quality_profile,
+                    zero_template=True,
+                    width=fg_rgba.shape[1],
+                    height=fg_rgba.shape[0],
+                    include_arrays=True,
+                    guided_views=guided_views,
+                    back_palette_or_view=back_palette_or_view,
+                    use_gpu=use_gpu,
+                )
+            except Exception as exc:
+                if _is_cuda_oom_error(exc) and allow_cpu_fallback:
+                    _flush_cuda_cache()
+                    mv_manifest = generate_mv_adapter_turnaround(
+                        image=fg_rgba,
+                        tier="hero_3d",
+                        quality_profile=quality_profile,
+                        zero_template=True,
+                        width=fg_rgba.shape[1],
+                        height=fg_rgba.shape[0],
+                        include_arrays=True,
+                        guided_views=guided_views,
+                        back_palette_or_view=back_palette_or_view,
+                        use_gpu=False,
+                    )
+                else:
+                    raise
+            _flush_cuda_cache()
+            mv_views = mv_manifest["viewImages"]
+            ncc_face_back = float(mv_manifest.get("nccFaceBack", 0.0))
+            try:
+                core_res = synthesize_trellis2_shape(mv_views, use_gpu=use_gpu)
+            except Exception as exc:
+                if _is_cuda_oom_error(exc) and allow_cpu_fallback:
+                    _flush_cuda_cache()
+                    core_res = synthesize_trellis2_shape(mv_views, use_gpu=False)
+                else:
+                    raise
+            _flush_cuda_cache()
+            backbone_used = str(core_res["backbone"])
+            legal_notices = list(core_res.get("legalNotices", []))
+
+        overlays: dict[str, dict[str, Any]] = {}
+        for layer in part_input.part_layers[1:]:
+            try:
+                if norm_tier == "fast_draft":
+                    ov_res = synthesize_triposg_draft(layer.inpainted_rgba, use_rmbg=False, use_gpu=use_gpu)
+                else:
+                    ov_res = synthesize_trellis2_shape({0: layer.inpainted_rgba}, use_gpu=use_gpu)
+            except Exception as exc:
+                if _is_cuda_oom_error(exc) and allow_cpu_fallback:
+                    _flush_cuda_cache()
+                    if norm_tier == "fast_draft":
+                        ov_res = synthesize_triposg_draft(layer.inpainted_rgba, use_rmbg=False, use_gpu=False)
+                    else:
+                        ov_res = synthesize_trellis2_shape({0: layer.inpainted_rgba}, use_gpu=False)
+                else:
+                    raise
+            finally:
+                _flush_cuda_cache()
+            pys, pxs = np.nonzero(layer.raw_mask)
+            bbox_px = (
+                (int(pxs.min()), int(pys.min()), int(pxs.max()), int(pys.max()))
+                if pxs.size > 0
+                else None
+            )
+            overlays[layer.part_id] = {
+                "vertices": ov_res["vertices"],
+                "faces": ov_res["faces"],
+                "mask2d": layer.raw_mask,
+                "bboxPx": bbox_px,
+                "role": (
+                    "headgear_props"
+                    if layer.rig_role in ("rigid_headgear", "rigid_prop")
+                    else "garment_overlay"
+                ),
+            }
+
+        assembled = assemble_whole_core_and_overlays(
+            core_res["vertices"],
+            core_res["faces"],
+            overlays=overlays,
+            front_fg_mask=fg_mask,
+            job_id=job_id,
+            tier=norm_tier,
+            backbone_used=backbone_used,
+            ncc_face_back=ncc_face_back,
+            legal_notices=legal_notices,
+        )
+
+        if route == "route_c_creature":
+            unirig_res = run_unirig_route_c_skeleton(
+                assembled.vertices,
+                assembled.faces,
+                part_submeshes=assembled.part_submeshes,
+                use_gpu=use_gpu,
+            )
+            _flush_cuda_cache()
+            assembled.telemetry["unirigRouteC"] = {
+                "boneCount": unirig_res["boneCount"],
+                "backend": unirig_res["backend"],
+                "bpyStripped": unirig_res["bpyStripped"],
+                "unirigWeightsDiscarded": unirig_res["unirigWeightsDiscarded"],
+                "fallbackUsed": unirig_res["fallbackUsed"],
+            }
+
+        return assembled
+    finally:
+        _flush_cuda_cache()
+
+
+__all__ = [
+    "HAS_NUMPY",
+    "HAS_TORCH",
+    "HAS_SAM2",
+    "HAS_BPY",
+    "HAS_TRIMESH",
+    "HAS_SCIPY",
+    "HAS_PIL",
+    "HAS_CV2",
+    "PartLayer2D",
+    "PartAware3DInput",
+    "PartAware3DOutput",
+    "assert_license_quarantine",
+    "synthesize_triposg_draft",
+    "synthesize_trellis2_shape",
+    "run_unirig_route_c_skeleton",
+    "register_held_prop_k24",
+    "assemble_whole_core_and_overlays",
+    "build_part_aware_3d_input",
+    "decompose_and_synthesize_3d",
+    "detect_hardware_capabilities",
+    "_strip_light_paper_bg",
+    "compute_depth_and_normal_maps",
+    "decompose_character",
+]

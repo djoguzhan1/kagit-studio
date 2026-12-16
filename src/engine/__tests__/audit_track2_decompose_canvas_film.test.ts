@@ -1,12 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
-  AudioTrackData,
   BrushSettings,
   CelFrame,
   FieldGuideConfig,
   OnionSkinConfig,
-  PuppetPart,
-  PuppetRig,
 } from '../../types/studio';
 import type { FilmProjectGraph, FilmShot } from '../../types/film';
 
@@ -977,11 +974,6 @@ vi.mock('../cartoonMotionEngine', async (importOriginal) => {
 });
 
 import { decomposeCharacterLocally } from '../kagit25dPipeline';
-import {
-  autoSplitCanvasToPuppetParts,
-  renderPuppetFrameSync,
-  type RenderPuppetFrameOptions,
-} from '../puppetEngine';
 import { StudioCanvasEngine } from '../canvasEngine';
 import {
   applyDirectedScreenplayToFilmGraph,
@@ -1202,170 +1194,6 @@ describe('Track 2.1 — decomposeCharacterLocally', () => {
 // 2. PuppetEngine Cutting, Joint Leakage, ±12° Smoothing & Mouth Props
 // ============================================================================
 
-describe('Track 2.2 — puppetEngine cutting, boundary clamping & mouth smoothing', () => {
-  it('clamps near-edge part crops (sx < sw, sy < sh) without wrapping and keeps child limbs free of torso/collar chunks', async () => {
-    const hum = drawNarrowWaistHumanoid(120, 160);
-    const hctx = hum.getContext('2d')!;
-    fillBox(hctx, 0, 56, 40, 12, '#00C8FF');
-    fillBox(hctx, 80, 56, 40, 12, '#00C8FF');
-    fillBox(hctx, 0, 58, 2, 4, '#00FF00');
-    fillBox(hctx, 118, 58, 2, 4, '#0000FF');
-
-    const humParts = await autoSplitCanvasToPuppetParts(hum, 'tr');
-    expect(humParts.length).toBeGreaterThanOrEqual(2);
-    for (const part of humParts) {
-      expect(part.x).toBeGreaterThanOrEqual(0);
-      expect(part.y).toBeGreaterThanOrEqual(0);
-      expect(part.w).toBeGreaterThanOrEqual(1);
-      expect(part.h).toBeGreaterThanOrEqual(1);
-      expect(part.x + part.w).toBeLessThanOrEqual(120);
-      expect(part.y + part.h).toBeLessThanOrEqual(160);
-    }
-
-    const armR = humParts.find((p) => p.name.toLowerCase().includes('sağ kol') || p.x > 65);
-    if (armR) {
-      const bmp = blobStore.get(armR.blobKey)!;
-      expect(bmp).toBeDefined();
-      for (let i = 0; i < bmp._data.length; i += 4) {
-        if (bmp._data[i + 3] > 200) {
-          const isPureGreen = bmp._data[i] < 40 && bmp._data[i + 1] > 200 && bmp._data[i + 2] < 40;
-          expect(isPureGreen).toBe(false);
-        }
-      }
-    }
-
-    const head = humParts.find((p) => p.name.toLowerCase().includes('baş') || p.y < 25);
-    if (head) {
-      const hbmp = blobStore.get(head.blobKey)!;
-      let magentaPixels = 0;
-      for (let i = 0; i < hbmp._data.length; i += 4) {
-        if (
-          hbmp._data[i + 3] > 180 &&
-          hbmp._data[i] > 210 &&
-          hbmp._data[i + 1] < 40 &&
-          hbmp._data[i + 2] > 210
-        ) {
-          magentaPixels++;
-        }
-      }
-      expect(magentaPixels).toBeLessThanOrEqual(24);
-    }
-
-    const quad = drawQuadrupedCreature(160, 120, true);
-    const quadParts = await autoSplitCanvasToPuppetParts(quad, 'en');
-    expect(quadParts.length).toBeGreaterThanOrEqual(2);
-    for (const part of quadParts) {
-      expect(part.x).toBeGreaterThanOrEqual(0);
-      expect(part.y).toBeGreaterThanOrEqual(0);
-      expect(part.x + part.w).toBeLessThanOrEqual(160);
-      expect(part.y + part.h).toBeLessThanOrEqual(120);
-    }
-  });
-
-  it('smoothly blends sock underlay across 4..18 deg (no ±12 deg hard pop) and forwards maskUnderlayColor & hasDrawnMouth to drawCartoonMouth', () => {
-    const torsoBmp = makeCanvas(40, 40);
-    fillBox(torsoBmp.getContext('2d')!, 2, 2, 36, 36, '#335577');
-    const headBmp = makeCanvas(40, 40);
-    fillBox(headBmp.getContext('2d')!, 4, 4, 32, 32, '#44BB88');
-
-    const torsoPart: PuppetPart = {
-      id: 'torso1',
-      name: 'Gövde',
-      parentId: null,
-      blobKey: 'torso-blob',
-      x: 40,
-      y: 55,
-      w: 40,
-      h: 40,
-      pivotX: 20,
-      pivotY: 20,
-      zIndex: 1,
-      mouthSlot: null,
-    };
-    const headPart: PuppetPart = {
-      id: 'head1',
-      name: 'Baş',
-      parentId: 'torso1',
-      blobKey: 'head-blob',
-      x: 40,
-      y: 16,
-      w: 40,
-      h: 40,
-      pivotX: 20,
-      pivotY: 34,
-      zIndex: 4,
-      mouthSlot: null,
-    };
-
-    const rig: PuppetRig = {
-      id: 'rig1',
-      name: 'Hero',
-      sourceBlobKey: 'src1',
-      sourceW: 120,
-      sourceH: 120,
-      totalFrames: 12,
-      parts: [torsoPart, headPart],
-      keyframes: [
-        {
-          id: 'kf0',
-          frame: 0,
-          easing: 'linear',
-          transforms: {
-            torso1: { dx: 0, dy: 0, rotation: 0, scaleX: 1, scaleY: 1 },
-            head1: { dx: 0, dy: 0, rotation: 8, scaleX: 1, scaleY: 1 }, // 8 deg inside [4..18] smoothstep
-          },
-        },
-        {
-          id: 'kf1',
-          frame: 1,
-          easing: 'linear',
-          transforms: {
-            torso1: { dx: 0, dy: 0, rotation: 0, scaleX: 1, scaleY: 1 },
-            head1: { dx: 0, dy: 0, rotation: 14, scaleX: 1, scaleY: 1 }, // 14 deg
-          },
-        },
-      ],
-    };
-
-    const bitmaps = new Map<string, ImageBitmap>([
-      ['torso-blob', torsoBmp as unknown as ImageBitmap],
-      ['head-blob', headBmp as unknown as ImageBitmap],
-    ]);
-
-    const audio: AudioTrackData = {
-      id: 'a1',
-      name: 'Voice',
-      blobKey: 'ab1',
-      mimeType: 'audio/wav',
-      durationSec: 1,
-      peaks: [0.6, 0.6],
-      rmsPerFrame: [0.65, 0.65],
-      visemesPerFrame: ['AA', 'AA'],
-      voiceEffect: 'natural',
-      volume: 1,
-      muted: false,
-    };
-
-    const out = makeCanvas(120, 120);
-    const octx = out.getContext('2d')!;
-    const opts: RenderPuppetFrameOptions = {
-      audio,
-      maskUnderlayColor: '#44BB88',
-      hasDrawnMouth: true,
-    };
-
-    expect(renderPuppetFrameSync(octx, rig, 0, 120, 120, bitmaps, opts)).toBe(true);
-    expect(renderPuppetFrameSync(octx, rig, 1, 120, 120, bitmaps, opts)).toBe(true);
-
-    // FR-09 / FC-13: retired drawCartoonMouth sticker path is removed;
-    // legacy cutout puppets route through facialActingEngine.dispatchLegacyPuppetMouthActing.
-    expect(legacyMouthSpyCalls.length).toBe(2);
-    expect(legacyMouthSpyCalls[0].maskUnderlayColor).toBe('#44BB88');
-    expect(legacyMouthSpyCalls[0].hasDrawnMouth).toBe(true);
-    expect(legacyMouthSpyCalls[1].maskUnderlayColor).toBe('#44BB88');
-    expect(legacyMouthSpyCalls[1].hasDrawnMouth).toBe(true);
-  });
-});
 
 // ============================================================================
 // 3. StudioCanvasEngine (src/engine/canvasEngine.ts)

@@ -46,15 +46,15 @@ describe('Faz 1: Strangler Fig 3D Rig Contracts & Invariant Suite', () => {
   // 1. FEATURE FLAG DEFAULTS & STRANGLER BASELINE GUARD
   // ==========================================================================
   describe('1. Feature Flag Defaults & Baseline Invariants', () => {
-    it('should enforce USE_3D_RIG === false by default to protect 2.5D production baseline', () => {
-      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(false);
-      expect(is3dRigEnabled()).toBe(false);
-      expect(DEFAULT_FEATURE_FLAGS.USE_3D_RIG).toBe(false);
+    it('should enforce USE_3D_RIG === true by default in Phase 6 production', () => {
+      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(true);
+      expect(is3dRigEnabled()).toBe(true);
+      expect(DEFAULT_FEATURE_FLAGS.USE_3D_RIG).toBe(true);
     });
 
     it('should strictly configure serverless GPU and total infrastructure caps', () => {
-      expect(FEATURE_FLAGS.GPU_MONTHLY_CAP_TL).toBe(920);
-      expect(FEATURE_FLAGS.GPU_WARN_TL).toBe(736);
+      expect(FEATURE_FLAGS.GPU_MONTHLY_CAP_TL).toBe(2601);
+      expect(FEATURE_FLAGS.GPU_WARN_TL).toBe(2080);
       expect(FEATURE_FLAGS.TOTAL_MONTHLY_CAP_TL).toBe(3000);
       expect(FEATURE_FLAGS.DEFAULT_SYNTHESIS_TIER).toBe('fast_draft');
       expect(FEATURE_FLAGS.ALLOW_GPU_DISPATCH).toBe(true);
@@ -68,8 +68,8 @@ describe('Faz 1: Strangler Fig 3D Rig Contracts & Invariant Suite', () => {
     it('should return a frozen copy from getFeatureFlags()', () => {
       const flags = getFeatureFlags();
       expect(Object.isFrozen(flags)).toBe(true);
-      expect(flags.USE_3D_RIG).toBe(false);
-      expect(flags.GPU_MONTHLY_CAP_TL).toBe(920);
+      expect(flags.USE_3D_RIG).toBe(true);
+      expect(flags.GPU_MONTHLY_CAP_TL).toBe(2601);
     });
   });
 
@@ -77,37 +77,37 @@ describe('Faz 1: Strangler Fig 3D Rig Contracts & Invariant Suite', () => {
   // 2. FEATURE FLAG OVERRIDE & RESET MECHANISM
   // ==========================================================================
   describe('2. Feature Flag Override & Reset Mechanics', () => {
-    it('should safely allow temporary override for canary or testing', () => {
-      setFeatureFlagOverride({ USE_3D_RIG: true });
-      expect(is3dRigEnabled()).toBe(true);
-      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(true);
-      expect(getFeatureFlags().USE_3D_RIG).toBe(true);
+    it('should safely allow temporary override for testing or emergency kill-switch', () => {
+      setFeatureFlagOverride({ USE_3D_RIG: false });
+      expect(is3dRigEnabled()).toBe(false);
+      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(false);
+      expect(getFeatureFlags().USE_3D_RIG).toBe(false);
     });
 
     it('should allow partial overrides while preserving remaining defaults', () => {
       setFeatureFlagOverride({ DEBUG_3D_RIG: true, DEFAULT_SYNTHESIS_TIER: 'hero_3d' });
       expect(FEATURE_FLAGS.DEBUG_3D_RIG).toBe(true);
       expect(FEATURE_FLAGS.DEFAULT_SYNTHESIS_TIER).toBe('hero_3d');
-      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(false); // untouched default
-      expect(FEATURE_FLAGS.GPU_MONTHLY_CAP_TL).toBe(920); // untouched default
+      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(true); // untouched Phase 6 default
+      expect(FEATURE_FLAGS.GPU_MONTHLY_CAP_TL).toBe(2601); // untouched default
     });
 
     it('should cleanly restore canonical defaults on resetFeatureFlags()', () => {
       setFeatureFlagOverride({
-        USE_3D_RIG: true,
+        USE_3D_RIG: false,
         GPU_MONTHLY_CAP_TL: 1500,
         ALLOW_GPU_DISPATCH: false,
       });
 
-      expect(is3dRigEnabled()).toBe(true);
+      expect(is3dRigEnabled()).toBe(false);
       expect(FEATURE_FLAGS.GPU_MONTHLY_CAP_TL).toBe(1500);
       expect(FEATURE_FLAGS.ALLOW_GPU_DISPATCH).toBe(false);
 
       resetFeatureFlags();
 
-      expect(is3dRigEnabled()).toBe(false);
-      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(false);
-      expect(FEATURE_FLAGS.GPU_MONTHLY_CAP_TL).toBe(920);
+      expect(is3dRigEnabled()).toBe(true);
+      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(true);
+      expect(FEATURE_FLAGS.GPU_MONTHLY_CAP_TL).toBe(2601);
       expect(FEATURE_FLAGS.ALLOW_GPU_DISPATCH).toBe(true);
     });
   });
@@ -117,28 +117,28 @@ describe('Faz 1: Strangler Fig 3D Rig Contracts & Invariant Suite', () => {
   // ==========================================================================
   describe('3. Budget Circuit Breaker Logic', () => {
     describe('validateBudgetCircuitBreaker', () => {
-      it('should permit job without warning when spend < 736 TL', () => {
+      it('should permit job without warning when spend < 2080 TL', () => {
         const res = validateBudgetCircuitBreaker(400, 0.35);
         expect(res.allowed).toBe(true);
         expect(res.warning).toBe(false);
         expect(res.currentSpendTl).toBe(400);
-        expect(res.remainingTl).toBe(520);
+        expect(res.remainingTl).toBe(2201);
         expect(res.reason).toBeUndefined();
       });
 
-      it('should permit job with warning when 736 <= spend <= 920 TL', () => {
-        const resWarn = validateBudgetCircuitBreaker(736, 0.35);
+      it('should permit job with warning when 2080 <= spend <= 2601 TL', () => {
+        const resWarn = validateBudgetCircuitBreaker(2080, 0.35);
         expect(resWarn.allowed).toBe(true);
         expect(resWarn.warning).toBe(true);
         expect(resWarn.reason).toContain('warning threshold');
 
-        const resNearCap = validateBudgetCircuitBreaker(919, 0.35);
+        const resNearCap = validateBudgetCircuitBreaker(2600, 0.35);
         expect(resNearCap.allowed).toBe(true);
         expect(resNearCap.warning).toBe(true);
       });
 
-      it('should trip hard circuit breaker when spend + nextJobCost > 920 TL', () => {
-        const res = validateBudgetCircuitBreaker(920, 0.35);
+      it('should trip hard circuit breaker when spend + nextJobCost > 2601 TL', () => {
+        const res = validateBudgetCircuitBreaker(2601, 0.35);
         expect(res.allowed).toBe(false);
         expect(res.warning).toBe(true);
         expect(res.remainingTl).toBe(0);
@@ -146,20 +146,20 @@ describe('Faz 1: Strangler Fig 3D Rig Contracts & Invariant Suite', () => {
       });
 
       it('should handle zero or exact boundary conditions accurately', () => {
-        // At exact cap with 0 cost: projected is 920, <= 920 -> allowed: true, warning: true
-        const exactCapZeroCost = validateBudgetCircuitBreaker(920, 0);
+        // At exact cap with 0 cost: projected is 2601, <= 2601 -> allowed: true, warning: true
+        const exactCapZeroCost = validateBudgetCircuitBreaker(2601, 0);
         expect(exactCapZeroCost.allowed).toBe(true);
         expect(exactCapZeroCost.warning).toBe(true);
 
-        // At exact cap with minimal positive cost: projected is 920.001 > 920 -> allowed: false
-        const exactCapOver = validateBudgetCircuitBreaker(920, 0.001);
+        // At exact cap with minimal positive cost: projected is 2601.001 > 2601 -> allowed: false
+        const exactCapOver = validateBudgetCircuitBreaker(2601, 0.001);
         expect(exactCapOver.allowed).toBe(false);
 
         // Spend at 0 TL
         const zeroSpend = validateBudgetCircuitBreaker(0, 0.35);
         expect(zeroSpend.allowed).toBe(true);
         expect(zeroSpend.warning).toBe(false);
-        expect(zeroSpend.remainingTl).toBe(920);
+        expect(zeroSpend.remainingTl).toBe(2601);
       });
 
       it('should sanitize negative and non-finite spending values', () => {
@@ -175,24 +175,24 @@ describe('Faz 1: Strangler Fig 3D Rig Contracts & Invariant Suite', () => {
     });
 
     describe('canDispatchGpuJob (Config Module)', () => {
-      it('should allow job when monthly spend is well below 736 TL', () => {
+      it('should allow job when monthly spend is well below 2080 TL', () => {
         const decision = canDispatchGpuJob(500, 0.35);
         expect(decision.allowed).toBe(true);
         expect(decision.warning).toBe(false);
       });
 
-      it('should flag warning when monthly spend reaches 736 TL', () => {
-        const decision = canDispatchGpuJob(750, 0.35);
+      it('should flag warning when monthly spend reaches 2080 TL', () => {
+        const decision = canDispatchGpuJob(2090, 0.35);
         expect(decision.allowed).toBe(true);
         expect(decision.warning).toBe(true);
-        expect(decision.reason).toContain('736 TL');
+        expect(decision.reason).toContain('2080 TL');
       });
 
-      it('should reject dispatch when projected spend exceeds 920 TL', () => {
-        const decision = canDispatchGpuJob(920.5, 0.35);
+      it('should reject dispatch when projected spend exceeds 2601 TL', () => {
+        const decision = canDispatchGpuJob(2601.5, 0.35);
         expect(decision.allowed).toBe(false);
         expect(decision.warning).toBe(true);
-        expect(decision.reason).toContain('cap reached (920 TL)');
+        expect(decision.reason).toContain('cap reached (2601 TL)');
       });
 
       it('should immediately block dispatch when ALLOW_GPU_DISPATCH is overridden to false', () => {
@@ -627,25 +627,25 @@ describe('Faz 1: Strangler Fig 3D Rig Contracts & Invariant Suite', () => {
   describe('7. Adversarial Stress & Boundary Invariant Verification', () => {
     describe('Budget Circuit Breaker Float & Extreme Boundary Conditions', () => {
       it('should strictly evaluate warning threshold at sub-cent float boundaries', () => {
-        // Just below warning threshold (735.99999 TL)
-        const subWarn = validateBudgetCircuitBreaker(735.99999, 0.1);
+        // Just below warning threshold (2079.99999 TL)
+        const subWarn = validateBudgetCircuitBreaker(2079.99999, 0.1);
         expect(subWarn.allowed).toBe(true);
         expect(subWarn.warning).toBe(false);
 
-        // Just at or above warning threshold (736.00001 TL)
-        const supraWarn = validateBudgetCircuitBreaker(736.00001, 0.1);
+        // Just at or above warning threshold (2080.00001 TL)
+        const supraWarn = validateBudgetCircuitBreaker(2080.00001, 0.1);
         expect(supraWarn.allowed).toBe(true);
         expect(supraWarn.warning).toBe(true);
         expect(supraWarn.reason).toContain('warning threshold reached');
       });
 
       it('should strictly evaluate hard stop cap at sub-cent float boundaries', () => {
-        // Spend + cost = 919.9999 + 0.00005 = 919.99995 <= 920.0 -> Allowed
-        const subCap = validateBudgetCircuitBreaker(919.9999, 0.00005);
+        // Spend + cost = 2600.9999 + 0.00005 = 2600.99995 <= 2601.0 -> Allowed
+        const subCap = validateBudgetCircuitBreaker(2600.9999, 0.00005);
         expect(subCap.allowed).toBe(true);
 
-        // Spend + cost = 919.9999 + 0.0002 = 920.0001 > 920.0 -> Tripped
-        const supraCap = validateBudgetCircuitBreaker(919.9999, 0.0002);
+        // Spend + cost = 2600.9999 + 0.0002 = 2601.0001 > 2601.0 -> Tripped
+        const supraCap = validateBudgetCircuitBreaker(2600.9999, 0.0002);
         expect(supraCap.allowed).toBe(false);
         expect(supraCap.warning).toBe(true);
         expect(supraCap.remainingTl).toBeCloseTo(0.0001, 4);
@@ -668,7 +668,7 @@ describe('Faz 1: Strangler Fig 3D Rig Contracts & Invariant Suite', () => {
         expect(negativeSpend.allowed).toBe(true);
         expect(negativeSpend.warning).toBe(false);
         expect(negativeSpend.currentSpendTl).toBe(0);
-        expect(negativeSpend.remainingTl).toBe(920);
+        expect(negativeSpend.remainingTl).toBe(2601);
 
         const negativeDispatch = canDispatchGpuJob(-500, -50);
         expect(negativeDispatch.allowed).toBe(true);

@@ -17,7 +17,7 @@ import {
   type ConformingSkinnedMesh,
   type UniversalCreatureClass,
 } from '../conformingMeshEngine';
-import { saveBlob, type TransientBlobLeaseContext } from '../db';
+import { saveBlob } from '../db';
 import {
   computeSoftIKReach,
   evaluateConformingSkinnedMesh,
@@ -38,10 +38,6 @@ import {
 } from '../meshWarpEngine';
 import { computeDepthAndNormalRGBA } from '../normalMapEngine';
 import { sanitizeAndNormalizeProject } from '../projectSchemaValidator';
-import {
-  autoSplitCanvasToPuppetParts,
-  wouldCreateBoneCycle,
-} from '../puppetEngine';
 import {
   evaluateCreaseVolumeBulge2D,
   evaluatePolarCoRPoint2D,
@@ -1145,35 +1141,6 @@ describe('Max-Power Animation & Auto-Rigging Acceptance Suite (Stage 2 Gate)', (
     });
   }, 15000);
 
-  it('4b. End-to-end Cutout autoSplitCanvasToPuppetParts on non-humanoid creatures produces cycle-free multi-part rigs', async () => {
-    await withMockDomCanvasEnv(async ({ makeCanvasFromRgba }) => {
-      for (const cls of ['quadruped', 'avian_winged', 'serpentine_tentacle', 'biped_tailed'] as const) {
-        const { rgba, w, h } = makeNonHumanoidSilhouette(cls);
-        const srcCanvas = makeCanvasFromRgba(rgba, w, h);
-        let seq = 0;
-        const saveLeasedBlob = async () => `accept_part_${cls}_${++seq}`;
-        const lease: TransientBlobLeaseContext = {
-          scope: 'guest',
-          saveLeasedBlob,
-          leaseBlob: saveLeasedBlob,
-          pinExistingKey: () => {},
-          commit: () => {},
-        };
-        const parts = await autoSplitCanvasToPuppetParts(srcCanvas, 'tr', { lease });
-        expect(parts.length).toBeGreaterThanOrEqual(3);
-        if (cls === 'quadruped' || cls === 'biped_tailed') {
-          expect(parts.some((pt) => pt.name === 'Kuyruk')).toBe(true);
-        }
-        const roots = parts.filter((pt) => pt.parentId === null);
-        expect(roots.length).toBe(1);
-        for (const pt of parts) {
-          if (pt.parentId !== null) {
-            expect(wouldCreateBoneCycle(parts, pt.id, pt.parentId)).toBe(false);
-          }
-        }
-      }
-    });
-  }, 15000);
 
   it('4c. projectSchemaValidator round-trips MeshWarpRig creatureClass & autoRigSummary and film25dEngine renders capsule-collided secondary chains', async () => {
     await withMockDomCanvasEnv(async ({ makeCanvasFromRgba }) => {

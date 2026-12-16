@@ -1,16 +1,46 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import worker from '../../../worker/index.js';
+import {
+  getRigJobStatus,
+  resolveRigArtifactUrl,
+} from '../cel3d/rig3dApiClient';
 import type {
   RigSubmitRequest,
   RigStatusResponse,
   RigWebhookPayload,
 } from '../../types/rig-pipeline';
 
+async function signWebhook(
+  rawBody: string,
+  secret: string,
+  timestampSec = Math.floor(Date.now() / 1000)
+): Promise<{ signature: string; timestamp: string }> {
+  const enc = new TextEncoder();
+  const ts = String(timestampSec);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(`${ts}.${rawBody}`));
+  const hex = Array.from(new Uint8Array(sigBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return { signature: `sha256=${hex}`, timestamp: ts };
+}
+
 describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', () => {
   const dummyEnv = {
     GPU_USD_TRY_RATE: '36.8',
     GPU_BUDGET_WARNING_TRY: '736',
     GPU_BUDGET_HARD_CAP_TRY: '920',
+  };
+
+  const mockSpendEnv = {
+    ...dummyEnv,
+    ALLOW_MOCK_GPU_SPEND: '1',
   };
 
   const dummyCtx = {
@@ -123,7 +153,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resTry = await worker.fetch(reqTry, dummyEnv, dummyCtx);
+      const resTry = await worker.fetch(reqTry, mockSpendEnv, dummyCtx);
       expect(resTry.status).toBe(202);
       expect(resTry.headers.get('X-GPU-Budget-Warning')).toBe('true');
       const dataTry = await resTry.json();
@@ -145,7 +175,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resUsd = await worker.fetch(reqUsd, dummyEnv, dummyCtx);
+      const resUsd = await worker.fetch(reqUsd, mockSpendEnv, dummyCtx);
       expect(resUsd.status).toBe(202);
       expect(resUsd.headers.get('X-GPU-Budget-Warning')).toBe('true');
       const dataUsd = await resUsd.json();
@@ -168,7 +198,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'hero_3d',
         }),
       });
-      const resTry = await worker.fetch(reqTry, dummyEnv, dummyCtx);
+      const resTry = await worker.fetch(reqTry, mockSpendEnv, dummyCtx);
       expect(resTry.status).toBe(429);
       const dataTry = await resTry.json();
       expect(dataTry.error).toBe('GPU budget exceeded');
@@ -191,7 +221,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'hero_3d',
         }),
       });
-      const resUsd = await worker.fetch(reqUsd, dummyEnv, dummyCtx);
+      const resUsd = await worker.fetch(reqUsd, mockSpendEnv, dummyCtx);
       expect(resUsd.status).toBe(429);
       const dataUsd = await resUsd.json();
       expect(dataUsd.code).toBe('GPU_BUDGET_EXCEEDED');
@@ -295,13 +325,18 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
       expect(statusData1.progress).toBe(0);
       expect(statusData1.glbR2Key).toBeNull();
 
-      // 3. Webhook completes job and reports GPU spend
+      // 3. Webhook completes job and reports GPU spend (signed with HMAC-SHA256)
+      const webhookSecret = 'test_rig_webhook_secret_123';
+      const signedEnv = {
+        ...dummyEnv,
+        RIG_WEBHOOK_SECRET: webhookSecret,
+      };
       const webhookPayload: RigWebhookPayload = {
         jobId: 'job_lifecycle_01',
         status: 'completed',
         progress: 100,
         elapsedSeconds: 27.5,
-        glbR2Key: 'models/usr_hero_01/hero.glb',
+        glbR2Key: 'models/job_lifecycle_01/hero.glb',
         modelMeta: {
           formatVersion: '1.0.0',
           jobId: 'job_lifecycle_01',
@@ -348,28 +383,35 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
         gpuCostTry: 3.02,
       };
 
+      const rawWebhookBody = JSON.stringify(webhookPayload);
+      const { signature, timestamp } = await signWebhook(rawWebhookBody, webhookSecret);
       const webhookReq = new Request('https://inktrope.com/api/rig/webhook', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(webhookPayload),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Rig-Signature': signature,
+          'X-Rig-Timestamp': timestamp,
+        },
+        body: rawWebhookBody,
       });
-      const webhookRes = await worker.fetch(webhookReq, dummyEnv, dummyCtx);
+      const webhookRes = await worker.fetch(webhookReq, signedEnv, dummyCtx);
       expect(webhookRes.status).toBe(200);
 
       // 4. Query status after webhook
       const statusReq2 = new Request('https://inktrope.com/api/rig/status/job_lifecycle_01', {
         method: 'GET',
       });
-      const statusRes2 = await worker.fetch(statusReq2, dummyEnv, dummyCtx);
+      const statusRes2 = await worker.fetch(statusReq2, signedEnv, dummyCtx);
       expect(statusRes2.status).toBe(200);
       const statusData2: RigStatusResponse = await statusRes2.json();
       expect(statusData2.status).toBe('completed');
       expect(statusData2.progress).toBe(100);
-      expect(statusData2.glbR2Key).toBe('models/usr_hero_01/hero.glb');
+      expect(statusData2.glbR2Key).toBe('models/job_lifecycle_01/hero.glb');
       expect(statusData2.modelMeta?.meshStats?.deformZoneQuadPercent).toBe(100.0);
       expect(statusData2.modelMeta?.meshStats?.buccalPocketDepthMm).toBe(28.0);
       expect(statusData2.modelMeta?.skeleton?.fingerBoneCount).toBe(39);
-      expect(statusData2.artifacts?.heroGlbUrl).toContain('models/usr_hero_01/hero.glb');
+      expect(statusData2.artifacts?.draftGlbUrl).toBe('/api/rig/artifact/job_lifecycle_01?tier=draft');
+      expect(statusData2.artifacts?.heroGlbUrl).toBe('/api/rig/artifact/job_lifecycle_01?tier=hero');
     });
   });
 
@@ -498,7 +540,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
         },
         blendshapes: {
           totalCount: 64,
-          names: ['JawOpen', 'MouthSmileLeft', 'MouthSmileRight'],
+          names: ['jawOpen', 'mouthSmileLeft', 'mouthSmileRight'],
           hasFacs64: true,
         },
         shaderRequirements: {
@@ -544,7 +586,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resBelow = await worker.fetch(reqBelow, dummyEnv, dummyCtx);
+      const resBelow = await worker.fetch(reqBelow, mockSpendEnv, dummyCtx);
       expect(resBelow.status).toBe(202);
       expect(resBelow.headers.get('X-GPU-Budget-Warning')).toBeNull();
       const dataBelow = await resBelow.json();
@@ -565,7 +607,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resExact = await worker.fetch(reqExact, dummyEnv, dummyCtx);
+      const resExact = await worker.fetch(reqExact, mockSpendEnv, dummyCtx);
       expect(resExact.status).toBe(202);
       expect(resExact.headers.get('X-GPU-Budget-Warning')).toBe('true');
       const dataExact = await resExact.json();
@@ -588,7 +630,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resBelow = await worker.fetch(reqBelow, dummyEnv, dummyCtx);
+      const resBelow = await worker.fetch(reqBelow, mockSpendEnv, dummyCtx);
       expect(resBelow.status).toBe(202);
       expect(resBelow.headers.get('X-GPU-Budget-Warning')).toBeNull();
 
@@ -607,7 +649,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resExact = await worker.fetch(reqExact, dummyEnv, dummyCtx);
+      const resExact = await worker.fetch(reqExact, mockSpendEnv, dummyCtx);
       expect(resExact.status).toBe(202);
       expect(resExact.headers.get('X-GPU-Budget-Warning')).toBe('true');
     });
@@ -628,7 +670,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resBelow = await worker.fetch(reqBelow, dummyEnv, dummyCtx);
+      const resBelow = await worker.fetch(reqBelow, mockSpendEnv, dummyCtx);
       expect(resBelow.status).toBe(202);
       const dataBelow = await resBelow.json();
       expect(dataBelow.budgetStatus.hardCapped).toBe(false);
@@ -648,7 +690,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resExact = await worker.fetch(reqExact, dummyEnv, dummyCtx);
+      const resExact = await worker.fetch(reqExact, mockSpendEnv, dummyCtx);
       expect(resExact.status).toBe(429);
       const dataExact = await resExact.json();
       expect(dataExact.code).toBe('GPU_BUDGET_EXCEEDED');
@@ -672,7 +714,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resBelow = await worker.fetch(reqBelow, dummyEnv, dummyCtx);
+      const resBelow = await worker.fetch(reqBelow, mockSpendEnv, dummyCtx);
       expect(resBelow.status).toBe(202);
 
       // $25.00 USD -> Hard stop 429
@@ -690,7 +732,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resExact = await worker.fetch(reqExact, dummyEnv, dummyCtx);
+      const resExact = await worker.fetch(reqExact, mockSpendEnv, dummyCtx);
       expect(resExact.status).toBe(429);
       const dataExact = await resExact.json();
       expect(dataExact.code).toBe('GPU_BUDGET_EXCEEDED');
@@ -712,7 +754,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resZero = await worker.fetch(reqZero, dummyEnv, dummyCtx);
+      const resZero = await worker.fetch(reqZero, mockSpendEnv, dummyCtx);
       expect(resZero.status).toBe(202);
 
       // Negative spend input (must not throw or cause NaN)
@@ -730,7 +772,7 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
           synthesisTier: 'fast_draft',
         }),
       });
-      const resNeg = await worker.fetch(reqNeg, dummyEnv, dummyCtx);
+      const resNeg = await worker.fetch(reqNeg, mockSpendEnv, dummyCtx);
       expect(resNeg.status).toBe(202);
     });
 
@@ -834,6 +876,614 @@ describe('Faz 2 / Milestone 1: Cloudflare Edge Worker & GPU Circuit Breaker', ()
       expect(resUltra.status).toBe(400);
       const dataUltra = await resUltra.json();
       expect(dataUltra.code).toBe('INVALID_SYNTHESIS_TIER');
+    });
+  });
+
+  describe('Part B2: R2 Proxy, Queue Consumer, HMAC Webhook, CORS & D1 Budget', () => {
+    it('returns 502 with CORS when drawing is provided and RIG_R2.put fails', async () => {
+      const failingR2Env = {
+        ...dummyEnv,
+        RIG_R2: {
+          put: async () => {
+            throw new Error('R2 write failed');
+          },
+        },
+      };
+
+      const req = new Request('https://inktrope.com/api/rig/submit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jobId: 'job_r2_fail_01',
+          userId: 'usr_r2',
+          zeroTemplate: true,
+          enforceQuadDeform: true,
+          minCleftSeparationMm: 3.2,
+          synthesisTier: 'fast_draft',
+          drawing: {
+            dataUrl:
+              'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+            width: 64,
+            height: 64,
+            hasAlpha: true,
+          },
+        }),
+      });
+
+      const res = await worker.fetch(req, failingR2Env, dummyCtx);
+      expect(res.status).toBe(502);
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      const data = await res.json();
+      expect(data.code).toBe('R2_UPLOAD_FAILED');
+    });
+
+    it('includes Access-Control-Allow-Origin: * on all handleRig error responses (400, 401, 404, 429, 503)', async () => {
+      const res400 = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ zeroTemplate: false }),
+        }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(res400.status).toBe(400);
+      expect(res400.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+      const res404 = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/status/nonexistent_job_id', { method: 'GET' }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(res404.status).toBe(404);
+      expect(res404.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+      const res429 = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/submit', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Mock-GPU-Spend-TRY': '920',
+          },
+          body: JSON.stringify({
+            zeroTemplate: true,
+            enforceQuadDeform: true,
+            minCleftSeparationMm: 3.0,
+            synthesisTier: 'fast_draft',
+          }),
+        }),
+        mockSpendEnv,
+        dummyCtx
+      );
+      expect(res429.status).toBe(429);
+      expect(res429.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+      const res503 = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jobId: 'job_no_secret', status: 'completed' }),
+        }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(res503.status).toBe(503);
+      expect(res503.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    });
+
+    it('enforces HMAC-SHA256 signature and 300s replay window on POST /api/rig/webhook, and uploads inline glbBase64 to R2', async () => {
+      const secret = 'super_secret_modal_hmac';
+      const r2Store = new Map<string, ArrayBuffer>();
+      const mockEnv = {
+        ...dummyEnv,
+        RIG_WEBHOOK_SECRET: secret,
+        RIG_R2: {
+          put: async (key: string, buf: ArrayBuffer) => {
+            r2Store.set(key, buf);
+          },
+          get: async (key: string) => {
+            const buf = r2Store.get(key);
+            return buf ? { arrayBuffer: async () => buf } : null;
+          },
+        },
+      };
+
+      const bodyStr = JSON.stringify({
+        jobId: 'job_hmac_01',
+        status: 'completed',
+        tier: 'hero_3d',
+        glbBase64: 'Z2xURg==', // "glTF"
+      });
+
+      // 1. Missing signature -> 401
+      const resMissing = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyStr,
+        }),
+        mockEnv,
+        dummyCtx
+      );
+      expect(resMissing.status).toBe(401);
+      expect(resMissing.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+      // 2. Bad signature -> 401
+      const nowSec = Math.floor(Date.now() / 1000);
+      const resBad = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/webhook', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Rig-Signature': 'sha256=deadbeef',
+            'X-Rig-Timestamp': String(nowSec),
+          },
+          body: bodyStr,
+        }),
+        mockEnv,
+        dummyCtx
+      );
+      expect(resBad.status).toBe(401);
+
+      // 3. Expired timestamp (> 300s) -> 401
+      const oldTs = nowSec - 360;
+      const expiredSig = await signWebhook(bodyStr, secret, oldTs);
+      const resExpired = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/webhook', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Rig-Signature': expiredSig.signature,
+            'X-Rig-Timestamp': expiredSig.timestamp,
+          },
+          body: bodyStr,
+        }),
+        mockEnv,
+        dummyCtx
+      );
+      expect(resExpired.status).toBe(401);
+
+      // 4. Valid HMAC -> 200 + inline glbBase64 stored in R2
+      const validSig = await signWebhook(bodyStr, secret, nowSec);
+      const resValid = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/webhook', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Rig-Signature': validSig.signature,
+            'X-Rig-Timestamp': validSig.timestamp,
+          },
+          body: bodyStr,
+        }),
+        mockEnv,
+        dummyCtx
+      );
+      expect(resValid.status).toBe(200);
+      const webhookData = await resValid.json();
+      expect(webhookData.glbR2Key).toBe('models/job_hmac_01/hero.glb');
+      expect(webhookData.artifacts.heroGlbUrl).toBe('/api/rig/artifact/job_hmac_01?tier=hero');
+      expect(r2Store.has('models/job_hmac_01/hero.glb')).toBe(true);
+
+      // 5. GET /api/rig/artifact/:jobId?tier=hero proxies GLB bytes from R2
+      const artifactRes = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/artifact/job_hmac_01?tier=hero', {
+          method: 'GET',
+        }),
+        mockEnv,
+        dummyCtx
+      );
+      expect(artifactRes.status).toBe(200);
+      expect(artifactRes.headers.get('Content-Type')).toBe('model/gltf-binary');
+      expect(artifactRes.headers.get('Cache-Control')).toBe('private, max-age=3600');
+      expect(artifactRes.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      const glbText = new TextDecoder().decode(await artifactRes.arrayBuffer());
+      expect(glbText).toBe('glTF');
+
+      // 6. Missing artifact -> 404 with CORS
+      const missingArtifactRes = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/artifact/job_unknown_99?tier=draft', {
+          method: 'GET',
+        }),
+        mockEnv,
+        dummyCtx
+      );
+      expect(missingArtifactRes.status).toBe(404);
+      expect(missingArtifactRes.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    });
+
+    it('processRigQueueBatch dispatches to Modal with Bearer token & webhookUrl, and handles ack/retry', async () => {
+      const rawBytes = new Uint8Array([1, 2, 3, 4]).buffer;
+      const r2Env = {
+        ...dummyEnv,
+        MODAL_ENDPOINT_URL: 'https://modal.example.com/rig',
+        MODAL_AUTH_TOKEN: 'modal_secret_tok',
+        PUBLIC_ORIGIN: 'https://inktrope.com',
+        RIG_R2: {
+          get: async (key: string) =>
+            key === 'characters/u1/job_q1/raw.png' ? { arrayBuffer: async () => rawBytes } : null,
+        },
+      };
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      try {
+        // 1. 200 OK -> ack()
+        fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ accepted: true }), { status: 200 }));
+        const msgOk = {
+          body: { jobId: 'job_q1', userId: 'u1', tier: 'hero_3d', r2RawKey: 'characters/u1/job_q1/raw.png' },
+          ack: vi.fn(),
+          retry: vi.fn(),
+        };
+        await (worker as any).queue({ queue: 'rig_3d_job', messages: [msgOk] }, r2Env, dummyCtx);
+        expect(msgOk.ack).toHaveBeenCalledTimes(1);
+        expect(msgOk.retry).not.toHaveBeenCalled();
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const [calledUrl, calledInit] = fetchSpy.mock.calls[0];
+        expect(calledUrl).toBe('https://modal.example.com/rig');
+        expect((calledInit?.headers as Record<string, string>)?.Authorization).toBe('Bearer modal_secret_tok');
+        const sentBody = JSON.parse(String(calledInit?.body));
+        expect(sentBody.webhookUrl).toBe('https://inktrope.com/api/rig/webhook');
+        expect(sentBody.imageBase64).toBeTruthy();
+
+        // 2. 503 Upstream Error -> retry()
+        fetchSpy.mockResolvedValueOnce(new Response('Service Unavailable', { status: 503 }));
+        const msg503 = {
+          body: { jobId: 'job_q2', userId: 'u1', tier: 'fast_draft' },
+          ack: vi.fn(),
+          retry: vi.fn(),
+        };
+        await (worker as any).queue({ queue: 'rig_3d_job', messages: [msg503] }, r2Env, dummyCtx);
+        expect(msg503.retry).toHaveBeenCalledTimes(1);
+        expect(msg503.ack).not.toHaveBeenCalled();
+
+        // 3. Network Error -> retry()
+        fetchSpy.mockRejectedValueOnce(new Error('ECONNRESET'));
+        const msgNetErr = {
+          body: { jobId: 'job_q3', userId: 'u1', tier: 'fast_draft' },
+          ack: vi.fn(),
+          retry: vi.fn(),
+        };
+        await (worker as any).queue({ queue: 'rig_3d_job', messages: [msgNetErr] }, r2Env, dummyCtx);
+        expect(msgNetErr.retry).toHaveBeenCalledTimes(1);
+        expect(msgNetErr.ack).not.toHaveBeenCalled();
+
+        // 4. 400 Non-retryable Client Error -> ack()
+        fetchSpy.mockResolvedValueOnce(new Response('Bad Request', { status: 400 }));
+        const msg400 = {
+          body: { jobId: 'job_q4', userId: 'u1', tier: 'fast_draft' },
+          ack: vi.fn(),
+          retry: vi.fn(),
+        };
+        await (worker as any).queue({ queue: 'rig_3d_job', messages: [msg400] }, r2Env, dummyCtx);
+        expect(msg400.ack).toHaveBeenCalledTimes(1);
+        expect(msg400.retry).not.toHaveBeenCalled();
+
+        // 5. Unset MODAL_ENDPOINT_URL -> clean fallback ack()
+        const msgFallback = {
+          body: { jobId: 'job_q5', userId: 'u1', tier: 'fast_draft' },
+          ack: vi.fn(),
+          retry: vi.fn(),
+        };
+        await (worker as any).queue({ queue: 'rig_3d_job', messages: [msgFallback] }, dummyEnv, dummyCtx);
+        expect(msgFallback.ack).toHaveBeenCalledTimes(1);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+
+    it('persists GPU spend to D1 rig_gpu_monthly_budget and respects dynamic GPU_BUDGET_HARD_CAP_TRY', async () => {
+      const budgetTable = new Map<string, { month_key: string; spent_usd: number; spent_try: number; job_count: number }>();
+      const mockDb = {
+        prepare: (sql: string) => ({
+          bind: (...args: any[]) => ({
+            first: async () => {
+              if (sql.includes('INSERT INTO rig_gpu_monthly_budget')) {
+                const [monthKey, addUsd, addTry] = args;
+                const prev = budgetTable.get(monthKey) || {
+                  month_key: monthKey,
+                  spent_usd: 0,
+                  spent_try: 0,
+                  job_count: 0,
+                };
+                const next = {
+                  month_key: monthKey,
+                  spent_usd: prev.spent_usd + Number(addUsd),
+                  spent_try: prev.spent_try + Number(addTry),
+                  job_count: prev.job_count + 1,
+                };
+                budgetTable.set(monthKey, next);
+                return next;
+              }
+              if (sql.includes('SELECT spent_usd, spent_try, job_count FROM rig_gpu_monthly_budget')) {
+                const [monthKey] = args;
+                return budgetTable.get(monthKey) || null;
+              }
+              return null;
+            },
+            run: async () => ({ meta: { changes: 1 } }),
+          }),
+        }),
+      };
+
+      const d1Env = {
+        ...dummyEnv,
+        GPU_BUDGET_HARD_CAP_TRY: '500',
+        DB: mockDb,
+      };
+
+      await (worker as any).recordGpuSpend(d1Env, 5.0, 184.0);
+      await (worker as any).recordGpuSpend(d1Env, 9.0, 331.2);
+
+      const spend = await (worker as any).getGpuSpend(d1Env);
+      expect(spend.spentTry).toBeCloseTo(515.2, 1);
+      expect(spend.hardCapLimitTry).toBe(500);
+      expect(spend.hardCapped).toBe(true);
+      expect(budgetTable.size).toBe(1);
+    });
+
+    it('rig3dApiClient resolves /api/rig/artifact/... URLs against baseUrl', async () => {
+      expect(resolveRigArtifactUrl('/api/rig/artifact/job_1?tier=hero', 'https://inktrope.com/')).toBe(
+        'https://inktrope.com/api/rig/artifact/job_1?tier=hero'
+      );
+
+      const mockFetch = vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            jobId: 'job_cli_1',
+            status: 'completed',
+            tier: 'hero_3d',
+            progress: 100,
+            progressPercent: 100,
+            modelMeta: null,
+            glbR2Key: 'models/job_cli_1/hero.glb',
+            artifacts: {
+              draftGlbUrl: '/api/rig/artifact/job_cli_1?tier=draft',
+              heroGlbUrl: '/api/rig/artifact/job_cli_1?tier=hero',
+              metadataUrl: null,
+              glbR2Key: 'models/job_cli_1/hero.glb',
+            },
+            budgetStatus: {
+              spentTry: 0,
+              spentUsd: 0,
+              warningLimitTry: 736,
+              hardCapLimitTry: 920,
+              warningLimitUsd: 20,
+              hardCapLimitUsd: 25,
+              conversionRate: 36.8,
+              warning: false,
+              hardCapped: false,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+      const res = await getRigJobStatus('job_cli_1', {
+        baseUrl: 'https://inktrope.com',
+        fetchImpl: mockFetch as unknown as typeof fetch,
+      });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.job.artifacts?.draftGlbUrl).toBe(
+          'https://inktrope.com/api/rig/artifact/job_cli_1?tier=draft'
+        );
+        expect(res.job.artifacts?.heroGlbUrl).toBe(
+          'https://inktrope.com/api/rig/artifact/job_cli_1?tier=hero'
+        );
+      }
+    });
+
+    it('Part B2 Audit: ignores X-Mock-GPU-Spend-* headers when ALLOW_MOCK_GPU_SPEND is not "1"', async () => {
+      // Seed real spend above hard cap (950 TL)
+      await (worker as any).recordGpuSpend(dummyEnv, 0, 950.0);
+
+      const resBypassAttempt = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/submit', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Mock-GPU-Spend-TRY': '0',
+            'X-Mock-GPU-Spend-USD': '0',
+          },
+          body: JSON.stringify({
+            jobId: 'job_bypass_attempt',
+            zeroTemplate: true,
+            enforceQuadDeform: true,
+            minCleftSeparationMm: 3.0,
+            synthesisTier: 'fast_draft',
+          }),
+        }),
+        dummyEnv, // ALLOW_MOCK_GPU_SPEND is NOT set
+        dummyCtx
+      );
+      expect(resBypassAttempt.status).toBe(429);
+      const data = await resBypassAttempt.json();
+      expect(data.code).toBe('GPU_BUDGET_EXCEEDED');
+      expect(data.budgetStatus.spentTry).toBeGreaterThanOrEqual(920);
+    });
+
+    it('Part B2 Audit: rejects invalid/traversal jobId, userId, malformed % URI, bad dataUrl, and invalid webhook glbR2Key with 400 + CORS', async () => {
+      // 1. Traversal jobId on status
+      const resTravStatus = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/status/..%2Fsecret', { method: 'GET' }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(resTravStatus.status).toBe(400);
+      expect(resTravStatus.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+      // 2. Malformed % URI encoding on status & artifact
+      const resBadUriStatus = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/status/%E0%A4%A', { method: 'GET' }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(resBadUriStatus.status).toBe(400);
+      expect(resBadUriStatus.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+      const resBadUriArtifact = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/artifact/%E0%A4%A', { method: 'GET' }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(resBadUriArtifact.status).toBe(400);
+      expect(resBadUriArtifact.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+      // 3. Traversal jobId on artifact
+      const resTravArtifact = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/artifact/bad..id', { method: 'GET' }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(resTravArtifact.status).toBe(400);
+      expect(resTravArtifact.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+      // 4. Invalid jobId & userId on submit
+      const resBadSubmitJob = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jobId: '../evil',
+            zeroTemplate: true,
+            enforceQuadDeform: true,
+            minCleftSeparationMm: 3.0,
+            synthesisTier: 'fast_draft',
+          }),
+        }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(resBadSubmitJob.status).toBe(400);
+      expect(resBadSubmitJob.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+      const resBadSubmitUser = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jobId: 'valid_job_1',
+            userId: 'user/with/slash',
+            zeroTemplate: true,
+            enforceQuadDeform: true,
+            minCleftSeparationMm: 3.0,
+            synthesisTier: 'fast_draft',
+          }),
+        }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(resBadSubmitUser.status).toBe(400);
+      expect(resBadSubmitUser.headers.get('Access-Control-Allow-Origin')).toBe('*');
+
+      // 5. drawing.dataUrl without comma -> 400 INVALID_DRAWING_DATA_URL
+      const resBadDataUrl = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jobId: 'valid_job_dataurl',
+            zeroTemplate: true,
+            enforceQuadDeform: true,
+            minCleftSeparationMm: 3.0,
+            synthesisTier: 'fast_draft',
+            drawing: { dataUrl: 'not-a-data-url-no-comma', width: 64, height: 64, hasAlpha: true },
+          }),
+        }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(resBadDataUrl.status).toBe(400);
+      expect(resBadDataUrl.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      expect((await resBadDataUrl.json()).code).toBe('INVALID_DRAWING_DATA_URL');
+
+      // 6. Webhook rejects glbR2Key not matching models/${jobId}/...
+      const secret = 'audit_webhook_secret';
+      const badKeyBody = JSON.stringify({
+        jobId: 'job_wh_ok',
+        status: 'completed',
+        glbR2Key: 'models/other_job/hero.glb',
+      });
+      const sig = await signWebhook(badKeyBody, secret);
+      const resBadKey = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/webhook', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Rig-Signature': sig.signature,
+            'X-Rig-Timestamp': sig.timestamp,
+          },
+          body: badKeyBody,
+        }),
+        { ...dummyEnv, RIG_WEBHOOK_SECRET: secret },
+        dummyCtx
+      );
+      expect(resBadKey.status).toBe(400);
+      expect(resBadKey.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      expect((await resBadKey.json()).code).toBe('INVALID_GLB_R2_KEY');
+    });
+
+    it('Part B2 Audit: D1 rig_gpu_monthly_budget overrides stale KV in getGpuSpend', async () => {
+      const monthKey = new Date().toISOString().slice(0, 7);
+      const mockEnv = {
+        ...dummyEnv,
+        KV_SETTINGS: {
+          get: async (key: string) =>
+            key === `spend_${monthKey}` ? { spentTry: 10.0, accumulatedGpuSpendUsd: 10.0 / 36.8 } : null,
+        },
+        DB: {
+          prepare: (sql: string) => ({
+            bind: () => ({
+              first: async () =>
+                sql.includes('rig_gpu_monthly_budget')
+                  ? { spent_usd: 25.0, spent_try: 920.0, job_count: 12 }
+                  : null,
+            }),
+          }),
+        },
+      };
+
+      const spend = await (worker as any).getGpuSpend(mockEnv);
+      expect(spend.spentTry).toBe(920.0);
+      expect(spend.spentUsd).toBe(25.0);
+      expect(spend.hardCapped).toBe(true);
+    });
+
+    it('Part B2 Audit: unset MODAL_ENDPOINT_URL does not transition job to "processing"', async () => {
+      // Submit job so it starts in 'queued'
+      const submitRes = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jobId: 'job_unset_modal_1',
+            zeroTemplate: true,
+            enforceQuadDeform: true,
+            minCleftSeparationMm: 3.0,
+            synthesisTier: 'fast_draft',
+          }),
+        }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(submitRes.status).toBe(202);
+
+      const msg = {
+        body: { jobId: 'job_unset_modal_1', userId: 'u1', tier: 'fast_draft' },
+        ack: vi.fn(),
+        retry: vi.fn(),
+      };
+      await (worker as any).queue({ queue: 'rig_3d_job', messages: [msg] }, dummyEnv, dummyCtx);
+      expect(msg.ack).toHaveBeenCalledTimes(1);
+      expect(msg.retry).not.toHaveBeenCalled();
+
+      const statusRes = await worker.fetch(
+        new Request('https://inktrope.com/api/rig/status/job_unset_modal_1', { method: 'GET' }),
+        dummyEnv,
+        dummyCtx
+      );
+      expect(statusRes.status).toBe(200);
+      const statusData = await statusRes.json();
+      expect(statusData.status).toBe('queued');
     });
   });
 });

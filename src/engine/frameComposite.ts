@@ -200,3 +200,222 @@ export async function renderFrameComposite(
 
   return canvas;
 }
+
+// ============================================================================
+// PMA COMPOSITING HELPERS (0.5x Puddle Reflection, Cast Shadow, halSprite)
+// ============================================================================
+
+let _pmaReflectionScratch: HTMLCanvasElement | null = null;
+
+function getPmaReflectionScratch(w: number, h: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const reqW = Math.max(16, Math.ceil(w));
+  const reqH = Math.max(16, Math.ceil(h));
+  if (
+    _pmaReflectionScratch &&
+    _pmaReflectionScratch.width >= reqW &&
+    _pmaReflectionScratch.height >= reqH
+  ) {
+    return _pmaReflectionScratch;
+  }
+  const c = _pmaReflectionScratch ?? document.createElement('canvas');
+  c.width = reqW;
+  c.height = reqH;
+  _pmaReflectionScratch = c;
+  return c;
+}
+
+/**
+ * Composites a Premultiplied-Alpha (PMA) WebGL2 3D actor canvas onto Canvas2D cleanly
+ * with `source-over` and zero alpha fringe/halos.
+ */
+export function compositePremultipliedActor(
+  ctx: CanvasRenderingContext2D,
+  actorCanvas: CanvasImageSource,
+  dx = 0,
+  dy = 0,
+  dw?: number,
+  dh?: number
+): void {
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.imageSmoothingEnabled = true;
+  if (dw !== undefined && dh !== undefined && dw > 0 && dh > 0) {
+    ctx.drawImage(actorCanvas, dx, dy, dw, dh);
+  } else {
+    ctx.drawImage(actorCanvas, dx, dy);
+  }
+  ctx.restore();
+}
+
+export interface PmaPuddleReflectionOptions {
+  footX: number;
+  footY: number;
+  actorHeightPx: number;
+  stageWidth: number;
+  stageHeight: number;
+  timeSec: number;
+  opacity?: number;
+  verticalScale?: number;
+  scratchCanvas?: HTMLCanvasElement | null;
+}
+
+/**
+ * Renders a `0.5x` sole-locked puddle reflection directly from a PMA 3D actor canvas
+ * using horizontal wave refraction strips and a `destination-in` vertical fade mask
+ * (zero `getImageData`, zero alpha halos).
+ */
+export function compositePremultipliedPuddleReflection(
+  ctx: CanvasRenderingContext2D,
+  actorCanvas: CanvasImageSource,
+  opts: PmaPuddleReflectionOptions
+): void {
+  const W = Math.max(16, Math.round(opts.stageWidth));
+  const H = Math.max(16, Math.round(opts.stageHeight));
+  const reflScaleY =
+    typeof opts.verticalScale === 'number' && Number.isFinite(opts.verticalScale)
+      ? Math.max(0.1, Math.min(1.0, opts.verticalScale))
+      : 0.5;
+  const opacity =
+    typeof opts.opacity === 'number' && Number.isFinite(opts.opacity)
+      ? Math.max(0, Math.min(1, opts.opacity))
+      : 0.24;
+  if (opacity <= 0.005) return;
+
+  const footY = Number.isFinite(opts.footY) ? opts.footY : H * 0.8;
+  const actorH = Math.max(24, Number.isFinite(opts.actorHeightPx) ? opts.actorHeightPx : H * 0.44);
+  const srcBottom = Math.max(4, Math.min(H, footY));
+  const spanPx = Math.min(srcBottom, Math.round(actorH * 1.15));
+  const dstSpanPx = Math.max(8, Math.round(spanPx * reflScaleY));
+  if (spanPx < 4 || footY >= H) return;
+
+  const scratch = opts.scratchCanvas ?? getPmaReflectionScratch(W, dstSpanPx + 16);
+  const rctx = scratch?.getContext('2d');
+  if (!scratch || !rctx) return;
+
+  rctx.save();
+  rctx.setTransform(1, 0, 0, 1, 0, 0);
+  rctx.clearRect(0, 0, W, dstSpanPx + 16);
+  rctx.imageSmoothingEnabled = true;
+
+  const strips = 12;
+  const srcStripH = spanPx / strips;
+  for (let s = 0; s < strips; s++) {
+    const sy1 = srcBottom - s * srcStripH;
+    const sy0 = Math.max(0, sy1 - srcStripH - 0.6);
+    const sh = sy1 - sy0;
+    if (sh <= 0.5) break;
+
+    const dstY = s * srcStripH * reflScaleY;
+    const dstH = sh * reflScaleY;
+    const rippleDx =
+      Math.sin(opts.timeSec * 5.6 + s * 0.62) * (0.7 + s * 0.24) +
+      Math.cos(opts.timeSec * 3.4 - s * 0.45) * (0.35 + s * 0.12);
+
+    rctx.save();
+    rctx.translate(rippleDx, dstY + dstH);
+    rctx.scale(1, -dstH / sh);
+    rctx.drawImage(actorCanvas, 0, sy0, W, sh, 0, 0, W, sh);
+    rctx.restore();
+  }
+
+  rctx.globalCompositeOperation = 'destination-in';
+  const fade = rctx.createLinearGradient(0, 0, 0, dstSpanPx);
+  fade.addColorStop(0, 'rgba(0, 0, 0, 0.92)');
+  fade.addColorStop(0.38, 'rgba(0, 0, 0, 0.48)');
+  fade.addColorStop(0.82, 'rgba(0, 0, 0, 0.10)');
+  fade.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  rctx.fillStyle = fade;
+  rctx.fillRect(0, 0, W, dstSpanPx + 16);
+  rctx.restore();
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha *= opacity;
+  ctx.drawImage(scratch, 0, 0, W, dstSpanPx, 0, footY, W, dstSpanPx);
+  ctx.restore();
+}
+
+export interface PmaCastShadowOptions {
+  footX: number;
+  footY: number;
+  actorHeightPx: number;
+  lightAngleDeg: number;
+  verticalLiftNorm?: number;
+  alpha?: number;
+}
+
+/**
+ * Renders a soft grounded contact shadow and directional cast ground shadow
+ * aligned to the actor's sole position and key light direction (zero alpha halos).
+ */
+export function compositePremultipliedCastShadow(
+  ctx: CanvasRenderingContext2D,
+  opts: PmaCastShadowOptions
+): void {
+  const actorH = Math.max(24, Number.isFinite(opts.actorHeightPx) ? opts.actorHeightPx : 220);
+  const actorW = actorH * 0.56;
+  const lift = Number.isFinite(opts.verticalLiftNorm) ? Math.max(0, opts.verticalLiftNorm as number) : 0;
+  const shrink = Math.max(0.45, 1 - lift * 1.4);
+  const baseAlpha =
+    typeof opts.alpha === 'number' && Number.isFinite(opts.alpha)
+      ? Math.max(0, Math.min(1, opts.alpha))
+      : Math.max(0.14, 0.38 - lift * 0.45);
+  const lightRad = ((Number.isFinite(opts.lightAngleDeg) ? opts.lightAngleDeg : 22) * Math.PI) / 180;
+  const lx = Math.cos(lightRad);
+  const castSkew = -lx * actorW * 0.24;
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  // Soft directional cast shadow
+  ctx.fillStyle = `rgba(10, 8, 14, ${(baseAlpha * 0.46).toFixed(3)})`;
+  ctx.beginPath();
+  ctx.ellipse(
+    opts.footX + castSkew,
+    opts.footY + 2,
+    actorW * 0.38 * shrink,
+    actorH * 0.05 * shrink,
+    0,
+    0,
+    Math.PI * 2
+  );
+  ctx.fill();
+
+  // Tight ambient contact occlusion shadow under soles
+  ctx.fillStyle = `rgba(6, 5, 10, ${(baseAlpha * 0.72).toFixed(3)})`;
+  ctx.beginPath();
+  ctx.ellipse(
+    opts.footX,
+    opts.footY + 1,
+    actorW * 0.24 * shrink,
+    actorH * 0.028 * shrink,
+    0,
+    0,
+    Math.PI * 2
+  );
+  ctx.fill();
+  ctx.restore();
+}
+
+/**
+ * Composites a pre-baked radial `halSprite` using `'lighter'` additive blending
+ * for zero-`getImageData` optical highlight halation.
+ */
+export function compositeAdditiveHalSprite(
+  ctx: CanvasRenderingContext2D,
+  halSprite: CanvasImageSource,
+  cx: number,
+  cy: number,
+  radius: number,
+  alpha = 0.28
+): void {
+  const r = Math.max(4, Number.isFinite(radius) ? radius : 32);
+  const safeAlpha = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 0.28));
+  if (safeAlpha <= 0.002) return;
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha *= safeAlpha;
+  ctx.drawImage(halSprite, Math.round(cx - r), Math.round(cy - r), Math.round(r * 2), Math.round(r * 2));
+  ctx.restore();
+}

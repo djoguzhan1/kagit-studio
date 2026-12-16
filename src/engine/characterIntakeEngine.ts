@@ -4444,3 +4444,79 @@ export function disposeCharacterIntakeCaches(): void {
 scopeEpochGuard.registerSessionPurgeHook(() => {
   disposeCharacterIntakeCaches();
 });
+
+export const MAX_GUIDED_PART_PINS = 32;
+
+export interface GuidedPartPin {
+  id?: string;
+  partLabel: string;
+  label?: string;
+  xNorm: number;
+  yNorm: number;
+}
+
+export type GuidedPartPinInput = Partial<GuidedPartPin> & {
+  partLabel?: string;
+  label?: string;
+};
+
+export interface GuidedLayerOrderPair {
+  front: string;
+  back: string;
+}
+
+export function normalizeGuidedPartPins(
+  pins: readonly GuidedPartPinInput[] | null | undefined,
+  maxPins = MAX_GUIDED_PART_PINS
+): GuidedPartPin[] {
+  if (!Array.isArray(pins) || pins.length === 0) return [];
+  const cap = Math.max(0, Math.min(MAX_GUIDED_PART_PINS, Math.floor(maxPins)));
+  const out: GuidedPartPin[] = [];
+  for (let i = 0; i < pins.length && out.length < cap; i++) {
+    const p = pins[i];
+    if (!p) continue;
+    const rawLabel =
+      typeof p.partLabel === 'string' && p.partLabel.trim().length > 0
+        ? p.partLabel
+        : typeof p.label === 'string'
+          ? p.label
+          : '';
+    const label = rawLabel.trim();
+    if (!label) continue;
+    const xRaw = typeof p.xNorm === 'number' && Number.isFinite(p.xNorm) ? p.xNorm : 0.5;
+    const yRaw = typeof p.yNorm === 'number' && Number.isFinite(p.yNorm) ? p.yNorm : 0.5;
+    out.push({
+      ...(typeof p.id === 'string' && p.id.trim().length > 0 ? { id: p.id.trim() } : {}),
+      partLabel: label,
+      label,
+      xNorm: Math.max(0, Math.min(1, xRaw)),
+      yNorm: Math.max(0, Math.min(1, yRaw)),
+    });
+  }
+  return out;
+}
+
+export function remapGuidedPartPinsToCropBounds(
+  pins: readonly GuidedPartPinInput[] | null | undefined,
+  bounds: ForegroundCropBounds,
+  sourceWidth: number,
+  sourceHeight: number
+): GuidedPartPin[] {
+  const normalized = normalizeGuidedPartPins(pins);
+  if (normalized.length === 0 || bounds.empty || sourceWidth <= 0 || sourceHeight <= 0) {
+    return normalized;
+  }
+  const cw = Math.max(1, bounds.cropW);
+  const ch = Math.max(1, bounds.cropH);
+  return normalized.map((p) => {
+    const px = p.xNorm * sourceWidth;
+    const py = p.yNorm * sourceHeight;
+    return {
+      ...(p.id ? { id: p.id } : {}),
+      partLabel: p.partLabel,
+      label: p.label ?? p.partLabel,
+      xNorm: Math.max(0, Math.min(1, (px - bounds.cropX) / cw)),
+      yNorm: Math.max(0, Math.min(1, (py - bounds.cropY) / ch)),
+    };
+  });
+}

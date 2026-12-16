@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
+
+# Ensure server/kagit_ai_pipeline is on sys.path
+PIPELINE_ROOT = Path(__file__).resolve().parents[1]
+if str(PIPELINE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PIPELINE_ROOT))
 
 from fastapi.testclient import TestClient
 
@@ -214,7 +221,7 @@ class TestPhase8GpuWorker(unittest.TestCase):
         self.assertFalse(modal_app._check_modal_soft_cap(MODAL_SOFT_CAP_USD))
         self.assertFalse(modal_app._check_modal_soft_cap(35.0))
 
-        h = modal_app.health()
+        h = modal_app.unwrap_modal_fn(modal_app.health)()
         self.assertEqual(h["status"], "ok")
         self.assertEqual(h["app"], "inktrope-gpu-render")
         self.assertEqual(h["gpu"], "L4")
@@ -222,7 +229,7 @@ class TestPhase8GpuWorker(unittest.TestCase):
         self.assertEqual(h["soft_cap_usd"], MODAL_SOFT_CAP_USD)
         self.assertTrue(h["budget"]["within_budget"])
 
-        ready = modal_app.render_boost_segment(
+        ready = modal_app.unwrap_modal_fn(modal_app.render_boost_segment)(
             {"scene_id": "scene_42", "fps": 30},
             modal_spent_usd=5.0,
         )
@@ -232,7 +239,7 @@ class TestPhase8GpuWorker(unittest.TestCase):
         self.assertIn("--use-angle=vulkan", ready["chromium_flags"])
         self.assertIn("h264_nvenc", ready["ffmpeg_nvenc_cmd"])
 
-        capped = modal_app.render_boost_segment(
+        capped = modal_app.unwrap_modal_fn(modal_app.render_boost_segment)(
             {"scene_id": "scene_42", "fps": 30},
             modal_spent_usd=MODAL_SOFT_CAP_USD,
         )
@@ -359,7 +366,7 @@ class TestPhase8GpuWorker(unittest.TestCase):
             self.assertIn(b"ftyp", silent_resp.content[:32])
 
         # 3. modal_app.render_boost_segment sanitizes ../evil scene_id (no .. in ffmpeg args)
-        sanitized = modal_app.render_boost_segment(
+        sanitized = modal_app.unwrap_modal_fn(modal_app.render_boost_segment)(
             {"scene_id": "../evil", "fps": 30},
             modal_spent_usd=1.0,
         )

@@ -217,7 +217,6 @@ const CHUNK_GROUPS: Record<string, readonly string[]> = {
   ],
   'puppet-warp-core': [
     '/src/engine/meshWarpEngine.ts',
-    '/src/engine/puppetEngine.ts',
     '/src/engine/starterPresets.ts',
   ],
   'film-25d-core': [

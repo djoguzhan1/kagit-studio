@@ -35,7 +35,7 @@
       },
       {
         "binding": "RIG_3D_QUEUE",
-        "queue": "rig_3d_job"
+        "queue": "rig-3d-job"
       }
     ],
     "consumers": [
@@ -45,17 +45,34 @@
         "max_batch_timeout": 5,
         "max_retries": 3,
         "dead_letter_queue": "inktrope-boost-dlq"
+      },
+      {
+        "queue": "rig-3d-job",
+        "max_batch_size": 1,
+        "max_batch_timeout": 2,
+        "max_retries": 3,
+        "dead_letter_queue": "rig-3d-dlq"
+      },
+      {
+        "queue": "rig-3d-dlq",
+        "max_batch_size": 5,
+        "max_batch_timeout": 5,
+        "max_retries": 1
       }
     ]
   },
+  "triggers": {
+    "crons": ["*/2 * * * *"]
+  },
   "vars": {
     "MODAL_SOFT_CAP_USD": "27.50",
+    "RIG_MODAL_SOFT_CAP_USD": "50.80",
     "MODAL_MAX_L4_GPUS": "10",
     "RUNPOD_MONTHLY_CAP_USD": "8.50",
     "HETZNER_MONTHLY_EUR": "16.49",
-    "GPU_BUDGET_WARNING_TRY": "736",
-    "GPU_BUDGET_HARD_CAP_TRY": "920",
-    "GPU_USD_TRY_RATE": "36.8"
+    "GPU_BUDGET_WARNING_TRY": "2080",
+    "GPU_BUDGET_HARD_CAP_TRY": "2601",
+    "GPU_USD_TRY_RATE": "51.20"
   },
   "ai": {
     "binding": "AI"

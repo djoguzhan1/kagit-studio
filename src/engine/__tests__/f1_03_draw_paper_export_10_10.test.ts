@@ -73,8 +73,6 @@ import type { FilmActor, FilmProjectGraph } from '../../types/film';
 import worker from '../../../worker/index.js';
 
 import exportEngineSrc from '../exportEngine.ts?raw';
-import puppetStudioSrc from '../../components/puppet/PuppetStudio.tsx?raw';
-import meshWarpSrc from '../../components/puppet/MeshWarpStage.tsx?raw';
 import instantAliveSrc from '../../components/desk/InstantAliveStage.tsx?raw';
 import filmStudioSrc from '../../components/film/FilmDirectorStudio.tsx?raw';
 import drawingStageSrc from '../../components/studio/DrawingStage.tsx?raw';
@@ -878,8 +876,6 @@ describe('F1-03 10/10 Draw, Paper Scan, WebCodecs MP4, Share & PDF/ZIP Regressio
     // Inverted priority checks (`!support.nativeMp4Mime && support.webCodecsMp4` or `chosen.ext !== 'mp4'`) MUST NEVER return!
     expect(exportEngineSrc).not.toContain('!support.nativeMp4Mime');
     expect(exportEngineSrc).toContain('if (support.webCodecsMp4)');
-    expect(puppetStudioSrc).not.toContain("chosen.ext !== 'mp4'");
-    expect(meshWarpSrc).not.toContain("chosen.ext !== 'mp4'");
     expect(instantAliveSrc).not.toContain("chosen.ext !== 'mp4'");
     expect(filmStudioSrc).not.toContain('if (!soundOn || !chosen');
   });

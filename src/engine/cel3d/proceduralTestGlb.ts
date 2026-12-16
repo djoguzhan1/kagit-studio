@@ -218,6 +218,8 @@ class ProceduralMeshAccumulator {
   public readonly positions: number[] = [];
   public readonly normals: number[] = [];
   public readonly uvs: number[] = [];
+  public readonly inkWeights: number[] = [];
+  public readonly isHeadFront: number[] = [];
   public readonly joints: number[] = [];
   public readonly weights: number[] = [];
   public readonly indices: number[] = [];
@@ -236,7 +238,9 @@ class ProceduralMeshAccumulator {
     w0: number,
     j1 = 0,
     w1 = 0,
-    tags?: MorphTag[]
+    tags?: MorphTag[],
+    inkWeight = 0.55,
+    headFront?: number
   ): number {
     const idx = this.vertexCount;
     const n = normalize3(norm);
@@ -247,6 +251,10 @@ class ProceduralMeshAccumulator {
     this.positions.push(pos[0], pos[1], pos[2]);
     this.normals.push(n[0], n[1], n[2]);
     this.uvs.push(uv[0], uv[1]);
+    this.inkWeights.push(inkWeight);
+    const computedHeadFront =
+      headFront !== undefined ? headFront : pos[1] >= 1.4 && pos[2] >= 0.02 ? 1.0 : 0.0;
+    this.isHeadFront.push(computedHeadFront);
     this.joints.push(j0, j1, 0, 0);
     this.weights.push(nw0, nw1, 0, 0);
     this.vertexTags.push(new Set(tags ?? []));
@@ -564,6 +572,118 @@ function encodeBytesToBase64(bytes: Uint8Array): string {
     return nodeBuf.from(bytes).toString('base64');
   }
   throw new Error('Base64 encoder unavailable');
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Bytes(bytes: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length, false);
+  out[4] = type.charCodeAt(0);
+  out[5] = type.charCodeAt(1);
+  out[6] = type.charCodeAt(2);
+  out[7] = type.charCodeAt(3);
+  out.set(data, 8);
+  const crc = crc32Bytes(out.subarray(4, 8 + data.length));
+  dv.setUint32(8 + data.length, crc, false);
+  return out;
+}
+
+/**
+ * Pure-TypeScript stored-DEFLATE RGBA PNG encoder (zero DOM/Node dependency)
+ * for embedding compact `uInkAoTex` and `uMaterialCtrlTex` control maps in procedural GLBs.
+ */
+function encodeStoredRgbaPng(width: number, height: number, rgba: Uint8Array): Uint8Array {
+  const rowStride = 1 + width * 4;
+  const raw = new Uint8Array(rowStride * height);
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * rowStride;
+    raw[rowStart] = 0; // filter type 0 (None)
+    raw.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), rowStart + 1);
+  }
+
+  // Adler-32 checksum of raw scanline stream
+  let s1 = 1;
+  let s2 = 0;
+  for (let i = 0; i < raw.length; i++) {
+    s1 = (s1 + raw[i]) % 65521;
+    s2 = (s2 + s1) % 65521;
+  }
+  const adler = ((s2 << 16) | s1) >>> 0;
+
+  // Stored DEFLATE block (raw.length < 65535 for compact 16x16 control maps)
+  const zlibPayload = new Uint8Array(2 + 5 + raw.length + 4);
+  zlibPayload[0] = 0x78;
+  zlibPayload[1] = 0x01;
+  zlibPayload[2] = 0x01; // BFINAL=1, BTYPE=00 (stored)
+  const len = raw.length;
+  zlibPayload[3] = len & 0xff;
+  zlibPayload[4] = (len >>> 8) & 0xff;
+  const nlen = ~len & 0xffff;
+  zlibPayload[5] = nlen & 0xff;
+  zlibPayload[6] = (nlen >>> 8) & 0xff;
+  zlibPayload.set(raw, 7);
+  const zdv = new DataView(zlibPayload.buffer);
+  zdv.setUint32(7 + raw.length, adler, false);
+
+  const ihdr = new Uint8Array(13);
+  const idv = new DataView(ihdr.buffer);
+  idv.setUint32(0, width, false);
+  idv.setUint32(4, height, false);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdrChunk = makePngChunk('IHDR', ihdr);
+  const idatChunk = makePngChunk('IDAT', zlibPayload);
+  const iendChunk = makePngChunk('IEND', new Uint8Array(0));
+
+  const png = new Uint8Array(
+    sig.length + ihdrChunk.length + idatChunk.length + iendChunk.length
+  );
+  let off = 0;
+  png.set(sig, off);
+  off += sig.length;
+  png.set(ihdrChunk, off);
+  off += ihdrChunk.length;
+  png.set(idatChunk, off);
+  off += idatChunk.length;
+  png.set(iendChunk, off);
+  return png;
+}
+
+function buildSolidControlPng(r: number, g: number, b: number, a: number, size = 16): Uint8Array {
+  const rgba = new Uint8Array(size * size * 4);
+  for (let i = 0; i < size * size; i++) {
+    const off = i * 4;
+    rgba[off] = r;
+    rgba[off + 1] = g;
+    rgba[off + 2] = b;
+    rgba[off + 3] = a;
+  }
+  return encodeStoredRgbaPng(size, size, rgba);
 }
 
 export function buildProceduralCharacterGlbDataUrl(
@@ -931,10 +1051,17 @@ export function buildProceduralCharacterGlbDataUrl(
   const normals = new Float32Array(mesh.normals);
   const uvs = new Float32Array(mesh.uvs);
   const smoothNormals = mesh.computeAreaWeightedSmoothNormals();
+  const inkWeights = new Float32Array(mesh.inkWeights);
+  const isHeadFront = new Float32Array(mesh.isHeadFront);
   const joints0 = new Uint16Array(mesh.joints);
   const weights0 = new Float32Array(mesh.weights);
   const indices = new Uint16Array(mesh.indices);
   const morphArrays = mesh.buildMorphTargets();
+
+  // Compact 16x16 PNGs for uInkAoTex (inkMask=0, cavityAO=1.0, inkTintWeight=0.75, regionFlags=0.50)
+  // and uMaterialCtrlTex (warm coral shadowWarmthShift=0.90, shadowDepth=0.44, terminatorBias=0.50, matte=0.50)
+  const inkAoPng = buildSolidControlPng(0, 255, 191, 128, 16);
+  const materialCtrlPng = buildSolidControlPng(229, 112, 128, 128, 16);
 
   // Inverse Bind Matrices (identity rotation, inverse translation)
   const ibm = new Float32Array(bones.length * 16);
@@ -1018,17 +1145,94 @@ export function buildProceduralCharacterGlbDataUrl(
   const normAcc = pushChunk(normals, 5126, 'VEC3', vCount, { target: 34962 });
   const uv0Acc = pushChunk(uvs, 5126, 'VEC2', vCount, { target: 34962 });
   const tc1Acc = pushChunk(smoothNormals, 5126, 'VEC3', vCount, { target: 34962 });
+  const inkWeightAcc = pushChunk(inkWeights, 5126, 'SCALAR', vCount, { target: 34962 });
+  const headFrontAcc = pushChunk(isHeadFront, 5126, 'SCALAR', vCount, { target: 34962 });
   const jointsAcc = pushChunk(joints0, 5123, 'VEC4', vCount, { target: 34962 });
   const weightsAcc = pushChunk(weights0, 5126, 'VEC4', vCount, { target: 34962 });
   const idxAcc = pushChunk(indices, 5123, 'SCALAR', indices.length, { target: 34963 });
 
+  const pushRawBufferView = (bytes: Uint8Array): number => {
+    const pad = (4 - (byteOffset % 4)) % 4;
+    if (pad > 0) {
+      binParts.push(new Uint8Array(pad));
+      byteOffset += pad;
+    }
+    const bvIdx = bufferViews.length;
+    bufferViews.push({
+      buffer: 0,
+      byteOffset,
+      byteLength: bytes.byteLength,
+    });
+    binParts.push(bytes);
+    byteOffset += bytes.byteLength;
+    return bvIdx;
+  };
+
+  // Valid glTF 2.0 accessor.sparse morph targets (no base bufferView, zero "target" on sparse bufferViews)
   const morphAccs = morphArrays.map((m) => {
     const bounds = computeVec3MinMax(m);
-    return pushChunk(m, 5126, 'VEC3', vCount, {
+    const activeIndices: number[] = [];
+    for (let v = 0; v < vCount; v++) {
+      const dx = m[v * 3];
+      const dy = m[v * 3 + 1];
+      const dz = m[v * 3 + 2];
+      if (Math.abs(dx) > 1e-7 || Math.abs(dy) > 1e-7 || Math.abs(dz) > 1e-7) {
+        activeIndices.push(v);
+      }
+    }
+
+    if (activeIndices.length === 0) {
+      const accIdx = accessors.length;
+      accessors.push({
+        componentType: 5126,
+        count: vCount,
+        type: 'VEC3',
+        min: [0, 0, 0],
+        max: [0, 0, 0],
+      });
+      return accIdx;
+    }
+
+    const sparseIdxArr = new Uint16Array(activeIndices.length);
+    const sparseValArr = new Float32Array(activeIndices.length * 3);
+    for (let k = 0; k < activeIndices.length; k++) {
+      const v = activeIndices[k];
+      sparseIdxArr[k] = v;
+      sparseValArr[k * 3] = m[v * 3];
+      sparseValArr[k * 3 + 1] = m[v * 3 + 1];
+      sparseValArr[k * 3 + 2] = m[v * 3 + 2];
+    }
+
+    const idxBv = pushRawBufferView(
+      new Uint8Array(sparseIdxArr.buffer, sparseIdxArr.byteOffset, sparseIdxArr.byteLength)
+    );
+    const valBv = pushRawBufferView(
+      new Uint8Array(sparseValArr.buffer, sparseValArr.byteOffset, sparseValArr.byteLength)
+    );
+
+    const accIdx = accessors.length;
+    accessors.push({
+      componentType: 5126,
+      count: vCount,
+      type: 'VEC3',
       min: bounds.min,
       max: bounds.max,
+      sparse: {
+        count: activeIndices.length,
+        indices: {
+          bufferView: idxBv,
+          componentType: 5123,
+        },
+        values: {
+          bufferView: valBv,
+        },
+      },
     });
+    return accIdx;
   });
+
+  const inkAoPngBv = pushRawBufferView(inkAoPng);
+  const materialCtrlPngBv = pushRawBufferView(materialCtrlPng);
 
   const ibmAcc = pushChunk(ibm, 5126, 'MAT4', bones.length);
   const animTimeAcc = pushChunk(animTimes, 5126, 'SCALAR', 3, { min: [0], max: [2] });
@@ -1130,11 +1334,19 @@ export function buildProceduralCharacterGlbDataUrl(
     }),
   ];
 
+  const gltfExtras = {
+    ...meta,
+    materialControlMeta: {
+      inkAoTextureIndex: 0,
+      materialCtrlTextureIndex: 1,
+    },
+  };
+
   const gltfJson: Record<string, unknown> = {
     asset: {
       version: '2.0',
       generator: 'kagit-studio-procedural-glb-builder',
-      extras: meta,
+      extras: gltfExtras,
     },
     extensionsUsed: ['KHR_materials_unlit'],
     scene: 0,
@@ -1151,6 +1363,8 @@ export function buildProceduralCharacterGlbDataUrl(
               NORMAL: normAcc,
               TEXCOORD_0: uv0Acc,
               TEXCOORD_1: tc1Acc,
+              _INK_WEIGHT: inkWeightAcc,
+              _IS_HEAD_FRONT: headFrontAcc,
               JOINTS_0: jointsAcc,
               WEIGHTS_0: weightsAcc,
             },
@@ -1161,6 +1375,22 @@ export function buildProceduralCharacterGlbDataUrl(
           },
         ],
       },
+    ],
+    samplers: [
+      {
+        magFilter: 9729,
+        minFilter: 9729,
+        wrapS: 33071,
+        wrapT: 33071,
+      },
+    ],
+    images: [
+      { bufferView: inkAoPngBv, mimeType: 'image/png', name: 'uInkAoTex' },
+      { bufferView: materialCtrlPngBv, mimeType: 'image/png', name: 'uMaterialCtrlTex' },
+    ],
+    textures: [
+      { sampler: 0, source: 0, name: 'uInkAoTex' },
+      { sampler: 0, source: 1, name: 'uMaterialCtrlTex' },
     ],
     skins: [
       {

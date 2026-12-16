@@ -96,8 +96,6 @@ let SRC_ROOT = 'src';
 const TRACK5_OWNED_FILES = [
   'components/rig/CharacterMasterModal.tsx',
   'components/film/FilmDirectorStudio.tsx',
-  'components/puppet/PuppetStudio.tsx',
-  'components/puppet/MeshWarpStage.tsx',
   'components/paper/PaperCameraStudio.tsx',
   'components/export/ExportModal.tsx',
 ] as const;
@@ -359,31 +357,6 @@ describe('Track 5 Studios & Modals Regression Gate', () => {
       expect(src).toContain('pushUndoSnapshot(graphRef.current)');
       expect(src).toContain('dialogueUndoSessionRef');
       expect(src).toContain('if (rawBlob.size < 256)');
-    });
-  });
-
-  describe('3. PuppetStudio & MeshWarpStage fixes', () => {
-    it('adds Desk-to-Puppet fallbacks, locale-synced partNameDraft, history reset, modal dialog keydown guard, and added > 0 check', () => {
-      expect(localizePinOrPartLabel('Gövde', 'en')).toBe('Torso');
-      expect(localizePinOrPartLabel('Torso', 'tr')).toBe('Gövde');
-
-      const puppetSrc = readOwnedSource('components/puppet/PuppetStudio.tsx');
-      expect(puppetSrc).toContain('hasNonStarterUserFrames(project)');
-      expect(puppetSrc).toContain('project.filmGraph?.actor?.sourceBlobKey');
-      expect(puppetSrc).toContain('pickPreferredMeshRig(project.meshRigs)');
-      expect(puppetSrc).toContain('setPartNameDraft((cur) => localizePinOrPartLabel(cur, locale))');
-      expect(puppetSrc).toContain('[project?.id, activeRig?.id]');
-      expect(puppetSrc).toContain("document.querySelector('[role=\"dialog\"][aria-modal=\"true\"]')");
-      expect(puppetSrc).toContain('if (added > 0)');
-
-      const meshSrc = readOwnedSource('components/puppet/MeshWarpStage.tsx');
-      expect(meshSrc).toContain('off.captureStream(exportFps)');
-      expect(meshSrc).toContain('fps: exportFps,');
-      expect(meshSrc).toContain('totalSteps - Math.round(exportFps * 0.5)');
-      expect(meshSrc).toContain('[project?.id, activeRig?.id]');
-      expect(meshSrc).toContain("document.querySelector('[role=\"dialog\"][aria-modal=\"true\"]')");
-      expect(meshSrc).toContain('if (added > 0)');
-      expect(meshSrc).toContain('onSave={(saved) =>\n                persistMasterRigToProject(saved)');
     });
   });
 

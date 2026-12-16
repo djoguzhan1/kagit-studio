@@ -5,22 +5,36 @@
  * - Zero `three`, `useStudioStore`, `exportEngine`, `studioModuleLoaders`, or `src/components/*` imports.
  * - Pre-flight Zero-Template / 100%-Quad / >= 3.0mm Cleft invariant guards.
  * - Safe JSON parsing & HTML SPA fallback protection (never throws SyntaxError or logs console.error).
- * - 736 TL early warning + 920 TL (`429 GPU_BUDGET_EXCEEDED`) circuit-breaker fallback.
- * - Abortable `pollRigJobUntilReady` with progressive `draftGlbUrl -> heroGlbUrl` tier upgrade hook.
+ * - 2080 TL early warning + 2601 TL (`429 GPU_BUDGET_EXCEEDED`) circuit-breaker fallback.
+ * - Ticketed `PUT /api/rig/raw/:jobId` upload flow when JSON payload exceeds 6 MB (`RIG_INLINE_MAX_BYTES`).
+ * - RigGuidedAssistHintsV2 serialization (`partPins <= 32`, `layerOrderPairs`, `guidedViews`, etc.).
+ * - Abortable `pollRigJobUntilReady` (`150_000 ms` default timeout) with progressive `draftGlbUrl -> heroGlbUrl` tier upgrade hook.
  */
 
 import { canDispatchGpuJob } from '../../config/featureFlags';
 import type {
   GpuBudgetStatus,
+  RigAssistMode,
+  RigBackPaletteOrView,
   RigDrawingInput,
+  RigEyeMouthHint,
+  RigGuidedAssistHintsV2,
+  RigGuidedViewHint,
   RigJobStatus,
+  RigLayerOrderPair,
+  RigMaterialShadowOverride,
+  RigPartPinHint,
+  RigRoute,
   RigStatusResponse,
   RigSubmitRequest,
+  RigUploadMode,
   SynthesisTier,
 } from '../../types/rig-pipeline';
 
-export const GPU_BUDGET_WARN_TL = 736;
-export const GPU_BUDGET_CAP_TL = 920;
+export const GPU_BUDGET_WARN_TL = 2080;
+export const GPU_BUDGET_CAP_TL = 2601;
+export const RIG_INLINE_MAX_BYTES = 6 * 1024 * 1024; // 6 MiB pre-parse worker cap
+export const RIG_DEFAULT_POLL_TIMEOUT_MS = 360_000;
 
 export interface RigSubmitClientOptions {
   jobId?: string;
@@ -32,6 +46,17 @@ export interface RigSubmitClientOptions {
   minCleftSeparationMm?: number;
   targetPolyCount?: number;
   drawing?: RigDrawingInput;
+  sourceImageUrl?: string;
+  route?: RigRoute;
+  assistMode?: RigAssistMode;
+  uploadMode?: RigUploadMode;
+  assistHints?: RigGuidedAssistHintsV2;
+  partPins?: RigPartPinHint[];
+  layerOrderPairs?: Array<RigLayerOrderPair | [string, string]>;
+  backPaletteOrView?: RigBackPaletteOrView | string;
+  materialShadowOverride?: RigMaterialShadowOverride;
+  guidedViews?: RigGuidedViewHint[];
+  eyeMouthHint?: RigEyeMouthHint;
   signal?: AbortSignal;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
@@ -46,6 +71,8 @@ export type RigSubmitClientResult =
       tier: SynthesisTier;
       estimatedDurationSec: number;
       rawR2Key: string;
+      uploadMode?: RigUploadMode;
+      uploadedAssets?: string[];
       budgetWarning: boolean;
       budgetStatus: Partial<GpuBudgetStatus>;
     }
@@ -129,6 +156,20 @@ function normalizeBaseUrl(baseUrl?: string): string {
   return baseUrl.trim().replace(/\/+$/, '');
 }
 
+export function resolveRigArtifactUrl(rawUrl: unknown, baseUrl?: string): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('blob:') || trimmed.startsWith('data:')) {
+    return trimmed;
+  }
+  const base = normalizeBaseUrl(baseUrl);
+  if (!base) {
+    return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  }
+  return trimmed.startsWith('/') ? `${base}${trimmed}` : `${base}/${trimmed}`;
+}
+
 function resolveFetch(fetchImpl?: typeof fetch): typeof fetch | null {
   if (typeof fetchImpl === 'function') return fetchImpl;
   if (typeof globalThis.fetch === 'function') return globalThis.fetch.bind(globalThis);
@@ -184,10 +225,15 @@ function hasBudgetWarning(
   if (budgetStatus?.warning === true) {
     return true;
   }
+  const warnLimit =
+    typeof budgetStatus?.warningLimitTry === 'number' &&
+    Number.isFinite(budgetStatus.warningLimitTry)
+      ? budgetStatus.warningLimitTry
+      : GPU_BUDGET_WARN_TL;
   if (
     typeof budgetStatus?.spentTry === 'number' &&
     Number.isFinite(budgetStatus.spentTry) &&
-    budgetStatus.spentTry >= GPU_BUDGET_WARN_TL
+    budgetStatus.spentTry >= warnLimit
   ) {
     return true;
   }
@@ -259,6 +305,360 @@ async function safeReadJsonObject(res: Response): Promise<SafeJsonParseOutcome> 
   }
 }
 
+function utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length;
+}
+
+function clamp01(val: number): number {
+  if (!Number.isFinite(val)) return 0.5;
+  return Math.max(0, Math.min(1, val));
+}
+
+function dataUrlToBinary(dataUrl: string): { bytes: Uint8Array; contentType: string } {
+  const trimmed = dataUrl.trim();
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx < 0) {
+    const encoded =
+      typeof TextEncoder !== 'undefined'
+        ? new TextEncoder().encode(trimmed)
+        : new Uint8Array(Array.from(trimmed).map((ch) => ch.charCodeAt(0) & 0xff));
+    return {
+      bytes: encoded,
+      contentType: 'application/octet-stream',
+    };
+  }
+  const header = trimmed.slice(0, commaIdx);
+  const body = trimmed.slice(commaIdx + 1);
+  const mimeMatch = /^data:([^;,]+)/i.exec(header);
+  const contentType = mimeMatch?.[1] || 'application/octet-stream';
+  if (/;base64$/i.test(header)) {
+    const bin = atob(body);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return { bytes, contentType };
+  }
+  const decoded = decodeURIComponent(body);
+  const encoded =
+    typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(decoded)
+      : new Uint8Array(Array.from(decoded).map((ch) => ch.charCodeAt(0) & 0xff));
+  return {
+    bytes: encoded,
+    contentType,
+  };
+}
+
+export function serializeRigGuidedAssistHintsV2(
+  hints?: RigGuidedAssistHintsV2 | null
+): RigGuidedAssistHintsV2 {
+  if (!hints || typeof hints !== 'object') return {};
+
+  const out: RigGuidedAssistHintsV2 = {};
+
+  if (hints.assistMode) {
+    out.assistMode = hints.assistMode;
+  }
+
+  if (Array.isArray(hints.partPins) && hints.partPins.length > 0) {
+    out.partPins = hints.partPins.slice(0, 32).map((pin, idx) => ({
+      id: typeof pin.id === 'string' && pin.id.trim() ? pin.id.trim() : `pin_${idx + 1}`,
+      label: typeof pin.label === 'string' && pin.label.trim() ? pin.label.trim() : 'part',
+      xNorm: Number(clamp01(pin.xNorm).toFixed(4)),
+      yNorm: Number(clamp01(pin.yNorm).toFixed(4)),
+      ...(typeof pin.radiusNorm === 'number' && Number.isFinite(pin.radiusNorm)
+        ? { radiusNorm: Number(Math.max(0.01, Math.min(1, pin.radiusNorm)).toFixed(4)) }
+        : {}),
+      ...(typeof pin.maskDataUrl === 'string' && pin.maskDataUrl.trim()
+        ? { maskDataUrl: pin.maskDataUrl.trim() }
+        : {}),
+      ...(typeof pin.r2RawKey === 'string' && pin.r2RawKey.trim()
+        ? { r2RawKey: pin.r2RawKey.trim() }
+        : {}),
+    }));
+  }
+
+  if (Array.isArray(hints.layerOrderPairs) && hints.layerOrderPairs.length > 0) {
+    out.layerOrderPairs = hints.layerOrderPairs
+      .map((pair): RigLayerOrderPair | null => {
+        if (Array.isArray(pair) && pair.length >= 2) {
+          const front = String(pair[0] ?? '').trim();
+          const back = String(pair[1] ?? '').trim();
+          return front && back ? { front, back } : null;
+        }
+        if (pair && typeof pair === 'object') {
+          const rec = pair as RigLayerOrderPair;
+          const front = String(rec.front ?? '').trim();
+          const back = String(rec.back ?? '').trim();
+          if (!front || !back) return null;
+          return {
+            front,
+            back,
+            ...(typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)
+              ? { confidence: clamp01(rec.confidence) }
+              : {}),
+          };
+        }
+        return null;
+      })
+      .filter((item): item is RigLayerOrderPair => item !== null);
+    if (out.layerOrderPairs.length === 0) delete out.layerOrderPairs;
+  }
+
+  if (hints.backPaletteOrView !== undefined) {
+    if (typeof hints.backPaletteOrView === 'string') {
+      const trimmed = hints.backPaletteOrView.trim();
+      if (trimmed) out.backPaletteOrView = trimmed;
+    } else if (hints.backPaletteOrView && typeof hints.backPaletteOrView === 'object') {
+      out.backPaletteOrView = { ...hints.backPaletteOrView };
+    }
+  }
+
+  if (hints.materialShadowOverride && typeof hints.materialShadowOverride === 'object') {
+    const m = hints.materialShadowOverride;
+    const matOut: RigMaterialShadowOverride = {};
+    if (typeof m.preset === 'string' && m.preset.trim()) matOut.preset = m.preset.trim();
+    if (typeof m.shadowWarmthShift === 'number' && Number.isFinite(m.shadowWarmthShift)) {
+      matOut.shadowWarmthShift = Number(clamp01(m.shadowWarmthShift).toFixed(4));
+    }
+    if (typeof m.shadowDepth === 'number' && Number.isFinite(m.shadowDepth)) {
+      matOut.shadowDepth = Number(clamp01(m.shadowDepth).toFixed(4));
+    }
+    if (typeof m.terminatorBias === 'number' && Number.isFinite(m.terminatorBias)) {
+      matOut.terminatorBias = Number(Math.max(-0.25, Math.min(0.25, m.terminatorBias)).toFixed(4));
+    }
+    if (typeof m.specSssSigned === 'number' && Number.isFinite(m.specSssSigned)) {
+      matOut.specSssSigned = Number(clamp01(m.specSssSigned).toFixed(4));
+    }
+    if (m.regionOverrides && typeof m.regionOverrides === 'object') {
+      matOut.regionOverrides = { ...m.regionOverrides };
+    }
+    if (Object.keys(matOut).length > 0) {
+      out.materialShadowOverride = matOut;
+    }
+  }
+
+  if (Array.isArray(hints.guidedViews) && hints.guidedViews.length > 0) {
+    const views = hints.guidedViews.filter(
+      (v) => v && (v.angleDeg === 90 || v.angleDeg === 180 || v.angleDeg === 270)
+    );
+    if (views.length > 0) {
+      out.guidedViews = views.map((v) => ({
+        angleDeg: v.angleDeg,
+        ...(typeof v.dataUrl === 'string' && v.dataUrl.trim() ? { dataUrl: v.dataUrl.trim() } : {}),
+        ...(typeof v.r2RawKey === 'string' && v.r2RawKey.trim()
+          ? { r2RawKey: v.r2RawKey.trim() }
+          : {}),
+        ...(typeof v.assetId === 'string' && v.assetId.trim() ? { assetId: v.assetId.trim() } : {}),
+        ...(typeof v.width === 'number' && Number.isFinite(v.width) ? { width: v.width } : {}),
+        ...(typeof v.height === 'number' && Number.isFinite(v.height) ? { height: v.height } : {}),
+      }));
+    }
+  }
+
+  if (hints.eyeMouthHint && typeof hints.eyeMouthHint === 'object') {
+    out.eyeMouthHint = { ...hints.eyeMouthHint };
+  }
+
+  return out;
+}
+
+export interface UploadRigRawAssetOptions extends RigClientRequestOptions {
+  assetKey?: string;
+  uploadTicket?: string;
+  rawPutUrl?: string;
+  contentType?: string;
+}
+
+export async function uploadRigRawAsset(
+  jobId: string,
+  body: Uint8Array | ArrayBuffer | string,
+  options: UploadRigRawAssetOptions = {}
+): Promise<{
+  ok: boolean;
+  statusCode: number;
+  code?: string;
+  message?: string;
+  r2RawKey?: string;
+}> {
+  const fetchFn = resolveFetch(options.fetchImpl);
+  if (!fetchFn) {
+    return {
+      ok: false,
+      statusCode: 0,
+      code: 'NETWORK_UNAVAILABLE',
+      message: 'Fetch API unavailable in current runtime',
+    };
+  }
+
+  const base = normalizeBaseUrl(options.baseUrl);
+  const assetKey = options.assetKey?.trim() || 'front';
+  const rawCandidate =
+    options.rawPutUrl && options.rawPutUrl.trim()
+      ? resolveRigArtifactUrl(options.rawPutUrl, base) ||
+        `${base}/api/rig/raw/${encodeURIComponent(jobId)}`
+      : `${base}/api/rig/raw/${encodeURIComponent(jobId)}`;
+
+  let targetUrl = rawCandidate;
+  try {
+    const isAbsolute = /^https?:\/\//i.test(rawCandidate);
+    const parsedUrl = isAbsolute
+      ? new URL(rawCandidate)
+      : new URL(
+          rawCandidate.startsWith('/') ? rawCandidate : `/${rawCandidate}`,
+          'https://placeholder.local'
+        );
+    parsedUrl.searchParams.set('asset', assetKey);
+    targetUrl = isAbsolute
+      ? parsedUrl.toString()
+      : `${parsedUrl.pathname}${parsedUrl.search}${parsedUrl.hash}`;
+  } catch {
+    const sep = rawCandidate.includes('?') ? '&' : '?';
+    if (/[?&]asset=/.test(rawCandidate)) {
+      targetUrl = rawCandidate.replace(
+        /([?&])asset=[^&]*/,
+        `$1asset=${encodeURIComponent(assetKey)}`
+      );
+    } else {
+      targetUrl = `${rawCandidate}${sep}asset=${encodeURIComponent(assetKey)}`;
+    }
+  }
+
+  const headers: Record<string, string> = {
+    ...(options.headers ?? {}),
+    'Content-Type': options.contentType || 'application/octet-stream',
+    Accept: 'application/json',
+  };
+  if (options.uploadTicket) {
+    headers['X-Rig-Upload-Ticket'] = options.uploadTicket;
+  }
+
+  const requestBody: BodyInit =
+    body instanceof Uint8Array
+      ? (body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer)
+      : body;
+
+  try {
+    const putRes = await fetchFn(targetUrl, {
+      method: 'PUT',
+      headers,
+      body: requestBody,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+
+    const parsed = await safeReadJsonObject(putRes);
+    if (!putRes.ok) {
+      return {
+        ok: false,
+        statusCode: putRes.status,
+        code: parsed.ok && typeof parsed.data.code === 'string' ? parsed.data.code : 'RAW_UPLOAD_FAILED',
+        message:
+          parsed.ok && typeof parsed.data.error === 'string'
+            ? parsed.data.error
+            : `Raw asset upload failed (${putRes.status})`,
+      };
+    }
+
+    return {
+      ok: true,
+      statusCode: putRes.status,
+      r2RawKey:
+        parsed.ok && typeof parsed.data.r2RawKey === 'string'
+          ? parsed.data.r2RawKey
+          : parsed.ok && typeof parsed.data.rawR2Key === 'string'
+            ? parsed.data.rawR2Key
+            : undefined,
+    };
+  } catch (err) {
+    if (isAbortError(err, options.signal)) {
+      return {
+        ok: false,
+        statusCode: 0,
+        code: 'ABORTED',
+        message: 'Raw upload aborted',
+      };
+    }
+    return {
+      ok: false,
+      statusCode: 0,
+      code: 'NETWORK_UNAVAILABLE',
+      message: err instanceof Error ? err.message : 'Raw upload failed',
+    };
+  }
+}
+
+function extractTicketedAssetsFromPayload(payload: RigSubmitRequest): {
+  metadataPayload: RigSubmitRequest;
+  assetBlobs: Map<string, { bytes: Uint8Array; contentType: string }>;
+} {
+  const assetBlobs = new Map<string, { bytes: Uint8Array; contentType: string }>();
+  const metadataPayload: RigSubmitRequest = {
+    ...payload,
+    uploadMode: 'ticketed_r2',
+    ticketedUpload: true,
+  };
+
+  if (payload.drawing && typeof payload.drawing === 'object') {
+    const drawingCopy: RigDrawingInput = { ...payload.drawing };
+    if (typeof drawingCopy.dataUrl === 'string' && drawingCopy.dataUrl.length > 0) {
+      assetBlobs.set('front', dataUrlToBinary(drawingCopy.dataUrl));
+      delete drawingCopy.dataUrl;
+    }
+    metadataPayload.drawing = drawingCopy;
+  }
+
+  if (Array.isArray(payload.guidedViews) && payload.guidedViews.length > 0) {
+    metadataPayload.guidedViews = payload.guidedViews.map((view) => {
+      const viewCopy: RigGuidedViewHint = { ...view };
+      if (typeof viewCopy.dataUrl === 'string' && viewCopy.dataUrl.length > 0) {
+        const key = `view_${viewCopy.angleDeg}`;
+        assetBlobs.set(key, dataUrlToBinary(viewCopy.dataUrl));
+        delete viewCopy.dataUrl;
+      }
+      return viewCopy;
+    });
+  }
+
+  if (payload.backPaletteOrView && typeof payload.backPaletteOrView === 'object') {
+    const backCopy: RigBackPaletteOrView = { ...payload.backPaletteOrView };
+    if (typeof backCopy.dataUrl === 'string' && backCopy.dataUrl.length > 0) {
+      if (!assetBlobs.has('view_180')) {
+        assetBlobs.set('view_180', dataUrlToBinary(backCopy.dataUrl));
+      }
+      delete backCopy.dataUrl;
+    }
+    metadataPayload.backPaletteOrView = backCopy;
+  }
+
+  if (Array.isArray(payload.partPins) && payload.partPins.length > 0) {
+    metadataPayload.partPins = payload.partPins.map((pin) => {
+      const pinCopy: RigPartPinHint = { ...pin };
+      if (typeof pinCopy.maskDataUrl === 'string' && pinCopy.maskDataUrl.length > 0) {
+        assetBlobs.set(`pin_mask_${pinCopy.id}`, dataUrlToBinary(pinCopy.maskDataUrl));
+        delete pinCopy.maskDataUrl;
+      }
+      return pinCopy;
+    });
+  }
+
+  if (assetBlobs.size === 0) {
+    // Fallback when payload size exceeds 6 MB without standard dataUrl fields
+    const fullBytes =
+      typeof TextEncoder !== 'undefined'
+        ? new TextEncoder().encode(JSON.stringify(payload))
+        : new Uint8Array(0);
+    assetBlobs.set('front', { bytes: fullBytes, contentType: 'application/json' });
+    delete metadataPayload.sourceImageUrl;
+  }
+
+  metadataPayload.pendingAssets = Array.from(assetBlobs.keys());
+  return { metadataPayload, assetBlobs };
+}
+
 export async function submitRigJob(
   options: RigSubmitClientOptions = {}
 ): Promise<RigSubmitClientResult> {
@@ -316,6 +716,33 @@ export async function submitRigJob(
     };
   }
 
+  const rawPins = options.partPins ?? options.assistHints?.partPins;
+  if (Array.isArray(rawPins) && rawPins.length > 32) {
+    return {
+      ok: false,
+      fallbackRequired: false,
+      statusCode: 400,
+      code: 'INVALID_PART_PINS',
+      message: 'partPins must not exceed 32 pins',
+      budgetWarning: false,
+    };
+  }
+
+  const rawGuidedViews = options.guidedViews ?? options.assistHints?.guidedViews;
+  if (
+    Array.isArray(rawGuidedViews) &&
+    rawGuidedViews.some((v) => !v || (v.angleDeg !== 90 && v.angleDeg !== 180 && v.angleDeg !== 270))
+  ) {
+    return {
+      ok: false,
+      fallbackRequired: false,
+      statusCode: 400,
+      code: 'INVALID_GUIDED_VIEW_ANGLE',
+      message: 'guidedViews angleDeg must be 90, 180, or 270',
+      budgetWarning: false,
+    };
+  }
+
   if (options.signal?.aborted) {
     return {
       ok: false,
@@ -353,12 +780,41 @@ export async function submitRigJob(
       ? options.jobId.trim()
       : generateClientJobId();
 
+  const serializedHints = serializeRigGuidedAssistHintsV2({
+    ...(options.assistHints ?? {}),
+    ...(options.assistMode ? { assistMode: options.assistMode } : {}),
+    ...(options.partPins ? { partPins: options.partPins } : {}),
+    ...(options.layerOrderPairs ? { layerOrderPairs: options.layerOrderPairs } : {}),
+    ...(options.backPaletteOrView !== undefined ? { backPaletteOrView: options.backPaletteOrView } : {}),
+    ...(options.materialShadowOverride
+      ? { materialShadowOverride: options.materialShadowOverride }
+      : {}),
+    ...(options.guidedViews ? { guidedViews: options.guidedViews } : {}),
+    ...(options.eyeMouthHint ? { eyeMouthHint: options.eyeMouthHint } : {}),
+  });
+
   const payload: RigSubmitRequest = {
     jobId,
     ...(options.userId ? { userId: options.userId } : {}),
     ...(options.characterId ? { characterId: options.characterId } : {}),
     clientTimestamp: new Date().toISOString(),
     ...(options.drawing ? { drawing: options.drawing } : {}),
+    ...(options.sourceImageUrl ? { sourceImageUrl: options.sourceImageUrl } : {}),
+    ...(options.route ? { route: options.route } : {}),
+    ...(serializedHints.assistMode ? { assistMode: serializedHints.assistMode } : {}),
+    ...(options.uploadMode ? { uploadMode: options.uploadMode } : {}),
+    ...(serializedHints.partPins ? { partPins: serializedHints.partPins } : {}),
+    ...(serializedHints.layerOrderPairs
+      ? { layerOrderPairs: serializedHints.layerOrderPairs }
+      : {}),
+    ...(serializedHints.backPaletteOrView !== undefined
+      ? { backPaletteOrView: serializedHints.backPaletteOrView }
+      : {}),
+    ...(serializedHints.materialShadowOverride
+      ? { materialShadowOverride: serializedHints.materialShadowOverride }
+      : {}),
+    ...(serializedHints.guidedViews ? { guidedViews: serializedHints.guidedViews } : {}),
+    ...(serializedHints.eyeMouthHint ? { eyeMouthHint: serializedHints.eyeMouthHint } : {}),
     synthesisTier,
     zeroTemplate: true,
     enforceQuadDeform: true,
@@ -377,53 +833,100 @@ export async function submitRigJob(
     },
   };
 
-  const url = `${normalizeBaseUrl(options.baseUrl)}/api/rig/submit`;
-  let res: Response;
-  try {
-    res = await fetchFn(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        ...(options.headers ?? {}),
-      },
-      body: JSON.stringify(payload),
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-  } catch (err) {
-    if (isAbortError(err, options.signal)) {
+  const inlineJson = JSON.stringify(payload);
+  const needsTicketedUpload =
+    options.uploadMode === 'ticketed_r2' || utf8ByteLength(inlineJson) > RIG_INLINE_MAX_BYTES;
+
+  const sendSubmitPost = async (
+    bodyPayload: RigSubmitRequest,
+    serializedBody?: string
+  ): Promise<
+    | { ok: true; res: Response; data: Record<string, unknown> }
+    | { ok: false; result: RigSubmitClientResult }
+  > => {
+    const url = `${normalizeBaseUrl(options.baseUrl)}/api/rig/submit`;
+    let res: Response;
+    try {
+      res = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(options.headers ?? {}),
+        },
+        body: serializedBody ?? JSON.stringify(bodyPayload),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (err) {
+      if (isAbortError(err, options.signal)) {
+        return {
+          ok: false,
+          result: {
+            ok: false,
+            fallbackRequired: false,
+            statusCode: 0,
+            code: 'ABORTED',
+            message: 'Rig submission aborted',
+            budgetWarning: false,
+          },
+        };
+      }
       return {
         ok: false,
-        fallbackRequired: false,
-        statusCode: 0,
-        code: 'ABORTED',
-        message: 'Rig submission aborted',
-        budgetWarning: false,
+        result: {
+          ok: false,
+          fallbackRequired: true,
+          statusCode: 0,
+          code: 'NETWORK_UNAVAILABLE',
+          message: err instanceof Error ? err.message : 'Network request failed',
+          budgetWarning: false,
+        },
       };
     }
-    return {
-      ok: false,
-      fallbackRequired: true,
-      statusCode: 0,
-      code: 'NETWORK_UNAVAILABLE',
-      message: err instanceof Error ? err.message : 'Network request failed',
-      budgetWarning: false,
-    };
+
+    const parsed = await safeReadJsonObject(res);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          fallbackRequired: true,
+          statusCode: res.status || 0,
+          code: parsed.code,
+          message: parsed.message,
+          budgetWarning: hasBudgetWarning(res.headers, null),
+        },
+      };
+    }
+
+    return { ok: true, res, data: parsed.data };
+  };
+
+  let useTicketedFlow = needsTicketedUpload;
+  let ticketedExtraction = useTicketedFlow ? extractTicketedAssetsFromPayload(payload) : null;
+
+  let postOutcome = await sendSubmitPost(
+    ticketedExtraction ? ticketedExtraction.metadataPayload : payload,
+    ticketedExtraction ? undefined : inlineJson
+  );
+  if (!postOutcome.ok) {
+    return postOutcome.result;
   }
 
-  const parsed = await safeReadJsonObject(res);
-  if (!parsed.ok) {
-    return {
-      ok: false,
-      fallbackRequired: true,
-      statusCode: res.status || 0,
-      code: parsed.code,
-      message: parsed.message,
-      budgetWarning: hasBudgetWarning(res.headers, null),
-    };
+  // Fallback to ticketed PUT upload if server enforces 6 MB cap with 413 USE_TICKETED_UPLOAD
+  if (
+    !useTicketedFlow &&
+    (postOutcome.res.status === 413 || postOutcome.data.code === 'USE_TICKETED_UPLOAD')
+  ) {
+    useTicketedFlow = true;
+    ticketedExtraction = extractTicketedAssetsFromPayload(payload);
+    postOutcome = await sendSubmitPost(ticketedExtraction.metadataPayload);
+    if (!postOutcome.ok) {
+      return postOutcome.result;
+    }
   }
 
-  const data = parsed.data;
+  const { res, data } = postOutcome;
   const budgetStatus =
     data.budgetStatus && typeof data.budgetStatus === 'object'
       ? (data.budgetStatus as Partial<GpuBudgetStatus>)
@@ -464,6 +967,54 @@ export async function submitRigJob(
   }
 
   const resolvedJobId = typeof data.jobId === 'string' ? data.jobId : jobId;
+  let rawR2Key = typeof data.rawR2Key === 'string' ? data.rawR2Key : '';
+  const uploadedAssets: string[] = [];
+
+  if (useTicketedFlow && ticketedExtraction && ticketedExtraction.assetBlobs.size > 0) {
+    const uploadTicket =
+      typeof data.uploadTicket === 'string'
+        ? data.uploadTicket
+        : typeof data.ticket === 'string'
+          ? data.ticket
+          : undefined;
+    const rawPutUrl =
+      typeof data.rawUploadUrl === 'string'
+        ? data.rawUploadUrl
+        : typeof data.rawPutUrl === 'string'
+          ? data.rawPutUrl
+          : typeof data.putUrl === 'string'
+            ? data.putUrl
+            : undefined;
+
+    for (const [assetKey, blob] of ticketedExtraction.assetBlobs.entries()) {
+      const putOutcome = await uploadRigRawAsset(resolvedJobId, blob.bytes, {
+        assetKey,
+        uploadTicket,
+        rawPutUrl,
+        contentType: blob.contentType,
+        baseUrl: options.baseUrl,
+        fetchImpl: fetchFn,
+        headers: options.headers,
+        signal: options.signal,
+      });
+      if (!putOutcome.ok) {
+        return {
+          ok: false,
+          fallbackRequired: putOutcome.statusCode >= 500 || putOutcome.statusCode === 429,
+          statusCode: putOutcome.statusCode,
+          code: putOutcome.code ?? 'RAW_UPLOAD_FAILED',
+          message: putOutcome.message ?? `Failed to upload raw asset '${assetKey}'`,
+          budgetWarning,
+          budgetStatus,
+        };
+      }
+      if (putOutcome.r2RawKey && !rawR2Key) {
+        rawR2Key = putOutcome.r2RawKey;
+      }
+      uploadedAssets.push(assetKey);
+    }
+  }
+
   const resolvedTier: SynthesisTier =
     data.tier === 'hero_3d' || data.tier === 'fast_draft' ? data.tier : synthesisTier;
   const resolvedStatus: RigJobStatus =
@@ -486,7 +1037,8 @@ export async function submitRigJob(
     status: resolvedStatus,
     tier: resolvedTier,
     estimatedDurationSec,
-    rawR2Key: typeof data.rawR2Key === 'string' ? data.rawR2Key : '',
+    rawR2Key,
+    ...(useTicketedFlow ? { uploadMode: 'ticketed_r2', uploadedAssets } : {}),
     budgetWarning,
     budgetStatus: budgetStatus ?? {},
   };
@@ -605,6 +1157,24 @@ export async function getRigJobStatus(
   }
 
   const job = data as unknown as RigStatusResponse;
+  const base = normalizeBaseUrl(options.baseUrl);
+  if (job.artifacts && typeof job.artifacts === 'object') {
+    job.artifacts = {
+      ...job.artifacts,
+      draftGlbUrl: resolveRigArtifactUrl(job.artifacts.draftGlbUrl, base),
+      heroGlbUrl: resolveRigArtifactUrl(job.artifacts.heroGlbUrl, base),
+      metadataUrl: resolveRigArtifactUrl(job.artifacts.metadataUrl, base),
+    };
+  } else if (typeof job.glbR2Key === 'string' && job.glbR2Key.length > 0) {
+    const encodedId = encodeURIComponent(job.jobId || cleanJobId);
+    job.artifacts = {
+      draftGlbUrl: resolveRigArtifactUrl(`/api/rig/artifact/${encodedId}?tier=draft`, base),
+      heroGlbUrl: resolveRigArtifactUrl(`/api/rig/artifact/${encodedId}?tier=hero`, base),
+      metadataUrl: null,
+      glbR2Key: job.glbR2Key,
+    };
+  }
+
   return {
     ok: true,
     statusCode: res.status,
@@ -710,8 +1280,12 @@ export async function getRigBudgetStatus(
     typeof budgetRaw.spentTry === 'number' && Number.isFinite(budgetRaw.spentTry)
       ? budgetRaw.spentTry
       : 0;
+  const capTry =
+    typeof budgetRaw.hardCapLimitTry === 'number' && Number.isFinite(budgetRaw.hardCapLimitTry)
+      ? budgetRaw.hardCapLimitTry
+      : GPU_BUDGET_CAP_TL;
   const dispatchDecision = canDispatchGpuJob(spentTry, 0);
-  const hardCapped = budgetRaw.hardCapped === true || spentTry >= GPU_BUDGET_CAP_TL;
+  const hardCapped = budgetRaw.hardCapped === true || spentTry >= capTry;
   const warning =
     hasBudgetWarning(res.headers, budgetRaw) || dispatchDecision.warning || hardCapped;
   const canDispatch = dispatchDecision.allowed && !hardCapped;
@@ -780,7 +1354,7 @@ export async function pollRigJobUntilReady(
     Number.isFinite(options.timeoutMs) &&
     options.timeoutMs > 0
       ? options.timeoutMs
-      : 60_000;
+      : RIG_DEFAULT_POLL_TIMEOUT_MS;
 
   if (options.signal?.aborted) {
     return {

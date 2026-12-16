@@ -34,8 +34,6 @@ import {
   generateMeshPresetFrames,
   getMeshStageLayout,
 } from '../meshWarpEngine';
-import { generateMotionPresetKeyframes } from '../puppetEngine';
-import { rmsToMouthViseme } from '../audioEngine';
 import { projectSingleView25DDepthUV } from '../viewRigBlender';
 import { classifyTurnaroundPoseAngleRGBA } from '../turnaroundSlicer';
 import {
@@ -69,7 +67,6 @@ import {
   resolveExportDimensions,
   selectH264CodecCandidates,
 } from '../videoExportEngine';
-import type { PuppetRig } from '../../types/studio';
 
 function makeHeroRgba(
   w = 180,
@@ -359,30 +356,6 @@ describe('F1-04 10/10 Puppet, Rigging, 2.5D Film, Mocap, Klatt TTS, Foley & 9:16
     }
   });
 
-  it('6. preserves weight-shifting cutout walk keyframes and maps speech visemes accurately', () => {
-    const rig: PuppetRig = {
-      id: 'rig_f1_04',
-      name: 'Baron',
-      sourceBlobKey: 'b0',
-      sourceW: 400,
-      sourceH: 500,
-      totalFrames: 24,
-      parts: [
-        { id: 'root', name: 'Gövde', parentId: null, blobKey: 'b1', x: 100, y: 200, w: 120, h: 160, pivotX: 60, pivotY: 120, zIndex: 3 },
-        { id: 'head', name: 'Baş', parentId: 'root', blobKey: 'b2', x: 110, y: 90, w: 100, h: 110, pivotX: 50, pivotY: 100, zIndex: 5 },
-        { id: 'legL', name: 'Sol Bacak', parentId: 'root', blobKey: 'b3', x: 110, y: 340, w: 40, h: 130, pivotX: 20, pivotY: 10, zIndex: 1 },
-        { id: 'legR', name: 'Sağ Bacak', parentId: 'root', blobKey: 'b4', x: 170, y: 340, w: 40, h: 130, pivotX: 20, pivotY: 10, zIndex: 2 },
-        { id: 'armL', name: 'Sol Kol', parentId: 'root', blobKey: 'b5', x: 60, y: 210, w: 40, h: 110, pivotX: 35, pivotY: 15, zIndex: 4 },
-        { id: 'armR', name: 'Sağ Kol', parentId: 'root', blobKey: 'b6', x: 220, y: 210, w: 40, h: 110, pivotX: 5, pivotY: 15, zIndex: 6 },
-      ],
-      keyframes: [],
-    };
-    const walkKfs = generateMotionPresetKeyframes(rig, 'walk');
-    expect(walkKfs.length).toBe(9);
-    expect(walkKfs.some((kf) => Math.abs(kf.transforms.root?.dx ?? 0) > 0.5)).toBe(true);
-    expect(rmsToMouthViseme(0.01)).toBe('closed');
-    expect(rmsToMouthViseme(0.45)).not.toBe('closed');
-  });
 
   it('7. maps both legacy camelCase & canonical jointOverrides, normalizes weightStrokes (Σw=1.0000), and renders custom faceSprites mouths', () => {
     const sw = 180;

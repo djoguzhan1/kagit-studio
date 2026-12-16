@@ -1,16 +1,16 @@
 /**
  * Feature Flags & Budget Circuit Breaker Configuration for Kagit Studio.
  * 
- * Part of Phase 1 (Strangler Fig 3D Rig Migration).
- * All 3D rig features default to disabled (USE_3D_RIG: false).
+ * Phase 6 Production Release: 3D Rig Engine is the sole canonical default (USE_3D_RIG: true).
+ * Monthly serverless GPU cap (2601 TL) and total platform cap (3000 TL) remain strictly enforced.
  */
 
 export interface FeatureFlags {
-  /** Determines if the 3D rig engine is enabled (Phase 1-4: false, Phase 5: canary, Phase 6: true) */
+  /** Determines if the 3D rig engine is enabled (Phase 6 production default: true) */
   USE_3D_RIG: boolean;
-  /** Monthly serverless GPU hard cap in TL */
+  /** Monthly serverless GPU hard cap in TL (Mode A Pure Serverless: 2601 TL @ 51.20 TL/USD) */
   GPU_MONTHLY_CAP_TL: number;
-  /** Monthly serverless GPU early warning threshold in TL (80% = 736 TL) */
+  /** Monthly serverless GPU early warning threshold in TL (80% = 2080 TL) */
   GPU_WARN_TL: number;
   /** Total monthly platform infrastructure budget cap in TL */
   TOTAL_MONTHLY_CAP_TL: number;
@@ -23,9 +23,9 @@ export interface FeatureFlags {
 }
 
 export const DEFAULT_FEATURE_FLAGS: Readonly<FeatureFlags> = Object.freeze({
-  USE_3D_RIG: false,
-  GPU_MONTHLY_CAP_TL: 920,
-  GPU_WARN_TL: 736,
+  USE_3D_RIG: true,
+  GPU_MONTHLY_CAP_TL: 2601,
+  GPU_WARN_TL: 2080,
   TOTAL_MONTHLY_CAP_TL: 3000,
   DEFAULT_SYNTHESIS_TIER: 'fast_draft',
   ALLOW_GPU_DISPATCH: true,
@@ -101,8 +101,8 @@ export interface GpuDispatchDecision {
 
 /**
  * Evaluates whether a GPU job can be dispatched under the monthly budget circuit breaker.
- * Hard stop at GPU_MONTHLY_CAP_TL (920 TL).
- * Warning at GPU_WARN_TL (736 TL).
+ * Hard stop at GPU_MONTHLY_CAP_TL (2601 TL default).
+ * Warning at GPU_WARN_TL (2080 TL default).
  */
 export function canDispatchGpuJob(
   currentMonthSpentTl: number,

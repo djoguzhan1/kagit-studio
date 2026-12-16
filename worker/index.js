@@ -3433,6 +3433,70 @@ const BOOST_RUNPOD_MONTHLY_CAP_USD = 8.50;
 const BOOST_MODAL_MONTHLY_CAP_USD = 27.50;
 const BOOST_JOB_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 
+function createModalFetchSignal(timeoutMs = 15_000) {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return { signal: AbortSignal.timeout(timeoutMs), cleanup: () => {} };
+  }
+  if (typeof AbortController !== 'undefined') {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }, timeoutMs);
+    return {
+      signal: ctrl.signal,
+      cleanup: () => clearTimeout(timer),
+    };
+  }
+  return { signal: undefined, cleanup: () => {} };
+}
+
+async function readBoundedRequestBytes(request, maxBytes) {
+  const contentLen = Number(request.headers.get('Content-Length') || 0);
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    return { ok: false, status: 413, byteLength: contentLen };
+  }
+
+  if (request.body && typeof request.body.getReader === 'function') {
+    const reader = request.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, status: 413, byteLength: totalBytes };
+        }
+        chunks.push(chunk);
+      }
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: true, bytes: merged, byteLength: totalBytes };
+  }
+
+  const buf = await request.arrayBuffer();
+  if (buf.byteLength > maxBytes) {
+    return { ok: false, status: 413, byteLength: buf.byteLength };
+  }
+  return { ok: true, bytes: new Uint8Array(buf), byteLength: buf.byteLength };
+}
+
 function normalizeBackendUrl(raw) {
   return String(raw || '').trim().replace(/\/+$/, '');
 }
@@ -3485,6 +3549,19 @@ async function reserveBoostBudget(env, provider, estCostUsd, nowMs) {
   if (ensured === null) {
     // Table absent in lightweight unit-test mock D1
     return { allowed: true, provider };
+  }
+
+  // Couple Boost + Rig total GPU budget against Mode A ceiling (50.80 USD / 2601 TRY)
+  const rigCfg = getRigBudgetConfig(env);
+  const rigSpend = await getRigMonthlyGpuSpendFromDb(env, monthKey);
+  const boostSpendUsd = await getBoostMonthlyGpuSpendUsd(env, monthKey);
+  const projectedCombinedUsd = rigSpend.usd + boostSpendUsd + estCostUsd;
+  const projectedCombinedTry = rigSpend.try + (boostSpendUsd + estCostUsd) * rigCfg.rate;
+  if (
+    projectedCombinedUsd > rigCfg.rigSoftCapUsd + 1e-6 ||
+    projectedCombinedTry > rigCfg.hardCapLimitTry + 1e-5
+  ) {
+    return { allowed: false, reason: 'combined_gpu_monthly_budget_exhausted' };
   }
 
   const tryReserve = async (targetProvider) => {
@@ -3963,11 +4040,18 @@ async function processBoostQueueBatch(batch, env) {
       const rawDuration = Number(recipeObj?.totalDurationSec ?? recipeObj?.durationSec);
       const duration_sec = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 30;
 
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ jobId, duration_sec, needs_gpu: true, recipe: recipeObj }),
-      });
+      const { signal, cleanup } = createModalFetchSignal(15_000);
+      let res;
+      try {
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ jobId, duration_sec, needs_gpu: true, recipe: recipeObj }),
+          ...(signal ? { signal } : {}),
+        });
+      } finally {
+        cleanup();
+      }
 
       if (res.status >= 500) {
         if ((message.attempts ?? 1) < 3) {
@@ -4051,13 +4135,40 @@ async function processBoostQueueBatch(batch, env) {
 }
 
 // ============================================================================
-// FAZ 2 / MILESTONE 1: 3D RIGGING PIPELINE & GPU CIRCUIT BREAKER
+// FAZ 2 / MILESTONE 1 + V2 STATE MACHINE: 3D RIGGING PIPELINE & GPU CIRCUIT BREAKER
 // Zero-Template, 100% Quad deformation, Buccal Pocket, DQS
-// Dual-Metric GPU Budget Circuit Breaker: 736 TL ($20.00) warning / 920 TL ($25.00) hard stop (36.8 TL/USD)
+// Mode A Pure Serverless Defaults: 2080 TL warn / 2601 TL hard cap @ 51.20 TL/USD
+// (Honors dynamic env.GPU_USD_TRY_RATE / GPU_BUDGET_WARNING_TRY / GPU_BUDGET_HARD_CAP_TRY)
 // ============================================================================
+
+const RIG_MAX_MEM_JOBS = 512;
+const RIG_SUBMIT_JSON_MAX_BYTES = 6 * 1024 * 1024;
+const RIG_WEBHOOK_JSON_MAX_BYTES = 6 * 1024 * 1024;
+const RIG_RAW_STREAM_MAX_BYTES = 14 * 1024 * 1024;
+const RIG_QUEUE_INLINE_MAX_BYTES = 262_144;
+const RIG_WEBHOOK_GLB_BASE64_MAX_BYTES = 4 * 1024 * 1024;
+const RIG_MODAL_FETCH_TIMEOUT_MS = 15_000;
+const RIG_RESERVE_USD_BY_TIER = Object.freeze({
+  fast_draft: 0.008,
+  hero_3d: 0.075,
+});
 
 const memRigJobs = new Map();
 const memGpuSpendTracker = new Map();
+const memWebhookNonces = new Map();
+
+function setMemRigJobBounded(jobId, job) {
+  if (!jobId) return;
+  if (memRigJobs.has(jobId)) {
+    memRigJobs.delete(jobId);
+  }
+  memRigJobs.set(jobId, { ...job });
+  while (memRigJobs.size > RIG_MAX_MEM_JOBS) {
+    const oldestKey = memRigJobs.keys().next().value;
+    if (oldestKey === undefined) break;
+    memRigJobs.delete(oldestKey);
+  }
+}
 
 export function getMemRigJobs() {
   return memRigJobs;
@@ -4070,92 +4181,245 @@ export function getMemGpuSpendTracker() {
 export function resetMemRigStore() {
   memRigJobs.clear();
   memGpuSpendTracker.clear();
+  memWebhookNonces.clear();
+}
+
+const SAFE_RIG_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+function isSafeRigId(value) {
+  return typeof value === 'string' && SAFE_RIG_ID_RE.test(value);
+}
+
+function isSafeRigGlbR2Key(key, jobId) {
+  if (typeof key !== 'string' || !isSafeRigId(jobId)) return false;
+  if (key.includes('..') || key.includes('\\')) return false;
+  const prefix = `models/${jobId}/`;
+  return key.startsWith(prefix) && key.length > prefix.length;
+}
+
+function getRigBudgetConfig(env) {
+  const rate = Number(env?.GPU_USD_TRY_RATE) || 51.20;
+  const warningLimitTry = Number(env?.GPU_BUDGET_WARNING_TRY) || 2080;
+  const hardCapLimitTry = Number(env?.GPU_BUDGET_HARD_CAP_TRY) || 2601;
+  const explicitSoftCapUsd = Number(env?.RIG_MODAL_SOFT_CAP_USD);
+  const derivedCapUsd = hardCapLimitTry / rate;
+  const rigSoftCapUsd =
+    Number.isFinite(explicitSoftCapUsd) && explicitSoftCapUsd > 0
+      ? explicitSoftCapUsd
+      : Math.min(50.80, derivedCapUsd);
+  return {
+    rate,
+    warningLimitTry,
+    hardCapLimitTry,
+    rigSoftCapUsd,
+    warningLimitUsd: warningLimitTry / rate,
+    hardCapLimitUsd: Math.min(rigSoftCapUsd, derivedCapUsd),
+  };
+}
+
+async function getBoostMonthlyGpuSpendUsd(env, monthKey) {
+  if (!env?.DB || !monthKey) return 0;
+  const row = await tryOptionalD1Query(
+    env.DB,
+    (db) =>
+      db
+        .prepare(
+          `SELECT modal_spent_usd, runpod_spent_usd FROM boost_monthly_budget WHERE month_key = ? LIMIT 1`
+        )
+        .bind(monthKey)
+        .first(),
+    null
+  );
+  if (!row) return 0;
+  return Math.max(0, (Number(row.modal_spent_usd) || 0) + (Number(row.runpod_spent_usd) || 0));
+}
+
+async function getRigMonthlyGpuSpendFromDb(env, monthKey) {
+  if (!env?.DB || !monthKey) return { usd: 0, try: 0 };
+  const { rate } = getRigBudgetConfig(env);
+  let row = await tryOptionalD1Query(
+    env.DB,
+    (db) =>
+      db
+        .prepare(
+          `SELECT spent_usd, spent_try, reserved_usd, reserved_try FROM rig_gpu_monthly_budget WHERE month_key = ? LIMIT 1`
+        )
+        .bind(monthKey)
+        .first(),
+    undefined
+  );
+  if (row === undefined) {
+    row = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(`SELECT spent_usd, spent_try FROM rig_gpu_monthly_budget WHERE month_key = ? LIMIT 1`)
+          .bind(monthKey)
+          .first(),
+      null
+    );
+  }
+  if (!row) return { usd: 0, try: 0 };
+  const spentUsd = Number(row.spent_usd) || 0;
+  const reservedUsd = Number(row.reserved_usd) || 0;
+  const spentTry = Number(row.spent_try) || (spentUsd * rate);
+  const reservedTry = Number(row.reserved_try) || (reservedUsd * rate);
+  return { usd: spentUsd + reservedUsd, try: spentTry + reservedTry };
+}
+
+function base64ToBytesChunked(b64) {
+  const clean = String(b64 || '').replace(/\s+/g, '');
+  if (!clean) return new Uint8Array(0);
+  if (clean.length <= 1_048_576) return base64ToBytes(clean);
+  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+  const totalBytes = Math.max(0, Math.floor((clean.length * 3) / 4) - pad);
+  const out = new Uint8Array(totalBytes);
+  const sliceChars = 1_048_576;
+  let writeOff = 0;
+  for (let off = 0; off < clean.length; off += sliceChars) {
+    const bin = atob(clean.slice(off, off + sliceChars));
+    for (let i = 0; i < bin.length; i++) {
+      out[writeOff + i] = bin.charCodeAt(i);
+    }
+    writeOff += bin.length;
+  }
+  return out;
+}
+
+function getRigUploadSecret(env) {
+  return String(
+    env?.RIG_UPLOAD_SECRET ||
+      env?.RIG_WEBHOOK_SECRET ||
+      env?.MODAL_AUTH_TOKEN ||
+      'inktrope-rig-upload-ticket-secret'
+  );
+}
+
+async function signRigUploadTicket(jobId, userId, expSec, env) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(getRigUploadSecret(env)),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(`rig-raw:${jobId}:${userId}:${expSec}`));
+  return bytesToHex(new Uint8Array(sig));
+}
+
+async function verifyRigUploadTicket(jobId, userId, expRaw, sigHex, env) {
+  const expSec = Number(expRaw);
+  if (!Number.isFinite(expSec) || !sigHex) return false;
+  if (Math.floor(Date.now() / 1000) > expSec) return false;
+  const expected = await signRigUploadTicket(jobId, userId, expSec, env);
+  return timingSafeStringEqual(String(sigHex).toLowerCase(), expected);
 }
 
 export async function getGpuSpend(env, request = null, nowMs = Date.now()) {
-  const rate = Number(env?.GPU_USD_TRY_RATE) || 36.8;
-  const warningLimitTry = Number(env?.GPU_BUDGET_WARNING_TRY) || 736;
-  const hardCapLimitTry = Number(env?.GPU_BUDGET_HARD_CAP_TRY) || 920;
-  const warningLimitUsd = warningLimitTry / rate;
-  const hardCapLimitUsd = hardCapLimitTry / rate;
+  const {
+    rate,
+    warningLimitTry,
+    hardCapLimitTry,
+    rigSoftCapUsd,
+    warningLimitUsd,
+    hardCapLimitUsd,
+  } = getRigBudgetConfig(env);
 
   const monthKey = new Date(nowMs).toISOString().slice(0, 7);
-
   const EPSILON = 1e-5;
+  const boostSpentUsd = await getBoostMonthlyGpuSpendUsd(env, monthKey);
+  const boostSpentTry = boostSpentUsd * rate;
 
-  // 1. Check header overrides for testability / mock harnesses
-  if (request) {
+  const makeBudgetResult = (spentUsd, spentTry, reservedUsd = 0, reservedTry = 0, isMock = false) => {
+    const activeBoostUsd = isMock ? 0 : boostSpentUsd;
+    const activeBoostTry = isMock ? 0 : boostSpentTry;
+    const effectiveUsd = spentUsd + reservedUsd + activeBoostUsd;
+    const effectiveTry = spentTry + reservedTry + activeBoostTry;
+    return {
+      monthKey,
+      spentUsd,
+      spentTry,
+      reservedUsd,
+      reservedTry,
+      boostSpentUsd: activeBoostUsd,
+      boostSpentTry: activeBoostTry,
+      effectiveUsd,
+      effectiveTry,
+      rate,
+      warningLimitTry,
+      hardCapLimitTry,
+      rigSoftCapUsd,
+      warningLimitUsd,
+      hardCapLimitUsd,
+      isMock,
+      warning: effectiveTry >= warningLimitTry - EPSILON || effectiveUsd >= warningLimitUsd - EPSILON,
+      hardCapped:
+        effectiveTry >= hardCapLimitTry - EPSILON ||
+        effectiveUsd >= hardCapLimitUsd - EPSILON ||
+        effectiveUsd >= rigSoftCapUsd - EPSILON,
+    };
+  };
+
+  // 1. Check header overrides only when explicitly enabled for test harnesses
+  if (request && env?.ALLOW_MOCK_GPU_SPEND === '1') {
     const mockUsdHeader = request.headers.get('X-Mock-GPU-Spend-USD');
     const mockTryHeader = request.headers.get('X-Mock-GPU-Spend-TRY');
     if (mockUsdHeader !== null && !isNaN(Number(mockUsdHeader))) {
       const spentUsd = Number(mockUsdHeader);
-      const spentTry = spentUsd * rate;
-      return {
-        monthKey,
-        spentUsd,
-        spentTry,
-        rate,
-        warningLimitTry,
-        hardCapLimitTry,
-        warningLimitUsd,
-        hardCapLimitUsd,
-        warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
-        hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
-      };
+      return makeBudgetResult(spentUsd, spentUsd * rate, 0, 0, true);
     }
     if (mockTryHeader !== null && !isNaN(Number(mockTryHeader))) {
       const spentTry = Number(mockTryHeader);
-      const spentUsd = spentTry / rate;
-      return {
-        monthKey,
-        spentUsd,
-        spentTry,
-        rate,
-        warningLimitTry,
-        hardCapLimitTry,
-        warningLimitUsd,
-        hardCapLimitUsd,
-        warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
-        hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
-      };
+      return makeBudgetResult(spentTry / rate, spentTry, 0, 0, true);
     }
   }
 
   // 2. Check environment variable overrides
   if (env?.MOCK_GPU_SPEND_USD !== undefined) {
     const spentUsd = Number(env.MOCK_GPU_SPEND_USD);
-    const spentTry = spentUsd * rate;
-    return {
-      monthKey,
-      spentUsd,
-      spentTry,
-      rate,
-      warningLimitTry,
-      hardCapLimitTry,
-      warningLimitUsd,
-      hardCapLimitUsd,
-      warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
-      hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
-    };
+    return makeBudgetResult(spentUsd, spentUsd * rate, 0, 0, true);
   }
   if (env?.MOCK_GPU_SPEND_TRY !== undefined) {
     const spentTry = Number(env.MOCK_GPU_SPEND_TRY);
-    const spentUsd = spentTry / rate;
-    return {
-      monthKey,
-      spentUsd,
-      spentTry,
-      rate,
-      warningLimitTry,
-      hardCapLimitTry,
-      warningLimitUsd,
-      hardCapLimitUsd,
-      warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
-      hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
-    };
+    return makeBudgetResult(spentTry / rate, spentTry, 0, 0, true);
   }
 
-  // 3. Check KV storage if available
+  // 3. Check authoritative D1 rig_gpu_monthly_budget before KV so stale KV never shadows D1
+  if (env?.DB) {
+    let d1Row = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `SELECT spent_usd, spent_try, reserved_usd, reserved_try, job_count FROM rig_gpu_monthly_budget WHERE month_key = ? LIMIT 1`
+          )
+          .bind(monthKey)
+          .first(),
+      undefined
+    );
+    if (d1Row === undefined) {
+      d1Row = await tryOptionalD1Query(
+        env.DB,
+        (db) =>
+          db
+            .prepare(
+              `SELECT spent_usd, spent_try, job_count FROM rig_gpu_monthly_budget WHERE month_key = ? LIMIT 1`
+            )
+            .bind(monthKey)
+            .first(),
+        null
+      );
+    }
+    if (d1Row) {
+      const spentUsd = Number(d1Row.spent_usd) || 0;
+      const spentTry = Number(d1Row.spent_try) || (spentUsd * rate);
+      const reservedUsd = Number(d1Row.reserved_usd) || 0;
+      const reservedTry = Number(d1Row.reserved_try) || (reservedUsd * rate);
+      return makeBudgetResult(spentUsd, spentTry, reservedUsd, reservedTry, false);
+    }
+  }
+
+  // 3b. Check KV storage if D1 has no row
   const kv = env?.KV_SETTINGS || env?.GPU_BUDGET_KV || env?.KV;
   if (kv && typeof kv.get === 'function') {
     try {
@@ -4173,18 +4437,7 @@ export async function getGpuSpend(env, request = null, nowMs = Date.now()) {
           spentUsd = kvData;
           spentTry = spentUsd * rate;
         }
-        return {
-          monthKey,
-          spentUsd,
-          spentTry,
-          rate,
-          warningLimitTry,
-          hardCapLimitTry,
-          warningLimitUsd,
-          hardCapLimitUsd,
-          warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
-          hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
-        };
+        return makeBudgetResult(spentUsd, spentTry, 0, 0, false);
       }
     } catch {}
   }
@@ -4193,23 +4446,14 @@ export async function getGpuSpend(env, request = null, nowMs = Date.now()) {
   const memData = memGpuSpendTracker.get(monthKey);
   const spentUsd = memData?.spentUsd || 0;
   const spentTry = memData?.spentTry || (spentUsd * rate);
+  const reservedUsd = memData?.reservedUsd || 0;
+  const reservedTry = memData?.reservedTry || (reservedUsd * rate);
 
-  return {
-    monthKey,
-    spentUsd,
-    spentTry,
-    rate,
-    warningLimitTry,
-    hardCapLimitTry,
-    warningLimitUsd,
-    hardCapLimitUsd,
-    warning: spentTry >= warningLimitTry - EPSILON || spentUsd >= warningLimitUsd - EPSILON,
-    hardCapped: spentTry >= hardCapLimitTry - EPSILON || spentUsd >= hardCapLimitUsd - EPSILON,
-  };
+  return makeBudgetResult(spentUsd, spentTry, reservedUsd, reservedTry, false);
 }
 
 export async function recordGpuSpend(env, amountUsd = 0, amountTry = 0, nowMs = Date.now()) {
-  const rate = Number(env?.GPU_USD_TRY_RATE) || 36.8;
+  const { rate, hardCapLimitTry } = getRigBudgetConfig(env);
   const monthKey = new Date(nowMs).toISOString().slice(0, 7);
 
   let addUsd = Number(amountUsd) || 0;
@@ -4220,13 +4464,48 @@ export async function recordGpuSpend(env, amountUsd = 0, amountTry = 0, nowMs = 
     addUsd = addTry / rate;
   }
 
-  const cur = memGpuSpendTracker.get(monthKey) || { spentUsd: 0, spentTry: 0 };
+  const cur = memGpuSpendTracker.get(monthKey) || {
+    spentUsd: 0,
+    spentTry: 0,
+    reservedUsd: 0,
+    reservedTry: 0,
+  };
   const updated = {
     monthKey,
     spentUsd: cur.spentUsd + addUsd,
     spentTry: cur.spentTry + addTry,
+    reservedUsd: cur.reservedUsd || 0,
+    reservedTry: cur.reservedTry || 0,
   };
   memGpuSpendTracker.set(monthKey, updated);
+
+  if (env?.DB) {
+    const updatedAtIso = new Date(nowMs).toISOString();
+    const d1Row = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `INSERT INTO rig_gpu_monthly_budget (month_key, spent_usd, spent_try, job_count, updated_at)
+             VALUES (?, ?, ?, 1, ?)
+             ON CONFLICT(month_key) DO UPDATE SET
+               spent_usd = rig_gpu_monthly_budget.spent_usd + excluded.spent_usd,
+               spent_try = rig_gpu_monthly_budget.spent_try + excluded.spent_try,
+               job_count = rig_gpu_monthly_budget.job_count + 1,
+               updated_at = excluded.updated_at
+             RETURNING spent_usd, spent_try, job_count`
+          )
+          .bind(monthKey, addUsd, addTry, updatedAtIso)
+          .first(),
+      null
+    );
+    if (d1Row && (d1Row.spent_try !== undefined || d1Row.spent_usd !== undefined)) {
+      updated.spentUsd = Number(d1Row.spent_usd) || updated.spentUsd;
+      updated.spentTry = Number(d1Row.spent_try) || updated.spentTry;
+      updated.jobCount = Number(d1Row.job_count) || 1;
+      memGpuSpendTracker.set(monthKey, updated);
+    }
+  }
 
   const kv = env?.KV_SETTINGS || env?.GPU_BUDGET_KV || env?.KV;
   if (kv && typeof kv.put === 'function') {
@@ -4235,8 +4514,8 @@ export async function recordGpuSpend(env, amountUsd = 0, amountTry = 0, nowMs = 
         currentMonth: monthKey,
         accumulatedGpuSpendUsd: updated.spentUsd,
         spentTry: updated.spentTry,
-        maxMonthlyLimitUsd: 920 / rate,
-        isThrottled: updated.spentTry >= 920,
+        maxMonthlyLimitUsd: hardCapLimitTry / rate,
+        isThrottled: updated.spentTry >= hardCapLimitTry,
       }));
     } catch {}
   }
@@ -4244,45 +4523,732 @@ export async function recordGpuSpend(env, amountUsd = 0, amountTry = 0, nowMs = 
   return updated;
 }
 
-async function saveRigJob(env, job) {
-  memRigJobs.set(job.jobId, { ...job });
+export async function reserveRigBudget(env, tier = 'fast_draft', request = null, nowMs = Date.now()) {
+  const { rate, hardCapLimitTry, rigSoftCapUsd } = getRigBudgetConfig(env);
+  const monthKey = new Date(nowMs).toISOString().slice(0, 7);
+  const estUsd = tier === 'hero_3d' ? RIG_RESERVE_USD_BY_TIER.hero_3d : RIG_RESERVE_USD_BY_TIER.fast_draft;
+  const estTry = estUsd * rate;
 
-  const kv = env?.KV_SETTINGS || env?.GPU_BUDGET_KV || env?.KV;
-  if (kv && typeof kv.put === 'function') {
-    try {
-      await kv.put(`rig_job_${job.jobId}`, JSON.stringify(job));
-    } catch {}
+  const budget = await getGpuSpend(env, request, nowMs);
+  if (budget.hardCapped) {
+    return { ok: false, status: 429, reservedUsd: 0, reservedTry: 0, monthKey, budget };
+  }
+  if (budget.isMock) {
+    return { ok: true, status: 200, reservedUsd: estUsd, reservedTry: estTry, monthKey, budget };
   }
 
+  const boostUsd = budget.boostSpentUsd || 0;
+  const boostTry = budget.boostSpentTry || 0;
+
   if (env?.DB) {
-    await tryOptionalD1Query(
+    const nowIso = new Date(nowMs).toISOString();
+    // Ensure monthly row exists (0007 schema first, 0006 fallback)
+    const insertedV2 = await tryOptionalD1Query(
       env.DB,
       (db) =>
         db
           .prepare(
-            `INSERT OR REPLACE INTO rig_jobs
-             (job_id, user_id, status, tier, progress, r2_raw_key, glb_r2_key, model_meta_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT OR IGNORE INTO rig_gpu_monthly_budget
+             (month_key, spent_usd, spent_try, job_count, updated_at, reserved_usd, reserved_try)
+             VALUES (?, 0, 0, 0, ?, 0, 0)`
           )
-          .bind(
-            job.jobId,
-            job.userId || 'anon',
-            job.status,
-            job.tier,
-            job.progress || 0,
-            job.r2RawKey || null,
-            job.glbR2Key || null,
-            job.modelMeta ? JSON.stringify(job.modelMeta) : null,
-            job.createdAt,
-            job.updatedAt
-          )
+          .bind(monthKey, nowIso)
           .run(),
-      null
+      undefined
     );
+    if (insertedV2 === undefined) {
+      await tryOptionalD1Query(
+        env.DB,
+        (db) =>
+          db
+            .prepare(
+              `INSERT OR IGNORE INTO rig_gpu_monthly_budget
+               (month_key, spent_usd, spent_try, job_count, updated_at)
+               VALUES (?, 0, 0, 0, ?)`
+            )
+            .bind(monthKey, nowIso)
+            .run(),
+        null
+      );
+    }
+
+    const updateRes = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `UPDATE rig_gpu_monthly_budget
+             SET reserved_usd = reserved_usd + ?1,
+                 reserved_try = reserved_try + ?2,
+                 updated_at = ?3
+             WHERE month_key = ?4
+               AND (spent_try + reserved_try + ?2 + ?6) <= ?5
+               AND (spent_usd + reserved_usd + ?1 + ?7) <= ?8`
+          )
+          .bind(estUsd, estTry, nowIso, monthKey, hardCapLimitTry, boostTry, boostUsd, rigSoftCapUsd)
+          .run(),
+      undefined
+    );
+
+    if (updateRes !== undefined) {
+      const changes = Number(updateRes?.meta?.changes ?? 0);
+      if (changes === 0) {
+        const latestBudget = await getGpuSpend(env, request, nowMs);
+        return {
+          ok: false,
+          status: 429,
+          reservedUsd: 0,
+          reservedTry: 0,
+          monthKey,
+          budget: { ...latestBudget, hardCapped: true, warning: true },
+        };
+      }
+      const latestBudget = await getGpuSpend(env, request, nowMs);
+      return { ok: true, status: 200, reservedUsd: estUsd, reservedTry: estTry, monthKey, budget: latestBudget };
+    }
+  }
+
+  // In-memory / 0006 fallback reservation
+  const cur = memGpuSpendTracker.get(monthKey) || {
+    spentUsd: budget.spentUsd || 0,
+    spentTry: budget.spentTry || 0,
+    reservedUsd: 0,
+    reservedTry: 0,
+  };
+  if (
+    cur.spentTry + (cur.reservedTry || 0) + boostTry + estTry > hardCapLimitTry + 1e-5 ||
+    cur.spentUsd + (cur.reservedUsd || 0) + boostUsd + estUsd > rigSoftCapUsd + 1e-6
+  ) {
+    return {
+      ok: false,
+      status: 429,
+      reservedUsd: 0,
+      reservedTry: 0,
+      monthKey,
+      budget: { ...budget, hardCapped: true, warning: true },
+    };
+  }
+  const next = {
+    ...cur,
+    reservedUsd: (cur.reservedUsd || 0) + estUsd,
+    reservedTry: (cur.reservedTry || 0) + estTry,
+  };
+  memGpuSpendTracker.set(monthKey, next);
+  const nextBudget = await getGpuSpend(env, request, nowMs);
+  return { ok: true, status: 200, reservedUsd: estUsd, reservedTry: estTry, monthKey, budget: nextBudget };
+}
+
+export async function refundRigBudget(env, monthKey, reservedUsd = 0, nowMs = Date.now()) {
+  const safeReservedUsd = Math.max(0, Number(reservedUsd) || 0);
+  if (safeReservedUsd <= 0) return;
+  const { rate } = getRigBudgetConfig(env);
+  const safeReservedTry = safeReservedUsd * rate;
+  const targetMonth = monthKey || new Date(nowMs).toISOString().slice(0, 7);
+  const nowIso = new Date(nowMs).toISOString();
+
+  if (env?.DB) {
+    const res = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `UPDATE rig_gpu_monthly_budget
+             SET reserved_usd = MAX(0, reserved_usd - ?1),
+                 reserved_try = MAX(0, reserved_try - ?2),
+                 updated_at = ?3
+             WHERE month_key = ?4`
+          )
+          .bind(safeReservedUsd, safeReservedTry, nowIso, targetMonth)
+          .run(),
+      undefined
+    );
+    if (res !== undefined) return;
+  }
+
+  const cur = memGpuSpendTracker.get(targetMonth);
+  if (cur) {
+    cur.reservedUsd = Math.max(0, (cur.reservedUsd || 0) - safeReservedUsd);
+    cur.reservedTry = Math.max(0, (cur.reservedTry || 0) - safeReservedTry);
+    memGpuSpendTracker.set(targetMonth, cur);
   }
 }
 
-async function getRigJob(env, jobId) {
+async function claimRigJobRefund(
+  env,
+  jobId,
+  nextStatus = 'failed',
+  errorMsg = 'failed',
+  nowMs = Date.now(),
+  fallbackJob = null
+) {
+  if (!jobId) {
+    return { claimed: false, monthKey: '', reservedUsd: 0 };
+  }
+  const nowIso = new Date(nowMs).toISOString();
+  const defaultMonth =
+    fallbackJob?.monthKey ||
+    (fallbackJob?.createdAt ? String(fallbackJob.createdAt).slice(0, 7) : nowIso.slice(0, 7));
+
+  if (env?.DB) {
+    const casRow = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `UPDATE rig_jobs
+             SET status = ?1,
+                 error = ?2,
+                 cost_settled = 1,
+                 updated_at = ?3,
+                 state_version = state_version + 1
+             WHERE job_id = ?4 AND cost_settled = 0
+             RETURNING substr(COALESCE(NULLIF(month_key, ''), created_at), 1, 7) AS month_key, reserved_cost_usd`
+          )
+          .bind(nextStatus, errorMsg, nowIso, jobId)
+          .first(),
+      undefined
+    );
+
+    if (casRow !== undefined) {
+      if (!casRow) {
+        return { claimed: false, monthKey: '', reservedUsd: 0 };
+      }
+      return {
+        claimed: true,
+        monthKey: String(casRow.month_key || defaultMonth).slice(0, 7) || defaultMonth,
+        reservedUsd: Math.max(0, Number(casRow.reserved_cost_usd ?? fallbackJob?.reservedCostUsd ?? 0) || 0),
+      };
+    }
+
+    // Fallback for mock DBs lacking `RETURNING` or `0007` columns
+    const runRes = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `UPDATE rig_jobs
+             SET status = ?1,
+                 error = ?2,
+                 cost_settled = 1,
+                 updated_at = ?3
+             WHERE job_id = ?4 AND cost_settled = 0`
+          )
+          .bind(nextStatus, errorMsg, nowIso, jobId)
+          .run(),
+      undefined
+    );
+    if (runRes !== undefined) {
+      const changes = Number(runRes?.meta?.changes ?? 0);
+      if (changes === 0) {
+        return { claimed: false, monthKey: '', reservedUsd: 0 };
+      }
+      return {
+        claimed: true,
+        monthKey: defaultMonth,
+        reservedUsd: Math.max(0, Number(fallbackJob?.reservedCostUsd ?? 0) || 0),
+      };
+    }
+
+    const existing = fallbackJob || (await getRigJob(env, jobId));
+    if (!existing || Number(existing.costSettled || 0) !== 0) {
+      return { claimed: false, monthKey: '', reservedUsd: 0 };
+    }
+    await saveRigJob(env, {
+      ...existing,
+      status: nextStatus,
+      error: errorMsg,
+      costSettled: 1,
+      stateVersion: (existing.stateVersion || 1) + 1,
+      updatedAt: nowIso,
+    });
+    return {
+      claimed: true,
+      monthKey: existing.monthKey || defaultMonth,
+      reservedUsd: Math.max(0, Number(existing.reservedCostUsd ?? 0) || 0),
+    };
+  }
+
+  // In-memory atomic CAS when !env.DB
+  const memJob = memRigJobs.get(jobId) || fallbackJob;
+  if (!memJob || Number(memJob.costSettled || 0) !== 0) {
+    return { claimed: false, monthKey: '', reservedUsd: 0 };
+  }
+  setMemRigJobBounded(jobId, {
+    ...memJob,
+    status: nextStatus,
+    error: errorMsg,
+    costSettled: 1,
+    stateVersion: (memJob.stateVersion || 1) + 1,
+    updatedAt: nowIso,
+  });
+  return {
+    claimed: true,
+    monthKey: memJob.monthKey || defaultMonth,
+    reservedUsd: Math.max(0, Number(memJob.reservedCostUsd ?? 0) || 0),
+  };
+}
+
+async function settleRigBudget(env, job, actualGpuUsd = 0, actualCpuUsd = 0, reportedCostTry = 0, nowMs = Date.now()) {
+  const { rate } = getRigBudgetConfig(env);
+  const safeGpuUsd = Math.max(0, Number(actualGpuUsd) || 0);
+  const safeCpuUsd = Math.max(0, Number(actualCpuUsd) || 0);
+  let actualUsd = safeGpuUsd + safeCpuUsd;
+  let actualTry = Number(reportedCostTry) || 0;
+  if (actualUsd > 0 && actualTry === 0) {
+    actualTry = actualUsd * rate;
+  } else if (actualTry > 0 && actualUsd === 0) {
+    actualUsd = actualTry / rate;
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const jobId = job?.jobId;
+  let monthKey = job?.monthKey || (job?.createdAt ? String(job.createdAt).slice(0, 7) : nowIso.slice(0, 7));
+  let reservedUsd = Math.max(0, Number(job?.reservedCostUsd) || 0);
+  let settledByCas = false;
+  let alreadySettled = Number(job?.costSettled ?? 0) === 1;
+
+  if (env?.DB && jobId) {
+    const casRow = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `UPDATE rig_jobs
+             SET cost_settled = 1,
+                 actual_gpu_cost_usd = ?1,
+                 actual_cpu_cost_usd = ?2,
+                 updated_at = ?3
+             WHERE job_id = ?4 AND cost_settled = 0
+             RETURNING reserved_cost_usd, month_key, created_at`
+          )
+          .bind(safeGpuUsd, safeCpuUsd, nowIso, jobId)
+          .first(),
+      undefined
+    );
+
+    if (casRow !== undefined) {
+      if (casRow) {
+        settledByCas = true;
+        reservedUsd = Math.max(0, Number(casRow.reserved_cost_usd ?? reservedUsd) || 0);
+        if (casRow.month_key || casRow.created_at) {
+          monthKey = String(casRow.month_key || casRow.created_at).slice(0, 7) || monthKey;
+        }
+      } else {
+        // Check whether row exists & was already settled (e.g. reaped or duplicate webhook)
+        const existingRow = await tryOptionalD1Query(
+          env.DB,
+          (db) =>
+            db
+              .prepare(
+                `SELECT cost_settled, error, actual_gpu_cost_usd, actual_cpu_cost_usd, month_key, created_at
+                 FROM rig_jobs WHERE job_id = ? LIMIT 1`
+              )
+              .bind(jobId)
+              .first(),
+          null
+        );
+        if (existingRow) {
+          alreadySettled = Number(existingRow.cost_settled || 0) === 1;
+          if (
+            alreadySettled &&
+            existingRow.error === 'job_timeout_reaped' &&
+            Number(existingRow.actual_gpu_cost_usd || 0) === 0 &&
+            Number(existingRow.actual_cpu_cost_usd || 0) === 0 &&
+            actualUsd > 0
+          ) {
+            // Late webhook on a reaped job: log actual spend atomically once without touching reserved_usd
+            const lateRes = await tryOptionalD1Query(
+              env.DB,
+              (db) =>
+                db
+                  .prepare(
+                    `UPDATE rig_jobs
+                     SET actual_gpu_cost_usd = ?1, actual_cpu_cost_usd = ?2, updated_at = ?3
+                     WHERE job_id = ?4 AND actual_gpu_cost_usd = 0 AND actual_cpu_cost_usd = 0`
+                  )
+                  .bind(safeGpuUsd, safeCpuUsd, nowIso, jobId)
+                  .run(),
+              null
+            );
+            const lateChanges = Number(lateRes?.meta?.changes ?? 0);
+            if (lateChanges === 0) {
+              return;
+            }
+            if (existingRow.month_key || existingRow.created_at) {
+              monthKey = String(existingRow.month_key || existingRow.created_at).slice(0, 7) || monthKey;
+            }
+            reservedUsd = 0;
+            settledByCas = true;
+          } else if (alreadySettled) {
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  if (alreadySettled && !settledByCas) {
+    return;
+  }
+
+  const reservedTry = reservedUsd * rate;
+
+  if (env?.DB) {
+    // Ensure the target monthKey row exists before updating
+    const ensuredBudgetRow = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO rig_gpu_monthly_budget
+             (month_key, spent_usd, spent_try, job_count, updated_at, reserved_usd, reserved_try)
+             VALUES (?, 0, 0, 0, ?, 0, 0)`
+          )
+          .bind(monthKey, nowIso)
+          .run(),
+      undefined
+    );
+    if (ensuredBudgetRow === undefined) {
+      await tryOptionalD1Query(
+        env.DB,
+        (db) =>
+          db
+            .prepare(
+              `INSERT OR IGNORE INTO rig_gpu_monthly_budget
+               (month_key, spent_usd, spent_try, job_count, updated_at)
+               VALUES (?, 0, 0, 0, ?)`
+            )
+            .bind(monthKey, nowIso)
+            .run(),
+        null
+      );
+    }
+
+    const budgetSettled = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(
+            `UPDATE rig_gpu_monthly_budget
+             SET reserved_usd = MAX(0, reserved_usd - ?1),
+                 reserved_try = MAX(0, reserved_try - ?2),
+                 spent_usd = MAX(0, spent_usd + ?3),
+                 spent_try = MAX(0, spent_try + ?4),
+                 job_count = job_count + 1,
+                 updated_at = ?5
+             WHERE month_key = ?6
+             RETURNING spent_usd, spent_try, reserved_usd, reserved_try`
+          )
+          .bind(reservedUsd, reservedTry, actualUsd, actualTry, nowIso, monthKey)
+          .first(),
+      undefined
+    );
+    if (budgetSettled) {
+      return;
+    }
+    if (actualUsd > 0 || actualTry > 0) {
+      const monthMs = /^\d{4}-\d{2}$/.test(monthKey)
+        ? Date.parse(`${monthKey}-01T00:00:00.000Z`) || nowMs
+        : nowMs;
+      await recordGpuSpend(env, actualUsd, actualTry, monthMs);
+      return;
+    }
+    return;
+  }
+
+  // In-memory atomic settlement (when !env.DB)
+  if (jobId && memRigJobs.has(jobId)) {
+    const memJob = memRigJobs.get(jobId);
+    if (Number(memJob?.costSettled || 0) === 1) {
+      const isLateReapedMem =
+        memJob.error === 'job_timeout_reaped' &&
+        Number(memJob.actualGpuCostUsd || 0) === 0 &&
+        Number(memJob.actualCpuCostUsd || 0) === 0 &&
+        actualUsd > 0;
+      if (!isLateReapedMem) {
+        return;
+      }
+      reservedUsd = 0;
+    }
+    setMemRigJobBounded(jobId, {
+      ...memJob,
+      costSettled: 1,
+      actualGpuCostUsd: safeGpuUsd,
+      actualCpuCostUsd: safeCpuUsd,
+    });
+  }
+  const effectiveReservedTry = reservedUsd * rate;
+  const cur = memGpuSpendTracker.get(monthKey) || {
+    spentUsd: 0,
+    spentTry: 0,
+    reservedUsd: 0,
+    reservedTry: 0,
+  };
+  cur.reservedUsd = Math.max(0, (cur.reservedUsd || 0) - reservedUsd);
+  cur.reservedTry = Math.max(0, (cur.reservedTry || 0) - effectiveReservedTry);
+  cur.spentUsd = Math.max(0, cur.spentUsd + actualUsd);
+  cur.spentTry = Math.max(0, cur.spentTry + actualTry);
+  memGpuSpendTracker.set(monthKey, cur);
+}
+
+function parseJsonSafe(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveRigJob(env, job) {
+  const createdAt = job.createdAt || job.updatedAt || new Date().toISOString();
+  const updatedAt = job.updatedAt || createdAt;
+  const monthKey = job.monthKey || createdAt.slice(0, 7);
+  const normalizedJob = {
+    ...job,
+    route: job.route || 'route_b_cartoon',
+    monthKey,
+    stateVersion: Number(job.stateVersion ?? 1),
+    reservedCostUsd: Number(job.reservedCostUsd ?? 0),
+    actualGpuCostUsd: Number(job.actualGpuCostUsd ?? 0),
+    actualCpuCostUsd: Number(job.actualCpuCostUsd ?? 0),
+    costSettled: Number(job.costSettled ?? 0),
+    gateReport: job.gateReport ?? null,
+    modalCallId: job.modalCallId ?? null,
+    createdAt,
+    updatedAt,
+  };
+
+  if (!env?.DB) {
+    const curMem = memRigJobs.get(normalizedJob.jobId);
+    if (curMem && (curMem.status === 'completed' || curMem.status === 'failed')) {
+      return;
+    }
+    setMemRigJobBounded(normalizedJob.jobId, normalizedJob);
+    const kv = env?.KV_SETTINGS || env?.GPU_BUDGET_KV || env?.KV;
+    if (kv && typeof kv.put === 'function') {
+      try {
+        await kv.put(`rig_job_${normalizedJob.jobId}`, JSON.stringify(normalizedJob));
+      } catch {}
+    }
+    return;
+  }
+
+  const legacyMetaJson = JSON.stringify({
+    error: normalizedJob.error || null,
+    qualityVerification: normalizedJob.qualityVerification || null,
+    elapsedSeconds:
+      typeof normalizedJob.elapsedSeconds === 'number' && Number.isFinite(normalizedJob.elapsedSeconds)
+        ? normalizedJob.elapsedSeconds
+        : null,
+    pipelineConfig: normalizedJob.pipelineConfig || null,
+    artifacts: normalizedJob.artifacts || null,
+  });
+
+  const v2MetaJson = JSON.stringify({
+    route: normalizedJob.route,
+    monthKey: normalizedJob.monthKey,
+    stateVersion: normalizedJob.stateVersion,
+    reservedCostUsd: normalizedJob.reservedCostUsd,
+    actualGpuCostUsd: normalizedJob.actualGpuCostUsd,
+    actualCpuCostUsd: normalizedJob.actualCpuCostUsd,
+    costSettled: normalizedJob.costSettled,
+    gateReport: normalizedJob.gateReport,
+    modalCallId: normalizedJob.modalCallId,
+    updatedAt: normalizedJob.updatedAt,
+  });
+
+  const modelMetaStr = normalizedJob.modelMeta ? JSON.stringify(normalizedJob.modelMeta) : null;
+
+  try {
+    await env.DB
+      .prepare(
+        `INSERT INTO rig_jobs (
+           job_id, user_id, status, tier, progress, r2_raw_key, glb_r2_key, model_meta_json,
+           error, quality_verification_json, elapsed_seconds, pipeline_config_json, artifacts_json,
+           created_at, updated_at,
+           route, month_key, state_version, reserved_cost_usd, actual_gpu_cost_usd, actual_cpu_cost_usd,
+           cost_settled, gate_report_json, modal_call_id
+         ) VALUES (
+           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+           json_extract(?9, '$.error'),
+           json_extract(?9, '$.qualityVerification'),
+           json_extract(?9, '$.elapsedSeconds'),
+           json_extract(?9, '$.pipelineConfig'),
+           json_extract(?9, '$.artifacts'),
+           ?10,
+           COALESCE(json_extract(?11, '$.updatedAt'), ?10),
+           COALESCE(json_extract(?11, '$.route'), 'route_b_cartoon'),
+           COALESCE(json_extract(?11, '$.monthKey'), ''),
+           COALESCE(json_extract(?11, '$.stateVersion'), 1),
+           COALESCE(json_extract(?11, '$.reservedCostUsd'), 0),
+           COALESCE(json_extract(?11, '$.actualGpuCostUsd'), 0),
+           COALESCE(json_extract(?11, '$.actualCpuCostUsd'), 0),
+           COALESCE(json_extract(?11, '$.costSettled'), 0),
+           json_extract(?11, '$.gateReport'),
+           json_extract(?11, '$.modalCallId')
+         )
+         ON CONFLICT(job_id) DO UPDATE SET
+           status = excluded.status,
+           tier = excluded.tier,
+           progress = MAX(rig_jobs.progress, excluded.progress),
+           r2_raw_key = COALESCE(excluded.r2_raw_key, rig_jobs.r2_raw_key),
+           glb_r2_key = COALESCE(excluded.glb_r2_key, rig_jobs.glb_r2_key),
+           model_meta_json = COALESCE(excluded.model_meta_json, rig_jobs.model_meta_json),
+           error = COALESCE(excluded.error, rig_jobs.error),
+           quality_verification_json = COALESCE(excluded.quality_verification_json, rig_jobs.quality_verification_json),
+           elapsed_seconds = COALESCE(excluded.elapsed_seconds, rig_jobs.elapsed_seconds),
+           pipeline_config_json = COALESCE(excluded.pipeline_config_json, rig_jobs.pipeline_config_json),
+           artifacts_json = COALESCE(excluded.artifacts_json, rig_jobs.artifacts_json),
+           updated_at = excluded.updated_at,
+           route = COALESCE(NULLIF(excluded.route, ''), rig_jobs.route),
+           month_key = COALESCE(NULLIF(excluded.month_key, ''), rig_jobs.month_key),
+           state_version = MAX(rig_jobs.state_version, excluded.state_version),
+           reserved_cost_usd = MAX(rig_jobs.reserved_cost_usd, excluded.reserved_cost_usd),
+           actual_gpu_cost_usd = MAX(rig_jobs.actual_gpu_cost_usd, excluded.actual_gpu_cost_usd),
+           actual_cpu_cost_usd = MAX(rig_jobs.actual_cpu_cost_usd, excluded.actual_cpu_cost_usd),
+           cost_settled = MAX(rig_jobs.cost_settled, excluded.cost_settled),
+           gate_report_json = COALESCE(excluded.gate_report_json, rig_jobs.gate_report_json),
+           modal_call_id = COALESCE(excluded.modal_call_id, rig_jobs.modal_call_id)
+         WHERE rig_jobs.status NOT IN ('completed', 'failed')`
+      )
+      .bind(
+        normalizedJob.jobId,
+        normalizedJob.userId || 'anon',
+        normalizedJob.status,
+        normalizedJob.tier,
+        normalizedJob.progress || 0,
+        normalizedJob.r2RawKey || null,
+        normalizedJob.glbR2Key || null,
+        modelMetaStr,
+        legacyMetaJson,
+        normalizedJob.createdAt,
+        v2MetaJson
+      )
+      .run();
+    return;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      !msg.includes('no such function') &&
+      !msg.includes('no such column') &&
+      !msg.includes('no such table') &&
+      !msg.includes('Unhandled mock D1 SQL') &&
+      !msg.includes('Unexpected D1 query') &&
+      !msg.includes('syntax error')
+    ) {
+      throw err;
+    }
+  }
+
+  // Fallback for mocks lacking `json_extract` or `0007` columns: atomic `db.batch([core, meta])`
+  await tryOptionalD1Query(
+    env.DB,
+    async (db) => {
+      const stmtCore = db
+        .prepare(
+          `INSERT INTO rig_jobs (job_id, user_id, status, tier, progress, r2_raw_key, glb_r2_key, model_meta_json, created_at, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+           ON CONFLICT(job_id) DO UPDATE SET
+             status = excluded.status,
+             tier = excluded.tier,
+             progress = MAX(rig_jobs.progress, excluded.progress),
+             r2_raw_key = COALESCE(excluded.r2_raw_key, rig_jobs.r2_raw_key),
+             glb_r2_key = COALESCE(excluded.glb_r2_key, rig_jobs.glb_r2_key),
+             model_meta_json = COALESCE(excluded.model_meta_json, rig_jobs.model_meta_json),
+             updated_at = excluded.updated_at
+           WHERE rig_jobs.status NOT IN ('completed', 'failed')`
+        )
+        .bind(
+          normalizedJob.jobId,
+          normalizedJob.userId || 'anon',
+          normalizedJob.status,
+          normalizedJob.tier,
+          normalizedJob.progress || 0,
+          normalizedJob.r2RawKey || null,
+          normalizedJob.glbR2Key || null,
+          modelMetaStr,
+          normalizedJob.createdAt,
+          normalizedJob.updatedAt
+        );
+
+      const stmtMeta = db
+        .prepare(
+          `UPDATE rig_jobs
+           SET error = ?1, quality_verification_json = ?2, elapsed_seconds = ?3, pipeline_config_json = ?4, artifacts_json = ?5
+           WHERE job_id = ?6 AND status NOT IN ('completed', 'failed')`
+        )
+        .bind(
+          normalizedJob.error || null,
+          normalizedJob.qualityVerification ? JSON.stringify(normalizedJob.qualityVerification) : null,
+          typeof normalizedJob.elapsedSeconds === 'number' && Number.isFinite(normalizedJob.elapsedSeconds)
+            ? normalizedJob.elapsedSeconds
+            : null,
+          normalizedJob.pipelineConfig ? JSON.stringify(normalizedJob.pipelineConfig) : null,
+          normalizedJob.artifacts ? JSON.stringify(normalizedJob.artifacts) : null,
+          normalizedJob.jobId
+        );
+
+      if (typeof db.batch === 'function') {
+        await db.batch([stmtCore, stmtMeta]);
+      } else {
+        await stmtCore.run();
+        await stmtMeta.run();
+      }
+      return true;
+    },
+    null
+  );
+}
+
+export async function getRigJob(env, jobId) {
+  if (env?.DB) {
+    const row = await tryOptionalD1Query(
+      env.DB,
+      (db) =>
+        db
+          .prepare(`SELECT * FROM rig_jobs WHERE job_id = ? LIMIT 1`)
+          .bind(jobId)
+          .first(),
+      undefined
+    );
+    if (row === null) {
+      return null;
+    }
+    if (row) {
+      return {
+        jobId: row.job_id,
+        userId: row.user_id,
+        status: row.status,
+        tier: row.tier,
+        progress: row.progress ?? 0,
+        r2RawKey: row.r2_raw_key ?? null,
+        glbR2Key: row.glb_r2_key ?? null,
+        modelMeta: parseJsonSafe(row.model_meta_json),
+        error: row.error ?? null,
+        qualityVerification: parseJsonSafe(row.quality_verification_json),
+        elapsedSeconds:
+          row.elapsed_seconds !== null && row.elapsed_seconds !== undefined
+            ? Number(row.elapsed_seconds)
+            : 0,
+        pipelineConfig: parseJsonSafe(row.pipeline_config_json),
+        artifacts: parseJsonSafe(row.artifacts_json),
+        route: row.route ?? 'route_b_cartoon',
+        monthKey: row.month_key ?? '',
+        stateVersion: Number(row.state_version ?? 1),
+        reservedCostUsd: Number(row.reserved_cost_usd ?? 0),
+        actualGpuCostUsd: Number(row.actual_gpu_cost_usd ?? 0),
+        actualCpuCostUsd: Number(row.actual_cpu_cost_usd ?? 0),
+        costSettled: Number(row.cost_settled ?? 0),
+        gateReport: parseJsonSafe(row.gate_report_json),
+        modalCallId: row.modal_call_id ?? null,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    }
+    // `row === undefined` only when mock D1 lacks `rig_jobs` table altogether
+  }
+
   if (memRigJobs.has(jobId)) {
     return memRigJobs.get(jobId);
   }
@@ -4295,39 +5261,86 @@ async function getRigJob(env, jobId) {
     } catch {}
   }
 
-  if (env?.DB) {
-    const row = await tryOptionalD1Query(
-      env.DB,
-      (db) =>
-        db
-          .prepare(`SELECT * FROM rig_jobs WHERE job_id = ? LIMIT 1`)
-          .bind(jobId)
-          .first(),
-      null
-    );
-    if (row) {
-      let modelMeta = null;
-      if (row.model_meta_json) {
-        try {
-          modelMeta = JSON.parse(row.model_meta_json);
-        } catch {}
-      }
-      return {
-        jobId: row.job_id,
-        userId: row.user_id,
-        status: row.status,
-        tier: row.tier,
-        progress: row.progress || 0,
-        r2RawKey: row.r2_raw_key,
-        glbR2Key: row.glb_r2_key,
-        modelMeta,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-      };
+  return null;
+}
+
+function rigJson(data, status = 200, extraHeaders = {}) {
+  return json(data, status, {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
+    ...extraHeaders,
+  });
+}
+
+async function verifyRigWebhookSignature(request, rawBody, env) {
+  const secret = typeof env?.RIG_WEBHOOK_SECRET === 'string' ? env.RIG_WEBHOOK_SECRET.trim() : '';
+  if (!secret) {
+    if (env?.ALLOW_UNSIGNED_WEBHOOK === '1') {
+      return { ok: true };
     }
+    return {
+      ok: false,
+      status: 503,
+      code: 'WEBHOOK_SECRET_NOT_CONFIGURED',
+      error: 'Webhook secret not configured',
+    };
   }
 
-  return null;
+  const tsRaw = (request.headers.get('X-Rig-Timestamp') || '').trim();
+  const sigHeader = (request.headers.get('X-Rig-Signature') || '').trim();
+  if (!tsRaw || !sigHeader) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'INVALID_WEBHOOK_SIGNATURE',
+      error: 'Missing webhook signature headers',
+    };
+  }
+
+  const tsNum = Number(tsRaw);
+  if (!Number.isFinite(tsNum)) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'INVALID_WEBHOOK_SIGNATURE',
+      error: 'Invalid webhook timestamp',
+    };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const tsSec = tsNum > 1e12 ? Math.floor(tsNum / 1000) : tsNum;
+  if (Math.abs(nowSec - tsSec) > 300) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'WEBHOOK_TIMESTAMP_EXPIRED',
+      error: 'Webhook timestamp outside 300s replay window',
+    };
+  }
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBytes = new Uint8Array(
+    await crypto.subtle.sign('HMAC', key, enc.encode(`${tsRaw}.${rawBody}`))
+  );
+  const expectedHex = bytesToHex(sigBytes);
+  const normalizedSig = sigHeader.replace(/^sha256=/i, '').toLowerCase();
+  const valid = await timingSafeStringEqual(normalizedSig, expectedHex);
+  if (!valid) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'INVALID_WEBHOOK_SIGNATURE',
+      error: 'Invalid webhook signature',
+    };
+  }
+
+  return { ok: true };
 }
 
 async function handleRig(request, url, env, ctx) {
@@ -4336,9 +5349,237 @@ async function handleRig(request, url, env, ctx) {
       status: 204,
       headers: {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Expected-User-Id, X-Mock-GPU-Spend-USD, X-Mock-GPU-Spend-TRY',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Expected-User-Id, X-Mock-GPU-Spend-USD, X-Mock-GPU-Spend-TRY, X-Rig-Signature, X-Rig-Timestamp, X-Rig-Nonce, X-Rig-Upload-Ticket',
         'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
+      },
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // PUT /api/rig/raw/:jobId — Streaming ticketed upload (> 6 MB drawings)
+  // --------------------------------------------------------------------------
+  if (request.method === 'PUT' && url.pathname.startsWith('/api/rig/raw/')) {
+    let jobId;
+    try {
+      jobId = decodeURIComponent(url.pathname.slice('/api/rig/raw/'.length)).trim();
+    } catch {
+      return rigJson({ error: 'Malformed job ID encoding', code: 'INVALID_JOB_ID' }, 400);
+    }
+    if (!isSafeRigId(jobId)) {
+      return rigJson({ error: 'Invalid job ID', code: 'INVALID_JOB_ID' }, 400);
+    }
+
+    const contentLength = Number(request.headers.get('Content-Length') || 0);
+    if (Number.isFinite(contentLength) && contentLength > RIG_RAW_STREAM_MAX_BYTES) {
+      return rigJson({ error: 'Raw image exceeds 14 MB limit', code: 'PAYLOAD_TOO_LARGE' }, 413);
+    }
+
+    const job = await getRigJob(env, jobId);
+    if (!job) {
+      return rigJson({ error: 'Job not found', code: 'NOT_FOUND' }, 404);
+    }
+
+    let exp = url.searchParams.get('exp');
+    let sig = url.searchParams.get('sig');
+    const ticketHeader = (request.headers.get('X-Rig-Upload-Ticket') || '').trim();
+    if ((!exp || !sig) && ticketHeader) {
+      const parts = ticketHeader.split('.');
+      if (parts.length === 2) {
+        exp = exp || parts[0];
+        sig = sig || parts[1];
+      }
+    }
+    const ticketOk = await verifyRigUploadTicket(jobId, job.userId || 'anon', exp, sig, env);
+    if (!ticketOk) {
+      return rigJson({ error: 'Invalid or expired upload ticket', code: 'INVALID_UPLOAD_TICKET' }, 401);
+    }
+
+    if (job.status !== 'queued') {
+      return rigJson(
+        { error: `Job is not accepting raw uploads in status '${job.status}'`, code: 'JOB_NOT_QUEUED' },
+        409
+      );
+    }
+
+    const r2 = env?.RIG_R2 || env?.BOOST_R2 || env?.R2;
+    if (!r2 || typeof r2.put !== 'function') {
+      return rigJson({ error: 'R2 storage not configured', code: 'R2_UNAVAILABLE' }, 503);
+    }
+
+    const rawAsset = (url.searchParams.get('asset') || 'front').trim();
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(rawAsset)) {
+      return rigJson({ error: 'Invalid asset parameter', code: 'INVALID_ASSET_KEY' }, 400);
+    }
+
+    const prevPipeCfg =
+      job.pipelineConfig && typeof job.pipelineConfig === 'object' ? job.pipelineConfig : {};
+    const pendingAssets = Array.isArray(prevPipeCfg.pendingAssets) ? prevPipeCfg.pendingAssets : [];
+    if (pendingAssets.length > 0 && !pendingAssets.includes(rawAsset)) {
+      return rigJson(
+        { error: `Asset '${rawAsset}' is not in job pendingAssets`, code: 'INVALID_ASSET_KEY' },
+        400
+      );
+    }
+
+    const userPart = job.userId || 'anon';
+    const rawR2Key = job.r2RawKey || `characters/${userPart}/${jobId}/raw.png`;
+    const targetR2Key =
+      rawAsset === 'front' ? rawR2Key : `rig/raw/${userPart}/${jobId}/${rawAsset}.png`;
+    const contentType = request.headers.get('Content-Type') || 'image/png';
+    if (!request.body) {
+      return rigJson({ error: 'Empty upload stream', code: 'EMPTY_BODY' }, 400);
+    }
+
+    let boundedRaw;
+    try {
+      boundedRaw = await readBoundedRequestBytes(request, RIG_RAW_STREAM_MAX_BYTES);
+    } catch {
+      return rigJson({ error: 'Failed to read upload stream', code: 'INVALID_BODY' }, 400);
+    }
+    if (!boundedRaw.ok) {
+      return rigJson({ error: 'Raw image exceeds 14 MB limit', code: 'PAYLOAD_TOO_LARGE' }, 413);
+    }
+    if (boundedRaw.byteLength === 0) {
+      return rigJson({ error: 'Empty upload stream', code: 'EMPTY_BODY' }, 400);
+    }
+
+    try {
+      await r2.put(targetR2Key, boundedRaw.bytes.buffer, {
+        httpMetadata: { contentType },
+      });
+    } catch {
+      const claim = await claimRigJobRefund(
+        env,
+        jobId,
+        'failed',
+        'r2_stream_upload_failed',
+        Date.now(),
+        job
+      );
+      if (claim.claimed && claim.reservedUsd > 0) {
+        await refundRigBudget(env, claim.monthKey || job.monthKey, claim.reservedUsd);
+      }
+      return rigJson({ error: 'Failed to stream raw drawing to R2', code: 'R2_UPLOAD_FAILED' }, 502);
+    }
+
+    const prevUploaded = Array.isArray(prevPipeCfg.uploadedAssets) ? prevPipeCfg.uploadedAssets : [];
+    const uploadedAssets = prevUploaded.includes(rawAsset)
+      ? prevUploaded
+      : [...prevUploaded, rawAsset];
+    const extraAssetKeys = {
+      ...(prevPipeCfg.extraAssetKeys && typeof prevPipeCfg.extraAssetKeys === 'object'
+        ? prevPipeCfg.extraAssetKeys
+        : {}),
+      ...(rawAsset !== 'front' ? { [rawAsset]: targetR2Key } : {}),
+    };
+    const allAssetsReady =
+      pendingAssets.length === 0 || pendingAssets.every((assetKey) => uploadedAssets.includes(assetKey));
+
+    let queueDispatched = Boolean(prevPipeCfg.queueDispatched);
+    const updatedPipeCfg = {
+      ...prevPipeCfg,
+      uploadedAssets,
+      extraAssetKeys,
+    };
+
+    const queue = env?.RIG_3D_QUEUE || env?.RIG_QUEUE || env?.BOOST_QUEUE;
+    if (
+      allAssetsReady &&
+      !queueDispatched &&
+      queue &&
+      typeof queue.send === 'function' &&
+      job.status === 'queued'
+    ) {
+      try {
+        await queue.send({
+          jobId,
+          userId: userPart,
+          tier: job.tier || 'fast_draft',
+          r2RawKey: rawR2Key,
+          extraAssetKeys,
+          pipelineConfig: updatedPipeCfg,
+          submittedAt: job.createdAt || new Date().toISOString(),
+        });
+        queueDispatched = true;
+        updatedPipeCfg.queueDispatched = true;
+      } catch (err) {
+        console.error('RIG QUEUE SEND ERROR (ticketed PUT):', err);
+        const claim = await claimRigJobRefund(
+          env,
+          jobId,
+          'failed',
+          'queue_send_failed',
+          Date.now(),
+          job
+        );
+        if (claim.claimed && claim.reservedUsd > 0) {
+          await refundRigBudget(env, claim.monthKey || job.monthKey, claim.reservedUsd);
+        }
+        return rigJson({ error: 'Failed to enqueue rig job', code: 'QUEUE_DISPATCH_FAILED' }, 502);
+      }
+    }
+
+    if (pendingAssets.length > 0 || rawAsset !== 'front' || queueDispatched) {
+      await saveRigJob(env, {
+        ...job,
+        r2RawKey: rawR2Key,
+        pipelineConfig: updatedPipeCfg,
+        stateVersion: (job.stateVersion || 1) + 1,
+      });
+    }
+
+    return rigJson(
+      {
+        ok: true,
+        jobId,
+        asset: rawAsset,
+        rawR2Key: targetR2Key,
+        uploadedAssets,
+        pendingAssets,
+        queueDispatched,
+      },
+      200
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // GET /api/rig/raw/:jobId — Signed pull endpoint for Modal (> 256 KB raw PNG)
+  // --------------------------------------------------------------------------
+  if (request.method === 'GET' && url.pathname.startsWith('/api/rig/raw/')) {
+    let jobId;
+    try {
+      jobId = decodeURIComponent(url.pathname.slice('/api/rig/raw/'.length)).trim();
+    } catch {
+      return rigJson({ error: 'Malformed job ID encoding', code: 'INVALID_JOB_ID' }, 400);
+    }
+    if (!isSafeRigId(jobId)) {
+      return rigJson({ error: 'Invalid job ID', code: 'INVALID_JOB_ID' }, 400);
+    }
+    const exp = url.searchParams.get('exp');
+    const sig = url.searchParams.get('sig');
+    const ticketOk = await verifyRigUploadTicket(jobId, 'modal-pull', exp, sig, env);
+    if (!ticketOk) {
+      return rigJson({ error: 'Invalid or expired raw pull signature', code: 'INVALID_UPLOAD_TICKET' }, 401);
+    }
+    const r2 = env?.RIG_R2 || env?.BOOST_R2 || env?.R2;
+    if (!r2 || typeof r2.get !== 'function') {
+      return rigJson({ error: 'R2 storage not configured', code: 'R2_UNAVAILABLE' }, 503);
+    }
+    const job = await getRigJob(env, jobId);
+    const key = job?.r2RawKey || `characters/${job?.userId || 'anon'}/${jobId}/raw.png`;
+    const r2Obj = await r2.get(key);
+    if (!r2Obj) {
+      return rigJson({ error: 'Raw image not found', code: 'NOT_FOUND' }, 404);
+    }
+    const body = r2Obj.body ?? (typeof r2Obj.arrayBuffer === 'function' ? await r2Obj.arrayBuffer() : r2Obj);
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'image/png',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'X-Content-Type-Options': 'nosniff',
       },
     });
   }
@@ -4351,13 +5592,25 @@ async function handleRig(request, url, env, ctx) {
     (url.pathname === '/api/rig/submit' || url.pathname === '/api/rig/jobs')
   ) {
     if (!verifyShareOriginIfPresent(request, url)) {
-      return json({ error: 'Cross-site request rejected' }, 403);
+      return rigJson({ error: 'Cross-site request rejected' }, 403);
     }
 
-    // 1. Circuit Breaker Spend Check: 736 TL warning / 920 TL hard stop
+    // 1. Pre-parse 6 MB JSON cap to prevent 128 MB Worker isolate OOM
+    const contentLength = Number(request.headers.get('Content-Length') || 0);
+    if (Number.isFinite(contentLength) && contentLength > RIG_SUBMIT_JSON_MAX_BYTES) {
+      return rigJson(
+        {
+          error: 'Inline JSON payload exceeds 6 MB limit; use ticketed PUT /api/rig/raw/:jobId upload',
+          code: 'USE_TICKETED_UPLOAD',
+        },
+        413
+      );
+    }
+
+    // 2. Circuit Breaker Spend Check
     const budget = await getGpuSpend(env, request);
     if (budget.hardCapped) {
-      return json(
+      return rigJson(
         {
           error: 'GPU budget exceeded',
           code: 'GPU_BUDGET_EXCEEDED',
@@ -4376,23 +5629,38 @@ async function handleRig(request, url, env, ctx) {
       );
     }
 
-    // 2. Parse JSON body
+    // 3. Parse JSON body with post-read 6 MB guard
+    let rawSubmitText;
+    try {
+      rawSubmitText = await request.text();
+    } catch {
+      return rigJson({ error: 'Invalid request body', code: 'INVALID_BODY' }, 400);
+    }
+    if (enc.encode(rawSubmitText).byteLength > RIG_SUBMIT_JSON_MAX_BYTES) {
+      return rigJson(
+        {
+          error: 'Inline JSON payload exceeds 6 MB limit; use ticketed PUT /api/rig/raw/:jobId upload',
+          code: 'USE_TICKETED_UPLOAD',
+        },
+        413
+      );
+    }
+
     let body;
     try {
-      body = await request.json();
+      body = JSON.parse(rawSubmitText);
     } catch {
-      return json({ error: 'Invalid JSON request body', code: 'INVALID_JSON' }, 400);
+      return rigJson({ error: 'Invalid JSON request body', code: 'INVALID_JSON' }, 400);
     }
 
     if (!body || typeof body !== 'object') {
-      return json({ error: 'Invalid request body', code: 'INVALID_BODY' }, 400);
+      return rigJson({ error: 'Invalid request body', code: 'INVALID_BODY' }, 400);
     }
 
-    // 3. Invariant Validations
-    // Invariant: zeroTemplate === true (Mandatory Zero-Template rule)
+    // 4. Invariant Validations
     const zeroTemplate = body.zeroTemplate ?? body.pipelineConfig?.zeroTemplate;
     if (zeroTemplate !== true) {
-      return json(
+      return rigJson(
         {
           error: 'zeroTemplate must be true (Zero-Template constraint)',
           code: 'INVALID_ZERO_TEMPLATE',
@@ -4401,10 +5669,9 @@ async function handleRig(request, url, env, ctx) {
       );
     }
 
-    // Invariant: enforceQuadDeform === true (100% Quad deformation rule)
     const enforceQuadDeform = body.enforceQuadDeform ?? body.pipelineConfig?.enforceQuadDeform;
     if (enforceQuadDeform !== true) {
-      return json(
+      return rigJson(
         {
           error: 'enforceQuadDeform must be true (100% Quad deformation constraint)',
           code: 'INVALID_QUAD_DEFORM',
@@ -4413,12 +5680,11 @@ async function handleRig(request, url, env, ctx) {
       );
     }
 
-    // Invariant: minCleftSeparationMm >= 3.0 (Interdigital cleft clearance rule)
     const minCleftSeparationMm = Number(
       body.minCleftSeparationMm ?? body.pipelineConfig?.minCleftSeparationMm
     );
     if (!Number.isFinite(minCleftSeparationMm) || minCleftSeparationMm < 3.0) {
-      return json(
+      return rigJson(
         {
           error: 'minCleftSeparationMm must be >= 3.0 mm (Interdigital cleft separation constraint)',
           code: 'INVALID_CLEFT_SEPARATION',
@@ -4427,12 +5693,11 @@ async function handleRig(request, url, env, ctx) {
       );
     }
 
-    // Invariant: synthesisTier: 'fast_draft' | 'hero_3d'
     let rawTier = body.synthesisTier ?? body.pipelineConfig?.tier ?? body.tier ?? 'fast_draft';
     if (rawTier === 'draft') rawTier = 'fast_draft';
     if (rawTier === 'hero') rawTier = 'hero_3d';
     if (rawTier !== 'fast_draft' && rawTier !== 'hero_3d') {
-      return json(
+      return rigJson(
         {
           error: "synthesisTier must be 'fast_draft' | 'hero_3d'",
           code: 'INVALID_SYNTHESIS_TIER',
@@ -4442,11 +5707,14 @@ async function handleRig(request, url, env, ctx) {
     }
     const synthesisTier = rawTier;
 
-    // 4. Identifiers & Timestamp
+    // 5. Identifiers & Timestamp
     const jobId =
       body.jobId && typeof body.jobId === 'string' && body.jobId.trim()
         ? body.jobId.trim()
         : `job_rig_${bytesToBase64Url(randomBytes(12))}`;
+    if (!isSafeRigId(jobId)) {
+      return rigJson({ error: 'Invalid jobId', code: 'INVALID_JOB_ID' }, 400);
+    }
 
     const actor = await resolveAiActorIdentity(request, env);
     const userId =
@@ -4455,74 +5723,180 @@ async function handleRig(request, url, env, ctx) {
         : actor.actorKey
           ? actor.actorKey.replace(/[^a-zA-Z0-9_-]/g, '_')
           : 'guest';
+    if (!isSafeRigId(userId)) {
+      return rigJson({ error: 'Invalid userId', code: 'INVALID_USER_ID' }, 400);
+    }
+
+    if (
+      body.glbR2Key !== undefined &&
+      body.glbR2Key !== null &&
+      body.glbR2Key !== '' &&
+      !isSafeRigGlbR2Key(body.glbR2Key, jobId)
+    ) {
+      return rigJson({ error: 'Invalid glbR2Key', code: 'INVALID_GLB_R2_KEY' }, 400);
+    }
+
+    if (
+      typeof body.drawing?.dataUrl === 'string' &&
+      body.drawing.dataUrl.trim().length > 0 &&
+      body.drawing.dataUrl.indexOf(',') < 0
+    ) {
+      return rigJson(
+        { error: 'drawing.dataUrl must be a valid data URL containing a comma separator', code: 'INVALID_DRAWING_DATA_URL' },
+        400
+      );
+    }
 
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     const rawR2Key = `characters/${userId}/${jobId}/raw.png`;
 
-    // 5. Store raw image to R2
+    // 5b. Prevent duplicate jobId reservations and enqueues
+    const existingJob = await getRigJob(env, jobId);
+    if (existingJob) {
+      return rigJson(
+        {
+          error: 'Job ID already exists',
+          code: 'DUPLICATE_JOB_ID',
+          jobId: existingJob.jobId,
+          status: existingJob.status,
+        },
+        409
+      );
+    }
+
+    // 6. Atomic Budget Reservation ($0.008 fast_draft / $0.055 hero_3d)
+    const reservation = await reserveRigBudget(env, synthesisTier, request, now);
+    if (!reservation.ok) {
+      const rb = reservation.budget || budget;
+      return rigJson(
+        {
+          error: 'GPU budget exceeded',
+          code: 'GPU_BUDGET_EXCEEDED',
+          client_fallback_required: true,
+          budgetStatus: {
+            spentTry: rb.spentTry,
+            spentUsd: rb.spentUsd,
+            hardCapLimitTry: rb.hardCapLimitTry,
+            hardCapLimitUsd: rb.hardCapLimitUsd,
+            warning: true,
+            hardCapped: true,
+          },
+        },
+        429,
+        { 'X-GPU-Budget-Warning': 'true' }
+      );
+    }
+
+    // 7. Store inline raw image to R2 (or issue signed PUT ticket)
     const r2 = env?.RIG_R2 || env?.BOOST_R2 || env?.R2;
-    if (r2 && typeof r2.put === 'function') {
-      try {
-        let imageBytes = null;
-        if (body.drawing?.dataUrl && typeof body.drawing.dataUrl === 'string') {
-          const dataUrl = body.drawing.dataUrl;
-          const commaIdx = dataUrl.indexOf(',');
-          if (commaIdx >= 0) {
-            const base64Str = dataUrl.slice(commaIdx + 1);
-            if (typeof atob === 'function') {
-              const binStr = atob(base64Str);
-              imageBytes = new Uint8Array(binStr.length);
-              for (let i = 0; i < binStr.length; i++) {
-                imageBytes[i] = binStr.charCodeAt(i);
-              }
-            }
-          }
-        } else if (body.imageBase64 && typeof body.imageBase64 === 'string') {
-          if (typeof atob === 'function') {
-            const binStr = atob(body.imageBase64);
-            imageBytes = new Uint8Array(binStr.length);
-            for (let i = 0; i < binStr.length; i++) {
-              imageBytes[i] = binStr.charCodeAt(i);
-            }
+    const hasDrawingInput = Boolean(
+      (body.drawing && typeof body.drawing === 'object' && body.drawing.dataUrl) ||
+        (body.imageBase64 && typeof body.imageBase64 === 'string')
+    );
+    const ticketedUpload = Boolean(
+      body.ticketedUpload === true ||
+        body.useTicketedUpload === true ||
+        body.uploadMode === 'ticketed_r2'
+    );
+    const pendingAssets = Array.isArray(body.pendingAssets)
+      ? body.pendingAssets
+          .map((item) => String(item || '').trim())
+          .filter((item) => /^[a-zA-Z0-9_-]{1,64}$/.test(item))
+      : [];
+
+    if (r2 && typeof r2.put === 'function' && hasDrawingInput) {
+      let imageBytes = null;
+      if (body.drawing?.dataUrl && typeof body.drawing.dataUrl === 'string') {
+        const dataUrl = body.drawing.dataUrl;
+        const commaIdx = dataUrl.indexOf(',');
+        const base64Str = dataUrl.slice(commaIdx + 1);
+        if (typeof atob === 'function') {
+          try {
+            imageBytes = base64ToBytesChunked(base64Str);
+          } catch {
+            await refundRigBudget(env, reservation.monthKey, reservation.reservedUsd, now);
+            return rigJson({ error: 'Invalid drawing base64 data', code: 'INVALID_DRAWING' }, 400);
           }
         }
+      } else if (body.imageBase64 && typeof body.imageBase64 === 'string') {
+        if (typeof atob === 'function') {
+          try {
+            imageBytes = base64ToBytesChunked(body.imageBase64);
+          } catch {
+            await refundRigBudget(env, reservation.monthKey, reservation.reservedUsd, now);
+            return rigJson({ error: 'Invalid imageBase64 data', code: 'INVALID_DRAWING' }, 400);
+          }
+        }
+      }
 
-        if (imageBytes) {
+      if (imageBytes) {
+        try {
           await r2.put(rawR2Key, imageBytes.buffer, {
             httpMetadata: { contentType: 'image/png' },
           });
+        } catch {
+          await refundRigBudget(env, reservation.monthKey, reservation.reservedUsd, now);
+          return rigJson(
+            { error: 'Failed to persist raw drawing to R2 storage', code: 'R2_UPLOAD_FAILED' },
+            502
+          );
         }
-      } catch {}
+      }
     }
 
-    // 6. Store initial job record
+    let rawUploadUrl = null;
+    let uploadTicket = null;
+    if (ticketedUpload) {
+      const expSec = Math.floor(now / 1000) + 600;
+      const sig = await signRigUploadTicket(jobId, userId, expSec, env);
+      rawUploadUrl = `/api/rig/raw/${encodeURIComponent(jobId)}?exp=${expSec}&sig=${sig}`;
+      uploadTicket = `${expSec}.${sig}`;
+    }
+
+    const basePipelineConfig =
+      body.pipelineConfig && typeof body.pipelineConfig === 'object'
+        ? { ...body.pipelineConfig }
+        : {
+            tier: synthesisTier,
+            zeroTemplate: true,
+            enforceQuadDeform: true,
+            minCleftSeparationMm,
+          };
+    if (pendingAssets.length > 0) {
+      basePipelineConfig.pendingAssets = pendingAssets;
+      basePipelineConfig.uploadedAssets = [];
+    }
+
+    // 8. Store initial job record (D1 v2 state machine)
     const jobRecord = {
       jobId,
       userId,
       characterId: body.characterId || null,
       status: 'queued',
       tier: synthesisTier,
+      route: body.route || body.pipelineConfig?.route || 'route_b_cartoon',
+      monthKey: reservation.monthKey,
+      stateVersion: 1,
+      reservedCostUsd: reservation.reservedUsd,
+      actualGpuCostUsd: 0,
+      actualCpuCostUsd: 0,
+      costSettled: 0,
       progress: 0,
       progressPercent: 0,
       r2RawKey: rawR2Key,
       glbR2Key: null,
       modelMeta: null,
-      pipelineConfig: body.pipelineConfig || {
-        tier: synthesisTier,
-        zeroTemplate: true,
-        enforceQuadDeform: true,
-        minCleftSeparationMm,
-      },
+      pipelineConfig: basePipelineConfig,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
     await saveRigJob(env, jobRecord);
 
-    // 7. Dispatch to queue or use synchronous fallback
+    // 9. Dispatch to queue (deferred until PUT /api/rig/raw/:jobId if ticketedUpload && !hasDrawingInput)
     const queue = env?.RIG_3D_QUEUE || env?.RIG_QUEUE || env?.BOOST_QUEUE;
     let queueDispatched = false;
-    if (queue && typeof queue.send === 'function') {
+    if (queue && typeof queue.send === 'function' && !(ticketedUpload && !hasDrawingInput)) {
       try {
         await queue.send({
           jobId,
@@ -4535,21 +5909,29 @@ async function handleRig(request, url, env, ctx) {
         queueDispatched = true;
       } catch (err) {
         console.error('RIG QUEUE SEND ERROR:', err);
+        const claim = await claimRigJobRefund(
+          env,
+          jobId,
+          'failed',
+          'queue_send_failed',
+          Date.now(),
+          jobRecord
+        );
+        if (claim.claimed && claim.reservedUsd > 0) {
+          await refundRigBudget(env, claim.monthKey || reservation.monthKey, claim.reservedUsd, now);
+        }
+        return rigJson(
+          { error: 'Failed to dispatch rig job to queue', code: 'QUEUE_DISPATCH_FAILED' },
+          502
+        );
       }
-    } else {
-      // queue not configured
     }
 
+    const activeBudget = reservation.budget || budget;
     const estimatedDurationSec = synthesisTier === 'fast_draft' ? 12 : 35;
-    const responseHeaders = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
-    };
-    if (budget.warning) {
-      responseHeaders['X-GPU-Budget-Warning'] = 'true';
-    }
+    const responseHeaders = activeBudget.warning ? { 'X-GPU-Budget-Warning': 'true' } : {};
 
-    return json(
+    return rigJson(
       {
         ok: true,
         jobId,
@@ -4557,11 +5939,15 @@ async function handleRig(request, url, env, ctx) {
         tier: synthesisTier,
         estimatedDurationSec,
         rawR2Key,
+        ...(rawUploadUrl ? { rawUploadUrl } : {}),
+        ...(uploadTicket ? { uploadTicket } : {}),
+        ...(pendingAssets.length > 0 ? { pendingAssets } : {}),
         queueDispatched,
         budgetStatus: {
-          spentTry: budget.spentTry,
-          spentUsd: budget.spentUsd,
-          warning: budget.warning,
+          spentTry: activeBudget.spentTry,
+          spentUsd: activeBudget.spentUsd,
+          reservedUsd: activeBudget.reservedUsd ?? reservation.reservedUsd,
+          warning: activeBudget.warning,
           hardCapped: false,
         },
       },
@@ -4571,48 +5957,127 @@ async function handleRig(request, url, env, ctx) {
   }
 
   // --------------------------------------------------------------------------
+  // GET /api/rig/artifact/:jobId (?tier=draft|hero)
+  // --------------------------------------------------------------------------
+  if (request.method === 'GET' && url.pathname.startsWith('/api/rig/artifact/')) {
+    let jobId;
+    try {
+      jobId = decodeURIComponent(url.pathname.slice('/api/rig/artifact/'.length)).trim();
+    } catch {
+      return rigJson({ error: 'Malformed job ID encoding', code: 'INVALID_JOB_ID' }, 400);
+    }
+    if (!isSafeRigId(jobId)) {
+      return rigJson({ error: 'Invalid job ID', code: 'INVALID_JOB_ID' }, 400);
+    }
+
+    const r2 = env?.RIG_R2 || env?.BOOST_R2 || env?.R2;
+    if (!r2 || typeof r2.get !== 'function') {
+      return rigJson({ error: 'R2 storage not configured', code: 'R2_UNAVAILABLE' }, 503);
+    }
+
+    const tierParam = (url.searchParams.get('tier') || '').trim().toLowerCase();
+    const job = await getRigJob(env, jobId);
+
+    const candidateKeys = [];
+    if (tierParam === 'draft') {
+      if (isSafeRigGlbR2Key(job?.draftGlbR2Key, jobId)) candidateKeys.push(job.draftGlbR2Key);
+      if (isSafeRigGlbR2Key(job?.glbR2Key, jobId) && (job.tier === 'fast_draft' || job.glbR2Key.includes('draft'))) {
+        candidateKeys.push(job.glbR2Key);
+      }
+      candidateKeys.push(`models/${jobId}/draft.glb`);
+      if (isSafeRigGlbR2Key(job?.glbR2Key, jobId)) candidateKeys.push(job.glbR2Key);
+    } else if (tierParam === 'hero') {
+      if (isSafeRigGlbR2Key(job?.heroGlbR2Key, jobId)) candidateKeys.push(job.heroGlbR2Key);
+      if (isSafeRigGlbR2Key(job?.glbR2Key, jobId) && (job.tier === 'hero_3d' || job.glbR2Key.includes('hero'))) {
+        candidateKeys.push(job.glbR2Key);
+      }
+      candidateKeys.push(`models/${jobId}/hero.glb`);
+      if (isSafeRigGlbR2Key(job?.glbR2Key, jobId)) candidateKeys.push(job.glbR2Key);
+    } else {
+      if (isSafeRigGlbR2Key(job?.glbR2Key, jobId)) candidateKeys.push(job.glbR2Key);
+      candidateKeys.push(`models/${jobId}/hero.glb`, `models/${jobId}/draft.glb`);
+    }
+
+    const uniqueKeys = [...new Set(candidateKeys.filter(Boolean))];
+    let r2Obj = null;
+    for (const key of uniqueKeys) {
+      r2Obj = await r2.get(key);
+      if (r2Obj) break;
+    }
+
+    if (!r2Obj) {
+      return rigJson({ error: 'Artifact not found', code: 'ARTIFACT_NOT_FOUND' }, 404);
+    }
+
+    const body =
+      r2Obj.body ?? (typeof r2Obj.arrayBuffer === 'function' ? await r2Obj.arrayBuffer() : r2Obj);
+
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'model/gltf-binary',
+        'Cache-Control': 'private, max-age=3600',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  // --------------------------------------------------------------------------
   // GET /api/rig/status/:jobId
   // --------------------------------------------------------------------------
   if (request.method === 'GET' && url.pathname.startsWith('/api/rig/status/')) {
-    const jobId = decodeURIComponent(url.pathname.slice('/api/rig/status/'.length)).trim();
-    if (!jobId) {
-      return json({ error: 'Job ID required', code: 'INVALID_JOB_ID' }, 400);
+    let jobId;
+    try {
+      jobId = decodeURIComponent(url.pathname.slice('/api/rig/status/'.length)).trim();
+    } catch {
+      return rigJson({ error: 'Malformed job ID encoding', code: 'INVALID_JOB_ID' }, 400);
+    }
+    if (!isSafeRigId(jobId)) {
+      return rigJson({ error: 'Invalid job ID', code: 'INVALID_JOB_ID' }, 400);
     }
 
     const job = await getRigJob(env, jobId);
     if (!job) {
-      return json({ error: 'Job not found', code: 'NOT_FOUND' }, 404);
+      return rigJson({ error: 'Job not found', code: 'NOT_FOUND' }, 404);
     }
 
     const budget = await getGpuSpend(env, request);
-    const responseHeaders = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
-    };
-    if (budget.warning) {
-      responseHeaders['X-GPU-Budget-Warning'] = 'true';
-    }
+    const responseHeaders = budget.warning ? { 'X-GPU-Budget-Warning': 'true' } : {};
 
     const progress = job.progress ?? (job.status === 'completed' ? 100 : 0);
     const progressPercent = job.progressPercent ?? progress;
+    const encodedJobId = encodeURIComponent(job.jobId);
+    const hasArtifact = Boolean(job.glbR2Key || job.draftGlbUrl || job.heroGlbUrl);
+    const draftGlbUrl =
+      job.artifacts?.draftGlbUrl ??
+      job.draftGlbUrl ??
+      (hasArtifact ? `/api/rig/artifact/${encodedJobId}?tier=draft` : null);
+    const heroGlbUrl =
+      job.artifacts?.heroGlbUrl ??
+      job.heroGlbUrl ??
+      (hasArtifact ? `/api/rig/artifact/${encodedJobId}?tier=hero` : null);
 
-    return json(
+    return rigJson(
       {
         jobId: job.jobId,
         status: job.status,
         tier: job.tier,
+        route: job.route || 'route_b_cartoon',
         progress,
         progressPercent,
         elapsedSeconds: job.elapsedSeconds ?? 0,
         modelMeta: job.modelMeta || null,
         glbR2Key: job.glbR2Key || null,
-        artifacts: job.artifacts || {
-          draftGlbUrl: job.draftGlbUrl || (job.glbR2Key ? `https://r2.kagit.studio/${job.glbR2Key}` : null),
-          heroGlbUrl: job.heroGlbUrl || (job.glbR2Key ? `https://r2.kagit.studio/${job.glbR2Key}` : null),
-          metadataUrl: job.metadataUrl || null,
+        artifacts: {
+          draftGlbUrl,
+          heroGlbUrl,
+          metadataUrl: job.artifacts?.metadataUrl ?? job.metadataUrl ?? null,
           glbR2Key: job.glbR2Key || null,
         },
         qualityVerification: job.qualityVerification || null,
+        gateReport: job.gateReport || null,
         budgetStatus: {
           spentTry: budget.spentTry,
           spentUsd: budget.spentUsd,
@@ -4629,50 +6094,253 @@ async function handleRig(request, url, env, ctx) {
   // POST /api/rig/webhook
   // --------------------------------------------------------------------------
   if (request.method === 'POST' && url.pathname === '/api/rig/webhook') {
+    let boundedWebhook;
+    try {
+      boundedWebhook = await readBoundedRequestBytes(request, RIG_WEBHOOK_JSON_MAX_BYTES);
+    } catch {
+      return rigJson({ error: 'Invalid webhook payload', code: 'INVALID_BODY' }, 400);
+    }
+    if (!boundedWebhook.ok) {
+      return rigJson(
+        { error: 'Webhook payload exceeds 6 MB limit', code: 'PAYLOAD_TOO_LARGE' },
+        413
+      );
+    }
+    const rawBody = new TextDecoder().decode(boundedWebhook.bytes);
+    const sigCheck = await verifyRigWebhookSignature(request, rawBody, env);
+    if (!sigCheck.ok) {
+      return rigJson({ error: sigCheck.error, code: sigCheck.code }, sigCheck.status);
+    }
+
     let payload;
     try {
-      payload = await request.json();
+      payload = JSON.parse(rawBody);
     } catch {
-      return json({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400);
+      return rigJson({ error: 'Invalid JSON payload', code: 'INVALID_JSON' }, 400);
     }
 
     if (!payload?.jobId) {
-      return json({ error: 'jobId is required in webhook payload', code: 'MISSING_JOB_ID' }, 400);
+      return rigJson({ error: 'jobId is required in webhook payload', code: 'MISSING_JOB_ID' }, 400);
+    }
+    const jobId = typeof payload.jobId === 'string' ? payload.jobId.trim() : '';
+    if (!isSafeRigId(jobId)) {
+      return rigJson({ error: 'Invalid jobId in webhook payload', code: 'INVALID_JOB_ID' }, 400);
+    }
+    if (
+      payload.userId !== undefined &&
+      payload.userId !== null &&
+      String(payload.userId).trim() !== '' &&
+      !isSafeRigId(String(payload.userId).trim())
+    ) {
+      return rigJson({ error: 'Invalid userId in webhook payload', code: 'INVALID_USER_ID' }, 400);
+    }
+    if (
+      payload.glbR2Key !== undefined &&
+      payload.glbR2Key !== null &&
+      payload.glbR2Key !== '' &&
+      !isSafeRigGlbR2Key(payload.glbR2Key, jobId)
+    ) {
+      return rigJson({ error: 'Invalid glbR2Key in webhook payload', code: 'INVALID_GLB_R2_KEY' }, 400);
     }
 
-    const existing = (await getRigJob(env, payload.jobId)) || {
-      jobId: payload.jobId,
-      userId: payload.userId || 'anon',
+    // Conditional webhook nonce dedup (when X-Rig-Nonce or payload.nonce is present)
+    // Check first, record only AFTER saveRigJob + settleRigBudget succeed so failed deliveries can retry.
+    const nonce = (request.headers.get('X-Rig-Nonce') || payload.nonce || '').trim();
+    if (nonce) {
+      const nowIso = new Date().toISOString();
+      if (env?.DB) {
+        const existingNonce = await tryOptionalD1Query(
+          env.DB,
+          async (db) => {
+            await db.prepare(`DELETE FROM rig_webhook_nonces WHERE expires_at <= ?`).bind(nowIso).run().catch(() => {});
+            return await db
+              .prepare(`SELECT nonce FROM rig_webhook_nonces WHERE nonce = ? AND expires_at > ? LIMIT 1`)
+              .bind(nonce, nowIso)
+              .first();
+          },
+          null
+        );
+        if (existingNonce) {
+          return rigJson({ ok: true, duplicate: true, jobId }, 200);
+        }
+      } else if (memWebhookNonces.has(nonce)) {
+        return rigJson({ ok: true, duplicate: true, jobId }, 200);
+      }
+    }
+
+    const existing = (await getRigJob(env, jobId)) || {
+      jobId,
+      userId: payload.userId ? String(payload.userId).trim() : 'anon',
       tier: payload.tier || 'fast_draft',
+      route: payload.route || 'route_b_cartoon',
+      monthKey: new Date().toISOString().slice(0, 7),
+      stateVersion: 1,
+      reservedCostUsd: 0,
+      costSettled: 0,
       createdAt: new Date().toISOString(),
     };
 
+    const resolvedTier = payload.tier || existing.tier || 'fast_draft';
+    const normalizedStatus = String(payload.status || existing.status || 'completed')
+      .trim()
+      .toLowerCase();
+    const isTerminalStatus = normalizedStatus === 'completed' || normalizedStatus === 'failed';
+    const existingIsTerminal = existing.status === 'completed' || existing.status === 'failed';
+
+    let resolvedGlbR2Key = payload.glbR2Key || existing.glbR2Key || null;
+    if (resolvedGlbR2Key && !isSafeRigGlbR2Key(resolvedGlbR2Key, jobId)) {
+      return rigJson({ error: 'Invalid glbR2Key', code: 'INVALID_GLB_R2_KEY' }, 400);
+    }
+
+    if (typeof payload.glbBase64 === 'string' && payload.glbBase64.trim().length > 0) {
+      const b64Raw = payload.glbBase64.trim();
+      const commaIdx = b64Raw.indexOf(',');
+      const b64Clean = b64Raw.startsWith('data:') && commaIdx >= 0 ? b64Raw.slice(commaIdx + 1) : b64Raw;
+      const estimatedBytes = Math.floor((b64Clean.length * 3) / 4);
+      if (estimatedBytes > RIG_WEBHOOK_GLB_BASE64_MAX_BYTES) {
+        return rigJson(
+          { error: 'Webhook glbBase64 exceeds 4 MB limit; Modal must upload directly to R2', code: 'PAYLOAD_TOO_LARGE' },
+          413
+        );
+      }
+
+      const r2 = env?.RIG_R2 || env?.BOOST_R2 || env?.R2;
+      let glbBytes;
+      try {
+        glbBytes = base64ToBytesChunked(b64Clean);
+      } catch {
+        return rigJson({ error: 'Invalid glbBase64 payload', code: 'INVALID_GLB_BASE64' }, 400);
+      }
+      if (glbBytes.byteLength > RIG_WEBHOOK_GLB_BASE64_MAX_BYTES) {
+        return rigJson(
+          { error: 'Webhook glbBase64 exceeds 4 MB limit', code: 'PAYLOAD_TOO_LARGE' },
+          413
+        );
+      }
+      if (!existingIsTerminal) {
+        const glbFile = resolvedTier === 'hero_3d' ? 'hero.glb' : 'draft.glb';
+        resolvedGlbR2Key = resolvedGlbR2Key || `models/${jobId}/${glbFile}`;
+        if (r2 && typeof r2.put === 'function') {
+          try {
+            await r2.put(resolvedGlbR2Key, glbBytes.buffer, {
+              httpMetadata: { contentType: 'model/gltf-binary' },
+            });
+          } catch {
+            return rigJson({ error: 'Failed to store GLB artifact in R2', code: 'R2_UPLOAD_FAILED' }, 502);
+          }
+        }
+      }
+    }
+
+    if (existingIsTerminal) {
+      if (isTerminalStatus) {
+        await settleRigBudget(
+          env,
+          existing,
+          payload.gpuCostUsd || 0,
+          payload.actualCpuCostUsd || 0,
+          payload.gpuCostTry || 0
+        );
+      }
+      return rigJson(
+        {
+          ok: true,
+          jobId: existing.jobId,
+          status: existing.status,
+          lateWebhookIgnored: true,
+          glbR2Key: existing.glbR2Key || null,
+          artifacts: existing.artifacts || null,
+        },
+        200
+      );
+    }
+
+    const encodedJobId = encodeURIComponent(payload.jobId);
+    const defaultArtifacts = resolvedGlbR2Key
+      ? {
+          draftGlbUrl: `/api/rig/artifact/${encodedJobId}?tier=draft`,
+          heroGlbUrl: `/api/rig/artifact/${encodedJobId}?tier=hero`,
+          metadataUrl: payload.artifacts?.metadataUrl ?? existing.artifacts?.metadataUrl ?? null,
+          glbR2Key: resolvedGlbR2Key,
+        }
+      : payload.artifacts || existing.artifacts || null;
+
     const updatedJob = {
       ...existing,
-      status: payload.status || existing.status || 'completed',
-      tier: payload.tier || existing.tier,
-      progress: payload.progress ?? (payload.status === 'completed' ? 100 : existing.progress),
+      status: normalizedStatus || existing.status || 'completed',
+      tier: resolvedTier,
+      route: payload.route || existing.route || 'route_b_cartoon',
+      stateVersion: (existing.stateVersion || 1) + 1,
+      progress: payload.progress ?? (normalizedStatus === 'completed' ? 100 : existing.progress),
       progressPercent:
         payload.progressPercent ??
         payload.progress ??
-        (payload.status === 'completed' ? 100 : existing.progressPercent),
+        (normalizedStatus === 'completed' ? 100 : existing.progressPercent),
       elapsedSeconds: payload.elapsedSeconds ?? existing.elapsedSeconds,
       modelMeta: payload.modelMeta || existing.modelMeta || null,
-      glbR2Key: payload.glbR2Key || existing.glbR2Key || null,
-      artifacts: payload.artifacts || existing.artifacts || null,
+      glbR2Key: resolvedGlbR2Key,
+      artifacts: defaultArtifacts,
       qualityVerification: payload.qualityVerification || existing.qualityVerification || null,
+      gateReport: payload.gateReport || existing.gateReport || null,
+      modalCallId: payload.modalCallId || existing.modalCallId || null,
       updatedAt: new Date().toISOString(),
       error: payload.error || null,
     };
 
-    await saveRigJob(env, updatedJob);
-
-    // If GPU cost was reported, update monthly spend tracker
-    if (payload.gpuCostUsd || payload.gpuCostTry) {
-      await recordGpuSpend(env, payload.gpuCostUsd || 0, payload.gpuCostTry || 0);
+    // Guard against reaper TOCTOU: re-check latest state before overwriting
+    const latestBeforeSave = await getRigJob(env, jobId);
+    const wasReapedInFlight =
+      latestBeforeSave &&
+      latestBeforeSave.status === 'failed' &&
+      latestBeforeSave.error === 'job_timeout_reaped';
+    if (!wasReapedInFlight) {
+      await saveRigJob(env, updatedJob);
     }
 
-    return json({ ok: true, jobId: updatedJob.jobId, status: updatedJob.status }, 200);
+    // Atomic cost_settled = 0 -> 1 CAS settlement ONLY on terminal status (never on intermediate processing webhooks)
+    if (isTerminalStatus) {
+      await settleRigBudget(
+        env,
+        wasReapedInFlight ? latestBeforeSave : existing,
+        payload.gpuCostUsd || 0,
+        payload.actualCpuCostUsd || 0,
+        payload.gpuCostTry || 0
+      );
+    }
+
+    // Record nonce only after durable job save + budget settlement succeed
+    if (nonce) {
+      const nowIso = new Date().toISOString();
+      const expiresIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      if (env?.DB) {
+        await tryOptionalD1Query(
+          env.DB,
+          async (db) =>
+            await db
+              .prepare(
+                `INSERT OR IGNORE INTO rig_webhook_nonces (nonce, job_id, received_at, expires_at)
+                 VALUES (?, ?, ?, ?)`
+              )
+              .bind(nonce, jobId, nowIso, expiresIso)
+              .run(),
+          undefined
+        );
+      } else {
+        if (memWebhookNonces.size > 2048) memWebhookNonces.clear();
+        memWebhookNonces.set(nonce, jobId);
+      }
+    }
+
+    return rigJson(
+      {
+        ok: true,
+        jobId: updatedJob.jobId,
+        status: updatedJob.status,
+        glbR2Key: updatedJob.glbR2Key,
+        artifacts: updatedJob.artifacts,
+      },
+      200
+    );
   }
 
   // --------------------------------------------------------------------------
@@ -4680,38 +6348,342 @@ async function handleRig(request, url, env, ctx) {
   // --------------------------------------------------------------------------
   if (request.method === 'GET' && url.pathname === '/api/rig/budget') {
     const budget = await getGpuSpend(env, request);
-    const headers = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
-    };
-    if (budget.warning) {
-      headers['X-GPU-Budget-Warning'] = 'true';
-    }
-    return json({ ok: true, budget }, 200, headers);
+    const headers = budget.warning ? { 'X-GPU-Budget-Warning': 'true' } : {};
+    return rigJson({ ok: true, budget }, 200, headers);
   }
 
-  return json({ error: 'Endpoint not found', code: 'NOT_FOUND' }, 404);
+  return rigJson({ error: 'Endpoint not found', code: 'NOT_FOUND' }, 404);
 }
 
 async function processRigQueueBatch(batch, env) {
-  for (const message of batch.messages) {
+  const modalEndpoint = env?.MODAL_ENDPOINT_URL || env?.MODAL_RIG_ENDPOINT_URL || '';
+  const origin = String(env?.PUBLIC_ORIGIN || env?.APP_ORIGIN || 'https://inktrope.com').replace(
+    /\/+$/,
+    ''
+  );
+  const r2 = env?.RIG_R2 || env?.BOOST_R2 || env?.R2;
+
+  for (const message of batch?.messages || []) {
+    let jobId = '';
     try {
-      const { jobId } = message.body || {};
-      if (jobId) {
-        const job = await getRigJob(env, jobId);
+      const body = message?.body && typeof message.body === 'object' ? message.body : {};
+      jobId = typeof body.jobId === 'string' ? body.jobId.trim() : '';
+      if (!jobId) {
+        message.ack();
+        continue;
+      }
+
+      const job = await getRigJob(env, jobId);
+
+      // Clean fallback when Modal endpoint is unset in local dev / unit tests
+      // Checked BEFORE transitioning status so jobs never get stuck in 'processing'.
+      if (!modalEndpoint) {
+        message.ack();
+        continue;
+      }
+
+      // Idempotency guard: never spawn duplicate GPU containers if already processing w/ call ID, timed out inflight, or terminal
+      if (
+        job &&
+        (job.status === 'completed' ||
+          job.status === 'failed' ||
+          (job.status === 'processing' && job.modalCallId) ||
+          job.pipelineConfig?.modalDispatchTimedOutAt)
+      ) {
+        message.ack();
+        continue;
+      }
+
+      const tier = body.tier || job?.tier || 'fast_draft';
+      const r2RawKey = body.r2RawKey || job?.r2RawKey || null;
+      let rawImageBase64 = null;
+      let signedRawUrl = null;
+      if (r2RawKey && r2 && typeof r2.get === 'function') {
+        const r2Obj = await r2.get(String(r2RawKey));
+        if (r2Obj) {
+          if (r2Obj.size === undefined || r2Obj.size <= RIG_QUEUE_INLINE_MAX_BYTES) {
+            if (typeof r2Obj.arrayBuffer === 'function') {
+              const buf = await r2Obj.arrayBuffer();
+              if (buf.byteLength <= RIG_QUEUE_INLINE_MAX_BYTES) {
+                rawImageBase64 = bytesToBase64(new Uint8Array(buf));
+              } else {
+                const expSec = Math.floor(Date.now() / 1000) + 600;
+                const sig = await signRigUploadTicket(jobId, 'modal-pull', expSec, env);
+                signedRawUrl = `${origin}/api/rig/raw/${encodeURIComponent(jobId)}?exp=${expSec}&sig=${sig}`;
+              }
+            }
+          } else {
+            const expSec = Math.floor(Date.now() / 1000) + 600;
+            const sig = await signRigUploadTicket(jobId, 'modal-pull', expSec, env);
+            signedRawUrl = `${origin}/api/rig/raw/${encodeURIComponent(jobId)}?exp=${expSec}&sig=${sig}`;
+          }
+        }
+      }
+
+      // Record inflight dispatch timestamp without poisoning modalCallId before 2xx
+      const dispatchStartedAt = new Date().toISOString();
+      if (job && job.status === 'queued') {
+        const prevCfg = job.pipelineConfig && typeof job.pipelineConfig === 'object' ? { ...job.pipelineConfig } : {};
+        prevCfg.modalDispatchStartedAt = dispatchStartedAt;
+        await saveRigJob(env, {
+          ...job,
+          pipelineConfig: prevCfg,
+          stateVersion: (job.stateVersion || 1) + 1,
+          updatedAt: dispatchStartedAt,
+        });
+      }
+
+      const headers = {
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': jobId,
+      };
+      if (env?.MODAL_AUTH_TOKEN) {
+        headers.Authorization = `Bearer ${env.MODAL_AUTH_TOKEN}`;
+      }
+
+      const { signal, cleanup } = createModalFetchSignal(RIG_MODAL_FETCH_TIMEOUT_MS);
+      let res;
+      try {
+        res = await fetch(modalEndpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            jobId,
+            idempotencyKey: jobId,
+            dispatchAttempt: message.attempts || 1,
+            userId: body.userId || job?.userId || 'anon',
+            tier,
+            r2RawKey,
+            ...(body.extraAssetKeys || job?.pipelineConfig?.extraAssetKeys
+              ? { extraAssetKeys: body.extraAssetKeys || job?.pipelineConfig?.extraAssetKeys }
+              : {}),
+            ...(rawImageBase64 ? { imageBase64: rawImageBase64 } : {}),
+            ...(signedRawUrl ? { rawUrl: signedRawUrl } : {}),
+            pipelineConfig: body.pipelineConfig || job?.pipelineConfig || null,
+            webhookUrl: `${origin}/api/rig/webhook`,
+            submittedAt: body.submittedAt || job?.createdAt || new Date().toISOString(),
+          }),
+          ...(signal ? { signal } : {}),
+        });
+      } finally {
+        cleanup();
+      }
+
+      if (res.status === 429 || res.status >= 500) {
+        // Leave modalCallId unset on transient failure so retry attempts actually dispatch!
         if (job && job.status === 'queued') {
+          const prevCfg = job.pipelineConfig && typeof job.pipelineConfig === 'object' ? { ...job.pipelineConfig } : {};
+          delete prevCfg.modalDispatchStartedAt;
           await saveRigJob(env, {
             ...job,
-            status: 'processing',
+            status: 'queued',
+            modalCallId: null,
+            pipelineConfig: prevCfg,
+            stateVersion: (job.stateVersion || 1) + 2,
             updatedAt: new Date().toISOString(),
           });
         }
+        if (tier === 'hero_3d' && !(job?.reservedCostUsd > 0)) {
+          const retryReserve = await reserveRigBudget(env, 'hero_3d', null);
+          if (!retryReserve.ok) {
+            if (job) {
+              await saveRigJob(env, {
+                ...job,
+                status: 'failed',
+                error: 'gpu_budget_exhausted_retry',
+                costSettled: 1,
+                stateVersion: (job.stateVersion || 1) + 2,
+                updatedAt: new Date().toISOString(),
+              });
+            }
+            message.ack();
+            continue;
+          }
+        }
+        const delaySeconds = Math.min(60, 5 * (2 ** Math.min(4, message.attempts || 1)));
+        message.retry({ delaySeconds });
+        continue;
       }
+
+      if (res.status >= 400 && res.status < 500) {
+        if (job) {
+          const claim = await claimRigJobRefund(
+            env,
+            jobId,
+            'failed',
+            `modal_http_${res.status}`,
+            Date.now(),
+            job
+          );
+          if (claim.claimed && claim.reservedUsd > 0) {
+            await refundRigBudget(env, claim.monthKey || job.monthKey, claim.reservedUsd);
+          }
+        }
+        message.ack();
+        continue;
+      }
+
+      // Only transition to 'processing' and persist confirmed modalCallId AFTER 2xx dispatch!
+      let modalResp = null;
+      try {
+        modalResp = await res.clone().json();
+      } catch {}
+      const confirmedCallId =
+        (typeof modalResp?.modalCallId === 'string' && modalResp.modalCallId.trim()) ||
+        (typeof modalResp?.call_id === 'string' && modalResp.call_id.trim()) ||
+        `call_${jobId}_${message.attempts || 1}`;
+      if (job && job.status === 'queued') {
+        const prevCfg = job.pipelineConfig && typeof job.pipelineConfig === 'object' ? { ...job.pipelineConfig } : {};
+        delete prevCfg.modalDispatchStartedAt;
+        await saveRigJob(env, {
+          ...job,
+          status: 'processing',
+          modalCallId: job.modalCallId || confirmedCallId,
+          pipelineConfig: prevCfg,
+          stateVersion: (job.stateVersion || 1) + 2,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
       message.ack();
-    } catch {
-      message.ack();
+    } catch (err) {
+      const isTimeoutOrAbort =
+        err?.name === 'TimeoutError' ||
+        err?.name === 'AbortError' ||
+        String(err?.code || '').toLowerCase().includes('timeout');
+      if (isTimeoutOrAbort && jobId) {
+        try {
+          const latestJob = await getRigJob(env, jobId);
+          if (latestJob && latestJob.status === 'queued') {
+            const timeoutIso = new Date().toISOString();
+            const prevCfg =
+              latestJob.pipelineConfig && typeof latestJob.pipelineConfig === 'object'
+                ? { ...latestJob.pipelineConfig }
+                : {};
+            prevCfg.modalDispatchTimedOutAt = timeoutIso;
+            await saveRigJob(env, {
+              ...latestJob,
+              status: 'processing',
+              modalCallId: latestJob.modalCallId || `dispatch_timeout_${jobId}`,
+              pipelineConfig: prevCfg,
+              stateVersion: (latestJob.stateVersion || 1) + 1,
+              updatedAt: timeoutIso,
+            });
+          }
+        } catch {}
+        message.ack();
+        continue;
+      }
+      if (jobId) {
+        try {
+          const latestJob = await getRigJob(env, jobId);
+          if (latestJob && latestJob.status === 'queued' && latestJob.pipelineConfig?.modalDispatchStartedAt) {
+            const prevCfg = { ...latestJob.pipelineConfig };
+            delete prevCfg.modalDispatchStartedAt;
+            await saveRigJob(env, {
+              ...latestJob,
+              status: 'queued',
+              modalCallId: null,
+              pipelineConfig: prevCfg,
+              stateVersion: (latestJob.stateVersion || 1) + 1,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        } catch {}
+      }
+      const delaySeconds = Math.min(60, 5 * (2 ** Math.min(4, message.attempts || 1)));
+      message.retry({ delaySeconds });
     }
   }
+}
+
+export async function processRigDlqBatch(batch, env) {
+  for (const message of batch?.messages || []) {
+    try {
+      const body = message?.body && typeof message.body === 'object' ? message.body : {};
+      const jobId = typeof body.jobId === 'string' ? body.jobId.trim() : '';
+      if (jobId) {
+        const job = await getRigJob(env, jobId);
+        if (job && job.status !== 'completed' && job.status !== 'failed') {
+          const claim = await claimRigJobRefund(
+            env,
+            jobId,
+            'failed',
+            'queue_dlq_exhausted',
+            Date.now(),
+            job
+          );
+          if (claim.claimed && claim.reservedUsd > 0) {
+            await refundRigBudget(env, claim.monthKey || job.monthKey, claim.reservedUsd);
+          } else if (!claim.claimed && Number(job.costSettled || 0) === 1) {
+            // Already settled by reaper/webhook; do not double-refund
+          }
+        }
+      }
+    } catch {}
+    message.ack();
+  }
+}
+
+export async function reapStaleRigJobs(env, nowMs = Date.now()) {
+  const nowIso = new Date(nowMs).toISOString();
+  const queuedCutoffIso = new Date(nowMs - 180_000).toISOString();
+  const processingCutoffIso = new Date(nowMs - 420_000).toISOString();
+  let reapedCount = 0;
+
+  if (env?.DB) {
+    const reapedRows = await tryOptionalD1Query(
+      env.DB,
+      async (db) => {
+        const res = await db
+          .prepare(
+            `UPDATE rig_jobs
+             SET status = 'failed',
+                 error = 'job_timeout_reaped',
+                 cost_settled = 1,
+                 updated_at = ?1,
+                 state_version = state_version + 1
+             WHERE ((status = 'queued' AND updated_at < ?2)
+                OR (status = 'processing' AND updated_at < ?3))
+               AND cost_settled = 0
+             RETURNING job_id, substr(COALESCE(NULLIF(month_key, ''), created_at), 1, 7) AS month_key, reserved_cost_usd`
+          )
+          .bind(nowIso, queuedCutoffIso, processingCutoffIso)
+          .all();
+        return res?.results || [];
+      },
+      []
+    );
+    for (const row of reapedRows || []) {
+      reapedCount += 1;
+      const reservedUsd = Number(row.reserved_cost_usd || 0);
+      if (reservedUsd > 0) {
+        await refundRigBudget(env, row.month_key, reservedUsd, nowMs);
+      }
+    }
+    return { reapedCount };
+  }
+
+  for (const [jobId, job] of memRigJobs.entries()) {
+    if (job.costSettled === 1) continue;
+    const isStaleQueued = job.status === 'queued' && job.updatedAt < queuedCutoffIso;
+    const isStaleProc = job.status === 'processing' && job.updatedAt < processingCutoffIso;
+    if (isStaleQueued || isStaleProc) {
+      reapedCount += 1;
+      if (Number(job.reservedCostUsd || 0) > 0) {
+        await refundRigBudget(env, job.monthKey, job.reservedCostUsd, nowMs);
+      }
+      setMemRigJobBounded(jobId, {
+        ...job,
+        status: 'failed',
+        error: 'job_timeout_reaped',
+        costSettled: 1,
+        stateVersion: (job.stateVersion || 1) + 1,
+        updatedAt: nowIso,
+      });
+    }
+  }
+  return { reapedCount };
 }
 
 export default {
@@ -4741,12 +6713,18 @@ export default {
       }
       return await env.ASSETS.fetch(request);
     } catch (error) {
+      const errorHeaders = url.pathname.startsWith('/api/rig/')
+        ? {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Expose-Headers': 'X-GPU-Budget-Warning',
+          }
+        : {};
       if (error instanceof ResponseError) {
-        return json({ error: error.message }, error.status);
+        return json({ error: error.message }, error.status, errorHeaders);
       }
       const message = error instanceof Error ? error.message : 'Unknown error';
       console.error(JSON.stringify({ event: 'worker_unhandled_error', path: url.pathname, message }));
-      return json({ error: 'Sunucu hatası oluştu, lütfen tekrar dene.' }, 500);
+      return json({ error: 'Sunucu hatası oluştu, lütfen tekrar dene.' }, 500, errorHeaders);
     }
   },
 
@@ -4754,14 +6732,36 @@ export default {
     if (ctx && typeof ctx.waitUntil === 'function') {
       ctx.waitUntil(Promise.resolve());
     }
-    if (batch?.queue === 'rig_3d_job' || batch?.queue === 'inktrope-rig-3d') {
+    if (batch?.queue === 'rig-3d-dlq' || batch?.queue === 'rig_3d_dlq') {
+      return await processRigDlqBatch(batch, env);
+    }
+    if (
+      batch?.queue === 'rig-3d-job' ||
+      batch?.queue === 'rig_3d_job' ||
+      batch?.queue === 'inktrope-rig-3d'
+    ) {
       return await processRigQueueBatch(batch, env);
     }
     return await processBoostQueueBatch(batch, env);
   },
+
+  async scheduled(_event, env, ctx) {
+    const task = reapStaleRigJobs(env);
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(task);
+    }
+    return await task;
+  },
+
   resetMemRigStore,
   getGpuSpend,
   recordGpuSpend,
+  reserveRigBudget,
+  refundRigBudget,
+  getRigJob,
+  saveRigJob,
+  reapStaleRigJobs,
+  processRigDlqBatch,
   getMemRigJobs,
   getMemGpuSpendTracker,
 };

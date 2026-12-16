@@ -1102,11 +1102,9 @@ export default function CharacterMasterModal({
       try {
         const [
           { ThreeCharacter3DRuntime: RuntimeCtor },
-          { buildProceduralCharacterGlbDataUrl },
           { validateZeroTemplateMeta },
         ] = await Promise.all([
           import('../../engine/cel3d/three3dRigRuntime'),
-          import('../../engine/cel3d/proceduralTestGlb'),
           import('../../engine/cel3d/rig3dContracts'),
         ]);
         if (cancelled || !isModalOpenRef.current || activeTabRef.current !== 'audit3d') return;
@@ -1149,6 +1147,14 @@ export default function CharacterMasterModal({
           isModalOpenRef.current &&
           activeTabRef.current === 'audit3d'
         ) {
+          const { buildProceduralCharacterGlbDataUrl } = await import(
+            '../../engine/cel3d/proceduralTestGlb'
+          );
+          if (cancelled || !isModalOpenRef.current || activeTabRef.current !== 'audit3d') {
+            rt.dispose();
+            if (audit3dRuntimeRef.current === rt) audit3dRuntimeRef.current = null;
+            return;
+          }
           const proc = buildProceduralCharacterGlbDataUrl({ tier: 'fast_draft' });
           resolvedMeta = proc.meta;
           loadRes = await rt.loadGlb(proc.glbUrl, proc.meta);

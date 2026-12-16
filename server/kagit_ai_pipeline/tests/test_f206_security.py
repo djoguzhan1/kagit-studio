@@ -8,11 +8,18 @@ import hmac
 import io
 import json
 import os
+from pathlib import Path
 import struct
+import sys
 import time
 import unittest
 import zlib
 from unittest import mock
+
+# Ensure server/kagit_ai_pipeline is on sys.path
+PIPELINE_ROOT = Path(__file__).resolve().parents[1]
+if str(PIPELINE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PIPELINE_ROOT))
 
 from PIL import Image
 

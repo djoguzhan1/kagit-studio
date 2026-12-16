@@ -123,11 +123,11 @@ describe('Faz 4: Three.js WebGL2 Cel Runtime & Kinematics Suite', () => {
   // ==========================================================================
   // 1. STRANGLER FIG BASELINE GUARD
   // ==========================================================================
-  describe('1. Strangler Fig Default Flag Guard', () => {
-    it('should preserve USE_3D_RIG === false by default', () => {
-      expect(DEFAULT_FEATURE_FLAGS.USE_3D_RIG).toBe(false);
-      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(false);
-      expect(is3dRigEnabled()).toBe(false);
+  describe('1. Phase 6 Default Flag Guard', () => {
+    it('should enable USE_3D_RIG === true by default in Phase 6 production', () => {
+      expect(DEFAULT_FEATURE_FLAGS.USE_3D_RIG).toBe(true);
+      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(true);
+      expect(is3dRigEnabled()).toBe(true);
     });
   });
 
@@ -1467,17 +1467,17 @@ describe('Faz 4: Three.js WebGL2 Cel Runtime & Kinematics Suite', () => {
       runtime.dispose();
     });
 
-    it('should gate loadCharacter3DRuntime() behind USE_3D_RIG === false and instantiate when enabled', async () => {
-      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(false);
-      expect(is3dRigEnabled()).toBe(false);
+    it('should instantiate loadCharacter3DRuntime() by default in Phase 6 and respect emergency kill-switch', async () => {
+      expect(FEATURE_FLAGS.USE_3D_RIG).toBe(true);
+      expect(is3dRigEnabled()).toBe(true);
 
-      const disabledRuntime = await loadCharacter3DRuntime({ headlessFallback: true });
-      expect(disabledRuntime).toBeNull();
-
-      setFeatureFlagOverride({ USE_3D_RIG: true });
       const enabledRuntime = await loadCharacter3DRuntime({ headlessFallback: true });
       expect(enabledRuntime).toBeInstanceOf(ThreeCharacter3DRuntime);
       enabledRuntime?.dispose();
+
+      setFeatureFlagOverride({ USE_3D_RIG: false });
+      const disabledRuntime = await loadCharacter3DRuntime({ headlessFallback: true });
+      expect(disabledRuntime).toBeNull();
     });
   });
 });

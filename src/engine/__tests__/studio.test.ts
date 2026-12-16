@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { collectAllReferencedBlobKeys } from '../db';
 import { buildZipBlob, parseZipBytes } from '../zipBuilder';
-import { applyEasing, generateMotionPresetKeyframes } from '../puppetEngine';
 import { rmsToMouthViseme } from '../audioEngine';
 import {
   buildMedianCutPalette,
@@ -59,7 +58,7 @@ import {
   solveTwoBoneIK,
 } from '../skeletonSkinEngine';
 import { TRANSLATIONS, translate, type TranslationKey } from '../../i18n/translations';
-import type { PuppetRig, StudioProject } from '../../types/studio';
+import type { StudioProject } from '../../types/studio';
 
 describe('KÂĞIT Studio V2 10/10 Core Engines', () => {
   it('1. protects ALL referenced blobs (scenes, backgrounds, paper originals, mesh rigs, FK rigs, audio, refs)', () => {
@@ -241,29 +240,6 @@ describe('KÂĞIT Studio V2 10/10 Core Engines', () => {
     expect(Array.from(parsed.get('blobs/test.bin')!)).toEqual(Array.from(raw));
   });
 
-  it('3. evaluates puppet easing curves and generates motion presets', () => {
-    expect(applyEasing(0, 'easeInOut')).toBe(0);
-    expect(applyEasing(1, 'easeInOut')).toBe(1);
-    expect(applyEasing(0.5, 'step')).toBe(0);
-    expect(applyEasing(1, 'bounce')).toBeCloseTo(1, 3);
-
-    const mockRig: PuppetRig = {
-      id: 'r1',
-      name: 'Test',
-      sourceBlobKey: 's1',
-      sourceW: 300,
-      sourceH: 300,
-      totalFrames: 24,
-      parts: [
-        { id: 'p_root', name: 'Gövde', parentId: null, blobKey: 'b1', x: 0, y: 0, w: 100, h: 100, pivotX: 50, pivotY: 50, zIndex: 1 },
-        { id: 'p_arm', name: 'Sağ Kol', parentId: 'p_root', blobKey: 'b2', x: 80, y: 10, w: 40, h: 80, pivotX: 0, pivotY: 10, zIndex: 2 },
-      ],
-      keyframes: [],
-    };
-    const kfs = generateMotionPresetKeyframes(mockRig, 'wave');
-    expect(kfs.length).toBeGreaterThanOrEqual(4);
-    expect(Math.abs(kfs[1].transforms['p_arm'].rotation)).toBeGreaterThan(20);
-  });
 
   it('4. maps audio RMS levels to distinct lip-sync mouth visemes', () => {
     expect(rmsToMouthViseme(0.05)).toBe('closed');

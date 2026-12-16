@@ -1,9 +1,9 @@
 /**
- * Screen-Space 3x3 Sobel Edge Pass over Half-Resolution World-Normal + 24-bit
- * Hardware Depth G-Buffer (`<= 16 MB` VRAM budget) for internal cel ink creases
- * (lip closure, palm creases, ear folds).
+ * Screen-Space 3x3 Sobel Edge Pass v3 over Half-Resolution World-Normal + 24-bit
+ * Hardware Depth G-Buffer (`<= 16 MiB` G-Buffer, `<= 56 MiB` total RT budget with
+ * MSAA `4 -> 2 -> 0` governor & `SRGB8_ALPHA8` `colorTarget`).
  *
- * Phase 4 (Client Three.js WebGL2 Runtime — `src/engine/cel3d/shaders/`).
+ * Phase 4/5 (Client Three.js WebGL2 Runtime — `src/engine/cel3d/shaders/`).
  * Strict DAG invariant: may import `three`, `src/types/rig3d.ts`, and `../threeDqsSolver`
  * only. NEVER imports `three3dRigRuntime.ts`, sibling shaders, stores, or UI components.
  */
@@ -18,7 +18,7 @@ import {
 } from '../threeDqsSolver';
 
 // ============================================================================
-// CONSTANTS & CPU SOBEL EVALUATOR (SPEC §4.4)
+// CONSTANTS & CPU SOBEL / VRAM EVALUATORS (SPEC §4.4, S1-2/3/4)
 // ============================================================================
 
 export const SOBEL_GX: readonly number[] = [-1, 0, 1, -2, 0, 2, -1, 0, 1];
@@ -26,13 +26,35 @@ export const SOBEL_GY: readonly number[] = [-1, -2, -1, 0, 0, 0, 1, 2, 1];
 
 export const SOBEL_MAX_DPR = 2;
 export const SOBEL_DEFAULT_MAX_VRAM_BYTES = 16 * 1024 * 1024;
+export const SOBEL_RT_BUDGET_BYTES = 56 * 1024 * 1024;
+export const RT_BUDGET_BYTES = SOBEL_RT_BUDGET_BYTES;
 export const SOBEL_DEFAULT_INK_HEX = '#111116';
+export const SOBEL_DEFAULT_DEPTH_THRESHOLD = 0.06;
+export const SOBEL_CLOSE_RANGE_DEPTH_THRESHOLD = 0.012;
+export const SOBEL_CLOSE_RANGE_CAMERA_FAR = 25.0;
 
 export interface SobelEdgeCpuResult {
   gradDepth: number;
   gradNormal: number;
   edgeStrength: number;
   isEdge: boolean;
+}
+
+/**
+ * Estimates GPU texture VRAM bytes, accounting for the `4/3` mipmap pyramid
+ * multiplier whenever `tex.generateMipmaps === true` (`S1-4` fix).
+ */
+export function estimateTextureBytes(tex: THREE.Texture): number {
+  const img = tex.image as { width?: number; height?: number; data?: ArrayBufferView } | undefined;
+  if (!img) return 0;
+  const mipFactor = tex.generateMipmaps ? 4 / 3 : 1;
+  if (img.data && typeof img.data.byteLength === 'number') {
+    return Math.round(img.data.byteLength * mipFactor);
+  }
+  const w = typeof img.width === 'number' && img.width > 0 ? img.width : 0;
+  const h = typeof img.height === 'number' && img.height > 0 ? img.height : 0;
+  const bpp = tex.type === THREE.FloatType ? 16 : tex.type === THREE.HalfFloatType ? 8 : 4;
+  return Math.round(w * h * bpp * mipFactor);
 }
 
 /**
@@ -123,35 +145,42 @@ function parseHexToRgba(hex: string): [number, number, number, number] {
 }
 
 // ============================================================================
-// GLSL #version 300 es SHADERS (G-BUFFER + SOBEL COMPOSITE)
+// GLSL #version 300 es SHADERS (G-BUFFER + SOBEL COMPOSITE v3)
 // ============================================================================
 
 /**
  * Complete `#version 300 es` G-Buffer vertex shader with pre-DQS morph targets,
- * Squash & Stretch, and DQS skinning (`<= 64` uniform + `> 64` texture fallback).
+ * DQS skinning (`<= 64` uniform + `> 64` texture fallback), `uSmearVelTex` smear
+ * along `aSmoothNormal`, and post-DQS `uGroundPivot` Squash & Stretch.
  */
 export const GBUFFER_VERTEX_ES300 = /* glsl */ `#version 300 es
 #include <common>
 #include <morphtarget_pars_vertex>
 
+in vec3 aSmoothNormal;
+in float aIsHeadFront;
+
 ${DQS_GLSL_ES300_UNIFORMS}
 
 out vec3 vWorldNormal;
+out float vIsHeadFront;
 
 ${DQS_GLSL_ES300_TRANSFORM_FN}
 
 void main() {
   vec3 transformed = vec3(position);
   vec3 objectNormal = vec3(normal);
+  vec3 smoothNormal = length(aSmoothNormal) > 1e-4 ? vec3(aSmoothNormal) : objectNormal;
 
   #include <morphnormal_vertex>
   #include <morphtarget_vertex>
 
-  applyDqsSquashAndSkin(transformed, objectNormal);
+  applyDqsSquashAndSkinWithSmoothNormal(transformed, objectNormal, smoothNormal);
 
   vec3 worldN = mat3(modelMatrix) * objectNormal;
   float wnLen = length(worldN);
   vWorldNormal = wnLen > 1e-6 ? worldN / wnLen : vec3(0.0, 1.0, 0.0);
+  vIsHeadFront = clamp(aIsHeadFront, 0.0, 1.0);
 
   gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(transformed, 1.0);
 }
@@ -160,16 +189,20 @@ void main() {
 /**
  * Complete `#version 300 es` G-Buffer fragment shader encoding world-space
  * normals (`N * 0.5 + 0.5`) into `RGBA8` (`UnsignedByteType`).
+ * Encodes `vIsHeadFront` into alpha (`0.72` for front face, `1.0` for body; both > 0.5 fg gate).
  */
 export const GBUFFER_FRAGMENT_ES300 = /* glsl */ `#version 300 es
 in vec3 vWorldNormal;
+in float vIsHeadFront;
 
 layout(location = 0) out vec4 fragColor;
 
 void main() {
   float nLen = length(vWorldNormal);
   vec3 n = nLen > 1e-6 ? vWorldNormal / nLen : vec3(0.0, 1.0, 0.0);
-  fragColor = vec4(n * 0.5 + 0.5, 1.0);
+  // 0.60 = facial_eyes_mouth (Cat 4 real_3d eyeballs/eyelids/mouth), 0.72 = HeroBody face front, 1.0 = body
+  float fgAlpha = (vIsHeadFront > 0.55 && vIsHeadFront < 0.65) ? 0.60 : (vIsHeadFront > 0.5 ? 0.72 : 1.0);
+  fragColor = vec4(n * 0.5 + 0.5, fgAlpha);
 }
 `;
 
@@ -186,9 +219,14 @@ void main() {
 `;
 
 /**
- * Complete `#version 300 es` fullscreen 3x3 Sobel composite fragment shader
- * sampling `uColorTex`, `uNormalTex`, and 24-bit `uDepthTex` (linearized via
- * `uCameraNear` / `uCameraFar`) to composite crisp `#111116` internal creases.
+ * Complete `#version 300 es` fullscreen 3x3 Sobel composite fragment shader:
+ * - Samples linear PMA `uColorTex` (`SRGB8_ALPHA8`), `uNormalTex`, and 24-bit `uDepthTex`
+ * - Converts sRGB `uInkColor` (`17/255`) via `srgbToLinearExact()` (`S1-2` fix)
+ * - Halo-free colored inner ink (`dCol = length(cN - baseColor.rgb) < 0.18`,
+ *   clamped `<= baseColor.rgb * 0.48 + 0.004`, forcing `outerInk` across silhouettes
+ *   and high-contrast boundaries — `S1-3` fix)
+ * - PMA ink mask `edgeFactor * smoothstep(0.0, 0.1, baseColor.a)` (`S3-01` fix)
+ * - Single `linearToSrgbExact()` encode at composite output (`uOutputSrgb > 0.5`)
  */
 export const SOBEL_FRAGMENT_ES300 = /* glsl */ `#version 300 es
 in vec2 vUv;
@@ -203,8 +241,23 @@ uniform float uDepthThreshold;
 uniform float uNormalThreshold;
 uniform vec4 uInkColor;
 uniform float uEdgeStrength;
+uniform float uOutputSrgb;
 
 layout(location = 0) out vec4 fragColor;
+
+vec3 srgbToLinearExact(vec3 c) {
+  vec3 safe = clamp(c, 0.0, 1.0);
+  vec3 lo = safe / 12.92;
+  vec3 hi = pow((safe + 0.055) / 1.055, vec3(2.4));
+  return mix(lo, hi, step(vec3(0.04045), safe));
+}
+
+vec3 linearToSrgbExact(vec3 c) {
+  vec3 safe = max(c, vec3(0.0));
+  vec3 lo = safe * 12.92;
+  vec3 hi = 1.055 * pow(safe, vec3(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(vec3(0.0031308), safe));
+}
 
 float linearizeDepth(float depthSample) {
   float zNdc = depthSample * 2.0 - 1.0;
@@ -223,23 +276,33 @@ void sampleGbuffer(
   float centerDepth,
   vec3 centerNorm,
   out float outDepth,
-  out vec3 outNorm
+  out vec3 outNorm,
+  inout float hasBgNeighbor
 ) {
   vec4 g = texture(uNormalTex, sampleUv);
   if (g.a < 0.5) {
     outDepth = centerDepth;
     outNorm = centerNorm;
+    hasBgNeighbor = 1.0;
   } else {
     outDepth = linearizeDepth(texture(uDepthTex, sampleUv).r);
     outNorm = g.xyz * 2.0 - 1.0;
   }
 }
 
+vec4 encodeCompositeOutput(vec3 premulLinearRgb, float alpha) {
+  if (uOutputSrgb > 0.5) {
+    vec3 straight = alpha > 1e-4 ? clamp(premulLinearRgb / alpha, 0.0, 1.0) : vec3(0.0);
+    return vec4(linearToSrgbExact(straight) * alpha, alpha);
+  }
+  return vec4(premulLinearRgb, alpha);
+}
+
 void main() {
   vec4 baseColor = texture(uColorTex, vUv);
   vec4 g11 = texture(uNormalTex, vUv);
   if (g11.a < 0.5) {
-    fragColor = baseColor;
+    fragColor = encodeCompositeOutput(baseColor.rgb, baseColor.a);
     return;
   }
 
@@ -251,14 +314,15 @@ void main() {
 
   float d00, d10, d20, d01, d21, d02, d12, d22;
   vec3 n00, n10, n20, n01, n21, n02, n12, n22;
-  sampleGbuffer(vUv - dx - dy, d11, n11, d00, n00);
-  sampleGbuffer(vUv - dy,      d11, n11, d10, n10);
-  sampleGbuffer(vUv + dx - dy, d11, n11, d20, n20);
-  sampleGbuffer(vUv - dx,      d11, n11, d01, n01);
-  sampleGbuffer(vUv + dx,      d11, n11, d21, n21);
-  sampleGbuffer(vUv - dx + dy, d11, n11, d02, n02);
-  sampleGbuffer(vUv + dy,      d11, n11, d12, n12);
-  sampleGbuffer(vUv + dx + dy, d11, n11, d22, n22);
+  float hasBgNeighbor = 0.0;
+  sampleGbuffer(vUv - dx - dy, d11, n11, d00, n00, hasBgNeighbor);
+  sampleGbuffer(vUv - dy,      d11, n11, d10, n10, hasBgNeighbor);
+  sampleGbuffer(vUv + dx - dy, d11, n11, d20, n20, hasBgNeighbor);
+  sampleGbuffer(vUv - dx,      d11, n11, d01, n01, hasBgNeighbor);
+  sampleGbuffer(vUv + dx,      d11, n11, d21, n21, hasBgNeighbor);
+  sampleGbuffer(vUv - dx + dy, d11, n11, d02, n02, hasBgNeighbor);
+  sampleGbuffer(vUv + dy,      d11, n11, d12, n12, hasBgNeighbor);
+  sampleGbuffer(vUv + dx + dy, d11, n11, d22, n22, hasBgNeighbor);
 
   float gxD = -d00 + d20 - 2.0 * d01 + 2.0 * d21 - d02 + d22;
   float gyD = -d00 - 2.0 * d10 - d20 + d02 + 2.0 * d12 + d22;
@@ -273,10 +337,59 @@ void main() {
 
   float depthMask = smoothstep(safeDepthThresh * 0.6, safeDepthThresh * 1.4, gradDepth);
   float normalMask = smoothstep(safeNormalThresh * 0.6, safeNormalThresh * 1.4, gradNormal);
+  // Suppress noisy normal-ripple Sobel blotches on front-face paper/skin (g11.a ~= 0.72)
+  // AND strongly attenuate internal normal/depth edges on Cat 4 facial_eyes_mouth (g11.a ~= 0.60), preserving outer silhouette!
+  float isFacialSubmesh = (g11.a > 0.55 && g11.a < 0.66) ? 1.0 : 0.0;
+  float isFrontFace = (g11.a > 0.55 && g11.a < 0.86) ? 1.0 : 0.0;
+  normalMask *= mix(mix(1.0, 0.15, isFrontFace), 0.05, isFacialSubmesh);
+  depthMask *= mix(1.0, mix(0.20, 1.0, hasBgNeighbor), isFacialSubmesh);
   float edgeFactor = clamp(max(depthMask, normalMask) * uEdgeStrength, 0.0, 1.0);
 
-  vec3 outRgb = mix(baseColor.rgb, uInkColor.rgb, edgeFactor);
-  fragColor = vec4(outRgb, baseColor.a);
+  // Halo-free colored inner ink vs #111116 outer ink (S1-3)
+  vec3 outerInk = srgbToLinearExact(uInkColor.rgb);
+  vec3 baseStraight = baseColor.a > 1e-4 ? baseColor.rgb / baseColor.a : vec3(0.0);
+
+  vec4 cL = texture(uColorTex, vUv - dx);
+  vec4 cR = texture(uColorTex, vUv + dx);
+  vec4 cT = texture(uColorTex, vUv - dy);
+  vec4 cB = texture(uColorTex, vUv + dy);
+
+  vec3 innerSample = baseStraight;
+  float maxContrast = 0.0;
+
+  if (cL.a > 0.5) {
+    float dCol = length(cL.rgb - baseColor.rgb);
+    maxContrast = max(maxContrast, dCol);
+    if (dCol < 0.18) innerSample = min(innerSample, cL.rgb / cL.a);
+  }
+  if (cR.a > 0.5) {
+    float dCol = length(cR.rgb - baseColor.rgb);
+    maxContrast = max(maxContrast, dCol);
+    if (dCol < 0.18) innerSample = min(innerSample, cR.rgb / cR.a);
+  }
+  if (cT.a > 0.5) {
+    float dCol = length(cT.rgb - baseColor.rgb);
+    maxContrast = max(maxContrast, dCol);
+    if (dCol < 0.18) innerSample = min(innerSample, cT.rgb / cT.a);
+  }
+  if (cB.a > 0.5) {
+    float dCol = length(cB.rgb - baseColor.rgb);
+    maxContrast = max(maxContrast, dCol);
+    if (dCol < 0.18) innerSample = min(innerSample, cB.rgb / cB.a);
+  }
+
+  vec3 innerTint = pow(max(innerSample, vec3(1e-4)), vec3(1.15)) * 0.36;
+  vec3 innerInk = min(innerTint, baseStraight * 0.48 + vec3(0.004));
+
+  float gDRel = gradDepth / max(d11, 0.05);
+  float depthJumpForce = smoothstep(0.055, 0.085, gDRel);
+  float contrastForce = smoothstep(0.18, 0.45, maxContrast);
+  float outerBlend = clamp(max(max(hasBgNeighbor, depthJumpForce), contrastForce), 0.0, 1.0);
+  vec3 finalInk = mix(innerInk, outerInk, outerBlend);
+
+  float inkMask = edgeFactor * smoothstep(0.0, 0.1, baseColor.a);
+  vec3 outRgb = mix(baseColor.rgb, finalInk * baseColor.a, inkMask);
+  fragColor = encodeCompositeOutput(outRgb, baseColor.a);
 }
 `;
 
@@ -289,18 +402,28 @@ export interface SobelGbufferMaterialOptions {
   useDqsTex?: boolean;
   dqsBoneCount?: number;
   dualQuatTex?: THREE.DataTexture | null;
+  smearVelTex?: THREE.DataTexture | null;
+  enableSmear?: boolean;
+  smearStrength?: number;
   squashScale?: Vec3Tuple;
+  postSquashScale?: Vec3Tuple;
+  groundPivot?: Vec3Tuple;
 }
 
 export interface SobelGbufferUniformMap {
   [uniform: string]: THREE.IUniform<unknown>;
   uSquashScale: THREE.IUniform<THREE.Vector3>;
+  uPostSquashScale: THREE.IUniform<THREE.Vector3>;
+  uGroundPivot: THREE.IUniform<THREE.Vector3>;
   u_dualQuatRot: THREE.IUniform<Float32Array>;
   u_dualQuatTrans: THREE.IUniform<Float32Array>;
   uUseDqs: THREE.IUniform<number>;
   uDualQuatTex: THREE.IUniform<THREE.DataTexture | null>;
   uUseDqsTex: THREE.IUniform<number>;
   uDqsBoneCount: THREE.IUniform<number>;
+  uSmearVelTex: THREE.IUniform<THREE.DataTexture | null>;
+  uEnableSmear: THREE.IUniform<number>;
+  uSmearStrength: THREE.IUniform<number>;
 }
 
 export type SobelGbufferShaderMaterial = THREE.ShaderMaterial & {
@@ -322,14 +445,24 @@ export function createSobelGbufferMaterial(
   options: SobelGbufferMaterialOptions = {}
 ): SobelGbufferShaderMaterial {
   const squash = options.squashScale ?? [1, 1, 1];
+  const postSquash = options.postSquashScale ?? [1, 1, 1];
+  const groundPivot = options.groundPivot ?? [0, 0, 0];
+
   const uniforms: SobelGbufferUniformMap = {
     uSquashScale: { value: new THREE.Vector3(squash[0], squash[1], squash[2]) },
+    uPostSquashScale: { value: new THREE.Vector3(postSquash[0], postSquash[1], postSquash[2]) },
+    uGroundPivot: { value: new THREE.Vector3(groundPivot[0], groundPivot[1], groundPivot[2]) },
     u_dualQuatRot: { value: createIdentityDualQuatRotArray() },
     u_dualQuatTrans: { value: new Float32Array(MAX_DQS_BONES * 4) },
     uUseDqs: { value: options.useDqs === false ? 0.0 : 1.0 },
     uDualQuatTex: { value: options.dualQuatTex ?? null },
     uUseDqsTex: { value: options.useDqsTex ? 1.0 : 0.0 },
     uDqsBoneCount: { value: options.dqsBoneCount ?? 0 },
+    uSmearVelTex: { value: options.smearVelTex ?? null },
+    uEnableSmear: { value: options.enableSmear ? 1.0 : 0.0 },
+    uSmearStrength: {
+      value: Number.isFinite(options.smearStrength) ? (options.smearStrength as number) : 1.0,
+    },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -360,6 +493,7 @@ export interface SobelCompositeMaterialOptions {
   normalThreshold?: number;
   inkColorHex?: string;
   edgeStrength?: number;
+  outputSrgb?: boolean;
 }
 
 export interface SobelCompositeUniformMap {
@@ -374,6 +508,7 @@ export interface SobelCompositeUniformMap {
   uNormalThreshold: THREE.IUniform<number>;
   uInkColor: THREE.IUniform<THREE.Vector4>;
   uEdgeStrength: THREE.IUniform<number>;
+  uOutputSrgb: THREE.IUniform<number>;
 }
 
 export type SobelCompositeShaderMaterial = THREE.ShaderMaterial & {
@@ -383,6 +518,8 @@ export type SobelCompositeShaderMaterial = THREE.ShaderMaterial & {
 /**
  * Creates the fullscreen 3x3 Sobel composite shader material sampling
  * `uColorTex`, `uNormalTex`, and 24-bit `uDepthTex`.
+ * Preserves default `depthThreshold = 0.06` (`faz5:782` compat) while supporting
+ * `0.012` / `cameraFar = 25` via options or `SobelEdgePassController.setCloseRangePrecision()`.
  */
 export function createSobelCompositeMaterial(
   options: SobelCompositeMaterialOptions = {}
@@ -397,10 +534,11 @@ export function createSobelCompositeMaterial(
     uTexelSize: { value: new THREE.Vector2(texel[0], texel[1]) },
     uCameraNear: { value: options.cameraNear ?? 0.1 },
     uCameraFar: { value: options.cameraFar ?? 100.0 },
-    uDepthThreshold: { value: options.depthThreshold ?? 0.04 },
-    uNormalThreshold: { value: options.normalThreshold ?? 0.45 },
+    uDepthThreshold: { value: options.depthThreshold ?? SOBEL_DEFAULT_DEPTH_THRESHOLD },
+    uNormalThreshold: { value: options.normalThreshold ?? 0.85 },
     uInkColor: { value: new THREE.Vector4(ink[0], ink[1], ink[2], ink[3]) },
     uEdgeStrength: { value: options.edgeStrength ?? 1.0 },
+    uOutputSrgb: { value: options.outputSrgb === false ? 0.0 : 1.0 },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -413,6 +551,7 @@ export function createSobelCompositeMaterial(
     depthWrite: false,
     toneMapped: false,
     lights: false,
+    blending: THREE.NoBlending,
   }) as SobelCompositeShaderMaterial;
 
   material.userData = {
@@ -433,21 +572,25 @@ export interface SobelEdgePassOptions {
   height?: number;
   dpr?: number;
   maxVramBytes?: number;
+  rtBudgetBytes?: number;
+  targetMsaaSamples?: 0 | 2 | 4;
   cameraNear?: number;
   cameraFar?: number;
   depthThreshold?: number;
   normalThreshold?: number;
   inkColorHex?: string;
   edgeStrength?: number;
+  outputSrgb?: boolean;
 }
 
 /**
- * Manages full-res `colorTarget` + half-res `gbufferTarget` (`RGBA8` world normals
- * + 24-bit `DepthTexture`), DPR cap (`<= 2`), and automatic G-Buffer scale-down
- * to enforce `<= 16 MB` Sobel G-Buffer VRAM budget.
+ * Manages full-res `SRGB8_ALPHA8` MSAA `colorTarget` (`samples: 4 -> 2 -> 0` governed under
+ * `RT_BUDGET_BYTES = 56 MiB`) + half-res `gbufferTarget` (`RGBA8` world normals + 24-bit
+ * `DepthTexture`, `samples: 0`, `<= 16 MiB`), DPR cap (`<= 2`), and automatic scale-down.
  */
 export class SobelEdgePassController {
   public readonly maxVramBytes: number;
+  public readonly rtBudgetBytes: number;
   public readonly gbufferMaterial: SobelGbufferShaderMaterial;
   public readonly compositeMaterial: SobelCompositeShaderMaterial;
 
@@ -458,12 +601,14 @@ export class SobelEdgePassController {
   private readonly fullscreenCamera: THREE.OrthographicCamera;
   private readonly quadGeometry: THREE.PlaneGeometry;
   private readonly quadMesh: THREE.Mesh;
+  private readonly requestedSamples: number;
 
   private logicalWidth = 1600;
   private logicalHeight = 900;
   private effectiveDpr = 1;
   private colorPixelWidth = 1600;
   private colorPixelHeight = 900;
+  private colorTargetSamples = 0;
   private gbufferPixelWidth = 800;
   private gbufferPixelHeight = 450;
   private lastRenderDrawCalls = 0;
@@ -474,6 +619,11 @@ export class SobelEdgePassController {
       Number.isFinite(options.maxVramBytes) && (options.maxVramBytes as number) > 0
         ? (options.maxVramBytes as number)
         : SOBEL_DEFAULT_MAX_VRAM_BYTES;
+    this.rtBudgetBytes =
+      Number.isFinite(options.rtBudgetBytes) && (options.rtBudgetBytes as number) > 0
+        ? (options.rtBudgetBytes as number)
+        : SOBEL_RT_BUDGET_BYTES;
+    this.requestedSamples = options.targetMsaaSamples ?? 4;
 
     this.gbufferMaterial = createSobelGbufferMaterial();
     this.compositeMaterial = createSobelCompositeMaterial({
@@ -483,6 +633,7 @@ export class SobelEdgePassController {
       normalThreshold: options.normalThreshold,
       inkColorHex: options.inkColorHex,
       edgeStrength: options.edgeStrength,
+      outputSrgb: options.outputSrgb,
     });
 
     const dims = this.computeTargetDimensions(
@@ -495,10 +646,11 @@ export class SobelEdgePassController {
     this.effectiveDpr = dims.effectiveDpr;
     this.colorPixelWidth = dims.colorW;
     this.colorPixelHeight = dims.colorH;
+    this.colorTargetSamples = dims.colorSamples;
     this.gbufferPixelWidth = dims.gW;
     this.gbufferPixelHeight = dims.gH;
 
-    this.colorTarget = this.createColorTarget(dims.colorW, dims.colorH);
+    this.colorTarget = this.createColorTarget(dims.colorW, dims.colorH, dims.colorSamples);
     this.gbufferTarget = this.createGbufferTarget(dims.gW, dims.gH);
     this.compositeMaterial.uniforms.uTexelSize.value.set(1 / dims.gW, 1 / dims.gH);
 
@@ -510,30 +662,9 @@ export class SobelEdgePassController {
     this.fullscreenScene.add(this.quadMesh);
   }
 
-  private computeTargetDimensions(
-    width: number,
-    height: number,
-    dpr: number
-  ): {
-    logicalWidth: number;
-    logicalHeight: number;
-    effectiveDpr: number;
-    colorW: number;
-    colorH: number;
-    gW: number;
-    gH: number;
-  } {
-    const safeW = Number.isFinite(width) && width >= 1 ? Math.round(width) : 1600;
-    const safeH = Number.isFinite(height) && height >= 1 ? Math.round(height) : 900;
-    const safeDpr = Number.isFinite(dpr) ? Math.min(Math.max(1, dpr), SOBEL_MAX_DPR) : 1;
-
-    const colorW = Math.max(1, Math.round(safeW * safeDpr));
-    const colorH = Math.max(1, Math.round(safeH * safeDpr));
-
-    let gW = Math.max(1, Math.floor(colorW * 0.5));
-    let gH = Math.max(1, Math.floor(colorH * 0.5));
-
-    // G-Buffer consumes 8 bytes/px: 4 B/px (RGBA8 normal) + 4 B/px (24-bit DepthTexture UnsignedIntType)
+  private clampGbufferDims(gWIn: number, gHIn: number): { gW: number; gH: number } {
+    let gW = Math.max(1, gWIn);
+    let gH = Math.max(1, gHIn);
     const bytesPerPx = 8;
     const rawBytes = gW * gH * bytesPerPx;
     if (rawBytes > this.maxVramBytes) {
@@ -548,6 +679,72 @@ export class SobelEdgePassController {
         }
       }
     }
+    return { gW, gH };
+  }
+
+  private computeTargetDimensions(
+    width: number,
+    height: number,
+    dpr: number
+  ): {
+    logicalWidth: number;
+    logicalHeight: number;
+    effectiveDpr: number;
+    colorW: number;
+    colorH: number;
+    colorSamples: number;
+    gW: number;
+    gH: number;
+  } {
+    const safeW = Number.isFinite(width) && width >= 1 ? Math.round(width) : 1600;
+    const safeH = Number.isFinite(height) && height >= 1 ? Math.round(height) : 900;
+    const safeDpr = Number.isFinite(dpr) ? Math.min(Math.max(1, dpr), SOBEL_MAX_DPR) : 1;
+
+    let colorW = Math.max(1, Math.round(safeW * safeDpr));
+    let colorH = Math.max(1, Math.round(safeH * safeDpr));
+    let { gW, gH } = this.clampGbufferDims(Math.floor(colorW * 0.5), Math.floor(colorH * 0.5));
+
+    // Govern MSAA samples (4 -> 2 -> 0) against total RT_BUDGET_BYTES (56 MiB)
+    const sampleCandidates = [4, 2, 0].filter((s) => s <= this.requestedSamples);
+    if (!sampleCandidates.includes(0)) sampleCandidates.push(0);
+
+    let chosenSamples = 0;
+    let fitFound = false;
+    for (const s of sampleCandidates) {
+      const colorBytesPerPx = 8 * (s > 0 ? s + 1 : 1);
+      const totalBytes = colorW * colorH * colorBytesPerPx + gW * gH * 8;
+      if (totalBytes <= this.rtBudgetBytes) {
+        chosenSamples = s;
+        fitFound = true;
+        break;
+      }
+    }
+
+    // If 0x MSAA still exceeds rtBudgetBytes (e.g. 4K/8K), downscale colorTarget + gbuffer proportionally
+    if (!fitFound) {
+      chosenSamples = 0;
+      const gBytes = gW * gH * 8;
+      const rawTotal = colorW * colorH * 8 + gBytes;
+      if (rawTotal > this.rtBudgetBytes) {
+        const scale = Math.sqrt(this.rtBudgetBytes / rawTotal);
+        colorW = Math.max(1, Math.floor(colorW * scale));
+        colorH = Math.max(1, Math.floor(colorH * scale));
+        const clampedG = this.clampGbufferDims(Math.floor(colorW * 0.5), Math.floor(colorH * 0.5));
+        gW = clampedG.gW;
+        gH = clampedG.gH;
+
+        while (colorW * colorH * 8 + gW * gH * 8 > this.rtBudgetBytes && (colorW > 1 || colorH > 1)) {
+          if (colorW >= colorH && colorW > 1) {
+            colorW -= 1;
+          } else if (colorH > 1) {
+            colorH -= 1;
+          }
+          const nextG = this.clampGbufferDims(Math.floor(colorW * 0.5), Math.floor(colorH * 0.5));
+          gW = nextG.gW;
+          gH = nextG.gH;
+        }
+      }
+    }
 
     return {
       logicalWidth: safeW,
@@ -555,21 +752,30 @@ export class SobelEdgePassController {
       effectiveDpr: safeDpr,
       colorW,
       colorH,
+      colorSamples: chosenSamples,
       gW,
       gH,
     };
   }
 
-  private createColorTarget(width: number, height: number): THREE.WebGLRenderTarget {
-    return new THREE.WebGLRenderTarget(width, height, {
+  private createColorTarget(
+    width: number,
+    height: number,
+    samples: number
+  ): THREE.WebGLRenderTarget {
+    const target = new THREE.WebGLRenderTarget(width, height, {
       format: THREE.RGBAFormat,
       type: THREE.UnsignedByteType,
+      colorSpace: THREE.SRGBColorSpace,
+      samples,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
       depthBuffer: true,
       stencilBuffer: false,
       generateMipmaps: false,
     });
+    target.texture.colorSpace = THREE.SRGBColorSpace;
+    return target;
   }
 
   private createGbufferTarget(width: number, height: number): THREE.WebGLRenderTarget {
@@ -601,8 +807,28 @@ export class SobelEdgePassController {
     });
   }
 
+  /**
+   * Configures close-range 3D character depth precision (`cameraFar = 25, depthThreshold = 0.012`)
+   * so `~0.2 m` limbs trigger crisp depth creases cleanly.
+   */
+  public setCloseRangePrecision(
+    cameraFar = SOBEL_CLOSE_RANGE_CAMERA_FAR,
+    depthThreshold = SOBEL_CLOSE_RANGE_DEPTH_THRESHOLD
+  ): void {
+    if (Number.isFinite(cameraFar) && cameraFar > 0.1) {
+      this.compositeMaterial.uniforms.uCameraFar.value = cameraFar;
+    }
+    if (Number.isFinite(depthThreshold) && depthThreshold > 1e-5) {
+      this.compositeMaterial.uniforms.uDepthThreshold.value = depthThreshold;
+    }
+  }
+
   public getEffectiveDpr(): number {
     return this.effectiveDpr;
+  }
+
+  public getColorTargetSamples(): number {
+    return this.colorTargetSamples;
   }
 
   public getColorTargetDimensions(): { width: number; height: number } {
@@ -622,17 +848,18 @@ export class SobelEdgePassController {
   }
 
   /**
-   * Estimates total VRAM usage in bytes across both `colorTarget` (`RGBA8` + depth)
-   * and `gbufferTarget` (`RGBA8` + 24-bit `DepthTexture`).
+   * Estimates total VRAM usage in bytes across both MSAA `colorTarget`
+   * (`8 * (samples > 0 ? samples + 1 : 1)` B/px) and half-res `gbufferTarget`.
    */
   public getTotalRenderTargetVramBytes(): number {
-    const colorBytes = this.colorPixelWidth * this.colorPixelHeight * 8;
+    const colorBytesPerPx = 8 * (this.colorTargetSamples > 0 ? this.colorTargetSamples + 1 : 1);
+    const colorBytes = this.colorPixelWidth * this.colorPixelHeight * colorBytesPerPx;
     return colorBytes + this.estimateSobelVramBytes();
   }
 
   /**
-   * Resizes both `colorTarget` and half-res `gbufferTarget`, capping DPR at `<= 2`
-   * and downscaling G-Buffer dimensions automatically if VRAM exceeds `maxVramBytes` (`16 MB`).
+   * Resizes both `colorTarget` (re-governing MSAA `4 -> 2 -> 0` under `56 MiB`) and
+   * half-res `gbufferTarget` (`<= 16 MiB`), capping DPR at `<= 2`.
    */
   public resize(width: number, height: number, dpr = this.effectiveDpr): void {
     if (this.disposed) return;
@@ -642,10 +869,16 @@ export class SobelEdgePassController {
     this.logicalHeight = dims.logicalHeight;
     this.effectiveDpr = dims.effectiveDpr;
 
-    if (dims.colorW !== this.colorPixelWidth || dims.colorH !== this.colorPixelHeight) {
+    if (
+      dims.colorW !== this.colorPixelWidth ||
+      dims.colorH !== this.colorPixelHeight ||
+      dims.colorSamples !== this.colorTargetSamples
+    ) {
       this.colorPixelWidth = dims.colorW;
       this.colorPixelHeight = dims.colorH;
-      this.colorTarget.setSize(dims.colorW, dims.colorH);
+      this.colorTargetSamples = dims.colorSamples;
+      this.colorTarget.dispose();
+      this.colorTarget = this.createColorTarget(dims.colorW, dims.colorH, dims.colorSamples);
     }
 
     if (dims.gW !== this.gbufferPixelWidth || dims.gH !== this.gbufferPixelHeight) {
@@ -676,9 +909,9 @@ export class SobelEdgePassController {
 
   /**
    * Executes the 3-step Sobel edge pass:
-   * 1. Renders main cel + inverted hull scene into `colorTarget`
+   * 1. Renders main cel + inverted hull scene into MSAA `SRGB8_ALPHA8` `colorTarget` cleared `(0,0,0,0)`
    * 2. Renders DQS world-normal + 24-bit depth G-Buffer into half-res `gbufferTarget` (layer 0 only)
-   * 3. Composites 3x3 Sobel `#111116` internal creases onto `overrideTarget ?? null`
+   * 3. Composites halo-free 3x3 Sobel internal creases onto `overrideTarget ?? null`
    */
   public render(
     renderer: THREE.WebGLRenderer,
@@ -714,15 +947,17 @@ export class SobelEdgePassController {
     try {
       renderer.autoClear = true;
 
-      // 1. Main cel + hull color pass
+      // 1. Main cel + hull color pass into SRGB8_ALPHA8 MSAA target cleared (0,0,0,0)
+      if (typeof renderer.setClearColor === 'function') {
+        renderer.setClearColor(0x000000, 0);
+      }
       renderer.setRenderTarget(this.colorTarget);
       renderer.clear(true, true, false);
       const callsBefore1 = autoReset ? 0 : (infoRender?.calls ?? 0);
       renderer.render(scene, camera);
       totalDrawCalls += Math.max(0, (infoRender?.calls ?? 0) - callsBefore1);
 
-      // 2. Half-res World-Normal + 24-bit Depth G-Buffer pass (layer 0 only; excludes InvertedHull on layer 1)
-      // Force clear alpha = 0 so background texels are unambiguously distinguished from geometry (alpha = 1).
+      // 2. Half-res World-Normal + 24-bit Depth G-Buffer pass (layer 0 only; excludes InvertedHull on layer 1 & Arc Ribbon on layer 2)
       scene.overrideMaterial = this.gbufferMaterial;
       camera.layers.set(0);
       if (typeof renderer.setClearColor === 'function') {
@@ -735,15 +970,15 @@ export class SobelEdgePassController {
       totalDrawCalls += Math.max(0, (infoRender?.calls ?? 0) - callsBefore2);
       camera.layers.mask = prevLayerMask;
       scene.overrideMaterial = prevOverrideMaterial;
-      if (prevClearColor && typeof renderer.setClearColor === 'function') {
-        renderer.setClearColor(prevClearColor, prevClearAlpha);
-      }
 
       // 3. Fullscreen 3x3 Sobel composite pass
       this.compositeMaterial.uniforms.uColorTex.value = this.colorTarget.texture;
       this.compositeMaterial.uniforms.uNormalTex.value = this.gbufferTarget.texture;
       this.compositeMaterial.uniforms.uDepthTex.value = this.gbufferTarget.depthTexture ?? null;
 
+      if (typeof renderer.setClearColor === 'function') {
+        renderer.setClearColor(0x000000, 0);
+      }
       renderer.setRenderTarget(overrideTarget);
       renderer.clear(true, false, false);
       const callsBefore3 = autoReset ? 0 : (infoRender?.calls ?? 0);

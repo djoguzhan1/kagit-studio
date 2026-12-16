@@ -92,6 +92,7 @@ import {
   render25DFilmFrameAtGlobalTime,
   resolveFilmTimeline,
   unprojectScreenToWorld,
+  type RenderActor3DFrameParams,
 } from '../../engine/film25dEngine';
 import { requestAiDirectedFilm } from '../../engine/aiStudioClient';
 import {
@@ -670,6 +671,8 @@ export default function FilmDirectorStudio() {
   const [actor3dActive, setActor3dActive] = useState(false);
   const use3dActorAdapterRef = useRef(use3dActorAdapter);
   use3dActorAdapterRef.current = use3dActorAdapter;
+  const actor3dActiveRef = useRef(actor3dActive);
+  actor3dActiveRef.current = actor3dActive;
   const actorFileRef = useRef<HTMLInputElement | null>(null);
   const extraActorFileRef = useRef<HTMLInputElement | null>(null);
   const bgFileRef = useRef<HTMLInputElement | null>(null);
@@ -1065,6 +1068,54 @@ export default function FilmDirectorStudio() {
     graph.world.decomposedBg,
   ]);
 
+  // Unified Offscreen 3D Actor renderer invoked inside `render25DFilmFrame` Z4 compositing
+  const renderActor3dFrameForComposite = useCallback(
+    (params: RenderActor3DFrameParams): HTMLCanvasElement | null => {
+      const adapter = film3dAdapterRef.current;
+      if (!adapter || !use3dActorAdapterRef.current || !actor3dActiveRef.current) {
+        return null;
+      }
+      const curGraph = graphRef.current;
+      const actorYawDeg =
+        params.shot?.actorTracks?.[curGraph.actor.id]?.viewYawDeg ??
+        params.shot?.viewYawDeg ??
+        0;
+      adapter.resize(params.width, params.height, 1);
+      adapter.syncPose({
+        groundX: params.pose.groundX,
+        groundY: params.pose.groundY,
+        facing: params.pose.facing,
+        viewYawDeg: actorYawDeg,
+        squashY: params.pose.squashY,
+        mouthOpen: params.pose.mouthOpen,
+        viseme: params.pose.viseme,
+        leftArmSwing: params.pose.leftArmSwing,
+        rightArmSwing: params.pose.rightArmSwing,
+        headAngleX: params.shot?.headAngleX ?? 0,
+        lightAngleDeg: params.world.lightAngleDeg,
+        footScreenX: params.footScreen.x,
+        footScreenY: params.footScreen.y,
+        actorHeightPx: params.actorHeightPx,
+        camZoom: params.cam.camZoom,
+        tiltRad: params.cam.tiltRad,
+        verticalLiftNorm: params.pose.verticalLiftNorm,
+        tPoseSec: params.pose.tPoseSec,
+        localSec: params.localSec,
+        steppedFps: params.pose.steppedFps,
+        inHitStop: params.pose.inHitStop,
+        inSnapHold: params.pose.inSnapHold,
+        eyeLeadX: params.pose.eyeLeadX,
+        eyeLeadY: params.pose.eyeLeadY,
+        blink: params.pose.blink,
+        headTiltRad: params.pose.headTiltRad,
+        practicalLights: params.practicalLights,
+        lightningFlash: params.lightningFlash,
+      });
+      return adapter.renderToCanvas();
+    },
+    []
+  );
+
   // Render helper (supports full timeline cross-dissolve in All mode or single-shot loop)
   const drawFrameAt = useCallback(
     (timeSec: number, isLivePlaying: boolean) => {
@@ -1082,6 +1133,7 @@ export default function FilmDirectorStudio() {
         ? getTransparentActorPlaceholderCanvas()
         : actorBitmapRef.current;
       if (!actorSource) return null;
+      const use3dUnified = Boolean(use3dActorAdapterRef.current && actor3dActiveRef.current);
       const opts = {
         actorSource,
         extraActorSources: extraActorBitmapsRef.current,
@@ -1093,6 +1145,8 @@ export default function FilmDirectorStudio() {
         showDirectorGizmos: !isLivePlaying && showGizmosRef.current,
         showLetterbox: curGraph.world.letterbox ?? curGraph.world.cinemaGrade,
         gazeLabel: gazeLabelRef.current,
+        suppress25dActor: use3dUnified,
+        renderActor3dFrame: use3dUnified ? renderActor3dFrameForComposite : undefined,
       };
 
       const tel = playAllModeRef.current
@@ -1106,29 +1160,9 @@ export default function FilmDirectorStudio() {
             return { ...frameTel, shotIndex: idx, localSec, totalDuration: dur };
           })();
 
-      if (tel && film3dAdapterRef.current && use3dActorAdapterRef.current) {
-        const activeSh = curGraph.shots[tel.shotIndex] ?? curGraph.shots[0];
-        const actorYawDeg =
-          activeSh?.actorTracks?.[curGraph.actor.id]?.viewYawDeg ??
-          activeSh?.viewYawDeg ??
-          0;
-        film3dAdapterRef.current.syncPose({
-          groundX: tel.pose.groundX,
-          groundY: tel.pose.groundY,
-          facing: tel.pose.facing,
-          viewYawDeg: actorYawDeg,
-          squashY: tel.pose.squashY,
-          mouthOpen: tel.pose.mouthOpen,
-          viseme: tel.pose.viseme,
-          leftArmSwing: tel.pose.leftArmSwing,
-          rightArmSwing: tel.pose.rightArmSwing,
-          headAngleX: activeSh?.headAngleX ?? 0,
-          lightAngleDeg: curGraph.world.lightAngleDeg,
-        });
-      }
       return tel;
     },
-    []
+    [renderActor3dFrameForComposite]
   );
 
   // Sync live pose override cleanly without full React re-render
@@ -1142,7 +1176,7 @@ export default function FilmDirectorStudio() {
     [playing, drawFrameAt]
   );
 
-  // Lazy-load and mount optional 3D WebGL2 Actor adapter ONLY when `use3dActorAdapter` is enabled
+  // Lazy-load and initialize offscreen WebGL2 3D Actor adapter ONLY when `use3dActorAdapter` is enabled
   const primary3dModel = project?.character3dModels?.[0] ?? null;
   useEffect(() => {
     if (!use3dActorAdapter) {
@@ -1150,12 +1184,12 @@ export default function FilmDirectorStudio() {
         film3dAdapterRef.current.dispose();
         film3dAdapterRef.current = null;
       }
+      actor3dActiveRef.current = false;
       setActor3dActive(false);
       return;
     }
 
     let cancelled = false;
-    let resizeObserver: ResizeObserver | null = null;
 
     if (film3dAdapterRef.current) {
       film3dAdapterRef.current.dispose();
@@ -1167,14 +1201,14 @@ export default function FilmDirectorStudio() {
         const { createFilm3DAdapter } = await import('../../engine/cel3d/film3dAdapter');
         if (cancelled || unmountedRef.current || !use3dActorAdapterRef.current) return;
 
-        const container = film3dOverlayRef.current;
-        const rect = container?.getBoundingClientRect();
-        const initW = rect && rect.width >= 64 ? Math.round(rect.width) : 1280;
-        const initH = rect && rect.height >= 64 ? Math.round(rect.height) : 720;
+        const stageCanvas = canvasRef.current;
+        const initW = stageCanvas && stageCanvas.width >= 64 ? stageCanvas.width : 1280;
+        const initH = stageCanvas && stageCanvas.height >= 64 ? stageCanvas.height : 720;
 
         const adapter = createFilm3DAdapter({
           viewportWidth: initW,
           viewportHeight: initH,
+          dpr: 1,
         });
 
         if (cancelled || unmountedRef.current || !use3dActorAdapterRef.current) {
@@ -1182,19 +1216,25 @@ export default function FilmDirectorStudio() {
           return;
         }
 
-        if (container) {
-          await adapter.mount(container);
-          if (cancelled || unmountedRef.current || !use3dActorAdapterRef.current) {
-            adapter.dispose();
-            return;
-          }
+        await adapter.initOffscreen();
+        if (cancelled || unmountedRef.current || !use3dActorAdapterRef.current) {
+          adapter.dispose();
+          return;
         }
+        adapter.resize(initW, initH, 1);
 
+        const canFallbackProcedural = import.meta.env.DEV || !primary3dModel?.glbUrl;
         let loadRes = primary3dModel?.glbUrl
           ? await adapter.loadModel(primary3dModel.glbUrl, primary3dModel.meta)
           : { success: false };
-        if (!loadRes.success && !cancelled && !unmountedRef.current && use3dActorAdapterRef.current) {
-          loadRes = await adapter.loadModel('');
+        if (
+          !loadRes.success &&
+          canFallbackProcedural &&
+          !cancelled &&
+          !unmountedRef.current &&
+          use3dActorAdapterRef.current
+        ) {
+          loadRes = await adapter.loadModel('procedural');
         }
 
         if (cancelled || unmountedRef.current || !use3dActorAdapterRef.current) {
@@ -1203,22 +1243,13 @@ export default function FilmDirectorStudio() {
         }
 
         film3dAdapterRef.current = adapter;
+        actor3dActiveRef.current = loadRes.success;
         setActor3dActive(loadRes.success);
-
-        if (container && typeof ResizeObserver !== 'undefined') {
-          resizeObserver = new ResizeObserver((entries) => {
-            const entry = entries[0];
-            if (!entry || !film3dAdapterRef.current) return;
-            const w = Math.max(64, Math.round(entry.contentRect.width));
-            const h = Math.max(64, Math.round(entry.contentRect.height));
-            film3dAdapterRef.current.resize(w, h);
-          });
-          resizeObserver.observe(container);
-        }
 
         drawFrameAt(globalSecRef.current, false);
       } catch {
         if (!cancelled && !unmountedRef.current) {
+          actor3dActiveRef.current = false;
           setActor3dActive(false);
         }
       }
@@ -1226,17 +1257,21 @@ export default function FilmDirectorStudio() {
 
     return () => {
       cancelled = true;
-      if (resizeObserver) {
-        resizeObserver.disconnect();
-        resizeObserver = null;
-      }
       if (film3dAdapterRef.current) {
         film3dAdapterRef.current.dispose();
         film3dAdapterRef.current = null;
       }
+      actor3dActiveRef.current = false;
       setActor3dActive(false);
     };
-  }, [use3dActorAdapter, project?.id, primary3dModel?.glbUrl, primary3dModel?.meta, drawFrameAt]);
+  }, [
+    use3dActorAdapter,
+    project?.id,
+    primary3dModel?.glbUrl,
+    primary3dModel?.meta,
+    primary3dModel?.updatedAt,
+    drawFrameAt,
+  ]);
 
   // Repaint whenever paused state, graph, assets, gizmos or scrubber changes
   useEffect(() => {
@@ -1244,7 +1279,19 @@ export default function FilmDirectorStudio() {
       drawFrameAt(globalSec, false);
       runPreSynthLookaheadAt(globalSec);
     }
-  }, [playing, globalSec, graph, safeShotIdx, playAllMode, showGizmos, assetVersion, locale, drawFrameAt, runPreSynthLookaheadAt]);
+  }, [
+    playing,
+    globalSec,
+    graph,
+    safeShotIdx,
+    playAllMode,
+    showGizmos,
+    assetVersion,
+    locale,
+    actor3dActive,
+    drawFrameAt,
+    runPreSynthLookaheadAt,
+  ]);
 
   // Smoothly reflect live sound/music/master-mute changes WITHOUT restarting playback!
   useEffect(() => {
@@ -2480,6 +2527,7 @@ export default function FilmDirectorStudio() {
         const actorSource = actorBitmapRef.current ?? getTransparentActorPlaceholderCanvas();
         if (!actorSource) return '';
         const ctx = c.getContext('2d')!;
+        const use3dUnified = Boolean(use3dActorAdapterRef.current && actor3dActiveRef.current);
         render25DFilmFrame(ctx, graph, resolved.shot, resolved.localSec, W, H, {
           actorSource,
           extraActorSources: extraActorBitmapsRef.current,
@@ -2491,6 +2539,8 @@ export default function FilmDirectorStudio() {
           showDirectorGizmos: false,
           showLetterbox: graph.world.letterbox ?? graph.world.cinemaGrade,
           cinemaLookOverride: lookOverride,
+          suppress25dActor: use3dUnified,
+          renderActor3dFrame: use3dUnified ? renderActor3dFrameForComposite : undefined,
         });
         return c.toDataURL('image/png');
       } finally {
@@ -3326,6 +3376,7 @@ export default function FilmDirectorStudio() {
             const actorSource = actorBitmapRef.current ?? getTransparentActorPlaceholderCanvas();
             if (!actorSource) return;
             const gSec = Math.min(totalDuration - 0.001, (idx / totalSteps) * totalDuration);
+            const use3dUnified = Boolean(use3dActorAdapterRef.current && actor3dActiveRef.current);
             const res = render25DFilmFrameAtGlobalTime(fctx, graph, gSec, W, H, {
               actorSource,
               extraActorSources: extraActorBitmapsRef.current,
@@ -3335,6 +3386,8 @@ export default function FilmDirectorStudio() {
               bgPlaneBitmaps: bgPlanesMapRef.current,
               showDirectorGizmos: false,
               showLetterbox: showBars,
+              suppress25dActor: use3dUnified,
+              renderActor3dFrame: use3dUnified ? renderActor3dFrameForComposite : undefined,
             });
             if (idx >= totalSteps - Math.round(fps * 0.55)) {
               const alpha = (idx - (totalSteps - Math.round(fps * 0.55))) / (fps * 0.55);
@@ -3444,6 +3497,7 @@ export default function FilmDirectorStudio() {
           const actorSource = actorBitmapRef.current ?? getTransparentActorPlaceholderCanvas();
           if (!actorSource) continue;
           const gSec = Math.min(totalDuration - 0.001, (i / totalSteps) * totalDuration);
+          const use3dUnified = Boolean(use3dActorAdapterRef.current && actor3dActiveRef.current);
           const res = render25DFilmFrameAtGlobalTime(ctx, graph, gSec, W, H, {
             actorSource,
             extraActorSources: extraActorBitmapsRef.current,
@@ -3453,6 +3507,8 @@ export default function FilmDirectorStudio() {
             bgPlaneBitmaps: bgPlanesMapRef.current,
             showDirectorGizmos: false,
             showLetterbox: showBars,
+            suppress25dActor: use3dUnified,
+            renderActor3dFrame: use3dUnified ? renderActor3dFrameForComposite : undefined,
           });
 
           if (res.shotIndex !== lastShot) {
@@ -3668,6 +3724,7 @@ export default function FilmDirectorStudio() {
         const actorSource = actorBitmapRef.current ?? getTransparentActorPlaceholderCanvas();
         if (!actorSource) continue;
         const gSec = Math.min(totalDuration - 0.001, (i / totalFrames) * capDur);
+        const use3dUnified = Boolean(use3dActorAdapterRef.current && actor3dActiveRef.current);
         render25DFilmFrameAtGlobalTime(ctx, graph, gSec, W, H, {
           actorSource,
           extraActorSources: extraActorBitmapsRef.current,
@@ -3677,6 +3734,8 @@ export default function FilmDirectorStudio() {
           bgPlaneBitmaps: bgPlanesMapRef.current,
           showDirectorGizmos: false,
           showLetterbox: graph.world.letterbox ?? graph.world.cinemaGrade,
+          suppress25dActor: use3dUnified,
+          renderActor3dFrame: use3dUnified ? renderActor3dFrameForComposite : undefined,
         });
         frames.push({ rgba: new Uint8ClampedArray(ctx.getImageData(0, 0, W, H).data), hold: 1 });
         setExportPct(5 + Math.round(((i + 1) / totalFrames) * 65));
@@ -3755,6 +3814,7 @@ export default function FilmDirectorStudio() {
       const actorSource = actorBitmapRef.current ?? getTransparentActorPlaceholderCanvas();
       if (!actorSource) return;
       const ctx = c.getContext('2d')!;
+      const use3dUnified = Boolean(use3dActorAdapterRef.current && actor3dActiveRef.current);
       render25DFilmFrameAtGlobalTime(ctx, graph, globalSec, W, H, {
         actorSource,
         extraActorSources: extraActorBitmapsRef.current,
@@ -3765,6 +3825,8 @@ export default function FilmDirectorStudio() {
         liveOverride: liveOverrideRef.current,
         showDirectorGizmos: false,
         showLetterbox: graph.world.letterbox ?? graph.world.cinemaGrade,
+        suppress25dActor: use3dUnified,
+        renderActor3dFrame: use3dUnified ? renderActor3dFrameForComposite : undefined,
       });
       const safeName = (project?.name || 'inktrope_film').replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ_-]/g, '_');
       c.toBlob((blob) => {
@@ -3801,6 +3863,7 @@ export default function FilmDirectorStudio() {
           const actorSource = actorBitmapRef.current ?? getTransparentActorPlaceholderCanvas();
           if (!actorSource) return;
           const localSec = (idx / Math.max(1, count - 1)) * Math.max(0.5, activeShot.durationSec - 0.05);
+          const use3dUnified = Boolean(use3dActorAdapterRef.current && actor3dActiveRef.current);
           render25DFilmFrame(ctx, graph, activeShot, localSec, w, h, {
             actorSource,
             extraActorSources: extraActorBitmapsRef.current,
@@ -3810,6 +3873,8 @@ export default function FilmDirectorStudio() {
             bgPlaneBitmaps: bgPlanesMapRef.current,
             showDirectorGizmos: false,
             showLetterbox: false,
+            suppress25dActor: use3dUnified,
+            renderActor3dFrame: use3dUnified ? renderActor3dFrameForComposite : undefined,
           });
         },
         {
@@ -4092,7 +4157,7 @@ export default function FilmDirectorStudio() {
                   <Sparkles className="w-3 h-3 shrink-0" />
                   <span>
                     {countRigViews(selectedActor.masterRig) >= 2
-                      ? `2.5D · ${countRigViews(selectedActor.masterRig)}/4`
+                      ? `3D · ${countRigViews(selectedActor.masterRig)}/4`
                       : t('v4AnglesPill')}
                   </span>
                 </button>
@@ -4954,9 +5019,8 @@ export default function FilmDirectorStudio() {
             <div
               ref={film3dOverlayRef}
               data-testid="film-3d-actor-overlay"
-              className={`pointer-events-none absolute inset-0 z-10 overflow-hidden ${
-                use3dActorAdapter ? 'block' : 'hidden'
-              }`}
+              aria-hidden="true"
+              className="hidden"
             />
 
             {/* 100% Offline Before / After Cinema Look Split Curtain Overlay */}

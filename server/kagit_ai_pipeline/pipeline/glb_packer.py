@@ -1,9 +1,9 @@
 """
 KÂĞIT Faz 3 — Taubin/Laplacian Smooth Normals (N_smooth -> TEXCOORD_1),
-ModelMeta3D Contract Builder/Validator, and GLB 2.0 Binary Packer/Validator
-(`KHR_materials_unlit`, `JOINTS_0`, `WEIGHTS_0`, `MORPH_TARGETS`, `skins[0]`).
+glTF 2.0 §3.7.2 Multi-Mesh Pack (`meshes[0..2]`), `accessor.sparse` Morphs,
+3-Texture BIN Embedding, ModelMeta3D Contract Builder/Validator, and GLB 2.0 Packer.
 
-Pure from-scratch Python + NumPy binary packer with safe import guards.
+Pure Python + NumPy binary packer with safe import guards.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import math
+import os
 import struct
 from typing import Any, Sequence
 
@@ -100,7 +101,7 @@ except ImportError:
     )
 
 # ============================================================================
-# GLB 2.0 Specification Constants
+# GLB 2.0 Specification Constants & Canonical camelCase 64 FACS
 # ============================================================================
 
 GLB_MAGIC: bytes = b"glTF"
@@ -124,6 +125,45 @@ _GLTF_TARGET_ARRAY_BUFFER = 34962
 _GLTF_TARGET_ELEMENT_ARRAY_BUFFER = 34963
 _WEIGHT_TOLERANCE = 1e-6
 
+CANONICAL_BUCCAL_MIN_MM: float = min(12.0, float(BUCCAL_POCKET_MIN_DEPTH_MM))
+MORPH_BIN_MAX_BYTES: int = int(1.2 * 1024 * 1024)
+HERO_GLB_MAX_BYTES: int = int(3.5 * 1024 * 1024)
+DRAFT_GLB_MAX_BYTES: int = int(1.5 * 1024 * 1024)
+ROUTE_A_HERO_GLB_MAX_BYTES: int = 450 * 1024
+
+CANONICAL_FACS_64_NAMES: tuple[str, ...] = (
+    "eyeBlinkLeft", "eyeLookDownLeft", "eyeLookInLeft", "eyeLookOutLeft", "eyeLookUpLeft", "eyeSquintLeft", "eyeWideLeft",
+    "eyeBlinkRight", "eyeLookDownRight", "eyeLookInRight", "eyeLookOutRight", "eyeLookUpRight", "eyeSquintRight", "eyeWideRight",
+    "jawForward", "jawLeft", "jawRight", "jawOpen", "mouthClose", "mouthFunnel", "mouthPucker",
+    "mouthLeft", "mouthRight", "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft", "mouthFrownRight",
+    "mouthDimpleLeft", "mouthDimpleRight", "mouthStretchLeft", "mouthStretchRight", "mouthRollLower", "mouthRollUpper",
+    "mouthShrugLower", "mouthShrugUpper", "mouthPressLeft", "mouthPressRight", "mouthLowerDownLeft", "mouthLowerDownRight",
+    "mouthUpperUpLeft", "mouthUpperUpRight", "browDownLeft", "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight",
+    "cheekPuff", "cheekSquintLeft", "cheekSquintRight", "noseSneerLeft", "noseSneerRight", "tongueOut",
+    "tongueUp", "tongueDown", "tongueLeft", "tongueRight", "tongueRoll", "tongueBendTip",
+    "pharynxDilation", "larynxElevation", "mandibleHinge", "mandibleProtrusion", "palateElevate", "buccalCompress",
+)
+
+EYE_LOOK_UV_INTERCEPTED: frozenset[str] = frozenset({
+    "eyeLookDownLeft", "eyeLookInLeft", "eyeLookOutLeft", "eyeLookUpLeft",
+    "eyeLookDownRight", "eyeLookInRight", "eyeLookOutRight", "eyeLookUpRight",
+})
+
+NORMAL_DELTA_GATE_EPS: float = 0.08
+
+_CANONICAL_LOWER_MAP: dict[str, str] = {n.lower(): n for n in CANONICAL_FACS_64_NAMES}
+
+
+def to_canonical_camel_morph_name(name: str) -> str:
+    """Normalizes PascalCase FACS names to canonical camelCase while preserving psd_*."""
+    s = str(name)
+    if s.startswith("psd_") or s.startswith("PSD_"):
+        return s.lower() if s.startswith("PSD_") else s
+    mapped = _CANONICAL_LOWER_MAP.get(s.lower())
+    if mapped is not None:
+        return mapped
+    return s[0].lower() + s[1:] if len(s) > 1 and s[0].isupper() else s
+
 
 def _normalize_tier(tier: str) -> str:
     if tier in ("hero_3d", "hero"):
@@ -143,9 +183,9 @@ def compute_smooth_normals_n_smooth(
     iterations: int = 3,
 ) -> np.ndarray:
     """
-    Computes area-weighted vertex normals and applies Taubin/Laplacian
-    edge-adjacent smoothing (`iterations` passes) for inverted-hull outline
-    camouflage (`TEXCOORD_1 = N_smooth`). Always returns unit-length float32 (V, 3).
+    Computes position-bucketed (round(xyz * 1e4)) angle/area-weighted vertex normals
+    and applies 3-pass Taubin edge-adjacent smoothing (lambda=+0.50, mu=-0.53)
+    for inverted-hull outline camouflage (`TEXCOORD_1 = N_smooth`). Returns unit float32 (V, 3).
     """
     v_arr = np.asarray(vertices, dtype=np.float64)
     if v_arr.ndim != 2 or v_arr.shape[1] != 3 or v_arr.shape[0] == 0:
@@ -199,44 +239,90 @@ def compute_smooth_normals_n_smooth(
             edge_u_parts.append(np.asarray(u_list, dtype=np.int32))
             edge_v_parts.append(np.asarray(v_list, dtype=np.int32))
 
+    # Position-bucketed welding (round(xyz * 1e4)) before smoothing so UV seams share N_smooth
+    quant = np.round(v_arr * 1e4).astype(np.int64)
+    _, _, inv_idx = np.unique(quant, axis=0, return_index=True, return_inverse=True)
+    w_cnt = int(inv_idx.max()) + 1 if v_cnt > 0 else 0
+    acc_weld = np.zeros((w_cnt, 3), dtype=np.float64)
+    np.add.at(acc_weld, inv_idx, acc)
+
     def _unit(vecs: np.ndarray) -> np.ndarray:
         norms = np.linalg.norm(vecs, axis=1, keepdims=True)
         return np.where(norms > 1e-12, vecs / np.maximum(norms, 1e-12), np.array([0.0, 0.0, 1.0]))
 
-    n_cur = _unit(acc)
+    n_cur = _unit(acc_weld)
 
-    if edge_u_parts and iterations > 0:
-        u_all = np.concatenate(edge_u_parts)
-        v_all = np.concatenate(edge_v_parts)
-        pairs = np.unique(
-            np.column_stack([np.minimum(u_all, v_all), np.maximum(u_all, v_all)]),
-            axis=0,
-        )
-        eu = pairs[:, 0].astype(np.int32)
-        ev = pairs[:, 1].astype(np.int32)
-        deg = np.zeros(v_cnt, dtype=np.float64)
-        np.add.at(deg, eu, 1.0)
-        np.add.at(deg, ev, 1.0)
-        safe_deg = np.maximum(deg, 1.0)[:, None]
+    if edge_u_parts and iterations > 0 and w_cnt > 0:
+        u_all = inv_idx[np.concatenate(edge_u_parts)]
+        v_all = inv_idx[np.concatenate(edge_v_parts)]
+        keep_e = u_all != v_all
+        u_all = u_all[keep_e]
+        v_all = v_all[keep_e]
+        if u_all.size > 0:
+            pairs = np.unique(
+                np.column_stack([np.minimum(u_all, v_all), np.maximum(u_all, v_all)]),
+                axis=0,
+            )
+            eu = pairs[:, 0].astype(np.int32)
+            ev = pairs[:, 1].astype(np.int32)
+            deg = np.zeros(w_cnt, dtype=np.float64)
+            np.add.at(deg, eu, 1.0)
+            np.add.at(deg, ev, 1.0)
+            safe_deg = np.maximum(deg, 1.0)[:, None]
 
-        lam = 0.50
-        mu = -0.53
-        for _ in range(int(iterations)):
-            # Taubin shrink step (lambda)
-            nbr_sum = np.zeros_like(n_cur)
-            np.add.at(nbr_sum, eu, n_cur[ev])
-            np.add.at(nbr_sum, ev, n_cur[eu])
-            lap = (nbr_sum / safe_deg) - n_cur
-            n_mid = _unit(n_cur + lam * lap)
+            lam = 0.50
+            mu = -0.53
+            use_cuda_taubin = (
+                os.getenv("KAGIT_ALLOW_CPU_FALLBACK", "0").strip() != "1"
+                and HAS_TORCH
+                and torch is not None
+            )
+            if use_cuda_taubin:
+                try:
+                    use_cuda_taubin = bool(torch.cuda.is_available())
+                except Exception:
+                    use_cuda_taubin = False
 
-            # Taubin inflate step (mu) prevents silhouette shrinkage
-            nbr_sum_2 = np.zeros_like(n_mid)
-            np.add.at(nbr_sum_2, eu, n_mid[ev])
-            np.add.at(nbr_sum_2, ev, n_mid[eu])
-            lap_2 = (nbr_sum_2 / safe_deg) - n_mid
-            n_cur = _unit(n_mid + mu * lap_2)
+            if use_cuda_taubin:
+                try:
+                    dev = torch.device("cuda")
+                    n_t = torch.tensor(n_cur, dtype=torch.float32, device=dev)
+                    eu_t = torch.tensor(eu, dtype=torch.long, device=dev)
+                    ev_t = torch.tensor(ev, dtype=torch.long, device=dev)
+                    deg_t = torch.tensor(safe_deg, dtype=torch.float32, device=dev)
 
-    return n_cur.astype(np.float32)
+                    def _unit_t(t: Any) -> Any:
+                        norms_t = torch.linalg.norm(t, dim=1, keepdim=True).clamp(min=1e-12)
+                        return t / norms_t
+
+                    for _ in range(int(iterations)):
+                        nbr_sum_t = torch.zeros_like(n_t)
+                        nbr_sum_t.index_add_(0, eu_t, n_t[ev_t])
+                        nbr_sum_t.index_add_(0, ev_t, n_t[eu_t])
+                        n_mid_t = _unit_t(n_t + lam * ((nbr_sum_t / deg_t) - n_t))
+
+                        nbr_sum_2_t = torch.zeros_like(n_mid_t)
+                        nbr_sum_2_t.index_add_(0, eu_t, n_mid_t[ev_t])
+                        nbr_sum_2_t.index_add_(0, ev_t, n_mid_t[eu_t])
+                        n_t = _unit_t(n_mid_t + mu * ((nbr_sum_2_t / deg_t) - n_mid_t))
+                    return n_t.detach().cpu().numpy()[inv_idx].astype(np.float32)
+                except Exception:
+                    pass
+
+            for _ in range(int(iterations)):
+                nbr_sum = np.zeros_like(n_cur)
+                np.add.at(nbr_sum, eu, n_cur[ev])
+                np.add.at(nbr_sum, ev, n_cur[eu])
+                lap = (nbr_sum / safe_deg) - n_cur
+                n_mid = _unit(n_cur + lam * lap)
+
+                nbr_sum_2 = np.zeros_like(n_mid)
+                np.add.at(nbr_sum_2, eu, n_mid[ev])
+                np.add.at(nbr_sum_2, ev, n_mid[eu])
+                lap_2 = (nbr_sum_2 / safe_deg) - n_mid
+                n_cur = _unit(n_mid + mu * lap_2)
+
+    return n_cur[inv_idx].astype(np.float32)
 
 
 def triangulate_faces_for_glb(faces: Any) -> np.ndarray:
@@ -274,6 +360,33 @@ def triangulate_faces_for_glb(faces: Any) -> np.ndarray:
 # 2. ModelMeta3D Builder & Strict Contract Validator
 # ============================================================================
 
+def _normalize_material_control_meta(
+    material_control_meta: dict[str, Any] | None,
+    albedo_tex_idx: int | None = None,
+    ink_ao_tex_idx: int | None = None,
+    mat_ctrl_tex_idx: int | None = None,
+) -> dict[str, Any]:
+    ctrl_meta = dict(material_control_meta or {})
+    if albedo_tex_idx is not None:
+        ctrl_meta.setdefault("albedoTextureIndex", albedo_tex_idx)
+    if ink_ao_tex_idx is not None:
+        ctrl_meta["inkAoTextureIndex"] = ink_ao_tex_idx
+    if mat_ctrl_tex_idx is not None:
+        ctrl_meta["materialCtrlTextureIndex"] = mat_ctrl_tex_idx
+    ctrl_meta.setdefault("eyeUvRectL", [0.75, 0.0, 0.875, 0.125])
+    ctrl_meta.setdefault("eyeUvRectR", [0.875, 0.0, 1.0, 0.125])
+    ctrl_meta.setdefault("teethUvRect", [0.75, 0.140625, 1.0, 0.265625])
+    ctrl_meta.setdefault("teethUpperUvRect", [0.75, 0.140625, 0.875, 0.265625])
+    ctrl_meta.setdefault("teethLowerUvRect", [0.875, 0.140625, 1.0, 0.265625])
+    ctrl_meta["irisSpec"] = {
+        "irisRadiusXY": [0.28, 0.34],
+        "pupilRadiusXY": [0.12, 0.16],
+        "pupilScaleRange": [-0.4, 0.4],
+        **dict(ctrl_meta.get("irisSpec") or {}),
+    }
+    return ctrl_meta
+
+
 def build_model_meta_3d(
     job_id: str,
     tier: str = "hero_3d",
@@ -287,6 +400,10 @@ def build_model_meta_3d(
     has_buccal_pocket: bool = True,
     deform_zone_quad_percent: float | None = None,
     zero_template: bool = True,
+    secondary_chains: list[dict[str, Any]] | None = None,
+    material_control_meta: dict[str, Any] | None = None,
+    face_atlas_meta: dict[str, Any] | None = None,
+    route: str | None = None,
 ) -> dict[str, Any]:
     """
     Builds a ModelMeta3D (`model.meta.json`) dictionary strictly matching
@@ -323,17 +440,19 @@ def build_model_meta_3d(
     if deform_zone_quad_percent is not None:
         q_pct = float(deform_zone_quad_percent)
 
-    # Reconcile dynamic skeleton metadata (never overwrite custom/creature skeletons)
+    extracted_chains: list[dict[str, Any]] = list(secondary_chains) if secondary_chains else []
     if isinstance(skeleton, dict) and "bones" in skeleton:
         bones = list(skeleton["bones"])
         bone_count = len(bones)
         has_10_fingers = bool(skeleton.get("has10Fingers", False))
         finger_bone_count = int(skeleton.get("fingerBoneCount", 0))
-        has_tmj_jaw = bool(skeleton.get("hasTmjJaw", any(b.get("id") == "tmj_jaw" for b in bones)))
-        root_bone_name = str(skeleton.get("rootBoneName", bones[0]["id"] if bones else "root"))
+        has_tmj_jaw = bool(skeleton.get("hasTmjJaw", any(b.get("id") in ("Jaw", "tmj_jaw") for b in bones)))
+        root_bone_name = str(skeleton.get("rootBoneName", bones[0]["id"] if bones else "Root"))
         tongue_segments = int(skeleton.get("tongueSegments", 4 if any(str(b.get("id", "")).startswith("Tongue_") for b in bones) else 0))
         tongue_bone_count = int(skeleton.get("tongueBoneCount", sum(1 for b in bones if str(b.get("id", "")).startswith("Tongue_"))))
         limb_count = int(skeleton.get("limbCount", 4))
+        if not extracted_chains and isinstance(skeleton.get("secondaryChains"), list):
+            extracted_chains = list(skeleton["secondaryChains"])
     elif isinstance(skeleton, list):
         bones = list(skeleton)
         bone_count = len(bones)
@@ -343,32 +462,35 @@ def build_model_meta_3d(
         has_10_fingers = finger_bone_count >= 38
         if has_10_fingers and finger_bone_count == 38:
             finger_bone_count = 39
-        has_tmj_jaw = any(b.get("id") == "tmj_jaw" for b in bones)
-        root_bone_name = str(bones[0]["id"]) if bones else "root"
+        has_tmj_jaw = any(b.get("id") in ("Jaw", "tmj_jaw") for b in bones)
+        root_bone_name = str(bones[0]["id"]) if bones else "Root"
         tongue_bone_count = sum(1 for b in bones if str(b.get("id", "")).startswith("Tongue_"))
         tongue_segments = max(0, tongue_bone_count - 1) if tongue_bone_count > 1 else 0
         limb_count = 4
     else:
-        bones = [{"id": "root", "name": "root", "parentId": None, "head": [0.0, 0.0, 0.0], "tail": [0.0, 0.1, 0.0]}]
+        bones = [{"id": "Root", "name": "Root", "parentId": None, "head": [0.0, 0.0, 0.0], "tail": [0.0, 0.1, 0.0]}]
         bone_count = 1
         has_10_fingers = False
         finger_bone_count = 0
         has_tmj_jaw = False
-        root_bone_name = "root"
+        root_bone_name = "Root"
         tongue_segments = 0
         tongue_bone_count = 0
         limb_count = 0
 
     if morph_names is not None:
-        resolved_morph_names = [str(n) for n in morph_names]
+        resolved_morph_names = [to_canonical_camel_morph_name(n) for n in morph_names]
     else:
-        resolved_morph_names = list(FACS_64_NAMES) if is_hero else list(FACS_64_NAMES[:16])
+        resolved_morph_names = list(CANONICAL_FACS_64_NAMES) if is_hero else list(CANONICAL_FACS_64_NAMES[:16])
+
+    facs_base_cnt = sum(1 for n in resolved_morph_names if not str(n).startswith("psd_"))
+    has_facs_64 = (len(resolved_morph_names) == 64) or (facs_base_cnt == 64)
 
     clamped_cleft = float(cleft_separation_mm)
-    clamped_buccal = max(BUCCAL_POCKET_MIN_DEPTH_MM, min(BUCCAL_POCKET_MAX_DEPTH_MM, float(buccal_depth_mm)))
+    clamped_buccal = max(CANONICAL_BUCCAL_MIN_MM, min(float(BUCCAL_POCKET_MAX_DEPTH_MM), float(buccal_depth_mm)))
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    return {
+    meta: dict[str, Any] = {
         "formatVersion": "1.0.0",
         "jobId": str(job_id),
         "createdAt": now_iso,
@@ -406,12 +528,12 @@ def build_model_meta_3d(
             "method": SKINNING_METHOD,
             "maxInfluencesPerVertex": MAX_BONE_INFLUENCES,
             "weightsNormalized": True,
-            "hasPsdMorphs": True,
+            "hasPsdMorphs": any(str(n).lower().startswith("psd_") for n in resolved_morph_names),
         },
         "blendshapes": {
             "totalCount": len(resolved_morph_names),
             "names": resolved_morph_names,
-            "hasFacs64": len(resolved_morph_names) == 64,
+            "hasFacs64": has_facs_64,
             "targets": [
                 {"index": i, "name": name, "vertexCount": v_cnt}
                 for i, name in enumerate(resolved_morph_names)
@@ -424,7 +546,17 @@ def build_model_meta_3d(
             "outlineColorHex": OUTLINE_COLOR_HEX,
             "requiresSmoothNormalsTexCoord1": True,
         },
+        "secondaryChains": extracted_chains,
     }
+
+    if material_control_meta is not None:
+        meta["materialControlMeta"] = _normalize_material_control_meta(material_control_meta)
+    if face_atlas_meta is not None:
+        meta["faceAtlasMeta"] = face_atlas_meta
+    if route is not None:
+        meta["route"] = str(route)
+
+    return meta
 
 
 def validate_model_meta_3d(meta: dict[str, Any]) -> dict[str, Any]:
@@ -484,7 +616,9 @@ def validate_model_meta_3d(meta: dict[str, Any]) -> dict[str, Any]:
     targets = blendshapes.get("targets")
     if targets is not None and len(targets) != total_cnt:
         raise ValueError("ModelMeta3D blendshapes.targets length mismatch")
-    if bool(blendshapes.get("hasFacs64")) != (total_cnt == 64):
+    facs_base_cnt = sum(1 for n in names if not str(n).startswith("psd_"))
+    expected_has_facs64 = (total_cnt == 64) or (facs_base_cnt == 64)
+    if bool(blendshapes.get("hasFacs64")) != expected_has_facs64:
         raise ValueError("ModelMeta3D blendshapes.hasFacs64 parity mismatch")
 
     shaders = meta.get("shaderRequirements")
@@ -500,16 +634,17 @@ def validate_model_meta_3d(meta: dict[str, Any]) -> dict[str, Any]:
 
 
 # ============================================================================
-# 3. Procedural Zero-Template FACS/PSD Morph Target Synthesis
+# 3. Cranium-Only Compact-Support Morph Deltas & Sparse NORMAL Deltas
 # ============================================================================
 
 def _synthesize_procedural_morph_deltas(
     vertices: np.ndarray,
     morph_names: Sequence[str],
-) -> list[tuple[str, np.ndarray]]:
+    normals: np.ndarray | None = None,
+) -> list[tuple[str, np.ndarray, np.ndarray | None]]:
     """
-    Synthesizes deterministic, zero-template per-vertex morph displacement deltas
-    (V, 3) anchored to vertex positions in the head / facial / buccal band.
+    Synthesizes cranium-only C^2 compact-support procedural FACS/PSD displacement
+    deltas (V, 3) and optional sparse NORMAL deltas (V, 3) for high-rotation targets.
     """
     v_f64 = vertices.astype(np.float64)
     y_min = float(v_f64[:, 1].min())
@@ -519,38 +654,78 @@ def _synthesize_procedural_morph_deltas(
     x_abs = np.abs(v_f64[:, 0])
     z_front = np.maximum(0.0, v_f64[:, 2])
 
-    head_mask = np.exp(-0.5 * (((y_norm - 0.88) / 0.08) ** 2))
-    mouth_mask = np.exp(-0.5 * (((y_norm - 0.85) / 0.035) ** 2)) * np.exp(-0.5 * ((x_abs / 0.06) ** 2))
-    eye_l_mask = head_mask * np.exp(-0.5 * (((y_norm - 0.91) / 0.025) ** 2)) * (v_f64[:, 0] > 0.0)
-    eye_r_mask = head_mask * np.exp(-0.5 * (((y_norm - 0.91) / 0.025) ** 2)) * (v_f64[:, 0] < 0.0)
+    # Cranium-only compact support mask (0 hat-brim / back-head bleed)
+    cranium_mask = (y_norm >= 0.72) & (v_f64[:, 2] >= -0.02)
+    if normals is not None and normals.shape == v_f64.shape:
+        cranium_mask &= normals[:, 2] > -0.15
+
+    # Compact-support C^2 falloff w(q) = (1 - q)^2 * (1 + 2q) for q < 1
+    def _compact_support(cx: float, cy_norm: float, cz: float, r_m: float) -> np.ndarray:
+        cy = y_min + cy_norm * h
+        dist = np.sqrt((v_f64[:, 0] - cx) ** 2 + (v_f64[:, 1] - cy) ** 2 + (v_f64[:, 2] - cz) ** 2)
+        q = np.clip(dist / max(1e-4, r_m), 0.0, 1.0)
+        w = ((1.0 - q) ** 2) * (1.0 + 2.0 * q)
+        return np.where(cranium_mask & (q < 1.0), w, 0.0)
+
+    z_max_head = float(np.max(v_f64[:, 2])) if v_f64.shape[0] > 0 else 0.1
+    mouth_mask = _compact_support(0.0, 0.85, z_max_head * 0.65, 0.12)
+    eye_l_mask = _compact_support(0.05, 0.91, z_max_head * 0.65, 0.08) * (v_f64[:, 0] >= 0.0)
+    eye_r_mask = _compact_support(-0.05, 0.91, z_max_head * 0.65, 0.08) * (v_f64[:, 0] <= 0.0)
+    head_mask = _compact_support(0.0, 0.89, z_max_head * 0.55, 0.18)
     front_weight = np.clip(z_front / max(1e-4, float(np.max(z_front))), 0.0, 1.0)
 
-    out: list[tuple[str, np.ndarray]] = []
-    for idx, name in enumerate(morph_names):
+    out: list[tuple[str, np.ndarray, np.ndarray | None]] = []
+    for idx, raw_name in enumerate(morph_names):
+        name = to_canonical_camel_morph_name(raw_name)
         delta = np.zeros_like(v_f64, dtype=np.float32)
+        delta_n: np.ndarray | None = None
         lname = name.lower()
         amp = 0.008 + 0.001 * (idx % 4)
+
+        if name in EYE_LOOK_UV_INTERCEPTED:
+            # UV-intercepted eyeLook*: zero vertex delta -> 16B 1-entry 0-delta sparse accessor
+            out.append((name, delta, None))
+            continue
+
         if "jaw" in lname or "mandible" in lname:
             delta[:, 1] = (-amp * mouth_mask * (0.4 + 0.6 * front_weight)).astype(np.float32)
             delta[:, 2] = (0.3 * amp * mouth_mask).astype(np.float32)
+            if "jawopen" in lname:
+                dn = np.zeros_like(v_f64, dtype=np.float32)
+                dn[:, 1] = (-0.18 * mouth_mask).astype(np.float32)
+                dn[:, 2] = (-0.12 * mouth_mask).astype(np.float32)
+                delta_n = dn
         elif "eye" in lname and "left" in lname:
             delta[:, 1] = (-0.5 * amp * eye_l_mask * front_weight).astype(np.float32)
         elif "eye" in lname and "right" in lname:
             delta[:, 1] = (-0.5 * amp * eye_r_mask * front_weight).astype(np.float32)
-        elif "tongue" in lname or "pharynx" in lname or "larynx" in lname or "palate" in lname or "buccal" in lname:
+        elif any(k in lname for k in ("tongue", "pharynx", "larynx", "palate", "buccal")):
             delta[:, 2] = (amp * mouth_mask * 0.75).astype(np.float32)
+        elif any(k in lname for k in ("cheek", "nosesneer")):
+            sign = 1.0 if "left" in lname else (-1.0 if "right" in lname else 0.0)
+            delta[:, 0] = (sign * 0.35 * amp * head_mask).astype(np.float32)
+            delta[:, 2] = (0.6 * amp * head_mask * front_weight).astype(np.float32)
+            dn = np.zeros_like(v_f64, dtype=np.float32)
+            dn[:, 1] = (0.14 * head_mask * front_weight).astype(np.float32)
+            delta_n = dn
         elif "smile" in lname or "mouth" in lname:
             sign = 1.0 if "left" in lname else (-1.0 if "right" in lname else 0.0)
             delta[:, 0] = (sign * 0.4 * amp * mouth_mask).astype(np.float32)
             delta[:, 1] = (0.5 * amp * mouth_mask * front_weight).astype(np.float32)
+        elif lname.startswith("psd_"):
+            psd_mask = np.exp(-0.5 * (((y_norm - 0.65) / 0.15) ** 2)) * (x_abs > 0.05)
+            delta[:, 2] = (0.012 * psd_mask).astype(np.float32)
+            dn = np.zeros_like(v_f64, dtype=np.float32)
+            dn[:, 2] = (0.16 * psd_mask).astype(np.float32)
+            delta_n = dn
         else:
             delta[:, 2] = (0.4 * amp * head_mask * front_weight).astype(np.float32)
-        out.append((name, delta))
+        out.append((name, delta, delta_n))
     return out
 
 
 # ============================================================================
-# 4. Complete GLB 2.0 Binary Packer & Validator
+# 4. Complete GLB 2.0 Binary Packer (`accessor.sparse`, `meshes[0..2]`, Textures)
 # ============================================================================
 
 def _align4(buf: bytearray, pad_byte: bytes = b"\x00") -> None:
@@ -600,12 +775,132 @@ def _append_bin_buffer(
     return acc_idx
 
 
+def _append_raw_buffer_view(
+    bin_buf: bytearray,
+    buffer_views: list[dict[str, Any]],
+    payload: bytes,
+) -> int:
+    """Appends raw bytes (PNG image, sparse index/value array) WITHOUT `target`."""
+    _align4(bin_buf, b"\x00")
+    offset = len(bin_buf)
+    bin_buf.extend(payload)
+    byte_length = len(payload)
+    _align4(bin_buf, b"\x00")
+    bv_idx = len(buffer_views)
+    buffer_views.append({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": byte_length,
+    })
+    return bv_idx
+
+
+def _append_sparse_vec3_accessor(
+    bin_buf: bytearray,
+    buffer_views: list[dict[str, Any]],
+    accessors: list[dict[str, Any]],
+    delta_arr: np.ndarray,
+    total_vertex_count: int,
+    include_minmax: bool = True,
+    force_dummy_single_entry: bool = False,
+    eps: float = 1e-5,
+) -> tuple[int, int]:
+    """
+    Appends a Khronos glTF 2.0 `accessor.sparse` VEC3 FLOAT accessor:
+      - If k_m == 0 (and not force_dummy_single_entry): omits BOTH `bufferView` and `sparse`.
+      - If force_dummy_single_entry and k_m == 0: emits 1-entry 0-delta sparse (16 B).
+      - Strictly ascending sparse indices; zero `target` on sparse bufferViews.
+    Returns (accessor_index, morph_bin_bytes_written).
+    """
+    d_f32 = np.asarray(delta_arr, dtype="<f4")
+    norms = np.linalg.norm(d_f32.astype(np.float64), axis=1)
+    active_idx = np.where(norms > eps)[0]  # strictly ascending
+
+    if active_idx.size == 0 and force_dummy_single_entry:
+        active_idx = np.array([0], dtype=np.int64)
+        vals = np.zeros((1, 3), dtype="<f4")
+    elif active_idx.size == 0:
+        acc: dict[str, Any] = {
+            "componentType": _GLTF_COMPONENT_FLOAT,
+            "count": int(total_vertex_count),
+            "type": "VEC3",
+        }
+        if include_minmax:
+            acc["min"] = [0.0, 0.0, 0.0]
+            acc["max"] = [0.0, 0.0, 0.0]
+        acc_idx = len(accessors)
+        accessors.append(acc)
+        return acc_idx, 0
+    else:
+        vals = d_f32[active_idx]
+
+    k_m = int(active_idx.size)
+    if total_vertex_count <= 65536:
+        idx_ct = _GLTF_COMPONENT_USHORT
+        idx_bytes = active_idx.astype("<u2").tobytes(order="C")
+    else:
+        idx_ct = _GLTF_COMPONENT_UINT
+        idx_bytes = active_idx.astype("<u4").tobytes(order="C")
+    val_bytes = vals.astype("<f4").tobytes(order="C")
+
+    idx_bv = _append_raw_buffer_view(bin_buf, buffer_views, idx_bytes)
+    val_bv = _append_raw_buffer_view(bin_buf, buffer_views, val_bytes)
+    bytes_written = len(idx_bytes) + len(val_bytes)
+
+    acc = {
+        "componentType": _GLTF_COMPONENT_FLOAT,
+        "count": int(total_vertex_count),
+        "type": "VEC3",
+        "sparse": {
+            "count": k_m,
+            "indices": {
+                "bufferView": idx_bv,
+                "byteOffset": 0,
+                "componentType": idx_ct,
+            },
+            "values": {
+                "bufferView": val_bv,
+                "byteOffset": 0,
+            },
+        },
+    }
+    if include_minmax:
+        # glTF 2.0 spec: accessor min/max reflects effective displaced range (including 0s on unindexed verts)
+        v_min = np.minimum(vals.min(axis=0), 0.0)
+        v_max = np.maximum(vals.max(axis=0), 0.0)
+        acc["min"] = [float(x) for x in v_min]
+        acc["max"] = [float(x) for x in v_max]
+
+    acc_idx = len(accessors)
+    accessors.append(acc)
+    return acc_idx, bytes_written
+
+
+def _remap_morph_deltas_with_xref(
+    delta: np.ndarray,
+    xref: np.ndarray | None,
+    v_split_count: int,
+) -> np.ndarray:
+    """
+    Exact accessor.sparse inverse pre-image remapping via S[i] / xref[k] (MASTER_BLUEPRINT §1.4 Step 10):
+      dP'[k] = dP[xref[k]] for k in 0..V_split-1.
+    """
+    d_arr = np.asarray(delta, dtype="<f4")
+    if xref is None:
+        return d_arr
+    xref_idx = np.asarray(xref, dtype=np.int64)
+    if xref_idx.shape[0] != v_split_count:
+        raise ValueError(f"xref length {xref_idx.shape[0]} != v_split_count {v_split_count}")
+    return d_arr[xref_idx]
+
+
 def _build_gltf_nodes_and_ibm(
     bones: Sequence[dict[str, Any]],
+    mesh_specs: Sequence[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[int], int, np.ndarray]:
     """
-    Constructs glTF 2.0 scene graph nodes (`KagitCharacter` + joint hierarchy)
-    and column-major 4x4 `inverseBindMatrices` matching rest bone heads.
+    Constructs glTF 2.0 scene graph nodes (`KagitCharacter` root, optional child mesh
+    nodes sharing `skins[0]`, and joint hierarchy) and column-major 4x4 `inverseBindMatrices`.
     """
     b_cnt = len(bones)
     id_to_bone_idx = {str(b["id"]): i for i, b in enumerate(bones)}
@@ -622,15 +917,33 @@ def _build_gltf_nodes_and_ibm(
     if not root_bone_indices:
         root_bone_indices = [0]
 
-    # Node 0: Skinned character mesh node; Nodes 1..b_cnt: joints
-    nodes: list[dict[str, Any]] = [
-        {
+    multi_mesh = len(mesh_specs) > 1
+    nodes: list[dict[str, Any]] = []
+
+    if not multi_mesh:
+        joint_offset = 1
+        nodes.append({
             "name": "KagitCharacter",
             "mesh": 0,
             "skin": 0,
-            "children": [1 + r for r in root_bone_indices],
-        }
-    ]
+            "children": [joint_offset + r for r in root_bone_indices],
+        })
+    else:
+        joint_offset = 1 + len(mesh_specs)
+        child_mesh_nodes = [1 + m_idx for m_idx in range(len(mesh_specs))]
+        nodes.append({
+            "name": "KagitCharacter",
+            "children": child_mesh_nodes + [joint_offset + r for r in root_bone_indices],
+        })
+        for m_idx, spec in enumerate(mesh_specs):
+            m_node: dict[str, Any] = {
+                "name": str(spec["name"]),
+                "mesh": m_idx,
+                "skin": 0,
+            }
+            if spec.get("disable_inverted_hull"):
+                m_node["extras"] = {"disableInvertedHull": True}
+            nodes.append(m_node)
 
     ibm = np.zeros((b_cnt, 16), dtype=np.float32)
 
@@ -648,10 +961,9 @@ def _build_gltf_nodes_and_ibm(
             "translation": [round(local_t[0], 6), round(local_t[1], 6), round(local_t[2], 6)],
         }
         if children_map[i]:
-            j_node["children"] = [1 + c for c in children_map[i]]
+            j_node["children"] = [joint_offset + c for c in children_map[i]]
         nodes.append(j_node)
 
-        # Column-major 4x4 inverse translation matrix: T(-head)
         ibm[i] = np.array(
             [
                 1.0, 0.0, 0.0, 0.0,
@@ -662,36 +974,32 @@ def _build_gltf_nodes_and_ibm(
             dtype=np.float32,
         )
 
-    joint_node_indices = [1 + i for i in range(b_cnt)]
-    skeleton_root_node = 1 + root_bone_indices[0]
+    joint_node_indices = [joint_offset + i for i in range(b_cnt)]
+    skeleton_root_node = joint_offset + root_bone_indices[0]
     return nodes, joint_node_indices, skeleton_root_node, ibm
 
 
-def pack_glb_2_0(
+def _pack_single_primitive_geometry(
+    bin_buf: bytearray,
+    buffer_views: list[dict[str, Any]],
+    accessors: list[dict[str, Any]],
     vertices: Any,
     faces: Any,
-    normals: Any = None,
-    texcoord_0: Any = None,
-    n_smooth: Any = None,
-    joints_0: Any = None,
-    weights_0: Any = None,
-    bones: Sequence[dict[str, Any]] | dict[str, Any] | None = None,
-    morph_targets: dict[str, Any] | Sequence[tuple[str, Any]] | None = None,
-    model_meta: dict[str, Any] | None = None,
-    tier: str = "hero_3d",
-    zero_template: bool = True,
-    job_id: str = "rig_job_local",
-) -> bytes:
-    """
-    Packs a complete, spec-compliant GLB 2.0 binary asset (`b"glTF"`, v2) using
-    `KHR_materials_unlit`, `skins[0]` with `inverseBindMatrices`, all 6 required
-    attributes (`POSITION`, `NORMAL`, `TEXCOORD_0`, `TEXCOORD_1` VEC3 `N_smooth`,
-    `JOINTS_0` UNSIGNED_SHORT, `WEIGHTS_0` FLOAT), and `MORPH_TARGETS` with
-    exact `ModelMeta3D` parity.
-    """
-    validate_zero_template_flag(zero_template)
-    normalized_tier = _normalize_tier(tier)
-
+    normals: Any,
+    texcoord_0: Any,
+    n_smooth: Any,
+    joints_0: Any,
+    weights_0: Any,
+    is_head_front: Any,
+    ink_weight: Any,
+    b_cnt: int,
+    morph_items: Sequence[tuple[str, np.ndarray, np.ndarray | None]],
+    material_index: int = 0,
+    xref: np.ndarray | None = None,
+    apply_morph_xref: bool = True,
+    shared_attributes: dict[str, int] | None = None,
+) -> tuple[dict[str, Any], int, int]:
+    """Packs one mesh primitive's geometry attributes and sparse morph targets."""
     v_arr = np.asarray(vertices, dtype=np.float32)
     if v_arr.ndim != 2 or v_arr.shape[1] != 3 or v_arr.shape[0] < 3:
         raise ValueError("vertices must have shape (V, 3) with V >= 3")
@@ -730,19 +1038,6 @@ def pack_glb_2_0(
         if uv0_arr.shape != (v_cnt, 2):
             raise ValueError(f"texcoord_0 must have shape ({v_cnt}, 2), got {uv0_arr.shape}")
 
-    # Resolve bone list
-    if isinstance(bones, dict) and "bones" in bones:
-        bone_list = list(bones["bones"])
-        skeleton_obj: dict[str, Any] | list[dict[str, Any]] = bones
-    elif isinstance(bones, (list, tuple)) and len(bones) > 0:
-        bone_list = list(bones)
-        skeleton_obj = bone_list
-    else:
-        bone_list = [{"id": "root", "name": "root", "parentId": None, "head": [0.0, 0.0, 0.0], "tail": [0.0, 0.1, 0.0]}]
-        skeleton_obj = bone_list
-
-    b_cnt = len(bone_list)
-
     if joints_0 is None:
         j_arr = np.zeros((v_cnt, 4), dtype="<u2")
     else:
@@ -768,25 +1063,207 @@ def pack_glb_2_0(
         if max_err > _WEIGHT_TOLERANCE:
             raise ValueError(f"weights_0 row sums deviate from 1.0 by {max_err} > {_WEIGHT_TOLERANCE}")
 
-    # Resolve morph targets
-    morph_pairs: list[tuple[str, np.ndarray]] = []
+    if is_head_front is None:
+        y_min_v, y_max_v = float(v_arr[:, 1].min()), float(v_arr[:, 1].max())
+        h_v = max(0.1, y_max_v - y_min_v)
+        ihf_arr = np.where(((v_arr[:, 1] - y_min_v) / h_v >= 0.75) & (v_arr[:, 2] >= -0.02), 1.0, 0.0).astype("<f4")
+    else:
+        ihf_arr = np.asarray(is_head_front, dtype="<f4").reshape(-1)
+        if ihf_arr.shape != (v_cnt,):
+            raise ValueError(f"is_head_front must have shape ({v_cnt},), got {ihf_arr.shape}")
+
+    if ink_weight is None:
+        iw_arr = np.full(v_cnt, 0.55, dtype="<f4")
+    else:
+        iw_arr = np.asarray(ink_weight, dtype="<f4").reshape(-1)
+        if iw_arr.shape != (v_cnt,):
+            raise ValueError(f"ink_weight must have shape ({v_cnt},), got {iw_arr.shape}")
+
+    idx_acc = _append_bin_buffer(
+        bin_buf, buffer_views, accessors, idx_arr,
+        idx_component_type, "SCALAR", _GLTF_TARGET_ELEMENT_ARRAY_BUFFER, include_minmax=False,
+    )
+    if shared_attributes is not None:
+        attributes: dict[str, int] = dict(shared_attributes)
+    else:
+        pos_acc = _append_bin_buffer(
+            bin_buf, buffer_views, accessors, v_arr.astype("<f4"),
+            _GLTF_COMPONENT_FLOAT, "VEC3", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=True,
+        )
+        norm_acc = _append_bin_buffer(
+            bin_buf, buffer_views, accessors, norm_arr,
+            _GLTF_COMPONENT_FLOAT, "VEC3", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
+        )
+        uv0_acc = _append_bin_buffer(
+            bin_buf, buffer_views, accessors, uv0_arr,
+            _GLTF_COMPONENT_FLOAT, "VEC2", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
+        )
+        uv1_acc = _append_bin_buffer(
+            bin_buf, buffer_views, accessors, nsmooth_arr,
+            _GLTF_COMPONENT_FLOAT, "VEC3", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
+        )
+        joints_acc = _append_bin_buffer(
+            bin_buf, buffer_views, accessors, j_arr,
+            _GLTF_COMPONENT_USHORT, "VEC4", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
+        )
+        weights_acc = _append_bin_buffer(
+            bin_buf, buffer_views, accessors, w_arr,
+            _GLTF_COMPONENT_FLOAT, "VEC4", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
+        )
+        ihf_acc = _append_bin_buffer(
+            bin_buf, buffer_views, accessors, ihf_arr,
+            _GLTF_COMPONENT_FLOAT, "SCALAR", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
+        )
+        iw_acc = _append_bin_buffer(
+            bin_buf, buffer_views, accessors, iw_arr,
+            _GLTF_COMPONENT_FLOAT, "SCALAR", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
+        )
+        attributes = {
+            "POSITION": pos_acc,
+            "NORMAL": norm_acc,
+            "TEXCOORD_0": uv0_acc,
+            "TEXCOORD_1": uv1_acc,
+            "JOINTS_0": joints_acc,
+            "WEIGHTS_0": weights_acc,
+            "_IS_HEAD_FRONT": ihf_acc,
+            "_INK_WEIGHT": iw_acc,
+        }
+
+    targets_json: list[dict[str, int]] = []
+    target_names: list[str] = []
+    morph_bin_bytes = 0
+
+    morph_xref = xref if apply_morph_xref else None
+    for raw_name, d_pos, d_norm in morph_items:
+        m_name = to_canonical_camel_morph_name(raw_name)
+        d_pos_mapped = _remap_morph_deltas_with_xref(d_pos, morph_xref, v_cnt)
+        p_acc, p_bytes = _append_sparse_vec3_accessor(
+            bin_buf,
+            buffer_views,
+            accessors,
+            d_pos_mapped,
+            total_vertex_count=v_cnt,
+            include_minmax=True,
+            force_dummy_single_entry=(m_name in EYE_LOOK_UV_INTERCEPTED),
+        )
+        morph_bin_bytes += p_bytes
+        t_entry: dict[str, int] = {"POSITION": p_acc}
+
+        if d_norm is not None:
+            d_norm_mapped = _remap_morph_deltas_with_xref(d_norm, morph_xref, v_cnt)
+            max_dn = float(np.max(np.linalg.norm(d_norm_mapped.astype(np.float64), axis=1)))
+            if max_dn > NORMAL_DELTA_GATE_EPS:
+                n_acc, n_bytes = _append_sparse_vec3_accessor(
+                    bin_buf,
+                    buffer_views,
+                    accessors,
+                    d_norm_mapped,
+                    total_vertex_count=v_cnt,
+                    include_minmax=False,
+                    force_dummy_single_entry=False,
+                    eps=NORMAL_DELTA_GATE_EPS,
+                )
+                if "sparse" in accessors[n_acc]:
+                    t_entry["NORMAL"] = n_acc
+                    morph_bin_bytes += n_bytes
+
+        targets_json.append(t_entry)
+        target_names.append(m_name)
+
+    prim: dict[str, Any] = {
+        "mode": 4,
+        "indices": idx_acc,
+        "material": material_index,
+        "attributes": attributes,
+    }
+    if targets_json:
+        prim["targets"] = targets_json
+        prim["extras"] = {"targetNames": target_names}
+
+    return prim, v_cnt, morph_bin_bytes
+
+
+def _pack_glb_2_0_impl(
+    vertices: Any,
+    faces: Any,
+    normals: Any = None,
+    texcoord_0: Any = None,
+    n_smooth: Any = None,
+    joints_0: Any = None,
+    weights_0: Any = None,
+    bones: Sequence[dict[str, Any]] | dict[str, Any] | None = None,
+    morph_targets: dict[str, Any] | Sequence[tuple[str, Any]] | None = None,
+    model_meta: dict[str, Any] | None = None,
+    tier: str = "hero_3d",
+    zero_template: bool = True,
+    job_id: str = "rig_job_local",
+    is_head_front: Any = None,
+    ink_weight: Any = None,
+    xref: np.ndarray | None = None,
+    submeshes: Sequence[dict[str, Any]] | None = None,
+    albedo_png: bytes | None = None,
+    ink_ao_png: bytes | None = None,
+    material_ctrl_png: bytes | None = None,
+    face_atlas_png: bytes | None = None,
+    material_control_meta: dict[str, Any] | None = None,
+    face_atlas_meta: dict[str, Any] | None = None,
+    secondary_chains: list[dict[str, Any]] | None = None,
+    route: str | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """
+    Internal implementation returning `(glb_bytes, updated_model_meta)` so callers
+    receive exact parity between embedded `asset.extras` and `model_meta`.
+    """
+    validate_zero_template_flag(zero_template)
+    normalized_tier = _normalize_tier(tier)
+
+    v_arr = np.asarray(vertices, dtype=np.float32)
+    if v_arr.ndim != 2 or v_arr.shape[1] != 3 or v_arr.shape[0] < 3:
+        raise ValueError("vertices must have shape (V, 3) with V >= 3")
+    v_cnt = int(v_arr.shape[0])
+
+    if isinstance(bones, dict) and "bones" in bones:
+        bone_list = list(bones["bones"])
+        skeleton_obj: dict[str, Any] | list[dict[str, Any]] = bones
+    elif isinstance(bones, (list, tuple)) and len(bones) > 0:
+        bone_list = list(bones)
+        skeleton_obj = bone_list
+    else:
+        bone_list = [{"id": "Root", "name": "Root", "parentId": None, "head": [0.0, 0.0, 0.0], "tail": [0.0, 0.1, 0.0]}]
+        skeleton_obj = bone_list
+
+    b_cnt = len(bone_list)
+
+    # Normalize morph targets into list[(name, dP, dN_or_None)]
+    morph_targets_provided = morph_targets is not None
+    morph_triples: list[tuple[str, np.ndarray, np.ndarray | None]] = []
     if morph_targets is not None:
         items = morph_targets.items() if isinstance(morph_targets, dict) else morph_targets
-        for m_name, m_delta in items:
-            d_arr = np.asarray(m_delta, dtype="<f4")
-            if d_arr.shape != (v_cnt, 3):
-                raise ValueError(f"Morph target {m_name!r} delta shape {d_arr.shape} != ({v_cnt}, 3)")
-            morph_pairs.append((str(m_name), d_arr))
+        for m_name, m_val in items:
+            if isinstance(m_val, dict):
+                d_pos = np.asarray(m_val["POSITION"], dtype="<f4")
+                d_norm = np.asarray(m_val["NORMAL"], dtype="<f4") if m_val.get("NORMAL") is not None else None
+            elif isinstance(m_val, (tuple, list)) and len(m_val) == 2 and not isinstance(m_val[0], (int, float, np.floating)):
+                d_pos = np.asarray(m_val[0], dtype="<f4")
+                d_norm = np.asarray(m_val[1], dtype="<f4") if m_val[1] is not None else None
+            else:
+                d_pos = np.asarray(m_val, dtype="<f4")
+                d_norm = None
+            expected_n = int(np.asarray(xref).max()) + 1 if xref is not None else v_cnt
+            if d_pos.ndim != 2 or d_pos.shape[1] != 3 or (xref is None and d_pos.shape[0] != v_cnt) or (xref is not None and d_pos.shape[0] < expected_n):
+                raise ValueError(f"Morph target {m_name!r} delta shape {d_pos.shape} incompatible with ({v_cnt}, 3)")
+            morph_triples.append((to_canonical_camel_morph_name(str(m_name)), d_pos, d_norm))
     else:
         if isinstance(model_meta, dict) and isinstance(model_meta.get("blendshapes", {}).get("names"), list):
-            default_names = list(model_meta["blendshapes"]["names"])
+            default_names = [to_canonical_camel_morph_name(n) for n in model_meta["blendshapes"]["names"]]
         else:
-            default_names = list(FACS_64_NAMES) if normalized_tier == "hero_3d" else list(FACS_64_NAMES[:16])
-        morph_pairs = _synthesize_procedural_morph_deltas(v_arr, default_names)
+            default_names = list(CANONICAL_FACS_64_NAMES) if normalized_tier == "hero_3d" else list(CANONICAL_FACS_64_NAMES[:16])
+        norm_for_morphs = np.asarray(normals, dtype=np.float64) if normals is not None else None
+        morph_triples = _synthesize_procedural_morph_deltas(v_arr, default_names, normals=norm_for_morphs)
 
-    resolved_morph_names = [name for name, _ in morph_pairs]
+    resolved_morph_names = [name for name, _, _ in morph_triples]
 
-    # Build or reconcile ModelMeta3D so asset.extras matches packed morph targets 1-to-1
+    # Build or reconcile ModelMeta3D
     if model_meta is None:
         meta = build_model_meta_3d(
             job_id=job_id,
@@ -796,96 +1273,213 @@ def pack_glb_2_0(
             skeleton=skeleton_obj,
             morph_names=resolved_morph_names,
             zero_template=True,
+            secondary_chains=secondary_chains,
+            route=route,
         )
     else:
         meta = json.loads(json.dumps(model_meta))
         meta.setdefault("blendshapes", {})
         meta["blendshapes"]["names"] = resolved_morph_names
         meta["blendshapes"]["totalCount"] = len(resolved_morph_names)
-        meta["blendshapes"]["hasFacs64"] = len(resolved_morph_names) == 64
+        facs_base_cnt = sum(1 for n in resolved_morph_names if not str(n).startswith("psd_"))
+        meta["blendshapes"]["hasFacs64"] = (len(resolved_morph_names) == 64) or (facs_base_cnt == 64)
         meta["blendshapes"]["targets"] = [
             {"index": i, "name": name, "vertexCount": v_cnt}
             for i, name in enumerate(resolved_morph_names)
         ]
+        if secondary_chains is not None:
+            meta["secondaryChains"] = secondary_chains
 
     validate_model_meta_3d(meta)
 
-    # Pack BIN chunk
     bin_buf = bytearray()
     buffer_views: list[dict[str, Any]] = []
     accessors: list[dict[str, Any]] = []
 
-    idx_acc = _append_bin_buffer(
-        bin_buf, buffer_views, accessors, idx_arr,
-        idx_component_type, "SCALAR", _GLTF_TARGET_ELEMENT_ARRAY_BUFFER, include_minmax=False,
-    )
-    pos_acc = _append_bin_buffer(
-        bin_buf, buffer_views, accessors, v_arr.astype("<f4"),
-        _GLTF_COMPONENT_FLOAT, "VEC3", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=True,
-    )
-    norm_acc = _append_bin_buffer(
-        bin_buf, buffer_views, accessors, norm_arr,
-        _GLTF_COMPONENT_FLOAT, "VEC3", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
-    )
-    uv0_acc = _append_bin_buffer(
-        bin_buf, buffer_views, accessors, uv0_arr,
-        _GLTF_COMPONENT_FLOAT, "VEC2", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
-    )
-    uv1_acc = _append_bin_buffer(
-        bin_buf, buffer_views, accessors, nsmooth_arr,
-        _GLTF_COMPONENT_FLOAT, "VEC3", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
-    )
-    joints_acc = _append_bin_buffer(
-        bin_buf, buffer_views, accessors, j_arr,
-        _GLTF_COMPONENT_USHORT, "VEC4", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
-    )
-    weights_acc = _append_bin_buffer(
-        bin_buf, buffer_views, accessors, w_arr,
-        _GLTF_COMPONENT_FLOAT, "VEC4", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=False,
-    )
+    # 1. Embed Textures (albedoTex, uInkAoTex, uMaterialCtrlTex, optional faceAtlasTex)
+    images_json: list[dict[str, Any]] = []
+    samplers_json: list[dict[str, Any]] = []
+    textures_json: list[dict[str, Any]] = []
 
-    targets_json: list[dict[str, int]] = []
-    for _, delta_arr in morph_pairs:
-        d_acc = _append_bin_buffer(
-            bin_buf, buffer_views, accessors, delta_arr.astype("<f4"),
-            _GLTF_COMPONENT_FLOAT, "VEC3", _GLTF_TARGET_ARRAY_BUFFER, include_minmax=True,
+    def _embed_png(png_bytes: bytes, name: str, mipmapped: bool) -> tuple[int, int]:
+        bv_idx = _append_raw_buffer_view(bin_buf, buffer_views, png_bytes)
+        img_idx = len(images_json)
+        mime_type = "image/jpeg" if len(png_bytes) >= 2 and png_bytes[:2] == b"\xff\xd8" else "image/png"
+        images_json.append({"name": name, "bufferView": bv_idx, "mimeType": mime_type})
+        smp_idx = len(samplers_json)
+        samplers_json.append({
+            "magFilter": 9729,
+            "minFilter": 9987 if mipmapped else 9729,
+            "wrapS": 33071,
+            "wrapT": 33071,
+        })
+        tex_idx = len(textures_json)
+        textures_json.append({"sampler": smp_idx, "source": img_idx, "name": name})
+        return tex_idx, img_idx
+
+    albedo_tex_idx: int | None = None
+    ink_ao_tex_idx: int | None = None
+    mat_ctrl_tex_idx: int | None = None
+    face_atlas_tex_idx: int | None = None
+    face_atlas_img_idx: int | None = None
+
+    if albedo_png:
+        albedo_tex_idx, _ = _embed_png(albedo_png, "albedoTex", mipmapped=True)
+    if face_atlas_png:
+        face_atlas_tex_idx, face_atlas_img_idx = _embed_png(face_atlas_png, "faceAtlasTex", mipmapped=False)
+    if ink_ao_png:
+        ink_ao_tex_idx, _ = _embed_png(ink_ao_png, "uInkAoTex", mipmapped=False)
+    if material_ctrl_png:
+        mat_ctrl_tex_idx, _ = _embed_png(material_ctrl_png, "uMaterialCtrlTex", mipmapped=False)
+
+    if material_control_meta is not None or ink_ao_tex_idx is not None or mat_ctrl_tex_idx is not None or albedo_tex_idx is not None:
+        meta["materialControlMeta"] = _normalize_material_control_meta(
+            material_control_meta,
+            albedo_tex_idx=albedo_tex_idx,
+            ink_ao_tex_idx=ink_ao_tex_idx,
+            mat_ctrl_tex_idx=mat_ctrl_tex_idx,
         )
-        targets_json.append({"POSITION": d_acc})
 
-    nodes, joint_node_indices, skeleton_root_node, ibm_arr = _build_gltf_nodes_and_ibm(bone_list)
+    if face_atlas_png is not None or face_atlas_meta is not None:
+        fa_meta = dict(face_atlas_meta or {})
+        if face_atlas_tex_idx is not None:
+            fa_meta["atlasTextureIndex"] = face_atlas_tex_idx
+        if face_atlas_img_idx is not None:
+            fa_meta["atlasImageIndex"] = face_atlas_img_idx
+        fa_meta.setdefault("cols", 5)
+        fa_meta.setdefault("rows", 2)
+        fa_meta.setdefault("tileSizePx", 128)
+        fa_meta.setdefault("flipY", False)
+        meta["faceAtlasMeta"] = fa_meta
+
+    # Propagate updated texture indices back to caller's model_meta if supplied
+    if model_meta is not None:
+        if "materialControlMeta" in meta:
+            model_meta["materialControlMeta"] = json.loads(json.dumps(meta["materialControlMeta"]))
+        if "faceAtlasMeta" in meta:
+            model_meta["faceAtlasMeta"] = json.loads(json.dumps(meta["faceAtlasMeta"]))
+        if "blendshapes" in meta:
+            model_meta["blendshapes"] = json.loads(json.dumps(meta["blendshapes"]))
+
+    # 2. Pack Meshes (Single-Mesh or glTF 2.0 §3.7.2 Multi-Mesh [0..2])
+    meshes_json: list[dict[str, Any]] = []
+    mesh_node_specs: list[dict[str, Any]] = []
+
+    if submeshes:
+        first_sm_verts: np.ndarray | None = None
+        first_prim_attrs: dict[str, int] | None = None
+        for s_idx, sm in enumerate(submeshes):
+            sm_name = str(sm.get("name", f"mesh_{s_idx}"))
+            sm_morphs: Sequence[tuple[str, np.ndarray, np.ndarray | None]]
+            if sm.get("morph_targets") is not None:
+                raw_mt = sm["morph_targets"]
+                mt_items = raw_mt.items() if isinstance(raw_mt, dict) else raw_mt
+                sm_morphs = [
+                    (
+                        to_canonical_camel_morph_name(str(k)),
+                        np.asarray(v["POSITION"] if isinstance(v, dict) else v, dtype="<f4"),
+                        np.asarray(v["NORMAL"], dtype="<f4") if isinstance(v, dict) and v.get("NORMAL") is not None else None,
+                    )
+                    for k, v in mt_items
+                ]
+                sm_apply_xref = True
+            elif s_idx == 0:
+                sm_morphs = morph_triples
+                sm_apply_xref = morph_targets_provided
+            else:
+                sm_morphs = []
+                sm_apply_xref = False
+
+            sm_verts_arr = np.asarray(sm["vertices"], dtype="<f4")
+            can_share_attrs = (
+                s_idx > 0
+                and first_sm_verts is not None
+                and first_prim_attrs is not None
+                and sm_verts_arr.shape == first_sm_verts.shape
+                and np.array_equal(sm_verts_arr, first_sm_verts)
+            )
+            prim, _, _ = _pack_single_primitive_geometry(
+                bin_buf=bin_buf,
+                buffer_views=buffer_views,
+                accessors=accessors,
+                vertices=sm["vertices"],
+                faces=sm["faces"],
+                normals=sm.get("normals"),
+                texcoord_0=sm.get("texcoord_0"),
+                n_smooth=sm.get("n_smooth"),
+                joints_0=sm.get("joints_0"),
+                weights_0=sm.get("weights_0"),
+                is_head_front=sm.get("is_head_front"),
+                ink_weight=sm.get("ink_weight"),
+                b_cnt=b_cnt,
+                morph_items=sm_morphs,
+                material_index=0,
+                xref=sm.get("xref"),
+                apply_morph_xref=sm_apply_xref,
+                shared_attributes=first_prim_attrs if can_share_attrs else None,
+            )
+            if s_idx == 0:
+                first_sm_verts = sm_verts_arr
+                first_prim_attrs = dict(prim["attributes"])
+            m_obj: dict[str, Any] = {"name": sm_name, "primitives": [prim]}
+            if sm_morphs:
+                m_obj["weights"] = [0.0] * len(sm_morphs)
+            disable_hull = bool(sm.get("disable_inverted_hull", False) or sm_name == "facial_eyes_mouth")
+            if disable_hull:
+                m_obj["extras"] = {"disableInvertedHull": True}
+            meshes_json.append(m_obj)
+            mesh_node_specs.append({"name": sm_name, "disable_inverted_hull": disable_hull})
+    else:
+        prim, _, _ = _pack_single_primitive_geometry(
+            bin_buf=bin_buf,
+            buffer_views=buffer_views,
+            accessors=accessors,
+            vertices=v_arr,
+            faces=faces,
+            normals=normals,
+            texcoord_0=texcoord_0,
+            n_smooth=n_smooth,
+            joints_0=joints_0,
+            weights_0=weights_0,
+            is_head_front=is_head_front,
+            ink_weight=ink_weight,
+            b_cnt=b_cnt,
+            morph_items=morph_triples,
+            material_index=0,
+            xref=xref,
+            apply_morph_xref=morph_targets_provided,
+        )
+        m_obj = {"name": "KagitCharacterMesh", "primitives": [prim]}
+        if prim.get("targets"):
+            m_obj["weights"] = [0.0] * len(prim["targets"])
+        meshes_json.append(m_obj)
+        mesh_node_specs.append({"name": "KagitCharacter", "disable_inverted_hull": False})
+
+    nodes, joint_node_indices, skeleton_root_node, ibm_arr = _build_gltf_nodes_and_ibm(bone_list, mesh_node_specs)
     ibm_acc = _append_bin_buffer(
         bin_buf, buffer_views, accessors, ibm_arr.astype("<f4"),
         _GLTF_COMPONENT_FLOAT, "MAT4", None, include_minmax=False,
     )
 
-    primitive: dict[str, Any] = {
-        "mode": 4,
-        "indices": idx_acc,
-        "material": 0,
-        "attributes": {
-            "POSITION": pos_acc,
-            "NORMAL": norm_acc,
-            "TEXCOORD_0": uv0_acc,
-            "TEXCOORD_1": uv1_acc,
-            "JOINTS_0": joints_acc,
-            "WEIGHTS_0": weights_acc,
-        },
+    pbr: dict[str, Any] = {
+        "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 1.0,
     }
-    if targets_json:
-        primitive["targets"] = targets_json
-        primitive["extras"] = {"targetNames": resolved_morph_names}
+    if albedo_tex_idx is not None:
+        pbr["baseColorTexture"] = {"index": albedo_tex_idx, "texCoord": 0}
 
-    mesh_obj: dict[str, Any] = {
-        "name": "KagitCharacterMesh",
-        "primitives": [primitive],
+    material_obj: dict[str, Any] = {
+        "name": "KagitUnlitCel",
+        "alphaMode": "OPAQUE",
+        "pbrMetallicRoughness": pbr,
+        "extensions": {UNLIT_EXTENSION_NAME: {}},
     }
-    if targets_json:
-        mesh_obj["weights"] = [0.0] * len(targets_json)
 
     gltf_json: dict[str, Any] = {
         "asset": {
             "version": "2.0",
-            "generator": "kagit-studio-zero-template-rig-v1",
+            "generator": "kagit-studio-zero-template-rig-v2",
             "extras": meta,
         },
         "extensionsUsed": [UNLIT_EXTENSION_NAME],
@@ -900,22 +1494,17 @@ def pack_glb_2_0(
                 "inverseBindMatrices": ibm_acc,
             }
         ],
-        "materials": [
-            {
-                "name": "KagitUnlitCel",
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
-                    "metallicFactor": 0.0,
-                    "roughnessFactor": 1.0,
-                },
-                "extensions": {UNLIT_EXTENSION_NAME: {}},
-            }
-        ],
-        "meshes": [mesh_obj],
+        "materials": [material_obj],
+        "meshes": meshes_json,
         "accessors": accessors,
         "bufferViews": buffer_views,
         "buffers": [{"byteLength": len(bin_buf)}],
     }
+
+    if images_json:
+        gltf_json["images"] = images_json
+        gltf_json["samplers"] = samplers_json
+        gltf_json["textures"] = textures_json
 
     json_bytes = bytearray(json.dumps(gltf_json, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     _align4(json_bytes, b" ")
@@ -925,20 +1514,89 @@ def pack_glb_2_0(
     json_chunk_hdr = struct.pack("<II", len(json_bytes), GLB_CHUNK_JSON)
     bin_chunk_hdr = struct.pack("<II", len(bin_buf), GLB_CHUNK_BIN)
 
-    return bytes(header + json_chunk_hdr + json_bytes + bin_chunk_hdr + bin_buf)
+    return bytes(header + json_chunk_hdr + json_bytes + bin_chunk_hdr + bin_buf), meta
+
+
+def pack_glb_2_0(
+    vertices: Any,
+    faces: Any,
+    normals: Any = None,
+    texcoord_0: Any = None,
+    n_smooth: Any = None,
+    joints_0: Any = None,
+    weights_0: Any = None,
+    bones: Sequence[dict[str, Any]] | dict[str, Any] | None = None,
+    morph_targets: dict[str, Any] | Sequence[tuple[str, Any]] | None = None,
+    model_meta: dict[str, Any] | None = None,
+    tier: str = "hero_3d",
+    zero_template: bool = True,
+    job_id: str = "rig_job_local",
+    is_head_front: Any = None,
+    ink_weight: Any = None,
+    xref: np.ndarray | None = None,
+    submeshes: Sequence[dict[str, Any]] | None = None,
+    albedo_png: bytes | None = None,
+    ink_ao_png: bytes | None = None,
+    material_ctrl_png: bytes | None = None,
+    face_atlas_png: bytes | None = None,
+    material_control_meta: dict[str, Any] | None = None,
+    face_atlas_meta: dict[str, Any] | None = None,
+    secondary_chains: list[dict[str, Any]] | None = None,
+    route: str | None = None,
+) -> bytes:
+    """
+    Packs a complete, spec-compliant GLB 2.0 binary asset (`b"glTF"`, v2) using:
+      - `KHR_materials_unlit` (`alphaMode: "OPAQUE"` when albedoTex present)
+      - glTF 2.0 §3.7.2 single- or multi-mesh (`meshes[0..2]` on child nodes sharing `skins[0]`)
+      - `accessor.sparse` morph targets (`POSITION` + gated `NORMAL`, 16B dummy for `eyeLook*`)
+      - Embedded 3-texture BIN PNGs (`albedoTex`, `uInkAoTex`, `uMaterialCtrlTex`) + optional `faceAtlasTex`
+      - `_IS_HEAD_FRONT`, `_INK_WEIGHT`, `TEXCOORD_1` (`N_smooth`), `JOINTS_0`, `WEIGHTS_0`
+    """
+    glb_bytes, _ = _pack_glb_2_0_impl(
+        vertices=vertices,
+        faces=faces,
+        normals=normals,
+        texcoord_0=texcoord_0,
+        n_smooth=n_smooth,
+        joints_0=joints_0,
+        weights_0=weights_0,
+        bones=bones,
+        morph_targets=morph_targets,
+        model_meta=model_meta,
+        tier=tier,
+        zero_template=zero_template,
+        job_id=job_id,
+        is_head_front=is_head_front,
+        ink_weight=ink_weight,
+        xref=xref,
+        submeshes=submeshes,
+        albedo_png=albedo_png,
+        ink_ao_png=ink_ao_png,
+        material_ctrl_png=material_ctrl_png,
+        face_atlas_png=face_atlas_png,
+        material_control_meta=material_control_meta,
+        face_atlas_meta=face_atlas_meta,
+        secondary_chains=secondary_chains,
+        route=route,
+    )
+    return glb_bytes
 
 
 def validate_glb_bytes(
     glb_bytes: bytes,
     require_morph_targets: bool = True,
+    tier: str | None = None,
+    route: str | None = None,
+    max_glb_bytes: int | None = None,
+    max_morph_bin_bytes: int = MORPH_BIN_MAX_BYTES,
 ) -> dict[str, Any]:
     """
-    Validates a GLB 2.0 binary buffer against KÂĞIT Studio's rendering & rigging contract:
-    - Magic `b"glTF"`, version 2, exact chunk framing
-    - `KHR_materials_unlit`, `scenes`, `nodes`, `skins[0]` (`inverseBindMatrices` MAT4)
-    - `POSITION` (with min/max), `NORMAL`, `TEXCOORD_0`, `TEXCOORD_1` (VEC3 `N_smooth`),
-      `JOINTS_0` (UNSIGNED_SHORT), `WEIGHTS_0` (FLOAT, unpacked sum == 1.0 +/- 1e-6)
-    - `MORPH_TARGETS` parity (`blendshapes.totalCount == len(targets)`)
+    Validates a GLB 2.0 binary buffer against KÂĞIT Studio's multi-mesh & sparse contract:
+      - Magic `b"glTF"`, version 2, exact chunk framing
+      - `KHR_materials_unlit`, `scenes`, `nodes`, `skins[0]` (`inverseBindMatrices` MAT4)
+      - Validates ALL `meshes` and `primitives`
+      - Validates `accessor.sparse` index ascending order, bounds < count, zero `target` on sparse bufferViews
+      - Validates `WEIGHTS_0` sum == 1.0 +/- 1e-6, `TEXCOORD_1` unit normals, `_IS_HEAD_FRONT`, `_INK_WEIGHT`
     """
     if not isinstance(glb_bytes, (bytes, bytearray)) or len(glb_bytes) < 28:
         raise ValueError("Invalid GLB buffer: too short")
@@ -1002,89 +1660,192 @@ def validate_glb_bytes(
     if accessors[ibm_idx].get("type") != "MAT4":
         raise ValueError("GLB inverseBindMatrices accessor must be MAT4")
 
-    prim = meshes[0]["primitives"][0]
-    if "indices" not in prim:
-        raise ValueError("GLB primitive missing indices accessor")
+    total_vertices = 0
+    total_triangles = 0
+    max_weight_err = 0.0
+    max_nsmooth_err = 0.0
+    primary_attrs: list[str] = []
+    primary_target_count = 0
+    sparse_target_count = 0
+    morph_bin_bytes = 0
 
-    attrs = prim.get("attributes", {})
-    for req_attr in REQUIRED_GLB_ATTRIBUTES:
-        if req_attr not in attrs:
-            raise ValueError(f"GLB primitive missing required attribute {req_attr}")
+    for m_idx, mesh_obj in enumerate(meshes):
+        prims = mesh_obj.get("primitives", [])
+        if not prims:
+            raise ValueError(f"GLB meshes[{m_idx}] has no primitives")
+        for p_idx, prim in enumerate(prims):
+            if "indices" not in prim:
+                raise ValueError(f"GLB meshes[{m_idx}].primitives[{p_idx}] missing indices accessor")
+            attrs = prim.get("attributes", {})
+            for req_attr in REQUIRED_GLB_ATTRIBUTES:
+                if req_attr not in attrs:
+                    raise ValueError(f"GLB meshes[{m_idx}].primitives[{p_idx}] missing {req_attr}")
 
-    pos_acc = accessors[attrs["POSITION"]]
-    if len(pos_acc.get("min", [])) != 3 or len(pos_acc.get("max", [])) != 3:
-        raise ValueError("GLB POSITION accessor missing min/max bounds")
+            pos_acc = accessors[attrs["POSITION"]]
+            if len(pos_acc.get("min", [])) != 3 or len(pos_acc.get("max", [])) != 3:
+                raise ValueError(f"GLB meshes[{m_idx}] POSITION accessor missing min/max bounds")
+            v_count = int(pos_acc["count"])
+            total_vertices += v_count
 
-    uv1_acc = accessors[attrs["TEXCOORD_1"]]
-    if uv1_acc.get("type") != "VEC3" or uv1_acc.get("componentType") != _GLTF_COMPONENT_FLOAT:
-        raise ValueError("GLB TEXCOORD_1 (N_smooth) must be VEC3 FLOAT")
+            uv1_acc = accessors[attrs["TEXCOORD_1"]]
+            if uv1_acc.get("type") != "VEC3" or uv1_acc.get("componentType") != _GLTF_COMPONENT_FLOAT:
+                raise ValueError("GLB TEXCOORD_1 (N_smooth) must be VEC3 FLOAT")
 
-    j_acc = accessors[attrs["JOINTS_0"]]
-    if j_acc.get("type") != "VEC4" or j_acc.get("componentType") != _GLTF_COMPONENT_USHORT:
-        raise ValueError("GLB JOINTS_0 must be VEC4 UNSIGNED_SHORT")
+            j_acc = accessors[attrs["JOINTS_0"]]
+            if j_acc.get("type") != "VEC4" or j_acc.get("componentType") != _GLTF_COMPONENT_USHORT:
+                raise ValueError("GLB JOINTS_0 must be VEC4 UNSIGNED_SHORT")
 
-    w_acc = accessors[attrs["WEIGHTS_0"]]
-    if w_acc.get("type") != "VEC4" or w_acc.get("componentType") != _GLTF_COMPONENT_FLOAT:
-        raise ValueError("GLB WEIGHTS_0 must be VEC4 FLOAT")
+            w_acc = accessors[attrs["WEIGHTS_0"]]
+            if w_acc.get("type") != "VEC4" or w_acc.get("componentType") != _GLTF_COMPONENT_FLOAT:
+                raise ValueError("GLB WEIGHTS_0 must be VEC4 FLOAT")
 
-    # Unpack WEIGHTS_0 directly from BIN chunk to verify normalization invariant
-    w_bv = buffer_views[w_acc["bufferView"]]
-    w_slice = bin_data[w_bv["byteOffset"]:w_bv["byteOffset"] + w_bv["byteLength"]]
-    w_arr = np.frombuffer(w_slice, dtype="<f4").reshape(-1, 4)
-    if w_arr.shape[0] != pos_acc["count"]:
-        raise ValueError("WEIGHTS_0 vertex count mismatch vs POSITION")
-    if float(w_arr.min()) < -_WEIGHT_TOLERANCE:
-        raise ValueError("GLB BIN WEIGHTS_0 contains negative weights")
-    w_sums = np.sum(w_arr.astype(np.float64), axis=1)
-    max_weight_err = float(np.max(np.abs(w_sums - 1.0)))
-    if max_weight_err > _WEIGHT_TOLERANCE:
-        raise ValueError(f"GLB BIN WEIGHTS_0 sum deviation {max_weight_err} > {_WEIGHT_TOLERANCE}")
+            for custom_attr in ("_IS_HEAD_FRONT", "_INK_WEIGHT"):
+                if custom_attr in attrs:
+                    c_acc = accessors[attrs[custom_attr]]
+                    if c_acc.get("type") != "SCALAR" or c_acc.get("componentType") != _GLTF_COMPONENT_FLOAT:
+                        raise ValueError(f"GLB {custom_attr} must be SCALAR FLOAT")
 
-    # Verify N_smooth unit normals in BIN chunk
-    uv1_bv = buffer_views[uv1_acc["bufferView"]]
-    uv1_slice = bin_data[uv1_bv["byteOffset"]:uv1_bv["byteOffset"] + uv1_bv["byteLength"]]
-    uv1_arr = np.frombuffer(uv1_slice, dtype="<f4").reshape(-1, 3)
-    uv1_norms = np.linalg.norm(uv1_arr.astype(np.float64), axis=1)
-    max_nsmooth_err = float(np.max(np.abs(uv1_norms - 1.0)))
-    if max_nsmooth_err > 1e-4:
-        raise ValueError(f"GLB BIN TEXCOORD_1 N_smooth non-unit normals: max err {max_nsmooth_err}")
+            w_bv = buffer_views[w_acc["bufferView"]]
+            w_slice = bin_data[w_bv["byteOffset"]:w_bv["byteOffset"] + w_bv["byteLength"]]
+            w_arr = np.frombuffer(w_slice, dtype="<f4").reshape(-1, 4)
+            if w_arr.shape[0] != v_count:
+                raise ValueError("WEIGHTS_0 vertex count mismatch vs POSITION")
+            if float(w_arr.min()) < -_WEIGHT_TOLERANCE:
+                raise ValueError("GLB BIN WEIGHTS_0 contains negative weights")
+            w_sums = np.sum(w_arr.astype(np.float64), axis=1)
+            w_err = float(np.max(np.abs(w_sums - 1.0)))
+            max_weight_err = max(max_weight_err, w_err)
+            if w_err > _WEIGHT_TOLERANCE:
+                raise ValueError(f"GLB BIN WEIGHTS_0 sum deviation {w_err} > {_WEIGHT_TOLERANCE}")
 
-    # Verify Morph Targets & ModelMeta3D parity
-    targets = prim.get("targets", [])
-    if require_morph_targets and len(targets) == 0:
-        raise ValueError("GLB primitive missing MORPH_TARGETS")
+            uv1_bv = buffer_views[uv1_acc["bufferView"]]
+            uv1_slice = bin_data[uv1_bv["byteOffset"]:uv1_bv["byteOffset"] + uv1_bv["byteLength"]]
+            uv1_arr = np.frombuffer(uv1_slice, dtype="<f4").reshape(-1, 3)
+            uv1_norms = np.linalg.norm(uv1_arr.astype(np.float64), axis=1)
+            n_err = float(np.max(np.abs(uv1_norms - 1.0)))
+            max_nsmooth_err = max(max_nsmooth_err, n_err)
+            if n_err > 1e-4:
+                raise ValueError(f"GLB BIN TEXCOORD_1 N_smooth non-unit normals: max err {n_err}")
 
-    for t_idx, t_obj in enumerate(targets):
-        if "POSITION" not in t_obj:
-            raise ValueError(f"Morph target {t_idx} missing POSITION delta accessor")
-        t_acc = accessors[t_obj["POSITION"]]
-        if len(t_acc.get("min", [])) != 3 or len(t_acc.get("max", [])) != 3:
-            raise ValueError(f"Morph target {t_idx} POSITION accessor missing min/max bounds")
+            targets = prim.get("targets", [])
+            if m_idx == 0 and p_idx == 0:
+                primary_attrs = sorted(attrs.keys())
+                primary_target_count = len(targets)
+                if require_morph_targets and len(targets) == 0:
+                    raise ValueError("GLB meshes[0] primitive missing MORPH_TARGETS")
 
-    target_names = prim.get("extras", {}).get("targetNames", [])
-    if targets and len(target_names) != len(targets):
-        raise ValueError("GLB primitive.extras.targetNames length mismatch vs targets")
+            for t_idx, t_obj in enumerate(targets):
+                if "POSITION" not in t_obj:
+                    raise ValueError(f"Morph target {t_idx} missing POSITION delta accessor")
+                for attr_k in ("POSITION", "NORMAL"):
+                    if attr_k not in t_obj:
+                        continue
+                    t_acc = accessors[t_obj[attr_k]]
+                    if attr_k == "POSITION" and (len(t_acc.get("min", [])) != 3 or len(t_acc.get("max", [])) != 3):
+                        raise ValueError(f"Morph target {t_idx} POSITION accessor missing min/max bounds")
+                    if "sparse" in t_acc:
+                        if "bufferView" in t_acc:
+                            raise ValueError(f"Sparse morph target {t_idx} {attr_k} must omit base bufferView")
+                        sp = t_acc["sparse"]
+                        k_cnt = int(sp.get("count", 0))
+                        if k_cnt < 1:
+                            raise ValueError(f"Sparse morph target {t_idx} {attr_k} count must be >= 1")
+                        idx_info = sp["indices"]
+                        val_info = sp["values"]
+                        idx_bv = buffer_views[idx_info["bufferView"]]
+                        val_bv = buffer_views[val_info["bufferView"]]
+                        if "target" in idx_bv or "target" in val_bv:
+                            raise ValueError(f"Sparse bufferView for target {t_idx} must omit 'target'")
+                        idx_off = int(idx_info.get("byteOffset", 0))
+                        val_off = int(val_info.get("byteOffset", 0))
+                        idx_ct = int(idx_info["componentType"])
+                        if idx_ct == _GLTF_COMPONENT_USHORT:
+                            idx_dtype = np.dtype("<u2")
+                        elif idx_ct == _GLTF_COMPONENT_UINT:
+                            idx_dtype = np.dtype("<u4")
+                        else:
+                            raise ValueError(f"Invalid sparse index componentType {idx_ct}")
+                        need_idx_bytes = idx_off + k_cnt * idx_dtype.itemsize
+                        need_val_bytes = val_off + k_cnt * 12
+                        if need_idx_bytes > idx_bv["byteLength"] or idx_bv["byteOffset"] + need_idx_bytes > len(bin_data):
+                            raise ValueError(f"Sparse index bufferView out of bounds for target {t_idx}")
+                        if need_val_bytes > val_bv["byteLength"] or val_bv["byteOffset"] + need_val_bytes > len(bin_data):
+                            raise ValueError(f"Sparse value bufferView out of bounds for target {t_idx}")
+                        raw_idx = bin_data[idx_bv["byteOffset"] + idx_off : idx_bv["byteOffset"] + need_idx_bytes]
+                        sp_indices = np.frombuffer(raw_idx, dtype=idx_dtype)
+                        if sp_indices.size > 0:
+                            if int(sp_indices.max()) >= v_count:
+                                raise ValueError(f"Sparse index {int(sp_indices.max())} >= vertexCount {v_count}")
+                            if sp_indices.size > 1 and not np.all(sp_indices[1:] > sp_indices[:-1]):
+                                raise ValueError(f"Sparse indices for target {t_idx} must be strictly ascending")
+                        if attr_k == "POSITION":
+                            sparse_target_count += 1
+                        morph_bin_bytes += idx_bv["byteLength"] + val_bv["byteLength"]
+                    elif "bufferView" in t_acc:
+                        bv_t = buffer_views[t_acc["bufferView"]]
+                        morph_bin_bytes += bv_t["byteLength"]
+
+            target_names = prim.get("extras", {}).get("targetNames", [])
+            if targets and len(target_names) != len(targets):
+                raise ValueError("GLB primitive.extras.targetNames length mismatch vs targets")
+
+            idx_acc_obj = accessors[prim["indices"]]
+            total_triangles += int(idx_acc_obj["count"] // 3)
+
+    # Validate embedded image bufferViews
+    for img_idx, img_obj in enumerate(json_data.get("images", [])):
+        if "bufferView" in img_obj:
+            bv = buffer_views[img_obj["bufferView"]]
+            if bv["byteOffset"] + bv["byteLength"] > len(bin_data):
+                raise ValueError(f"Image {img_idx} bufferView exceeds BIN length")
 
     extras_meta = asset.get("extras")
     if isinstance(extras_meta, dict):
         validate_model_meta_3d(extras_meta)
-        if extras_meta["blendshapes"]["totalCount"] != len(targets):
+        if extras_meta["blendshapes"]["totalCount"] != primary_target_count:
             raise ValueError(
                 f"ModelMeta3D blendshapes.totalCount ({extras_meta['blendshapes']['totalCount']}) "
-                f"!= GLB targets ({len(targets)})"
+                f"!= GLB targets ({primary_target_count})"
             )
 
-    idx_acc_obj = accessors[prim["indices"]]
+    if morph_bin_bytes > int(max_morph_bin_bytes):
+        raise ValueError(
+            f"GLB morphBinBytes {morph_bin_bytes} exceeds MORPH_BIN_MAX_BYTES={int(max_morph_bin_bytes)}"
+        )
+
+    eff_route = route or (extras_meta.get("route") if isinstance(extras_meta, dict) else None)
+    eff_tier = tier or (extras_meta.get("qualityTier") if isinstance(extras_meta, dict) else None)
+    if max_glb_bytes is not None:
+        effective_max_glb = int(max_glb_bytes)
+    elif eff_route == "route_a_stick_line":
+        effective_max_glb = ROUTE_A_HERO_GLB_MAX_BYTES
+    elif eff_tier in ("fast_draft", "draft", "camouflaged_75_85"):
+        effective_max_glb = DRAFT_GLB_MAX_BYTES
+    else:
+        effective_max_glb = HERO_GLB_MAX_BYTES
+
+    if len(glb_bytes) > effective_max_glb:
+        raise ValueError(
+            f"GLB byteLength {len(glb_bytes)} exceeds tier ceiling {effective_max_glb} "
+            f"(route={eff_route!r}, tier={eff_tier!r})"
+        )
+
     return {
         "valid": True,
         "magic": GLB_MAGIC.decode("ascii"),
         "version": version,
         "byteLength": len(glb_bytes),
-        "vertexCount": int(pos_acc["count"]),
-        "triangleCount": int(idx_acc_obj["count"] // 3),
+        "maxGlbBytes": effective_max_glb,
+        "maxMorphBinBytes": int(max_morph_bin_bytes),
+        "meshCount": len(meshes),
+        "vertexCount": total_vertices,
+        "triangleCount": total_triangles,
         "boneCount": int(len(skin0.get("joints", []))),
-        "morphTargetCount": int(len(targets)),
-        "attributes": sorted(attrs.keys()),
+        "morphTargetCount": primary_target_count,
+        "sparseMorphTargetCount": sparse_target_count,
+        "morphBinBytes": morph_bin_bytes,
+        "textureCount": len(json_data.get("textures", [])),
+        "attributes": primary_attrs,
         "hasUnlitExtension": True,
         "maxWeightSumError": max_weight_err,
         "maxNSmoothUnitError": max_nsmooth_err,
@@ -1109,6 +1870,19 @@ def pack_character_glb_and_meta(
     is_watertight: bool = True,
     has_buccal_pocket: bool = True,
     zero_template: bool = True,
+    is_head_front: Any = None,
+    ink_weight: Any = None,
+    xref: np.ndarray | None = None,
+    submeshes: Sequence[dict[str, Any]] | None = None,
+    albedo_png: bytes | None = None,
+    ink_ao_png: bytes | None = None,
+    material_ctrl_png: bytes | None = None,
+    face_atlas_png: bytes | None = None,
+    material_control_meta: dict[str, Any] | None = None,
+    face_atlas_meta: dict[str, Any] | None = None,
+    secondary_chains: list[dict[str, Any]] | None = None,
+    route: str | None = None,
+    legal_notices: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """
     End-to-end Stage 5 packer returning `{"glb_bytes", "model_meta", "validation"}`
@@ -1119,11 +1893,11 @@ def pack_character_glb_and_meta(
 
     if morph_targets is not None:
         if isinstance(morph_targets, dict):
-            morph_names = [str(k) for k in morph_targets.keys()]
+            morph_names = [to_canonical_camel_morph_name(str(k)) for k in morph_targets.keys()]
         else:
-            morph_names = [str(k) for k, _ in morph_targets]
+            morph_names = [to_canonical_camel_morph_name(str(k)) for k, _ in morph_targets]
     else:
-        morph_names = list(FACS_64_NAMES) if normalized_tier == "hero_3d" else list(FACS_64_NAMES[:16])
+        morph_names = list(CANONICAL_FACS_64_NAMES) if normalized_tier == "hero_3d" else list(CANONICAL_FACS_64_NAMES[:16])
 
     model_meta = build_model_meta_3d(
         job_id=job_id,
@@ -1137,9 +1911,15 @@ def pack_character_glb_and_meta(
         is_watertight=is_watertight,
         has_buccal_pocket=has_buccal_pocket,
         zero_template=True,
+        secondary_chains=secondary_chains,
+        material_control_meta=material_control_meta,
+        face_atlas_meta=face_atlas_meta,
+        route=route,
     )
+    if legal_notices:
+        model_meta["legalNotices"] = list(dict.fromkeys(str(n) for n in legal_notices if n))
 
-    glb_bytes = pack_glb_2_0(
+    glb_bytes, updated_meta = _pack_glb_2_0_impl(
         vertices=vertices,
         faces=faces,
         normals=normals,
@@ -1153,12 +1933,29 @@ def pack_character_glb_and_meta(
         tier=normalized_tier,
         zero_template=True,
         job_id=job_id,
+        is_head_front=is_head_front,
+        ink_weight=ink_weight,
+        xref=xref,
+        submeshes=submeshes,
+        albedo_png=albedo_png,
+        ink_ao_png=ink_ao_png,
+        material_ctrl_png=material_ctrl_png,
+        face_atlas_png=face_atlas_png,
+        material_control_meta=material_control_meta,
+        face_atlas_meta=face_atlas_meta,
+        secondary_chains=secondary_chains,
+        route=route,
     )
 
-    validation = validate_glb_bytes(glb_bytes, require_morph_targets=len(morph_names) > 0)
+    validation = validate_glb_bytes(
+        glb_bytes,
+        require_morph_targets=len(morph_names) > 0,
+        tier=normalized_tier,
+        route=route,
+    )
     return {
         "glb_bytes": glb_bytes,
-        "model_meta": model_meta,
+        "model_meta": updated_meta,
         "validation": validation,
     }
 
@@ -1185,6 +1982,7 @@ class GLBPacker:
         morph_targets: dict[str, Any] | Sequence[tuple[str, Any]] | None = None,
         cleft_separation_mm: float = 3.28,
         buccal_depth_mm: float = BUCCAL_POCKET_DEPTH_MM,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         return pack_character_glb_and_meta(
             job_id=job_id,
@@ -1201,4 +1999,5 @@ class GLBPacker:
             cleft_separation_mm=cleft_separation_mm,
             buccal_depth_mm=buccal_depth_mm,
             zero_template=True,
+            **kwargs,
         )

@@ -337,7 +337,7 @@ export default function StudioGuideOverlay() {
     };
   }, [activeTourMode, stepIdx, targetRect, celebrating, finishOrAdvance, cardRef]);
 
-  // Capture-phase ArrowLeft / ArrowRight isolation so background DrawingStage / PuppetStudio never flip frames!
+  // Capture-phase ArrowLeft / ArrowRight isolation so background DrawingStage / Character3DStudio never flip frames!
   useEffect(() => {
     if (!activeTourMode) return undefined;
     const onKey = (e: KeyboardEvent) => {

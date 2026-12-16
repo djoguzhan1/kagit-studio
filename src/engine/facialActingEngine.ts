@@ -1605,8 +1605,8 @@ export function colorToRgbTriplet(colorStr: string): { r: number; g: number; b: 
 }
 
 /**
- * Legacy Cutout Puppet Fallback Helper (`FR-07`, `FR-09`) replacing retired `drawCartoonMouth`
- * sticker stamping in `puppetEngine.ts`. Zero catchlight blobs, enforces `M/B/P` bilabial lock,
+ * Cutout mouth fallback helper (`FR-07`, `FR-09`) replacing retired `drawCartoonMouth`
+ * sticker stamping. Zero catchlight blobs, enforces `M/B/P` bilabial lock,
  * and supports all 6 `CustomMouthKey`s (`closed | A | E | O | U | smile`).
  */
 export function dispatchLegacyPuppetMouthActing(

@@ -11,6 +11,26 @@ import { SQUASH_SPEC, unwrapAngleNear } from './renderParitySpec';
 
 export type { TimingEnvelopeSample } from '../types/film';
 
+export type Stepped24FpsTriggerReason =
+  | 'action'
+  | 'envelope'
+  | 'plosive'
+  | 'eye_dart'
+  | 'head_turn'
+  | 'default';
+
+export interface Stepped24FpsAdaptiveOptions {
+  viseme?: string;
+  phoneme?: string;
+  eyeDartX?: number;
+  prevEyeDartX?: number;
+  eyeDartY?: number;
+  prevEyeDartY?: number;
+  headYawDeg?: number;
+  prevHeadYawDeg?: number;
+  turnImpulseSec?: number | null;
+}
+
 export interface TimingResolutionResult {
   tPoseSec: number;
   tCamSec: number;
@@ -24,6 +44,10 @@ export interface TimingResolutionResult {
   stepAgeMs: number;
   activeBeat: BeatEvent | null;
   envelope: TimingEnvelopeSample;
+  isOn1s?: boolean;
+  eyeDartLeadSec?: number;
+  turnBlinkWeight?: number;
+  triggerReason?: Stepped24FpsTriggerReason;
 }
 
 export interface OverlapCascadeOutput {
@@ -546,15 +570,150 @@ function findActiveBeat(
   return best;
 }
 
+export const EYE_DART_LEAD_FRAMES = 2;
+export const EYE_DART_LEAD_SEC = EYE_DART_LEAD_FRAMES / 24;
+export const BLINK_BEFORE_TURN_LEAD_SEC = 1 / 24;
+export const RAPID_HEAD_TURN_DEG = 18;
+export const BALLISTIC_EYE_DART_X_THRESHOLD = 0.18;
+export const BALLISTIC_EYE_DART_Y_THRESHOLD = 0.14;
+
+/**
+ * Returns true if the supplied viseme or phoneme represents a bilabial plosive (`/P, B, M/`),
+ * which triggers `1s` (`24 Hz`) stepped animation cadence so lip closure never skips a beat.
+ */
+export function isPlosivePhonemeOrViseme(viseme?: string, phoneme?: string): boolean {
+  if (typeof phoneme === 'string' && /^\s*[pbm]/i.test(phoneme)) {
+    return true;
+  }
+  if (typeof viseme === 'string') {
+    const clean = viseme.trim().toUpperCase();
+    if (clean === 'P' || clean === 'B' || clean === 'M' || clean === 'PBM' || clean === 'MBP') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Evaluates asymmetric `80/20` blink-before-turn choreography (`k_0 - 1` lead `1/24 s` before
+ * head turn impulse, peaking `1.0` at `k_0`, and opening smoothly across `k_0 + 1 .. k_0 + 3`).
+ */
+export function evaluateBlinkBeforeTurnWeight(
+  localSec: number,
+  turnImpulseSec: number | null | undefined
+): number {
+  if (
+    turnImpulseSec === null ||
+    turnImpulseSec === undefined ||
+    !Number.isFinite(turnImpulseSec) ||
+    !Number.isFinite(localSec)
+  ) {
+    return 0;
+  }
+  const dt = localSec - turnImpulseSec;
+  if (dt < -BLINK_BEFORE_TURN_LEAD_SEC - 1e-6 || dt > 3.5 / 24) {
+    return 0;
+  }
+  if (dt < 0) {
+    const uClose = clamp01((dt + BLINK_BEFORE_TURN_LEAD_SEC) / BLINK_BEFORE_TURN_LEAD_SEC);
+    return 0.8 + 0.2 * uClose;
+  }
+  const uOpen = clamp01(dt / (3.5 / 24));
+  return Math.pow(1 - uOpen, 1.35);
+}
+
+/**
+ * Computes the `2/24 s` eye-dart lead timestamp (`eyeDart` leads `Head` turn by 2 frames @ 24fps).
+ */
+export function computeEyeDartLeadTime(tPoseSec: number, maxDurSec?: number): number {
+  const safeT = Number.isFinite(tPoseSec) ? tPoseSec : 0;
+  const lead = safeT + EYE_DART_LEAD_SEC;
+  if (typeof maxDurSec === 'number' && Number.isFinite(maxDurSec) && maxDurSec > 0) {
+    return clamp(lead, 0, maxDurSec);
+  }
+  return Math.max(0, lead);
+}
+
+function detectAdaptive1sTrigger(
+  shot: FilmShot,
+  tCamSec: number,
+  adaptiveOpts?: Stepped24FpsAdaptiveOptions
+): Stepped24FpsTriggerReason | null {
+  if (adaptiveOpts) {
+    if (isPlosivePhonemeOrViseme(adaptiveOpts.viseme, adaptiveOpts.phoneme)) {
+      return 'plosive';
+    }
+    if (
+      adaptiveOpts.eyeDartX !== undefined &&
+      adaptiveOpts.prevEyeDartX !== undefined &&
+      Math.abs(adaptiveOpts.eyeDartX - adaptiveOpts.prevEyeDartX) > BALLISTIC_EYE_DART_X_THRESHOLD
+    ) {
+      return 'eye_dart';
+    }
+    if (
+      adaptiveOpts.eyeDartY !== undefined &&
+      adaptiveOpts.prevEyeDartY !== undefined &&
+      Math.abs(adaptiveOpts.eyeDartY - adaptiveOpts.prevEyeDartY) > BALLISTIC_EYE_DART_Y_THRESHOLD
+    ) {
+      return 'eye_dart';
+    }
+    if (
+      adaptiveOpts.headYawDeg !== undefined &&
+      adaptiveOpts.prevHeadYawDeg !== undefined &&
+      Math.abs(adaptiveOpts.headYawDeg - adaptiveOpts.prevHeadYawDeg) > RAPID_HEAD_TURN_DEG
+    ) {
+      return 'head_turn';
+    }
+  }
+
+  // Detect bilabial plosive transitions in voiceTrack (closed <-> open energy burst within 1/24 s)
+  const frames = shot.voiceTrack?.frames;
+  if (frames && frames.length >= 2) {
+    for (let i = 1; i < frames.length; i++) {
+      const prev = frames[i - 1];
+      const curr = frames[i];
+      if (Math.abs(curr.t - tCamSec) <= 1 / 24 + 1e-4) {
+        const isClosedTransition =
+          (prev.viseme === 'closed' && curr.viseme !== 'closed' && curr.energy > 0.14) ||
+          (prev.viseme !== 'closed' && curr.viseme === 'closed' && prev.energy > 0.14);
+        if (isClosedTransition) {
+          return 'plosive';
+        }
+      }
+    }
+  }
+
+  // Detect rapid head turns (> 18 deg within 1/24 s) in mocapTrack
+  const samples = shot.mocapTrack?.samples;
+  if (samples && samples.length >= 2) {
+    let prevSample = samples[0];
+    for (let i = 1; i < samples.length; i++) {
+      const s = samples[i];
+      if (s.t >= tCamSec - 1 / 24 && s.t <= tCamSec + 1 / 24) {
+        const dDeg = Math.abs((s.headYawRad - prevSample.headYawRad) * (180 / Math.PI));
+        if (dDeg > RAPID_HEAD_TURN_DEG) {
+          return 'head_turn';
+        }
+      }
+      prevSample = s;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Resolves shot/beat cadence (`8 | 12 | 24` fps), hit-stop & snap-hold time clamping,
  * collision-free cache key, step age, and the active 5-phase `TimingEnvelopeSample`.
+ * Extends adaptive `1s` (`24 Hz`) / `2s` (`12 Hz`) triggers for lip-sync plosives (`/P,B,M/`),
+ * ballistic eye darts (`|ΔeyeDartX| > 0.18 || |ΔeyeDartY| > 0.14`), and rapid head turns (`|Δψ_head| > 18°`).
  */
 export function resolveShotCadenceAndTime(
   shot: FilmShot,
   localSec: number,
   actorId?: string,
-  prevPoseTimeSec?: number
+  prevPoseTimeSec?: number,
+  adaptiveOpts?: Stepped24FpsAdaptiveOptions
 ): TimingResolutionResult {
   const dur = Math.max(0.5, shot.durationSec);
   const tCamSec = clamp(localSec, 0, dur);
@@ -601,6 +760,9 @@ export function resolveShotCadenceAndTime(
   }
 
   let steppedFps: 8 | 12 | 24;
+  let triggerReason: Stepped24FpsTriggerReason = 'default';
+  const adaptiveTrigger = detectAdaptive1sTrigger(shot, tCamSec, adaptiveOpts);
+
   switch (shot.timingMode) {
     case 'on3s-8fps':
       steppedFps = 8;
@@ -610,6 +772,7 @@ export function resolveShotCadenceAndTime(
       break;
     case 'smooth-24fps':
       steppedFps = 24;
+      triggerReason = adaptiveTrigger ?? 'action';
       break;
     case 'hybrid-12-24': {
       const fastShotAction =
@@ -622,19 +785,38 @@ export function resolveShotCadenceAndTime(
           spec?.action === 'shock_take' ||
           envelope.phase === 2 ||
           envelope.phase === 3);
-      steppedFps = fastShotAction || fastBeat ? 24 : 12;
+      if (fastShotAction) {
+        steppedFps = 24;
+        triggerReason = 'action';
+      } else if (fastBeat) {
+        steppedFps = 24;
+        triggerReason = 'envelope';
+      } else if (adaptiveTrigger !== null) {
+        steppedFps = 24;
+        triggerReason = adaptiveTrigger;
+      } else {
+        steppedFps = 12;
+      }
       break;
     }
     case 'rhythm-auto': {
-      if (
+      const fastShotAction =
         shot.action === 'run' ||
         shot.action === 'jump-joy' ||
-        shot.action === 'surprise' ||
+        shot.action === 'surprise';
+      const fastBeat =
         spec?.action === 'shock_take' ||
         spec?.steppedFps === 24 ||
-        (activeBeat !== null && (envelope.phase === 2 || envelope.phase === 3))
-      ) {
+        (activeBeat !== null && (envelope.phase === 2 || envelope.phase === 3));
+      if (fastShotAction) {
         steppedFps = 24;
+        triggerReason = 'action';
+      } else if (fastBeat) {
+        steppedFps = 24;
+        triggerReason = 'envelope';
+      } else if (adaptiveTrigger !== null) {
+        steppedFps = 24;
+        triggerReason = adaptiveTrigger;
       } else if (
         envelope.stillnessMask === 0 ||
         spec?.steppedFps === 8 ||
@@ -676,6 +858,10 @@ export function resolveShotCadenceAndTime(
 
   const cacheKey = computeSteppedPoseCacheKey(cadenceIntervalIndex, tPoseSec);
   const stepAgeMs = Math.max(0, (tCamSec - tPoseSec) * 1000);
+  const turnBlinkWeight = evaluateBlinkBeforeTurnWeight(
+    tCamSec,
+    adaptiveOpts?.turnImpulseSec ?? null
+  );
 
   return {
     tPoseSec,
@@ -690,7 +876,171 @@ export function resolveShotCadenceAndTime(
     stepAgeMs,
     activeBeat,
     envelope,
+    isOn1s: steppedFps === 24,
+    eyeDartLeadSec: EYE_DART_LEAD_SEC,
+    turnBlinkWeight,
+    triggerReason,
   };
+}
+
+export interface Stepped24FpsClockEvaluateInput {
+  shot?: FilmShot;
+  localSec: number;
+  actorId?: string;
+  prevPoseTimeSec?: number;
+  viseme?: string;
+  phoneme?: string;
+  eyeDartX?: number;
+  eyeDartY?: number;
+  headYawDeg?: number;
+  turnImpulseSec?: number | null;
+  inBurstOrEnvelope?: boolean;
+}
+
+export interface Stepped24FpsClockEvaluateResult extends TimingResolutionResult {
+  isOn1s: boolean;
+  eyeDartLeadSec: number;
+  turnBlinkWeight: number;
+  triggerReason: Stepped24FpsTriggerReason;
+  stepped24CacheKey: number;
+}
+
+/**
+ * Stateful/deterministic hybrid `1s` (`24 Hz`) / `2s` (`12 Hz`) stepped pose clock
+ * supporting plosive (`/P,B,M/`), ballistic eye-dart (`|ΔeyeDartX| > 0.18 || |ΔeyeDartY| > 0.14`),
+ * and rapid head-turn (`|Δψ_head| > 18°`) triggers, plus `2/24 s` eye-dart lead and
+ * `1/24 s` asymmetric `80/20` blink-before-turn choreography.
+ */
+export class Stepped24FpsClock {
+  private prevEyeDartX = 0;
+  private prevEyeDartY = 0;
+  private prevHeadYawDeg = 0;
+  private lastTurnImpulseSec: number | null = null;
+  private initialized = false;
+
+  public reset(): void {
+    this.prevEyeDartX = 0;
+    this.prevEyeDartY = 0;
+    this.prevHeadYawDeg = 0;
+    this.lastTurnImpulseSec = null;
+    this.initialized = false;
+  }
+
+  public evaluate(input: Stepped24FpsClockEvaluateInput): Stepped24FpsClockEvaluateResult {
+    const eyeX = Number.isFinite(input.eyeDartX) ? (input.eyeDartX as number) : 0;
+    const eyeY = Number.isFinite(input.eyeDartY) ? (input.eyeDartY as number) : 0;
+    const yawDeg = Number.isFinite(input.headYawDeg) ? (input.headYawDeg as number) : 0;
+
+    const adaptiveOpts: Stepped24FpsAdaptiveOptions = {
+      viseme: input.viseme,
+      phoneme: input.phoneme,
+      eyeDartX: eyeX,
+      prevEyeDartX: this.initialized ? this.prevEyeDartX : eyeX,
+      eyeDartY: eyeY,
+      prevEyeDartY: this.initialized ? this.prevEyeDartY : eyeY,
+      headYawDeg: yawDeg,
+      prevHeadYawDeg: this.initialized ? this.prevHeadYawDeg : yawDeg,
+      turnImpulseSec: input.turnImpulseSec ?? this.lastTurnImpulseSec,
+    };
+
+    if (
+      this.initialized &&
+      input.turnImpulseSec === undefined &&
+      Math.abs(yawDeg - this.prevHeadYawDeg) > RAPID_HEAD_TURN_DEG
+    ) {
+      this.lastTurnImpulseSec = Math.round(input.localSec * 24) / 24;
+      adaptiveOpts.turnImpulseSec = this.lastTurnImpulseSec;
+    }
+
+    this.prevEyeDartX = eyeX;
+    this.prevEyeDartY = eyeY;
+    this.prevHeadYawDeg = yawDeg;
+    this.initialized = true;
+
+    if (input.shot) {
+      const res = resolveShotCadenceAndTime(
+        input.shot,
+        input.localSec,
+        input.actorId,
+        input.prevPoseTimeSec,
+        adaptiveOpts
+      );
+      const isOn1s = res.steppedFps === 24 || Boolean(input.inBurstOrEnvelope);
+      const effFps: 8 | 12 | 24 = isOn1s ? 24 : res.steppedFps;
+      const cadenceIdx = isOn1s
+        ? Math.max(0, Math.floor(res.tCamSec * 24 + 1e-9))
+        : res.cadenceIntervalIndex;
+      const tPose = isOn1s ? clamp(cadenceIdx / 24, 0, Math.max(0.5, input.shot.durationSec)) : res.tPoseSec;
+      const stepped24CacheKey = (isOn1s ? 24 : 12) * 65536 + Math.round(tPose * 2400);
+      return {
+        ...res,
+        steppedFps: effFps,
+        tPoseSec: tPose,
+        cadenceIntervalIndex: cadenceIdx,
+        isOn1s,
+        eyeDartLeadSec: res.eyeDartLeadSec ?? EYE_DART_LEAD_SEC,
+        turnBlinkWeight: res.turnBlinkWeight ?? 0,
+        triggerReason: res.triggerReason ?? (isOn1s ? 'envelope' : 'default'),
+        stepped24CacheKey,
+      };
+    }
+
+    // Standalone clock evaluation (when no FilmShot is supplied)
+    const tCamSec = Math.max(0, Number.isFinite(input.localSec) ? input.localSec : 0);
+    let triggerReason: Stepped24FpsTriggerReason = 'default';
+    if (isPlosivePhonemeOrViseme(adaptiveOpts.viseme, adaptiveOpts.phoneme)) {
+      triggerReason = 'plosive';
+    } else if (
+      Math.abs(eyeX - (adaptiveOpts.prevEyeDartX ?? eyeX)) > BALLISTIC_EYE_DART_X_THRESHOLD ||
+      Math.abs(eyeY - (adaptiveOpts.prevEyeDartY ?? eyeY)) > BALLISTIC_EYE_DART_Y_THRESHOLD
+    ) {
+      triggerReason = 'eye_dart';
+    } else if (
+      Math.abs(yawDeg - (adaptiveOpts.prevHeadYawDeg ?? yawDeg)) > RAPID_HEAD_TURN_DEG
+    ) {
+      triggerReason = 'head_turn';
+    } else if (input.inBurstOrEnvelope) {
+      triggerReason = 'envelope';
+    }
+
+    const isOn1s = triggerReason !== 'default';
+    const steppedFps: 8 | 12 | 24 = isOn1s ? 24 : 12;
+    const cadenceIntervalIndex = Math.max(0, Math.floor(tCamSec * steppedFps + 1e-9));
+    const tPoseSec = cadenceIntervalIndex / steppedFps;
+    const cacheKey = computeSteppedPoseCacheKey(cadenceIntervalIndex, tPoseSec);
+    const stepped24CacheKey = (isOn1s ? 24 : 12) * 65536 + Math.round(tPoseSec * 2400);
+    const turnBlinkWeight = evaluateBlinkBeforeTurnWeight(tCamSec, adaptiveOpts.turnImpulseSec);
+
+    return {
+      tPoseSec,
+      tCamSec,
+      steppedFps,
+      cadenceIntervalIndex,
+      cacheKey,
+      inHitStop: false,
+      inSnapHold: false,
+      stillnessMask: 1,
+      movingHoldTremorPx: 0,
+      stepAgeMs: Math.max(0, (tCamSec - tPoseSec) * 1000),
+      activeBeat: null,
+      envelope: {
+        u: 1,
+        uLag: 1,
+        squashDelta: 0,
+        arcLift: 0,
+        phase: 5,
+        inHitStop: false,
+        inSnapHold: false,
+        stillnessMask: 1,
+        movingHoldTremorPx: 0,
+      },
+      isOn1s,
+      eyeDartLeadSec: EYE_DART_LEAD_SEC,
+      turnBlinkWeight,
+      triggerReason,
+      stepped24CacheKey,
+    };
+  }
 }
 
 function stepSecondOrderChannel(

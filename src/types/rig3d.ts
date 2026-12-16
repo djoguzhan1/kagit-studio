@@ -10,6 +10,132 @@ export type SynthesisTier = 'fast_draft' | 'hero_3d';
 
 export type ModelQualityTier = 'hero_90_99' | 'camouflaged_75_85' | 'proxy_fallback';
 
+export type RigRoute =
+  | 'route_a_stick_line'
+  | 'route_b_layered_cartoon'
+  | 'route_b_hollow_lineart'
+  | 'route_b_prop'
+  | 'route_c_creature_complex'
+  | (string & {});
+
+export type RigAssistMode = 'zero_touch' | 'guided_15s' | (string & {});
+
+export type RigUploadMode = 'inline' | 'ticketed_r2' | (string & {});
+
+export const BUCCAL_POCKET_MIN_DEPTH_MM = 12.0;
+
+export interface RigPartPinHint {
+  id: string;
+  label: string;
+  xNorm: number; // [0, 1]
+  yNorm: number; // [0, 1]
+  radiusNorm?: number;
+  maskDataUrl?: string;
+  r2RawKey?: string;
+}
+
+export interface RigLayerOrderPair {
+  front: string;
+  back: string;
+  confidence?: number;
+}
+
+export interface RigBackPaletteOrView {
+  mode?: 'mirror_front' | 'palette' | 'view_180';
+  primaryHex?: string;
+  secondaryHex?: string;
+  accentHex?: string;
+  styleNote?: string;
+  dataUrl?: string;
+  r2RawKey?: string;
+}
+
+export interface RigMaterialShadowOverride {
+  preset?: 'warm_skin' | 'cool_white' | 'dark_cloth' | 'matte_paper' | 'gloss_trim' | (string & {});
+  shadowWarmthShift?: number; // [0, 1]
+  shadowDepth?: number; // [0, 1]
+  terminatorBias?: number; // [-0.25, +0.25]
+  specSssSigned?: number; // [0, 1]
+  regionOverrides?: Record<
+    string,
+    {
+      shadowWarmthShift?: number;
+      shadowDepth?: number;
+      terminatorBias?: number;
+      specSssSigned?: number;
+      shadowColorHex?: string;
+    }
+  >;
+}
+
+export interface RigGuidedViewHint {
+  angleDeg: 90 | 180 | 270;
+  dataUrl?: string;
+  r2RawKey?: string;
+  assetId?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface RigEyeMouthHint {
+  facePresent?: boolean;
+  eyeCount?: number;
+  pupilAspectRatio?: number; // e.g., 1.0 round .. 4.5 slit
+  hasFangs?: boolean;
+  buccalPocketDesired?: boolean;
+  leftEyeNorm?: [number, number];
+  rightEyeNorm?: [number, number];
+  mouthNorm?: [number, number];
+  mouthWidthNorm?: number;
+}
+
+export interface RigGuidedAssistHintsV2 {
+  assistMode?: RigAssistMode;
+  partPins?: RigPartPinHint[]; // <= 32
+  layerOrderPairs?: Array<RigLayerOrderPair | [string, string]>;
+  backPaletteOrView?: RigBackPaletteOrView | string;
+  materialShadowOverride?: RigMaterialShadowOverride;
+  guidedViews?: RigGuidedViewHint[];
+  eyeMouthHint?: RigEyeMouthHint;
+}
+
+export interface MaterialControlMeta3D {
+  inkAoTextureIndex?: number;
+  materialCtrlTextureIndex?: number;
+  eyeUvRectL?: [number, number, number, number];
+  eyeUvRectR?: [number, number, number, number];
+  teethUvRect?: [number, number, number, number];
+  teethUpperUvRect?: [number, number, number, number];
+  teethLowerUvRect?: [number, number, number, number];
+  irisSpec?: Record<string, unknown>;
+}
+
+export interface FaceAtlasMeta3D {
+  atlasTextureIndex?: number;
+  cols: number;
+  rows: number;
+  tileSizePx: number;
+  headCenter?: [number, number, number];
+  headRadii?: [number, number, number];
+  eyeUvBounds?: [number, number, number, number];
+  mouthUvBounds?: [number, number, number, number];
+}
+
+export interface SecondaryChainMeta3D {
+  chainName: string;
+  boneIds: string[];
+  radiiMm?: number[];
+  stiffness?: number;
+  damping?: number;
+  gravityScale?: number;
+}
+
+export interface RigGateReport3D {
+  passed: boolean;
+  gates?: Record<string, boolean | { passed: boolean; value?: number; reason?: string }>;
+  summary?: string;
+}
+
 export interface RigDrawingInput {
   r2RawKey?: string;
   dataUrl?: string;
@@ -44,6 +170,25 @@ export interface RigSubmitRequest {
   maxBoneInfluencesPerVertex?: number;
   targetPolyCount?: number;
   pipelineConfig?: RigPipelineConfig;
+  // v2 Guided Paint/Pin & Ticketed Upload extensions
+  route?: RigRoute;
+  assistMode?: RigAssistMode;
+  uploadMode?: RigUploadMode;
+  ticketedUpload?: boolean;
+  pendingAssets?: string[];
+  guidedViews?: RigGuidedViewHint[];
+  partPins?: RigPartPinHint[];
+  layerOrderPairs?: Array<RigLayerOrderPair | [string, string]>;
+  backPaletteOrView?: RigBackPaletteOrView | string;
+  materialShadowOverride?: RigMaterialShadowOverride;
+  eyeMouthHint?: RigEyeMouthHint;
+  assistHints?: RigGuidedAssistHintsV2;
+  materialControlMeta?: MaterialControlMeta3D;
+  faceAtlasMeta?: FaceAtlasMeta3D;
+  secondaryChains?: SecondaryChainMeta3D[];
+  gateReport?: RigGateReport3D;
+  actualGpuCostUsd?: number;
+  actualCpuCostUsd?: number;
 }
 
 export interface RigSubmitResponse {
@@ -52,6 +197,12 @@ export interface RigSubmitResponse {
   tier: SynthesisTier;
   estimatedDurationSec: number;
   message?: string;
+  uploadMode?: RigUploadMode;
+  pendingAssets?: string[];
+  uploadTicket?: string;
+  rawUploadUrl?: string;
+  rawPutUrl?: string;
+  rawR2Key?: string;
 }
 
 export interface MeshStats3D {
@@ -62,7 +213,7 @@ export interface MeshStats3D {
   cleftSeparationMm: number; // >= 3.0 mm
   isWatertight: boolean; // true
   hasBuccalPocket: boolean; // true
-  buccalPocketDepthMm?: number; // 25.0 - 35.0 mm
+  buccalPocketDepthMm?: number; // 12.0 - 35.0 mm
 }
 
 export interface SkeletonBone3D {
@@ -115,7 +266,7 @@ export interface ShaderRequirements3D {
 }
 
 export interface ModelMeta3D {
-  formatVersion: '1.0.0';
+  formatVersion: '1.0.0' | '2.0.0';
   jobId: string;
   createdAt: string;
   qualityTier: ModelQualityTier;
@@ -128,6 +279,24 @@ export interface ModelMeta3D {
   modelId?: string;
   zeroTemplate?: boolean;
   exportTimestamp?: string;
+  // v2 metadata & parity extensions
+  route?: RigRoute;
+  assistMode?: RigAssistMode;
+  uploadMode?: RigUploadMode;
+  ticketedUpload?: boolean;
+  pendingAssets?: string[];
+  guidedViews?: RigGuidedViewHint[];
+  partPins?: RigPartPinHint[];
+  layerOrderPairs?: Array<RigLayerOrderPair | [string, string]>;
+  backPaletteOrView?: RigBackPaletteOrView | string;
+  materialShadowOverride?: RigMaterialShadowOverride;
+  eyeMouthHint?: RigEyeMouthHint;
+  materialControlMeta?: MaterialControlMeta3D;
+  faceAtlasMeta?: FaceAtlasMeta3D;
+  secondaryChains?: SecondaryChainMeta3D[];
+  gateReport?: RigGateReport3D;
+  actualGpuCostUsd?: number;
+  actualCpuCostUsd?: number;
 }
 
 export interface CelBodyUniforms {
@@ -161,9 +330,9 @@ export interface GpuBudgetStatus {
   pureComputeCostTl: number; // ~0.082 TL
   loadedServerlessCostTl: number; // ~0.28 - 0.35 TL
   monthSpentTl: number;
-  monthlyCapTl: number; // 920 TL
+  monthlyCapTl: number; // 2601 TL
   monthCapTl?: number; // alias
-  warningThresholdTl: number; // 736 TL
+  warningThresholdTl: number; // 2080 TL
   warnThresholdTl?: number; // alias
   totalMonthlyCapTl?: number; // 3000 TL
   circuitBreakerTripped: boolean;

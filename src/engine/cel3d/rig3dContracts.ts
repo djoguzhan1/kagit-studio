@@ -7,11 +7,21 @@
  * 2. Bone weight normalization validator (sum = 1.0 +/- 1e-6, max 4 per vertex, non-negative)
  * 3. Dual-Quaternion Skinning validator (unit real quaternion, dot(q0, qd) == 0)
  * 4. Cleft separation validator (>= 3.0 mm)
- * 5. Monthly budget circuit breaker validator (warn at 736 TL, hard stop at 920 TL)
+ * 5. Monthly budget circuit breaker validator (warn at 2080 TL, hard stop at 2601 TL)
  * 6. Character3DRuntimePort interface (pure Three.js decoupled port)
  */
 
-import type { CelBodyUniforms, InvertedHullUniforms, ModelMeta3D } from '../../types/rig3d';
+import {
+  BUCCAL_POCKET_MIN_DEPTH_MM,
+  type CelBodyUniforms,
+  type InvertedHullUniforms,
+  type ModelMeta3D,
+} from '../../types/rig3d';
+
+export { BUCCAL_POCKET_MIN_DEPTH_MM };
+
+export const RIG_GPU_BUDGET_WARN_TL = 2080;
+export const RIG_GPU_BUDGET_CAP_TL = 2601;
 
 export interface ValidationResult {
   valid: boolean;
@@ -67,6 +77,28 @@ export function validateZeroTemplateMeta(meta: ModelMeta3D): ValidationResult {
         reason: `Finger cleft separation (${meta.meshStats.cleftSeparationMm} mm) below required 3.0 mm minimum`,
       };
     }
+  }
+
+  if (
+    meta.meshStats.hasBuccalPocket === true &&
+    typeof meta.meshStats.buccalPocketDepthMm === 'number'
+  ) {
+    if (
+      !Number.isFinite(meta.meshStats.buccalPocketDepthMm) ||
+      meta.meshStats.buccalPocketDepthMm < BUCCAL_POCKET_MIN_DEPTH_MM
+    ) {
+      return {
+        valid: false,
+        reason: `Buccal pocket depth (${meta.meshStats.buccalPocketDepthMm} mm) below required ${BUCCAL_POCKET_MIN_DEPTH_MM} mm minimum`,
+      };
+    }
+  }
+
+  if (Array.isArray(meta.partPins) && meta.partPins.length > 32) {
+    return {
+      valid: false,
+      reason: `Part pins count (${meta.partPins.length}) exceeds maximum of 32`,
+    };
   }
 
   if (!meta.skinning || typeof meta.skinning !== 'object') {
@@ -227,13 +259,13 @@ export function validateCleftSeparationMm(cleftMm: number, minMm = 3.0): Validat
 
 /**
  * Validates budget circuit breaker for serverless GPU jobs.
- * Warn at warnTl (default: 736 TL, 80%), hard-stop at capTl (default: 920 TL, 100%).
+ * Warn at warnTl (default: 2080 TL, 80%), hard-stop at capTl (default: 2601 TL, 100%).
  */
 export function validateBudgetCircuitBreaker(
   currentSpendTl: number,
   nextJobCostTl = 0.35,
-  capTl = 920,
-  warnTl = 736
+  capTl = RIG_GPU_BUDGET_CAP_TL,
+  warnTl = RIG_GPU_BUDGET_WARN_TL
 ): BudgetValidationResult {
   const spent = Number.isFinite(currentSpendTl) ? Math.max(0, currentSpendTl) : 0;
   const cost = Number.isFinite(nextJobCostTl) ? Math.max(0, nextJobCostTl) : 0.35;

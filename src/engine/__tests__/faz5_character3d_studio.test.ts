@@ -198,8 +198,6 @@ const FAZ5_I18N_KEYS: readonly TranslationKey[] = [
   'rig3dStudioTitle',
   'rig3dStudioSub',
   'rig3dBetaBadge',
-  'rig3dSwitchTo3d',
-  'rig3dSwitchTo25d',
   'rig3dLoadSampleBtn',
   'rig3dUploadGlbBtn',
   'rig3dSubmitJobBtn',
@@ -836,21 +834,21 @@ describe('Faz 5: Character 3D Studio, Edge API Client & Strangler Fig Integratio
   // 3. STRANGLER FIG ROUTING, STORE & PROJECT SCHEMA VALIDATION
   // ==========================================================================
   describe('3. Strangler Fig Routing, Lazy Loaders & projectSchemaValidator', () => {
-    it('keeps DEFAULT_FEATURE_FLAGS.USE_3D_RIG === false and gates loadCharacter3DRuntime()', async () => {
-      expect(DEFAULT_FEATURE_FLAGS.USE_3D_RIG).toBe(false);
-      expect(is3dRigEnabled()).toBe(false);
+    it('enables DEFAULT_FEATURE_FLAGS.USE_3D_RIG === true in Phase 6 and respects kill-switch on loadCharacter3DRuntime()', async () => {
+      expect(DEFAULT_FEATURE_FLAGS.USE_3D_RIG).toBe(true);
+      expect(is3dRigEnabled()).toBe(true);
       expect(typeof studioModuleLoaders.character3d).toBe('function');
 
-      const disabled = await loadCharacter3DRuntime({ headlessFallback: true });
-      expect(disabled).toBeNull();
-
-      setFeatureFlagOverride({ USE_3D_RIG: true });
       const enabled = await loadCharacter3DRuntime({ headlessFallback: true });
       expect(enabled).toBeInstanceOf(ThreeCharacter3DRuntime);
       enabled?.dispose();
+
+      setFeatureFlagOverride({ USE_3D_RIG: false });
+      const disabled = await loadCharacter3DRuntime({ headlessFallback: true });
+      expect(disabled).toBeNull();
     });
 
-    it('routes App.tsx to PuppetStudio + canary switch when USE_3D_RIG === false, and Character3DStudio when USE_3D_RIG === true or ?rig3d=1', () => {
+    it('routes App.tsx directly to Character3DStudio with zero PuppetStudio or canary remnants', () => {
       const initSnapshot = useStudioStore.getInitialState();
       const origInit = {
         ready: initSnapshot.ready,
@@ -869,33 +867,18 @@ describe('Faz 5: Character 3D Studio, Edge API Client & Strangler Fig Integratio
           locale: 'en',
         });
 
-        // Default USE_3D_RIG === false -> renders PuppetStudio branch with canary switch button
-        const html25d = renderToStaticMarkup(createElement(App));
-        expect(html25d).toContain('data-testid="canary-switch-to-3d"');
-        expect(html25d).toContain(translate('en', 'rig3dSwitchTo3d'));
-
-        // Explicit ?rig3d=1 -> activates Character3DStudio branch (no canary switch-to-3d button)
-        Object.defineProperty(globalThis, 'window', {
-          configurable: true,
-          writable: true,
-          value: {
-            location: { search: '?rig3d=1&mode=puppet', pathname: '/', hash: '' },
-            history: { replaceState: () => {} },
-            addEventListener: () => {},
-            removeEventListener: () => {},
-          },
-        });
-        const html3dQuery = renderToStaticMarkup(createElement(App));
-        expect(html3dQuery).not.toContain('data-testid="canary-switch-to-3d"');
+        const html3d = renderToStaticMarkup(createElement(App));
+        expect(html3d).not.toContain('data-testid="canary-switch-to-3d"');
+        expect(html3d).not.toContain('data-testid="rig3d-switch-25d"');
         expect(is3dRigEnabled()).toBe(true);
       } finally {
         Object.assign(initSnapshot, origInit);
       }
 
       const appSrc = readSrc('App.tsx');
-      expect(appSrc).toContain("sp.get('rig3d') === '1'");
-      expect(appSrc).toContain('<PuppetStudio />');
-      expect(appSrc).toContain('<Character3DStudio onSwitchTo25d={handleSwitchTo25dRig} />');
+      expect(appSrc).not.toContain('<PuppetStudio');
+      expect(appSrc).not.toContain('canary-switch-to-3d');
+      expect(appSrc).toContain('<Character3DStudio />');
     });
 
     it('preserves & sanitizes character3dModels in sanitizeAndNormalizeProject() and upserts in store', () => {
@@ -985,9 +968,7 @@ describe('Faz 5: Character 3D Studio, Edge API Client & Strangler Fig Integratio
   describe('4. Character3DStudio, CharacterMasterModal Audit3D, FilmDirectorStudio & i18n', () => {
     it('renders Character3DStudio with 360 orbit controls, pass toggles, kinematics sliders & Budget HUD', () => {
       useStudioStore.setState({ locale: 'en' });
-      const html = renderToStaticMarkup(
-        createElement(Character3DStudio, { onSwitchTo25d: () => {} })
-      );
+      const html = renderToStaticMarkup(createElement(Character3DStudio));
 
       expect(html).toContain('data-testid="character3d-canvas-stage"');
       expect(html).toContain('data-testid="rig3d-yaw-slider"');
@@ -1005,7 +986,7 @@ describe('Faz 5: Character 3D Studio, Edge API Client & Strangler Fig Integratio
       expect(html).toContain('84 MB');
       expect(html).toContain('/ 15');
       expect(html).toContain('FPS');
-      expect(html).toContain('data-testid="rig3d-switch-25d"');
+      expect(html).not.toContain('data-testid="rig3d-switch-25d"');
     });
 
     it('activates graceful 429 fallback notice in Character3DStudio when submitRigJob returns 429', async () => {
@@ -1087,7 +1068,7 @@ describe('Faz 5: Character 3D Studio, Edge API Client & Strangler Fig Integratio
       const { default: MockedStudio } = await import('../../components/rig/Character3DStudio');
       const renderTree = () => {
         stateIdx = 0;
-        return MockedStudio({ onSwitchTo25d: () => {} });
+        return MockedStudio({});
       };
 
       const findTestIdElement = (

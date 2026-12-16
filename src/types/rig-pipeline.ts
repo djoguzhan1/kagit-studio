@@ -49,6 +49,14 @@ export interface RigStatusResponse {
   budgetStatus: GpuBudgetStatus;
   error?: string;
   code?: string;
+  // v2 pipeline telemetry
+  route?: import('./rig3d').RigRoute;
+  assistMode?: import('./rig3d').RigAssistMode;
+  uploadMode?: import('./rig3d').RigUploadMode;
+  pendingAssets?: string[];
+  gateReport?: import('./rig3d').RigGateReport3D;
+  actualGpuCostUsd?: number;
+  actualCpuCostUsd?: number;
 }
 
 export interface RigWebhookPayload {
@@ -64,5 +72,9 @@ export interface RigWebhookPayload {
   qualityVerification?: RigQualityVerification;
   gpuCostUsd?: number;
   gpuCostTry?: number;
+  actualGpuCostUsd?: number;
+  actualCpuCostUsd?: number;
+  route?: import('./rig3d').RigRoute;
+  gateReport?: import('./rig3d').RigGateReport3D;
   error?: string;
 }

@@ -299,12 +299,12 @@ async function run() {
           ok: true,
           budget: {
             spentTry: 120,
-            spentUsd: 3.24,
-            warningLimitTry: 736,
-            hardCapLimitTry: 920,
-            warningLimitUsd: 20,
-            hardCapLimitUsd: 25,
-            conversionRate: 36.8,
+            spentUsd: 2.34,
+            warningLimitTry: 2080,
+            hardCapLimitTry: 2601,
+            warningLimitUsd: 40.63,
+            hardCapLimitUsd: 50.80,
+            conversionRate: 51.20,
             warning: false,
             hardCapped: false,
           },
@@ -362,6 +362,71 @@ async function run() {
     const hudStatusText = ((await page.getByTestId('rig3d-hud-status').textContent()) ?? '').trim();
     console.log(`[Faz5-PW] HUD Budget Status: "${hudStatusText}"`);
 
+    // Measure WebGL2 UNMASKED_RENDERER_WEBGL, rAF frame cadence, and JS CPU tick timing (G7 / G9-7)
+    const perfProbe = await page.evaluate(async () => {
+      let renderer = 'unknown';
+      try {
+        const probeCanvas = document.createElement('canvas');
+        const gl = probeCanvas.getContext('webgl2') || probeCanvas.getContext('webgl');
+        if (gl) {
+          const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+          renderer = dbg
+            ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '')
+            : String(gl.getParameter(gl.RENDERER) || '');
+        }
+      } catch {
+        renderer = 'unavailable';
+      }
+
+      const frameDeltas = [];
+      const jsTickSamples = [];
+      await new Promise((resolve) => {
+        let lastTs = performance.now();
+        let count = 0;
+        const tick = (now) => {
+          const tStart = performance.now();
+          const dt = now - lastTs;
+          lastTs = now;
+          if (count > 0 && dt > 0 && dt < 2000) {
+            frameDeltas.push(dt);
+          }
+          // Measure synchronous JS HUD/DOM read overhead as proxy for JS tick
+          void document.querySelector('[data-testid="rig3d-hud"]')?.textContent;
+          jsTickSamples.push(performance.now() - tStart);
+          count++;
+          if (count >= 16) resolve();
+          else requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+
+      const median = (arr) => {
+        if (!arr.length) return 0;
+        const sorted = [...arr].sort((a, b) => a - b);
+        return sorted[Math.floor(sorted.length / 2)];
+      };
+      return {
+        renderer,
+        isSoftwareRenderer: /swiftshader|llvmpipe|software|mesa/i.test(renderer),
+        medianFrameMs: Number(median(frameDeltas).toFixed(2)),
+        jsCpuTickMs: Number(median(jsTickSamples).toFixed(3)),
+      };
+    });
+    console.log(
+      `[Faz5-PW] Perf Probe: renderer="${perfProbe.renderer}", software=${perfProbe.isSoftwareRenderer}, medianFrameMs=${perfProbe.medianFrameMs}, jsCpuTickMs=${perfProbe.jsCpuTickMs}`
+    );
+    if (perfProbe.isSoftwareRenderer) {
+      if (perfProbe.jsCpuTickMs > 6.0 || perfProbe.medianFrameMs > 180.0) {
+        throw new Error(
+          `SwiftShader CI perf budget exceeded: jsCpuTickMs=${perfProbe.jsCpuTickMs} (<=6.0), medianFrameMs=${perfProbe.medianFrameMs} (<=180)`
+        );
+      }
+    } else if (perfProbe.medianFrameMs > 16.67) {
+      throw new Error(
+        `Hardware GPU FPS budget failed: medianFrameMs=${perfProbe.medianFrameMs} (>16.67 ms / <60 FPS)`
+      );
+    }
+
     // Helper to capture both full stage/page proof AND canvas-only buffer for entropy/diff checks
     const captureStep = async (fileName, { minLitCel = 500, minShadedCel = 1000 } = {}) => {
       await waitRafFrames(page, 4);
@@ -415,25 +480,62 @@ async function run() {
       );
     }
 
-    // Shot 5: FilmDirectorStudio 3D Actor Bridge
+    // Shot 5: FilmDirectorStudio Unified 3D+2D Canvas Compositor Bridge
     await page.goto(`${BASE_URL}/?rig3d=1&mode=film`, { waitUntil: 'networkidle' });
     const filmToggle = page.getByTestId('film-3d-actor-toggle');
     await filmToggle.waitFor({ state: 'visible', timeout: 15_000 });
     const filmOverlay = page.getByTestId('film-3d-actor-overlay');
-    const filmOverlayCanvas = filmOverlay.locator('canvas');
-    await filmOverlayCanvas.waitFor({ state: 'visible', timeout: 15_000 });
+    await filmOverlay.waitFor({ state: 'attached', timeout: 15_000 });
+    const stageCanvas = page.locator('[data-testid="film-3d-actor-overlay"]').locator('..').locator('canvas').first();
+    await stageCanvas.waitFor({ state: 'visible', timeout: 15_000 });
     await waitRafFrames(page, 6);
 
-    const filmCanvasPng = await filmOverlayCanvas.screenshot({ type: 'png' });
+    const get2dStagePngBase64 = () =>
+      page.evaluate(() => {
+        const overlay = document.querySelector('[data-testid="film-3d-actor-overlay"]');
+        const stage2d = overlay?.parentElement?.querySelector('canvas');
+        if (!stage2d) return null;
+        return stage2d.toDataURL('image/png').split(',')[1] ?? null;
+      });
+
+    const stage2dOnB64 = await get2dStagePngBase64();
+    if (!stage2dOnB64) {
+      throw new Error('Could not locate unified 3D+2D stage canvas in FilmDirectorStudio');
+    }
+    const filmCanvasPng = Buffer.from(stage2dOnB64, 'base64');
     const filmStats = await analyzeCanvasScreenshotPng(page, filmCanvasPng);
     if (filmStats.stdDevLum < 3 || filmStats.uniqueColorBuckets < 4) {
-      throw new Error(`Film 3D overlay canvas appears blank: ${JSON.stringify(filmStats)}`);
+      throw new Error(`Unified Film 3D+2D stage canvas appears blank: ${JSON.stringify(filmStats)}`);
     }
+
+    // Verify 0 2.5D Baron overlap on the unified stage canvas when 3D actor is active:
+    // Toggling 3D actor OFF switches to 2.5D Baron on the same unified canvas, producing a visible pixel diff.
+    await filmToggle.click(); // Turn 3D actor OFF -> 2.5D Baron renders on unified canvas
+    await waitRafFrames(page, 6);
+    const stage2dOffB64 = await get2dStagePngBase64();
+    if (!stage2dOffB64) {
+      throw new Error('Could not locate unified stage canvas after toggling 3D actor OFF');
+    }
+    const overlapDiffRatio = await compareCanvasPngDiffRatio(
+      page,
+      Buffer.from(stage2dOnB64, 'base64'),
+      Buffer.from(stage2dOffB64, 'base64')
+    );
+    console.log(
+      `[Faz5-PW] Film unified stage canvas diff (3D actor ON vs 2.5D Baron OFF): ${overlapDiffRatio}`
+    );
+    if (overlapDiffRatio < 0.005) {
+      throw new Error(
+        `Expected unified stage canvas to switch cleanly between 3D actor and 2.5D Baron (diffRatio=${overlapDiffRatio})`
+      );
+    }
+    await filmToggle.click(); // Restore 3D actor ON
+    await waitRafFrames(page, 6);
 
     const shot5Path = path.join(PROOF_DIR, '05_rig3d_modal_or_film_bridge.png');
     await page.screenshot({ path: shot5Path, fullPage: false });
     console.log(
-      `[Faz5-PW] Saved 05_rig3d_modal_or_film_bridge.png | overlayCanvas=${filmStats.width}x${filmStats.height}, stdDevLum=${filmStats.stdDevLum}, buckets=${filmStats.uniqueColorBuckets}, litCelPixels=${filmStats.litCelPixels}`
+      `[Faz5-PW] Saved 05_rig3d_modal_or_film_bridge.png | stageCanvas=${filmStats.width}x${filmStats.height}, stdDevLum=${filmStats.stdDevLum}, buckets=${filmStats.uniqueColorBuckets}, litCelPixels=${filmStats.litCelPixels}`
     );
 
     // 6. Verify CharacterMasterModal 'audit3d' tab lit Cel canvas & repeated audit runs with 0 context-loss warnings
@@ -477,7 +579,12 @@ async function run() {
       await waitRafFrames(page, 3);
     }
 
-    if (pageErrors.length > 0 || consoleErrors.length > 0 || contextWarnings.length > 0) {
+    if (
+      failedRequests.length > 0 ||
+      pageErrors.length > 0 ||
+      consoleErrors.length > 0 ||
+      contextWarnings.length > 0
+    ) {
       throw new Error(
         `Runtime errors detected! failedRequests=${JSON.stringify(failedRequests)}, pageErrors=${JSON.stringify(pageErrors)}, consoleErrors=${JSON.stringify(consoleErrors)}, contextWarnings=${JSON.stringify(contextWarnings)}`
       );

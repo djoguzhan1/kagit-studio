@@ -172,6 +172,12 @@ import {
   packTransitionUniforms,
   renderCameraTransitionCanvas2D,
 } from './cinemaCameraPhysics';
+import {
+  compositeAdditiveHalSprite,
+  compositePremultipliedActor,
+  compositePremultipliedCastShadow,
+  compositePremultipliedPuddleReflection,
+} from './frameComposite';
 
 export { blendCrossShotContinuityInPlace } from './timingRhythmEngine';
 
@@ -2108,6 +2114,35 @@ function resolveCustomMouthMap(
   return anyLoaded ? out : undefined;
 }
 
+function parseColorCssToRgb01(color: string): [number, number, number] {
+  const s = (color || '').trim();
+  const rgbMatch = s.match(
+    /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i
+  );
+  if (rgbMatch) {
+    return [
+      Math.max(0, Math.min(1, Number(rgbMatch[1]) / 255)),
+      Math.max(0, Math.min(1, Number(rgbMatch[2]) / 255)),
+      Math.max(0, Math.min(1, Number(rgbMatch[3]) / 255)),
+    ];
+  }
+  const clean = s.startsWith('#') ? s.slice(1) : s;
+  const full =
+    clean.length === 3 || clean.length === 4
+      ? clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2]
+      : clean.length === 6 || clean.length === 8
+        ? clean.slice(0, 6)
+        : '';
+  if (full.length === 6 && /^[0-9a-fA-F]{6}$/.test(full)) {
+    return [
+      parseInt(full.slice(0, 2), 16) / 255,
+      parseInt(full.slice(2, 4), 16) / 255,
+      parseInt(full.slice(4, 6), 16) / 255,
+    ];
+  }
+  return [1, 0.92, 0.78];
+}
+
 function hexToRgba(color: string, alpha: number): string {
   const a = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
   const s = (color || '').trim();
@@ -2622,7 +2657,7 @@ function drawDeterministicFootstepEffects(
  * - 1:1 square & 9:16 vertical Reels/TikTok (`width < height`): balanced by aspect ratio so actor
  *   fits comfortably inside vertical frames without crowding edges.
  */
-function computeAspectBalancedActorNormH(
+export function computeAspectBalancedActorNormH(
   width: number,
   height: number,
   depthScale: number,
@@ -6706,6 +6741,31 @@ function drawWeatherParticles(
   ctx.restore();
 }
 
+export interface PracticalSceneLight3D {
+  x: number;
+  y: number;
+  color: string;
+  radius: number;
+  intensity: number; // normalized 0..1
+  kind: 'lantern' | 'glowing-letter' | 'lightning' | 'world';
+  rgb: [number, number, number]; // normalized 0..1
+}
+
+export interface RenderActor3DFrameParams {
+  width: number;
+  height: number;
+  cam: FilmCameraState;
+  pose: CharacterPose25D;
+  shot: FilmShot;
+  world: FilmWorldConfig;
+  localSec: number;
+  lightningFlash: number;
+  practicalLights: PracticalSceneLight3D[];
+  footScreen: { x: number; y: number };
+  actorHeightPx: number;
+  advanceRuntime: boolean;
+}
+
 export interface Render25DFrameOptions {
   actorSource: HTMLCanvasElement | ImageBitmap;
   extraActorSources?: Map<string, HTMLCanvasElement | ImageBitmap>;
@@ -6729,6 +6789,15 @@ export interface Render25DFrameOptions {
   sceneBoundaryState?: SceneBoundaryState | null;
   styleDnaWorldMode?: StyleDnaWorldMode;
   vramGovernor?: WorldVramGovernor;
+  suppress25dActor?: boolean;
+  /** Optional pre-rendered offscreen WebGL2 3D actor canvas (PMA, W x H) */
+  actor3dCanvas?: HTMLCanvasElement | null;
+  /** Optional dynamic offscreen 3D actor render callback invoked inside Z4 compositing */
+  renderActor3dFrame?: (params: RenderActor3DFrameParams) => HTMLCanvasElement | null;
+  /** Cached outgoing shot 3D actor frame used during 0.45 s shot transitions (`S3-02`) */
+  prevTransitionActorCanvas?: HTMLCanvasElement | null;
+  /** Marks the outgoing shot pass of a transition so the live 3D runtime advances strictly once/frame */
+  isTransitionPrevPass?: boolean;
 }
 
 /** Returns backward-compatible normalized cast list (1..6 actors, lead actor always index 0). */
@@ -7129,6 +7198,10 @@ export interface FilmCameraState {
   camZoom: number;
   tiltRad: number;
   dofStrength: number;
+  shakeX?: number;
+  shakeY?: number;
+  shakeNormX?: number;
+  shakeNormY?: number;
 }
 
 const ACTOR_PARALLAX_FACTOR = 0.96;
@@ -7153,6 +7226,19 @@ export function computeFilmCameraState(
 
   const breathX = Math.sin(localSec * 1.7) * 0.004 * shot.camera.handheld;
   const breathY = Math.cos(localSec * 1.3) * 0.004 * shot.camera.handheld;
+  let impactShakeX = 0;
+  let impactShakeY = 0;
+  if (shot.lightningAtSec !== null && Math.abs(localSec - shot.lightningAtSec) < 0.24) {
+    const dtShake = localSec - shot.lightningAtSec;
+    if (dtShake >= 0) {
+      const decay = Math.exp(-dtShake * 16);
+      impactShakeX = Math.sin(dtShake * 85) * 0.0065 * decay;
+      impactShakeY = Math.cos(dtShake * 97) * 0.0055 * decay;
+    }
+  }
+  const shakeNormX = breathX + impactShakeX;
+  const shakeNormY = breathY + impactShakeY;
+
   const baseCamX = shot.camera.fromX + (shot.camera.toX - shot.camera.fromX) * camT;
   const baseCamY = shot.camera.fromY + (shot.camera.toY - shot.camera.fromY) * camT;
   const effFraming = resolveEffectiveShotFraming(shot);
@@ -7186,8 +7272,8 @@ export function computeFilmCameraState(
   const targetCamX = (pose.groundX - 0.5) / ACTOR_PARALLAX_FACTOR;
   const targetCamY = (headCenterY - 0.5 - (desiredHeadScreenY - 0.5) / camZoom) / actorParallaxY;
 
-  const rawCamX = baseCamX * (1 - followWeightX) + targetCamX * followWeightX + breathX;
-  const rawCamY = baseCamY * (1 - followWeightY) + targetCamY * followWeightY + breathY;
+  const rawCamX = baseCamX * (1 - followWeightX) + targetCamX * followWeightX + shakeNormX;
+  const rawCamY = baseCamY * (1 - followWeightY) + targetCamY * followWeightY + shakeNormY;
 
   const maxPanX = Math.min(
     0.46,
@@ -7204,6 +7290,10 @@ export function computeFilmCameraState(
       0,
       Math.min(1, shotSizeForcedCloseup ? Math.max(0.72, shot.camera.dofStrength ?? 0) : shot.camera.dofStrength ?? 0)
     ),
+    shakeX: shakeNormX * width,
+    shakeY: shakeNormY * height,
+    shakeNormX,
+    shakeNormY,
   };
 }
 
@@ -7836,24 +7926,21 @@ export function applyCinemaLookPostProcess(
   void getCachedCinemaLookOverlay;
   void getCachedCtxGradient;
 
-  // 1. Dynamic scene light halation accent (fast flat concentric circles, 0 radial gradient shader stall!)
+  // 1. Dynamic scene light halation accent (additive `halSprite` compositing, zero getImageData stall!)
   if (lightSources && lightSources.length > 0 && hasRichCanvas) {
-    const prevAlpha = ctx.globalAlpha;
     const is35mm = look === 'cinema-35mm' || look === 'vintage-ink';
     const halSprite = getSoftRadialSpriteCanvas(
       is35mm ? 'rgba(255, 130, 70, 0.34)' : 'rgba(200, 228, 255, 0.26)',
       is35mm ? 'rgba(255, 110, 54, 0.10)' : 'rgba(180, 215, 255, 0.08)'
     );
-    ctx.globalCompositeOperation = 'source-over';
-    for (const ls of lightSources) {
-      const r = Math.min(180, Math.max(24, ls.radius * 0.42));
-      if (ls.x + r < 0 || ls.x - r > width || ls.y + r < 0 || ls.y - r > height) continue;
-      if (halSprite) {
-        ctx.globalAlpha = prevAlpha * (is35mm ? 0.32 : 0.24);
-        ctx.drawImage(halSprite, Math.round(ls.x - r), Math.round(ls.y - r), Math.round(r * 2), Math.round(r * 2));
+    const halAlpha = is35mm ? 0.30 : 0.22;
+    if (halSprite) {
+      for (const ls of lightSources) {
+        const r = Math.min(180, Math.max(24, ls.radius * 0.42));
+        if (ls.x + r < 0 || ls.x - r > width || ls.y + r < 0 || ls.y - r > height) continue;
+        compositeAdditiveHalSprite(ctx, halSprite, ls.x, ls.y, r, halAlpha);
       }
     }
-    ctx.globalAlpha = prevAlpha;
   }
 
   const effGrain =
@@ -8981,7 +9068,7 @@ export function render25DFilmFrame(
   }
 
   let webglSceneGraphRendered = false;
-  if (useSceneGraphMode && opts.webglSceneGraph) {
+  if (!opts.suppress25dActor && useSceneGraphMode && opts.webglSceneGraph) {
     const glCtx = opts.gl ?? getWebGL2MasterRenderTargets()?.gl ?? null;
     if (glCtx) {
       const leadGpu = gpuActorDraws[0] ?? null;
@@ -9063,6 +9150,7 @@ export function render25DFilmFrame(
       : preparedActors;
 
   if (!webglSceneGraphRendered) {
+  if (!opts.suppress25dActor) {
   for (let i = 0; i < primaryActorPasses.length; i++) {
     drawActorPass1Reflection(ctx, primaryActorPasses[i], rawWorld, localSec);
   }
@@ -9077,6 +9165,7 @@ export function render25DFilmFrame(
         ? { camZoom, pActor, width, height, baseTransform }
         : undefined;
     drawActorPass2GroundShadows(ctx, it, rawWorld, localSec, screenTransform);
+  }
   }
 
   const drawPreparedActorPass3 = (item: Prepared25DActorPassData, suppressSmear: boolean) => {
@@ -9167,7 +9256,7 @@ export function render25DFilmFrame(
             isRainy: rawWorld.weather === 'rain' || effSetId === 'rainy-alley',
           });
         }
-      } else {
+      } else if (!opts.suppress25dActor) {
         const item = passByBucketKey.get(b.bucketKey);
         if (item) {
           const isArmSlice = b.role === 'arm_back' || b.role === 'arm_front';
@@ -9175,11 +9264,145 @@ export function render25DFilmFrame(
         }
       }
     }
-  } else {
+  } else if (!opts.suppress25dActor) {
     for (let i = 0; i < preparedActors.length; i++) {
       drawPreparedActorPass3(preparedActors[i], false);
     }
   }
+  }
+
+  // Unified Offscreen 3D Actor Composite Slot (S3-01, S3-02, S3-03)
+  // Renders 0.5x sole-locked puddle reflection + cast ground shadow + PMA 3D actor canvas
+  // cleanly inside Z4 so Z5 foreground occluders, weather, LUT, letterbox & subtitles layer on top!
+  const has3dCompositeSlot = Boolean(
+    opts.actor3dCanvas || opts.renderActor3dFrame || (opts.isTransitionPrevPass && opts.prevTransitionActorCanvas)
+  );
+  if (has3dCompositeSlot) {
+    const footScreen = projectWorldToScreen(pose.groundX, pose.groundY, cam, width, height);
+    const actorScale = Math.max(0.65, Math.min(1.5, graph.actor.scale ?? 1));
+    const actorNormH = computeAspectBalancedActorNormH(width, height, pose.depthScale, actorScale);
+    const actorHeightPx = Math.max(32, height * actorNormH * camZoom);
+
+    const practicalLights: PracticalSceneLight3D[] = [];
+    for (let wi = 0; wi < worldLights.length; wi++) {
+      const wl = worldLights[wi];
+      practicalLights.push({
+        x: wl.x / Math.max(1, width),
+        y: wl.y / Math.max(1, height),
+        color: wl.color,
+        radius: wl.radius,
+        intensity: 0.65,
+        kind: 'world',
+        rgb: parseColorCssToRgb01(wl.color),
+      });
+    }
+    if (shot.prop === 'lantern') {
+      const flick = 0.85 + Math.sin(localSec * 13.7) * 0.10;
+      practicalLights.unshift({
+        x: pose.groundX + pose.facing * 0.05,
+        y: Math.max(0.1, pose.groundY - actorNormH * 0.45),
+        color: '#FFCA66',
+        radius: actorHeightPx * 0.9,
+        intensity: Math.min(1, Math.max(0, flick)),
+        kind: 'lantern',
+        rgb: [1.0, 0.79, 0.40],
+      });
+    } else if (shot.prop === 'glowing-letter') {
+      const pulse = 0.68 + Math.sin(localSec * 4.5) * 0.12;
+      practicalLights.unshift({
+        x: pose.groundX + pose.facing * 0.04,
+        y: Math.max(0.1, pose.groundY - actorNormH * 0.42),
+        color: '#FFE08A',
+        radius: actorHeightPx * 0.65,
+        intensity: Math.min(1, Math.max(0, pulse)),
+        kind: 'glowing-letter',
+        rgb: [1.0, 0.88, 0.54],
+      });
+    }
+    if (lightningFlash > 0.04) {
+      practicalLights.unshift({
+        x: 0.5,
+        y: 0.12,
+        color: '#D8ECFF',
+        radius: Math.max(width, height),
+        intensity: Math.min(1, Math.max(0, lightningFlash)),
+        kind: 'lightning',
+        rgb: [0.85, 0.93, 1.0],
+      });
+    }
+
+    let resolvedActor3dCanvas: HTMLCanvasElement | null = null;
+    if (opts.isTransitionPrevPass) {
+      resolvedActor3dCanvas = opts.prevTransitionActorCanvas ?? null;
+    } else if (opts.renderActor3dFrame) {
+      resolvedActor3dCanvas = opts.renderActor3dFrame({
+        width,
+        height,
+        cam,
+        pose,
+        shot,
+        world: rawWorld,
+        localSec,
+        lightningFlash,
+        practicalLights,
+        footScreen,
+        actorHeightPx,
+        advanceRuntime: true,
+      });
+    } else {
+      resolvedActor3dCanvas = opts.actor3dCanvas ?? null;
+    }
+
+    if (resolvedActor3dCanvas && resolvedActor3dCanvas.width > 0 && resolvedActor3dCanvas.height > 0) {
+      ctx.save();
+      if (baseTransform) {
+        ctx.setTransform(
+          baseTransform.a ?? 1,
+          baseTransform.b ?? 0,
+          baseTransform.c ?? 0,
+          baseTransform.d ?? 1,
+          baseTransform.e ?? 0,
+          baseTransform.f ?? 0
+        );
+      } else {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+      }
+
+      const probeWorld: FilmWorldConfig =
+        rawWorld.setId === 'custom' ? { ...rawWorld, setId: effSetId } : rawWorld;
+      const inPuddle = isPointInPuddleMask(pose.groundX, pose.groundY, probeWorld);
+      const surface = resolveGroundSurfaceAt(pose.groundX, pose.groundY, probeWorld);
+      if (
+        (inPuddle && surface === 'puddle') ||
+        (surface === 'wood-stage' && effSetId === 'concert-stage')
+      ) {
+        compositePremultipliedPuddleReflection(ctx, resolvedActor3dCanvas, {
+          footX: footScreen.x,
+          footY: footScreen.y,
+          actorHeightPx,
+          stageWidth: width,
+          stageHeight: height,
+          timeSec: localSec,
+          opacity: effSetId === 'rainy-alley' ? 0.24 : 0.14,
+          verticalScale: 0.5,
+          scratchCanvas:
+            typeof document !== 'undefined'
+              ? getScratchCanvas('actor3d-refl', width, Math.max(64, Math.round(actorHeightPx * 0.65)))
+              : null,
+        });
+      }
+
+      compositePremultipliedCastShadow(ctx, {
+        footX: footScreen.x,
+        footY: footScreen.y,
+        actorHeightPx,
+        lightAngleDeg: rawWorld.lightAngleDeg,
+        verticalLiftNorm: pose.verticalLiftNorm,
+      });
+
+      compositePremultipliedActor(ctx, resolvedActor3dCanvas, 0, 0, width, height);
+      ctx.restore();
+    }
   }
   ctx.restore();
 
@@ -9478,6 +9701,30 @@ export function getActiveFilmTransitionUniforms(
   return packTransitionUniforms(evaluateCameraTransition(kind, progress), out);
 }
 
+let _prevTransitionActorShotIdx = -1;
+let _prevTransitionActorWidth = 0;
+let _prevTransitionActorHeight = 0;
+
+function snapshotActor3dForTransition(
+  src: HTMLCanvasElement | null,
+  shotIndex: number,
+  width: number,
+  height: number
+): void {
+  if (!src || src.width <= 0 || src.height <= 0 || typeof document === 'undefined') return;
+  const snap = getScratchCanvas('transition-actor3d-prev', width, height);
+  const sctx = snap.getContext('2d');
+  if (!sctx) return;
+  sctx.save();
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  sctx.clearRect(0, 0, width, height);
+  sctx.drawImage(src, 0, 0, width, height);
+  sctx.restore();
+  _prevTransitionActorShotIdx = shotIndex;
+  _prevTransitionActorWidth = width;
+  _prevTransitionActorHeight = height;
+}
+
 export function render25DFilmFrameAtGlobalTime(
   ctx: CanvasRenderingContext2D,
   graph: FilmProjectGraph,
@@ -9519,7 +9766,21 @@ export function render25DFilmFrameAtGlobalTime(
   }
 
   if (!shouldTransition) {
-    const tel = render25DFilmFrame(ctx, graph, tl.shot, tl.localSec, width, height, frameOpts);
+    const origRender3d = frameOpts.renderActor3dFrame;
+    const wrappedOpts: Render25DFrameOptions = origRender3d
+      ? {
+          ...frameOpts,
+          renderActor3dFrame: (params) => {
+            const c = origRender3d(params);
+            snapshotActor3dForTransition(c, tl.shotIndex, width, height);
+            return c;
+          },
+        }
+      : frameOpts;
+    if (!origRender3d && frameOpts.actor3dCanvas) {
+      snapshotActor3dForTransition(frameOpts.actor3dCanvas, tl.shotIndex, width, height);
+    }
+    const tel = render25DFilmFrame(ctx, graph, tl.shot, tl.localSec, width, height, wrappedOpts);
     return { ...tel, ...tl };
   }
 
@@ -9527,6 +9788,14 @@ export function render25DFilmFrameAtGlobalTime(
   const prevEndSec = Math.max(0, prevShot.durationSec - 0.04);
   const progress = Math.max(0, Math.min(1, tl.localSec / transitionDur));
   const trState = evaluateCameraTransition(transitionKind, progress);
+
+  const cachedActor3dPrev =
+    opts.prevTransitionActorCanvas ??
+    (_prevTransitionActorShotIdx === tl.shotIndex - 1 &&
+    _prevTransitionActorWidth === width &&
+    _prevTransitionActorHeight === height
+      ? getScratchCanvas('transition-actor3d-prev', width, height)
+      : null);
 
   if (typeof document !== 'undefined') {
     const prevCanvas = getScratchCanvas('transition-prev', width, height);
@@ -9538,6 +9807,8 @@ export function render25DFilmFrameAtGlobalTime(
       render25DFilmFrame(pctx, graph, prevShot, prevEndSec, width, height, {
         ...opts,
         showDirectorGizmos: false,
+        isTransitionPrevPass: true,
+        prevTransitionActorCanvas: cachedActor3dPrev,
       });
       cctx.clearRect(0, 0, width, height);
       const tel = render25DFilmFrame(cctx, graph, tl.shot, tl.localSec, width, height, frameOpts);

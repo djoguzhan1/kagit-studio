@@ -23,30 +23,41 @@ import {
   validateZeroTemplateMeta,
   type Character3DRuntimePort,
 } from './rig3dContracts';
+import type { FacialActing3DFrame } from './facialActing3dEngine';
 import {
   applyGroundFootLock,
   computeVolumePreservingSquashScale,
   createDualQuatPaletteTexture,
+  createSmearVelocityTexture,
   packBoneMatricesToDualQuatArrays,
   solveTwoBoneIk3D,
   updateDualQuatPaletteTexture,
+  updateSmearVelocityTexture,
   VerletRibbon3D,
+  XPBDChainBank,
   type TwoBoneIkInput,
   type TwoBoneIkResult,
   type Vec3Tuple,
+  type XPBDSecondaryChainSpec,
 } from './threeDqsSolver';
 import {
   applyCelUniformsPatch,
   createCelBodyMaterial,
+  ensureHeadFrontAttribute,
   type CelBodyShaderMaterial,
 } from './shaders/CelBodyMaterial';
 import {
   applyInvertedHullUniformsPatch,
   createInvertedHullMaterial,
+  ensureInkWeightAttribute,
   INVERTED_HULL_DEFAULTS,
   type InvertedHullShaderMaterial,
 } from './shaders/InvertedHullMaterial';
-import { SobelEdgePassController } from './shaders/SobelEdgePass';
+import {
+  estimateTextureBytes,
+  SobelEdgePassController,
+} from './shaders/SobelEdgePass';
+import { fetchGlbArrayBuffer, isCacheableGlbUrl } from './glbAssetCache';
 
 // ============================================================================
 // CONSTANTS & PUBLIC INTERFACES
@@ -110,19 +121,79 @@ export interface KinematicStepParams {
   squashSy?: number;
   minSy?: number;
   maxSy?: number;
+  groundPivot?: Vec3Tuple;
   ribbonAnchor?: Vec3Tuple;
   windAccel?: Vec3Tuple;
   boneMatrices?: readonly (ArrayLike<number> | THREE.Matrix4)[];
 }
 
+export interface CustomGltfTextures {
+  albedoTex: THREE.Texture | null;
+  inkAoTex: THREE.Texture | null;
+  materialCtrlTex: THREE.Texture | null;
+  faceAtlasTex: THREE.Texture | null;
+  materialControlMeta: Record<string, unknown> | null;
+  faceAtlasMeta: Record<string, unknown> | null;
+  faceMode?: 'real_3d' | 'artist_flat_locked' | null;
+  secondaryChains: XPBDSecondaryChainSpec[];
+}
+
+export interface Stepped24FpsClockInput {
+  tCamSec: number;
+  envelopePhase?: 1 | 2 | 3 | 4 | 5;
+  shotAction?: string;
+  viseme?: string;
+  eyeDartX?: number;
+  eyeDartY?: number;
+  headYawDeg?: number;
+  inHitStop?: boolean;
+  inSnapHold?: boolean;
+}
+
+export interface Stepped24FpsClockState {
+  tPoseSec: number;
+  prevPoseSec: number;
+  steppedFps: 12 | 24;
+  isOn1s: boolean;
+  cadenceIntervalIndex: number;
+  cacheKey: number;
+  poseAdvanced: boolean;
+  shouldComputeSmearVel: boolean;
+  eyeDartLeadX: number;
+  eyeDartLeadY: number;
+  blinkBeforeTurnWeight: number;
+}
+
+export interface ComplementaryEyeGazeResult {
+  boneYawRad: number;
+  bonePitchRad: number;
+  uvOffset: [number, number];
+  boneFraction: number;
+  uvFraction: number;
+}
+
+export interface NonOverlappingEyeLidWeights {
+  blinkEff: number;
+  wideEff: number;
+  cheekLidRaise: number;
+  lidUpperDown: number;
+}
+
 interface PassPrimitivePair {
   geometry: THREE.BufferGeometry;
   celMesh: THREE.Mesh;
-  hullMesh: THREE.Mesh;
+  hullMesh: THREE.Mesh | null;
   celMaterial: CelBodyShaderMaterial;
-  hullMaterial: InvertedHullShaderMaterial;
+  hullMaterial: InvertedHullShaderMaterial | null;
   paletteTex: THREE.Texture | null;
   skeleton: THREE.Skeleton | null;
+}
+
+interface SkeletonSmearState {
+  smearVelTex: THREE.DataTexture;
+  smearVelBuffer: Float32Array;
+  prevBonePositions: Float32Array;
+  currBonePositions: Float32Array;
 }
 
 interface CharacterAssetBundle {
@@ -136,6 +207,15 @@ interface CharacterAssetBundle {
   mixer: THREE.AnimationMixer | null;
   activeAction: THREE.AnimationAction | null;
   dualQuatPaletteTex: THREE.DataTexture | null;
+  dualQuatPaletteTexBySkeleton: Map<THREE.Skeleton, THREE.DataTexture>;
+  smearVelTex: THREE.DataTexture | null;
+  smearVelBuffer: Float32Array;
+  smearBySkeleton: Map<THREE.Skeleton, SkeletonSmearState>;
+  xpbdBank: XPBDChainBank;
+  arcRibbonMesh: THREE.Mesh | null;
+  arcRibbonGeom: THREE.BufferGeometry | null;
+  arcRibbonMaterial: THREE.MeshBasicMaterial | null;
+  customTextures: CustomGltfTextures;
   vertexCount: number;
   boneCount: number;
   morphTargetCount: number;
@@ -422,6 +502,518 @@ function syncMeshMorphTargetsFromSource(targetMesh: THREE.Mesh, sourceMesh: THRE
   }
 }
 
+export interface ParsedIrisSpec {
+  irisRadiusXY: [number, number];
+  pupilRadiusXY: [number, number] | null;
+  eyeAspectRatio: number;
+  eyeDepthRatio: number;
+  pupilAspect: number;
+  irisColor: [number, number, number] | null;
+  limbusColor: [number, number, number] | null;
+}
+
+function srgbChannelToLinear(c: number): number {
+  const s = clamp(c, 0, 1);
+  return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+}
+
+export function parseHexToLinearRgb(hex: unknown): [number, number, number] | null {
+  if (typeof hex !== 'string') return null;
+  const clean = hex.trim().replace(/^#/, '');
+  let rByte: number;
+  let gByte: number;
+  let bByte: number;
+  if (clean.length === 3) {
+    rByte = parseInt(clean[0] + clean[0], 16);
+    gByte = parseInt(clean[1] + clean[1], 16);
+    bByte = parseInt(clean[2] + clean[2], 16);
+  } else if (clean.length === 6 || clean.length === 8) {
+    rByte = parseInt(clean.slice(0, 2), 16);
+    gByte = parseInt(clean.slice(2, 4), 16);
+    bByte = parseInt(clean.slice(4, 6), 16);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(rByte) || !Number.isFinite(gByte) || !Number.isFinite(bByte)) {
+    return null;
+  }
+  return [
+    srgbChannelToLinear(rByte / 255),
+    srgbChannelToLinear(gByte / 255),
+    srgbChannelToLinear(bByte / 255),
+  ];
+}
+
+export function parseIrisSpecMetadata(raw: unknown): ParsedIrisSpec {
+  const spec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+
+  const parsePair = (val: unknown): [number, number] | null => {
+    if (!Array.isArray(val) || val.length < 2) return null;
+    const x = Number(val[0]);
+    const y = Number(val[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x <= 0 || y <= 0) return null;
+    return [x, y];
+  };
+
+  const pupilRadiusXY = parsePair(spec.pupilRadiusXY);
+  const explicitIrisRadius = parsePair(spec.irisRadiusXY);
+  const irisRadiusXY: [number, number] =
+    explicitIrisRadius ??
+    (pupilRadiusXY
+      ? [clamp(pupilRadiusXY[0] * 2.2, 0.16, 0.48), clamp(pupilRadiusXY[1] * 2.2, 0.16, 0.48)]
+      : [0.36, 0.36]);
+
+  const rawAspect = Number(spec.eyeAspectRatio ?? spec.aspectRatio);
+  const eyeAspectRatio =
+    Number.isFinite(rawAspect) && rawAspect > 0
+      ? rawAspect
+      : explicitIrisRadius
+        ? explicitIrisRadius[1] / Math.max(1e-4, explicitIrisRadius[0])
+        : 1.0;
+
+  const rawDepth = Number(spec.eyeDepthRatio);
+  const eyeDepthRatio = Number.isFinite(rawDepth) && rawDepth > 0 ? rawDepth : 1.0;
+
+  const rawPupilAspect = Number(spec.pupilAspect);
+  const pupilAspect =
+    Number.isFinite(rawPupilAspect) && rawPupilAspect > 0
+      ? rawPupilAspect
+      : pupilRadiusXY
+        ? clamp(pupilRadiusXY[1] / Math.max(1e-4, pupilRadiusXY[0]), 0.25, 4.5)
+        : spec.pupilShape === 'slit'
+          ? 2.8
+          : eyeAspectRatio;
+
+  const parseLinearTuple = (val: unknown, hexFallback: unknown): [number, number, number] | null => {
+    if (Array.isArray(val) && val.length >= 3) {
+      const r = Number(val[0]);
+      const g = Number(val[1]);
+      const b = Number(val[2]);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        return [clamp(r, 0, 1), clamp(g, 0, 1), clamp(b, 0, 1)];
+      }
+    }
+    return parseHexToLinearRgb(hexFallback);
+  };
+
+  return {
+    irisRadiusXY,
+    pupilRadiusXY,
+    eyeAspectRatio,
+    eyeDepthRatio,
+    pupilAspect,
+    irisColor: parseLinearTuple(spec.irisColor, spec.irisColorHex),
+    limbusColor: parseLinearTuple(spec.limbusColor, spec.limbusColorHex),
+  };
+}
+
+function setUniformScalar(material: THREE.ShaderMaterial | null | undefined, key: string, value: unknown): void {
+  const u = material?.uniforms?.[key];
+  if (u) {
+    u.value = value;
+  }
+}
+
+function setUniformVec(
+  material: THREE.ShaderMaterial | null | undefined,
+  key: string,
+  x: number,
+  y: number,
+  z?: number,
+  w?: number
+): void {
+  const u = material?.uniforms?.[key];
+  if (!u) return;
+  const v = u.value as { set?: (...args: number[]) => void } | null;
+  if (v && typeof v.set === 'function') {
+    if (w !== undefined && z !== undefined) v.set(x, y, z, w);
+    else if (z !== undefined) v.set(x, y, z);
+    else v.set(x, y);
+  } else {
+    if (w !== undefined && z !== undefined) u.value = new THREE.Vector4(x, y, z, w);
+    else if (z !== undefined) u.value = new THREE.Vector3(x, y, z);
+    else u.value = new THREE.Vector2(x, y);
+  }
+}
+
+function configureControlTexture(
+  tex: THREE.Texture,
+  colorSpace: THREE.ColorSpace,
+  generateMipmaps: boolean
+): THREE.Texture {
+  tex.colorSpace = colorSpace;
+  tex.generateMipmaps = generateMipmaps;
+  tex.minFilter = generateMipmaps ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.flipY = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Resolves custom 3-Texture Split (`albedoTex`, `uInkAoTex`, `uMaterialCtrlTex`) and optional
+ * `faceAtlasTex` from `gltf.asset.extras.materialControlMeta` / `faceAtlasMeta` via
+ * `gltf.parser.getDependency('texture', idx)`.
+ * Guarded on `typeof gltf.parser?.getDependency === 'function'` for mock GLTF compatibility (`S1-8`).
+ */
+export async function resolveCustomTexturesFromGltf(gltf: GLTF): Promise<CustomGltfTextures> {
+  const assetExtras = (
+    (gltf.asset as { extras?: Record<string, unknown> } | undefined)?.extras ??
+    (gltf.userData as { extras?: Record<string, unknown> } | undefined)?.extras ??
+    {}
+  ) as Record<string, unknown>;
+
+  const matMeta =
+    assetExtras.materialControlMeta && typeof assetExtras.materialControlMeta === 'object'
+      ? (assetExtras.materialControlMeta as Record<string, unknown>)
+      : null;
+  const faceMeta =
+    assetExtras.faceAtlasMeta && typeof assetExtras.faceAtlasMeta === 'object'
+      ? (assetExtras.faceAtlasMeta as Record<string, unknown>)
+      : null;
+
+  const rawChains =
+    Array.isArray(assetExtras.secondaryChains)
+      ? assetExtras.secondaryChains
+      : Array.isArray((assetExtras.skeleton as { secondaryChains?: unknown[] } | undefined)?.secondaryChains)
+        ? ((assetExtras.skeleton as { secondaryChains?: unknown[] }).secondaryChains ?? [])
+        : [];
+  const secondaryChains: XPBDSecondaryChainSpec[] = rawChains.filter(
+    (c): c is XPBDSecondaryChainSpec => Boolean(c && typeof c === 'object')
+  );
+
+  const rawFaceMode = typeof assetExtras.faceMode === 'string' ? assetExtras.faceMode.trim().toLowerCase() : '';
+  const faceMode: 'real_3d' | 'artist_flat_locked' | null =
+    rawFaceMode === 'real_3d' || rawFaceMode === 'artist_flat_locked' ? rawFaceMode : null;
+
+  const result: CustomGltfTextures = {
+    albedoTex: null,
+    inkAoTex: null,
+    materialCtrlTex: null,
+    faceAtlasTex: null,
+    materialControlMeta: matMeta,
+    faceAtlasMeta: faceMeta,
+    faceMode,
+    secondaryChains,
+  };
+
+  const parser = (gltf as unknown as {
+    parser?: { getDependency?: (type: string, index: number) => Promise<unknown> };
+  }).parser;
+
+  if (!parser || typeof parser.getDependency !== 'function') {
+    return result;
+  }
+
+  // Real Three.js GLTFParser uses ImageLoader / ImageBitmapLoader which requires DOM or createImageBitmap;
+  // in Node headless tests without DOM/createImageBitmap, skip texture decode to avoid noisy console.error,
+  // while still invoking custom/mocked parser.getDependency implementations.
+  const isRealGltfParser = parser.constructor?.name === 'GLTFParser';
+  const hasImageDecoder =
+    typeof createImageBitmap === 'function' || typeof document !== 'undefined';
+  if (isRealGltfParser && !hasImageDecoder) {
+    return result;
+  }
+
+  const loadTex = async (indexVal: unknown): Promise<THREE.Texture | null> => {
+    if (typeof indexVal !== 'number' || !Number.isInteger(indexVal) || indexVal < 0) {
+      return null;
+    }
+    try {
+      const dep = await parser.getDependency!('texture', indexVal);
+      return dep instanceof THREE.Texture ? dep : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const [albedoTex, inkAoTex, materialCtrlTex, faceAtlasTex] = await Promise.all([
+    matMeta ? loadTex(matMeta.albedoTextureIndex) : Promise.resolve(null),
+    matMeta ? loadTex(matMeta.inkAoTextureIndex) : Promise.resolve(null),
+    matMeta ? loadTex(matMeta.materialCtrlTextureIndex) : Promise.resolve(null),
+    faceMeta ? loadTex(faceMeta.atlasTextureIndex) : Promise.resolve(null),
+  ]);
+
+  if (albedoTex) {
+    result.albedoTex = configureControlTexture(albedoTex, THREE.SRGBColorSpace, true);
+    result.albedoTex.anisotropy = 4;
+  }
+  if (inkAoTex) {
+    result.inkAoTex = configureControlTexture(inkAoTex, THREE.NoColorSpace, false);
+  }
+  if (materialCtrlTex) {
+    result.materialCtrlTex = configureControlTexture(materialCtrlTex, THREE.NoColorSpace, false);
+  }
+  if (faceAtlasTex) {
+    result.faceAtlasTex = configureControlTexture(faceAtlasTex, THREE.SRGBColorSpace, false);
+  }
+
+  return result;
+}
+
+/**
+ * Complementary Eye-Pupil Glide (`S2-1`, `S2-2`):
+ * Splits total gaze 1.00x across `0.35 * c_sphere * min(1, r_z/r_y)` bone rotation
+ * and `(1 - ...)` UV cornea glide with radial gaze clamping.
+ */
+export function computeComplementaryEyeGaze(
+  yawNorm: number,
+  pitchNorm: number,
+  irisRadiusXY: [number, number] = [0.36, 0.36],
+  eyeAspectRatio = 1.0,
+  eyeDepthRatio = 1.0
+): ComplementaryEyeGazeResult {
+  const rawYaw = Number.isFinite(yawNorm) ? yawNorm : 0;
+  const rawPitch = Number.isFinite(pitchNorm) ? pitchNorm : 0;
+  const mag = Math.hypot(rawYaw, rawPitch);
+  const safeYaw = mag > 1.0 ? rawYaw / mag : rawYaw;
+  const safePitch = mag > 1.0 ? rawPitch / mag : rawPitch;
+
+  const rhoE = Number.isFinite(eyeAspectRatio) && eyeAspectRatio > 0 ? eyeAspectRatio : 1.0;
+  const cSphere = clamp(1.0 - Math.max(0, rhoE - 1.05) * 0.65, 0.0, 1.0);
+  const depthRatio = clamp(Number.isFinite(eyeDepthRatio) ? eyeDepthRatio : 1.0, 0.0, 1.0);
+  const boneFraction = 0.35 * cSphere * depthRatio;
+  const uvFraction = 1.0 - boneFraction;
+
+  const maxIrisR = Math.max(
+    Number.isFinite(irisRadiusXY[0]) ? Math.abs(irisRadiusXY[0]) : 0.36,
+    Number.isFinite(irisRadiusXY[1]) ? Math.abs(irisRadiusXY[1]) : 0.36
+  );
+  const maxUvOffset = Math.max(0.15, 0.96 - 0.65 * maxIrisR);
+  const maxBoneGazeRad = THREE.MathUtils.degToRad(25);
+
+  return {
+    boneYawRad: safeYaw * maxBoneGazeRad * boneFraction,
+    bonePitchRad: safePitch * maxBoneGazeRad * boneFraction,
+    uvOffset: [safeYaw * maxUvOffset * uvFraction, -safePitch * maxUvOffset * uvFraction],
+    boneFraction,
+    uvFraction,
+  };
+}
+
+/**
+ * Non-Overlapping `eyeLidTrack` & Blink Coupling (`S2-3`):
+ * Prevents `blink + cheekSquint` +45% overshoot and `blink + eyeWide` 50%-open conflict,
+ * while driving dedicated `lidUpperDownL/R` for `0.35x` down-gaze upper-only tracking.
+ */
+export function computeNonOverlappingEyeLidWeights(
+  rawBlink: number,
+  rawWide: number,
+  rawCheekSquint: number,
+  downGaze01: number
+): NonOverlappingEyeLidWeights {
+  const blinkEff = clamp(Number.isFinite(rawBlink) ? rawBlink : 0, 0, 1);
+  const safeWide = clamp(Number.isFinite(rawWide) ? rawWide : 0, 0, 1);
+  const safeCheek = clamp(Number.isFinite(rawCheekSquint) ? rawCheekSquint : 0, 0, 1);
+  const safeDown = clamp(Number.isFinite(downGaze01) ? downGaze01 : 0, 0, 1);
+
+  return {
+    blinkEff,
+    wideEff: clamp(safeWide * (1 - blinkEff), 0, 1),
+    cheekLidRaise: clamp(0.45 * safeCheek * (1 - blinkEff), 0, 0.45),
+    lidUpperDown: clamp(0.35 * safeDown * (1 - blinkEff), 0, 0.35),
+  };
+}
+
+/**
+ * Adaptive 1s (24 Hz) / 2s (12 Hz) Stepped Clock for Disney 3D Animation (`§5.1`, `S3-05`):
+ * - Switches to 1s (24 Hz) on envelope phases 2/3, fast actions, lip-sync plosives (`/P,B,M/`),
+ *   ballistic eye darts (`|dX| > 0.18 || |dY| > 0.14`), and rapid head turns (`|dYaw| > 18 deg`).
+ * - Applies `2/24 s` eye-dart lead and `1/24 s` blink-before-head-turn (`80/20` asymmetric).
+ * - Signals deterministic `boneVel` recomputation over `[tPoseSec - 1/24, tPoseSec]` ONLY when
+ *   `tPoseSec` advances and not `inHitStop` / static `inSnapHold`.
+ */
+export class Stepped24FpsClock {
+  private prevPoseSec = 0;
+  private lastEyeDartX = 0;
+  private lastEyeDartY = 0;
+  private lastHeadYawDeg = 0;
+  private activeTurnStartSec: number | null = null;
+  private lastCamSec = -1;
+
+  public reset(): void {
+    this.prevPoseSec = 0;
+    this.lastEyeDartX = 0;
+    this.lastEyeDartY = 0;
+    this.lastHeadYawDeg = 0;
+    this.activeTurnStartSec = null;
+    this.lastCamSec = -1;
+  }
+
+  public step(input: Stepped24FpsClockInput): Stepped24FpsClockState {
+    const tCamSec = Number.isFinite(input.tCamSec) ? Math.max(0, input.tCamSec) : 0;
+    const eyeDartX = Number.isFinite(input.eyeDartX) ? (input.eyeDartX as number) : 0;
+    const eyeDartY = Number.isFinite(input.eyeDartY) ? (input.eyeDartY as number) : 0;
+    const headYawDeg = Number.isFinite(input.headYawDeg) ? (input.headYawDeg as number) : 0;
+
+    const fastEnvelope = input.envelopePhase === 2 || input.envelopePhase === 3;
+    const fastAction =
+      input.shotAction === 'shock_take' ||
+      input.shotAction === 'run' ||
+      input.shotAction === 'jump-joy' ||
+      input.shotAction === 'surprise';
+    const isPlosive =
+      typeof input.viseme === 'string' && /^(P|B|M|PBM|MBP|PP|BB|MM)$/i.test(input.viseme.trim());
+    const ballisticEyeDart =
+      Math.abs(eyeDartX - this.lastEyeDartX) > 0.18 ||
+      Math.abs(eyeDartY - this.lastEyeDartY) > 0.14;
+    const rapidHeadTurn = Math.abs(headYawDeg - this.lastHeadYawDeg) > 18;
+
+    if (rapidHeadTurn) {
+      this.activeTurnStartSec = Math.floor(tCamSec * 24 + 1e-9) / 24;
+    }
+
+    const isOn1s = Boolean(fastEnvelope || fastAction || isPlosive || ballisticEyeDart || rapidHeadTurn);
+    const steppedFps: 12 | 24 = isOn1s ? 24 : 12;
+    const cadenceIntervalIndex = Math.max(0, Math.floor(tCamSec * steppedFps + 1e-9));
+    const quantizedPoseSec = cadenceIntervalIndex / steppedFps;
+    const tPoseSec = input.inHitStop ? this.prevPoseSec : quantizedPoseSec;
+
+    // 2/24s eye-dart lead & 1/24s blink-before-turn (asymmetric 80/20 open across k0+1..k0+3)
+    let blinkBeforeTurnWeight = 0;
+    if (this.activeTurnStartSec !== null) {
+      const kRel = Math.round((tPoseSec - this.activeTurnStartSec) * 24);
+      if (kRel === -1) blinkBeforeTurnWeight = 0.65;
+      else if (kRel === 0) blinkBeforeTurnWeight = 1.0;
+      else if (kRel === 1) blinkBeforeTurnWeight = 0.65;
+      else if (kRel === 2) blinkBeforeTurnWeight = 0.25;
+      else if (kRel === 3) blinkBeforeTurnWeight = 0.08;
+      else if (kRel > 3 || kRel < -2) this.activeTurnStartSec = null;
+    }
+
+    const prevPose = this.prevPoseSec;
+    const poseAdvanced =
+      Math.abs(tPoseSec - prevPose) > 1e-6 && Math.abs(tCamSec - this.lastCamSec) > 1e-7;
+    const shouldComputeSmearVel = !input.inHitStop && !input.inSnapHold && poseAdvanced;
+
+    this.prevPoseSec = tPoseSec;
+    this.lastCamSec = tCamSec;
+    this.lastEyeDartX = eyeDartX;
+    this.lastEyeDartY = eyeDartY;
+    this.lastHeadYawDeg = headYawDeg;
+
+    return {
+      tPoseSec,
+      prevPoseSec: prevPose,
+      steppedFps,
+      isOn1s,
+      cadenceIntervalIndex,
+      cacheKey: steppedFps * 65536 + cadenceIntervalIndex,
+      poseAdvanced,
+      shouldComputeSmearVel,
+      eyeDartLeadX: eyeDartX,
+      eyeDartLeadY: eyeDartY,
+      blinkBeforeTurnWeight,
+    };
+  }
+}
+
+function toCamelCaseMorph(name: string): string {
+  return name.length > 0 ? name[0].toLowerCase() + name.slice(1) : name;
+}
+
+function toPascalCaseMorph(name: string): string {
+  return name.length > 0 ? name[0].toUpperCase() + name.slice(1) : name;
+}
+
+function buildMorphNameCandidates(name: string): string[] {
+  const out = new Set<string>([
+    name,
+    name.toLowerCase(),
+    toCamelCaseMorph(name),
+    toPascalCaseMorph(name),
+  ]);
+  if (name.endsWith('L') && name.length > 1) {
+    const left = `${name.slice(0, -1)}Left`;
+    out.add(left);
+    out.add(toCamelCaseMorph(left));
+    out.add(toPascalCaseMorph(left));
+  } else if (name.endsWith('R') && name.length > 1) {
+    const right = `${name.slice(0, -1)}Right`;
+    out.add(right);
+    out.add(toCamelCaseMorph(right));
+    out.add(toPascalCaseMorph(right));
+  } else if (name.endsWith('Left') && name.length > 4) {
+    const shortL = `${name.slice(0, -4)}L`;
+    out.add(shortL);
+    out.add(toCamelCaseMorph(shortL));
+    out.add(toPascalCaseMorph(shortL));
+  } else if (name.endsWith('Right') && name.length > 5) {
+    const shortR = `${name.slice(0, -5)}R`;
+    out.add(shortR);
+    out.add(toCamelCaseMorph(shortR));
+    out.add(toPascalCaseMorph(shortR));
+  }
+  return Array.from(out);
+}
+
+function pascalToSnake(name: string): string {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/__+/g, '_')
+    .toLowerCase();
+}
+
+function snakeToPascal(name: string): string {
+  return name
+    .split('_')
+    .filter(Boolean)
+    .map((part) => (part.length <= 2 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
+    .join('_');
+}
+
+function buildBoneNameCandidates(name: string): string[] {
+  const out = new Set<string>([
+    name,
+    name.toLowerCase(),
+    toCamelCaseMorph(name),
+    toPascalCaseMorph(name),
+    pascalToSnake(name),
+    snakeToPascal(name),
+  ]);
+  if (name === 'Jaw' || name.toLowerCase() === 'jaw') {
+    out.add('tmj_jaw');
+  } else if (name.toLowerCase() === 'tmj_jaw') {
+    out.add('Jaw');
+  }
+  // Category 2 canonical bone aliases (`PLAN_CAT2 §3.2`): Chest <-> Spine_03, LowerArm <-> ForeArm, Thigh/Shin <-> UpperLeg/LowerLeg
+  const lower = name.toLowerCase();
+  if (lower === 'chest') {
+    out.add('Spine_03');
+    out.add('spine_03');
+  } else if (lower === 'spine_03') {
+    out.add('Chest');
+    out.add('chest');
+  } else if (lower === 'lowerarm_l') {
+    out.add('ForeArm_L');
+  } else if (lower === 'forearm_l') {
+    out.add('LowerArm_L');
+  } else if (lower === 'lowerarm_r') {
+    out.add('ForeArm_R');
+  } else if (lower === 'forearm_r') {
+    out.add('LowerArm_R');
+  } else if (lower === 'thigh_l') {
+    out.add('UpperLeg_L');
+  } else if (lower === 'upperleg_l') {
+    out.add('Thigh_L');
+  } else if (lower === 'thigh_r') {
+    out.add('UpperLeg_R');
+  } else if (lower === 'upperleg_r') {
+    out.add('Thigh_R');
+  } else if (lower === 'shin_l') {
+    out.add('LowerLeg_L');
+  } else if (lower === 'lowerleg_l') {
+    out.add('Shin_L');
+  } else if (lower === 'shin_r') {
+    out.add('LowerLeg_R');
+  } else if (lower === 'lowerleg_r') {
+    out.add('Shin_R');
+  }
+  return Array.from(out);
+}
+
 function disposeSourceMaterials(sourceScene: THREE.Object3D, keepTextures: Set<THREE.Texture>): void {
   sourceScene.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
@@ -439,18 +1031,6 @@ function disposeSourceMaterials(sourceScene: THREE.Object3D, keepTextures: Set<T
       mat.dispose();
     }
   });
-}
-
-function estimateTextureBytes(tex: THREE.Texture): number {
-  const img = tex.image as { width?: number; height?: number; data?: ArrayBufferView } | undefined;
-  if (!img) return 0;
-  if (img.data && typeof img.data.byteLength === 'number') {
-    return img.data.byteLength;
-  }
-  const w = typeof img.width === 'number' && img.width > 0 ? img.width : 0;
-  const h = typeof img.height === 'number' && img.height > 0 ? img.height : 0;
-  const bpp = tex.type === THREE.FloatType ? 16 : 4;
-  return w * h * bpp;
 }
 
 // ============================================================================
@@ -488,6 +1068,13 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
   private baseShadowColor: [number, number, number, number] = [0.18, 0.16, 0.24, 1.0];
   private ikArmReach: number | null = null;
   private squashScale: Vec3Tuple = [1, 1, 1];
+  private groundPivot: Vec3Tuple = [0, 0, 0];
+  private mirrored = false;
+  private eyeGaze = { yawNorm: 0, pitchNorm: 0, pupilScale: 0 };
+  private smearEnabled = false;
+  private maxSmearSb = 0;
+  private closeRangeSobelMode = false;
+  private readonly steppedClock = new Stepped24FpsClock();
   private morphWeights = new Map<string, number>();
   private activeClipName: string | null = null;
   private activeClipLoop = true;
@@ -496,9 +1083,11 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
   private lastLegIkResult: TwoBoneIkResult | null = null;
   private lastFootLockedPos: Vec3Tuple | null = null;
 
-  // Reusable DQS scratch buffers for <= 64 uniform packing
+  // Reusable DQS & Smear scratch buffers (zero per-frame GC for both <=64 uniforms and 65..256 RGBA32F palette)
   private readonly dqsRotScratch = new Float32Array(64 * 4);
   private readonly dqsTransScratch = new Float32Array(64 * 4);
+  private readonly dqsTexelScratch = new Float32Array(256 * 8);
+  private readonly tmpWorldPosScratch = new THREE.Vector3();
 
   constructor(options: ThreeCharacter3DRuntimeOptions = {}) {
     this.options = options;
@@ -524,6 +1113,7 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     );
     this.camera.layers.enable(0);
     this.camera.layers.enable(1);
+    this.camera.layers.enable(2); // Layer-2 dry-brush arc ribbon (Pass 1 only, excluded from Pass 2 G-Buffer)
     this.updateCameraTransform();
 
     this.verletRibbon = new VerletRibbon3D(
@@ -540,6 +1130,108 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       normalThreshold: 1.5,
       depthThreshold: 0.08,
     });
+  }
+
+  /**
+   * Initializes an offscreen WebGL2 renderer (alpha + premultipliedAlpha) for unified
+   * Canvas2D compositing in `FilmDirectorStudio` (`S3-01`, `S3-02`), activating close-range
+   * Sobel depth precision (`camera.far = 25`, `depthThreshold = 0.012`).
+   */
+  public async initOffscreen(): Promise<boolean> {
+    if (this.disposed) return false;
+
+    const canAttemptWebGL2 =
+      !this.options.headlessFallback &&
+      typeof document !== 'undefined' &&
+      typeof document.createElement === 'function';
+
+    if (canAttemptWebGL2) {
+      try {
+        if (!this.renderer) {
+          const canvas = document.createElement('canvas');
+          canvas.width = this.viewportWidth;
+          canvas.height = this.viewportHeight;
+          const gl2 =
+            typeof canvas.getContext === 'function'
+              ? canvas.getContext('webgl2', {
+                  antialias: true,
+                  alpha: true,
+                  premultipliedAlpha: true,
+                  preserveDrawingBuffer: true,
+                })
+              : null;
+
+          if (gl2) {
+            this.renderer = new THREE.WebGLRenderer({
+              canvas,
+              context: gl2 as WebGL2RenderingContext,
+              antialias: true,
+              powerPreference: 'high-performance',
+              alpha: true,
+              premultipliedAlpha: true,
+            });
+            this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+            this.renderer.setClearColor(0x000000, 0);
+            this.renderer.setPixelRatio(this.dpr);
+            this.renderer.setSize(this.viewportWidth, this.viewportHeight, false);
+            this.mountedCanvas = this.renderer.domElement;
+            this.isHeadless = false;
+          } else {
+            this.isHeadless = true;
+          }
+        } else {
+          this.mountedCanvas = this.renderer.domElement;
+          this.isHeadless = false;
+        }
+      } catch {
+        this.renderer?.dispose();
+        this.renderer = null;
+        this.mountedCanvas = null;
+        this.isHeadless = true;
+      }
+    } else {
+      this.isHeadless = true;
+    }
+
+    this.setCloseRangeSobelMode(true);
+    this.resize(this.viewportWidth, this.viewportHeight, this.dpr);
+    return !this.isHeadless;
+  }
+
+  public getCanvas(): HTMLCanvasElement | null {
+    return this.mountedCanvas;
+  }
+
+  public getWebGLRenderer(): THREE.WebGLRenderer | null {
+    return this.renderer;
+  }
+
+  public getCamera(): THREE.PerspectiveCamera {
+    return this.camera;
+  }
+
+  public getSteppedClock(): Stepped24FpsClock {
+    return this.steppedClock;
+  }
+
+  public setCloseRangeSobelMode(enabled: boolean): void {
+    if (this.disposed) return;
+    this.closeRangeSobelMode = enabled;
+    const targetFar = enabled ? 25 : 100;
+    const targetDepthThresh = enabled ? 0.012 : 0.08;
+    this.camera.far = targetFar;
+    this.camera.updateProjectionMatrix();
+    if (this.sobelController) {
+      const ctrlAny = this.sobelController as unknown as {
+        setCloseRangePrecision?: (cameraFar?: number, depthThreshold?: number) => void;
+      };
+      if (typeof ctrlAny.setCloseRangePrecision === 'function') {
+        ctrlAny.setCloseRangePrecision(targetFar, targetDepthThresh);
+      } else {
+        this.sobelController.compositeMaterial.uniforms.uCameraFar.value = targetFar;
+        this.sobelController.compositeMaterial.uniforms.uDepthThreshold.value = targetDepthThresh;
+      }
+    }
   }
 
   public async mount(container: HTMLElement): Promise<void> {
@@ -704,7 +1396,17 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
         }
       }
 
-      incomingBundle = this.buildAssetBundleFromGltf(gltf);
+      const customTextures = await resolveCustomTexturesFromGltf(gltf);
+      if (this.disposed) {
+        return {
+          success: false,
+          activeTier: this.activeTier,
+          disposedPrevAssets: false,
+          error: 'Runtime disposed',
+        };
+      }
+
+      incomingBundle = this.buildAssetBundleFromGltf(gltf, customTextures);
       if (this.disposed) {
         this.disposeAssetBundle(incomingBundle);
         return {
@@ -800,18 +1502,79 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     const bundle = this.activeBundle;
     if (!bundle) return;
 
-    for (const pair of bundle.pairs) {
-      const meshes: THREE.Mesh[] = [pair.celMesh, pair.hullMesh];
-      for (const mesh of meshes) {
-        const dict = mesh.morphTargetDictionary;
-        const influences = mesh.morphTargetInfluences;
-        if (!dict || !influences) continue;
-        const idx = dict[name];
-        if (typeof idx === 'number' && idx >= 0 && idx < influences.length) {
-          influences[idx] = clamped;
-        }
-      }
+    this.applySingleMorphToBundle(bundle, name, clamped);
+
+    const lower = name.toLowerCase();
+    if (
+      lower.includes('eyeblink') ||
+      lower.includes('eyewide') ||
+      lower.includes('cheeksquint') ||
+      lower.includes('eyelook') ||
+      lower.includes('lidupper') ||
+      lower.includes('eyesquint') ||
+      lower.includes('wink') ||
+      lower.includes('jaw') ||
+      lower.includes('mouth') ||
+      lower.includes('smile') ||
+      lower.includes('frown') ||
+      lower.includes('brow')
+    ) {
+      this.applyFacialCouplingToBundle(bundle);
     }
+  }
+
+  /**
+   * Phase 7A: Applies a complete co-articulated 3D facial acting frame (`FacialActing3DFrame`)
+   * atomically across all 16 FACS morph targets (both Cel + InvertedHull meshes), Eye gaze,
+   * Jaw/Tongue speech articulation, and subtle emotion Head/Chest/Shoulder attitude offsets.
+   */
+  public applyFacialActingFrame(frame: FacialActing3DFrame): void {
+    if (this.disposed) return;
+    const bundle = this.activeBundle;
+    if (!bundle) return;
+
+    for (const [name, rawW] of Object.entries(frame.morphWeights)) {
+      const w = Number.isFinite(rawW) ? clamp(rawW, 0, 1) : 0;
+      this.morphWeights.set(name, w);
+      this.applySingleMorphToBundle(bundle, name, w);
+    }
+
+    this.eyeGaze.yawNorm = clamp(frame.eyeYawNorm, -1, 1);
+    this.eyeGaze.pitchNorm = clamp(frame.eyePitchNorm, -1, 1);
+    this.applyFacialCouplingToBundle(bundle);
+
+    const applyRelEuler = (
+      boneName: string,
+      rx: number,
+      ry: number,
+      rz: number
+    ): void => {
+      const bone = this.findBundleBone(bundle, boneName);
+      if (!bone) return;
+      const rest = bundle.boneRestQuats.get(bone);
+      if (rest) {
+        bone.quaternion.copy(rest);
+      }
+      const qOff = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(
+          Number.isFinite(rx) ? rx : 0,
+          Number.isFinite(ry) ? ry : 0,
+          Number.isFinite(rz) ? rz : 0,
+          'YXZ'
+        )
+      );
+      bone.quaternion.multiply(qOff).normalize();
+    };
+
+    applyRelEuler('Jaw', frame.jawPitchRad, 0, 0);
+    applyRelEuler('Tongue_Base', frame.tongueBasePitchRad, 0, 0);
+    applyRelEuler('Tongue_Apex', frame.tongueApexPitchRad, 0, 0);
+    applyRelEuler('Head', frame.headAccentPitchRad, 0, frame.headAccentRollRad);
+    applyRelEuler('Chest', frame.chestPitchRad, 0, 0);
+    applyRelEuler('Shoulder_L', 0, 0, frame.shoulderLiftRad);
+    applyRelEuler('Shoulder_R', 0, 0, -frame.shoulderLiftRad);
+
+    bundle.root.updateMatrixWorld(true);
   }
 
   public setCelShadingUniforms(uniforms: Partial<CelBodyUniforms>): void {
@@ -890,12 +1653,77 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     const bundle = this.activeBundle;
     if (!bundle) return;
     for (const pair of bundle.pairs) {
+      if (!pair.hullMaterial) continue;
       applyInvertedHullUniformsPatch(pair.hullMaterial, {
         ...this.hullUniformsState,
         viewportWidth: this.viewportWidth,
         viewportHeight: this.viewportHeight,
       });
     }
+  }
+
+  public setCharacterMirror(mirrored: boolean): void {
+    if (this.disposed) return;
+    this.mirrored = Boolean(mirrored);
+    this.applyMirrorToActiveBundle();
+  }
+
+  public setGroundPivot(pivot: Vec3Tuple): void {
+    if (this.disposed) return;
+    this.groundPivot = [
+      Number.isFinite(pivot[0]) ? pivot[0] : 0,
+      Number.isFinite(pivot[1]) ? pivot[1] : 0,
+      Number.isFinite(pivot[2]) ? pivot[2] : 0,
+    ];
+    this.applySquashScaleToMaterials();
+  }
+
+  public setEyeGaze(yawNorm: number, pitchNorm: number, pupilScale = this.eyeGaze.pupilScale): void {
+    if (this.disposed) return;
+    this.eyeGaze = {
+      yawNorm: Number.isFinite(yawNorm) ? clamp(yawNorm, -1, 1) : 0,
+      pitchNorm: Number.isFinite(pitchNorm) ? clamp(pitchNorm, -1, 1) : 0,
+      pupilScale: Number.isFinite(pupilScale) ? clamp(pupilScale, -0.4, 0.4) : 0,
+    };
+    if (this.activeBundle) {
+      this.applyFacialCouplingToBundle(this.activeBundle);
+      this.activeBundle.root.updateMatrixWorld(true);
+      this.syncDqsToActiveBundle();
+    }
+  }
+
+  /**
+   * Advances `Stepped24FpsClock`, computes deterministic `boneVel` over `[tPoseSec - 1/24, tPoseSec]`
+   * (held across 60 Hz refreshes, zero during `inHitStop` or static holds), updates `uSmearVelTex`,
+   * and drives Layer-2 dry-brush arc ribbon when `max(s_b) > 0.35`.
+   */
+  public setSteppedPoseClock(input: Stepped24FpsClockInput): Stepped24FpsClockState {
+    const state = this.steppedClock.step(input);
+    if (this.disposed) return state;
+
+    const bundle = this.activeBundle;
+    if (!bundle) return state;
+
+    if (input.inHitStop || input.inSnapHold) {
+      this.zeroSmearVelocity(bundle);
+      return state;
+    }
+
+    if (state.shouldComputeSmearVel) {
+      this.computeDeterministicSmearVelocity(bundle, state.tPoseSec, state.isOn1s);
+    }
+    if (state.blinkBeforeTurnWeight > 0) {
+      for (const side of ['Left', 'Right'] as const) {
+        const rawBlink = this.morphWeights.get(`eyeBlink${side}`) ?? 0;
+        this.applySingleMorphToBundle(
+          bundle,
+          `eyeBlink${side}`,
+          Math.max(rawBlink, state.blinkBeforeTurnWeight)
+        );
+      }
+      this.applyFacialCouplingToBundle(bundle, state.blinkBeforeTurnWeight);
+    }
+    return state;
   }
 
   public setCameraOrbit(yawDeg: number, pitchDeg: number, distance: number): void {
@@ -908,10 +1736,14 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     this.updateCameraTransform();
   }
 
-  public resize(width: number, height: number): void {
+  public resize(width: number, height: number, dprOverride?: number): void {
     if (this.disposed) return;
     const safeW = Number.isFinite(width) && width >= 1 ? Math.round(width) : this.viewportWidth;
     const safeH = Number.isFinite(height) && height >= 1 ? Math.round(height) : this.viewportHeight;
+
+    if (typeof dprOverride === 'number' && Number.isFinite(dprOverride) && dprOverride > 0) {
+      this.dpr = clamp(dprOverride, 0.5, 2);
+    }
 
     this.viewportWidth = safeW;
     this.viewportHeight = safeH;
@@ -920,13 +1752,19 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     this.camera.updateProjectionMatrix();
 
     if (this.renderer) {
+      this.renderer.setPixelRatio(this.dpr);
       this.renderer.setSize(safeW, safeH, false);
     }
     if (this.sobelController) {
       this.sobelController.resize(safeW, safeH, this.dpr);
+      if (this.closeRangeSobelMode) {
+        this.camera.far = 25;
+        this.camera.updateProjectionMatrix();
+      }
     }
     if (this.activeBundle) {
       for (const pair of this.activeBundle.pairs) {
+        if (!pair.hullMaterial) continue;
         applyInvertedHullUniformsPatch(pair.hullMaterial, {
           viewportWidth: safeW,
           viewportHeight: safeH,
@@ -947,6 +1785,9 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
         this.applyIkArmPoseOverride(this.activeBundle, this.ikArmReach);
       }
       this.activeBundle.root.updateMatrixWorld(true);
+      if (clampedDt > 0 && this.activeBundle.xpbdBank.getChainCount() > 0) {
+        this.activeBundle.xpbdBank.step(clampedDt, this.squashScale, [0, 0, 0], this.groundPivot[1]);
+      }
       this.syncDqsToActiveBundle();
     }
 
@@ -981,6 +1822,14 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       );
     }
 
+    if (params.groundPivot) {
+      this.groundPivot = [
+        Number.isFinite(params.groundPivot[0]) ? params.groundPivot[0] : 0,
+        Number.isFinite(params.groundPivot[1]) ? params.groundPivot[1] : 0,
+        Number.isFinite(params.groundPivot[2]) ? params.groundPivot[2] : 0,
+      ];
+    }
+
     if (typeof params.squashSy === 'number') {
       this.squashScale = computeVolumePreservingSquashScale(
         params.squashSy,
@@ -988,9 +1837,19 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
         params.maxSy
       );
       this.applySquashScaleToMaterials();
+    } else if (params.groundPivot) {
+      this.applySquashScaleToMaterials();
     }
 
     this.verletRibbon.step(clampedDt, params.ribbonAnchor, params.windAccel);
+    if (this.activeBundle && this.activeBundle.xpbdBank.getChainCount() > 0) {
+      this.activeBundle.xpbdBank.step(
+        clampedDt,
+        this.squashScale,
+        params.windAccel ?? [0, 0, 0],
+        params.floorY ?? this.groundPivot[1]
+      );
+    }
 
     if (params.boneMatrices && params.boneMatrices.length > 0) {
       this.applyBoneMatricesToMaterials(params.boneMatrices);
@@ -1052,8 +1911,21 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
         totalBytes += estimateTextureBytes(tex);
       }
 
+      const seenDynTextures = new Set<THREE.DataTexture>();
       if (this.activeBundle.dualQuatPaletteTex) {
-        totalBytes += estimateTextureBytes(this.activeBundle.dualQuatPaletteTex);
+        seenDynTextures.add(this.activeBundle.dualQuatPaletteTex);
+      }
+      for (const tex of this.activeBundle.dualQuatPaletteTexBySkeleton.values()) {
+        seenDynTextures.add(tex);
+      }
+      if (this.activeBundle.smearVelTex) {
+        seenDynTextures.add(this.activeBundle.smearVelTex);
+      }
+      for (const smearState of this.activeBundle.smearBySkeleton.values()) {
+        seenDynTextures.add(smearState.smearVelTex);
+      }
+      for (const dynTex of seenDynTextures) {
+        totalBytes += estimateTextureBytes(dynTex);
       }
     }
 
@@ -1062,9 +1934,12 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
 
   public getTelemetry(): RuntimeBudgetTelemetry {
     const bundle = this.activeBundle;
-    const primitiveCount = bundle ? bundle.pairs.length : 0;
+    const celCount = bundle ? bundle.pairs.length : 0;
+    const hullCount = bundle ? bundle.pairs.filter((p) => p.hullMesh !== null).length : 0;
+    const ribbonCall = bundle?.arcRibbonMesh?.visible ? 1 : 0;
+    const sobelCompositeCall = celCount > 0 ? 1 : 0;
     const structuralDrawCalls =
-      primitiveCount > 0 ? primitiveCount * 3 + 1 : 0;
+      celCount > 0 ? celCount + hullCount + celCount + sobelCompositeCall + ribbonCall : 0;
 
     const sobelCalls = this.sobelController?.getLastRenderDrawCalls() ?? 0;
 
@@ -1098,6 +1973,9 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     hullMaterials: InvertedHullShaderMaterial[];
     gbufferMaterial: THREE.ShaderMaterial | null;
     dualQuatPaletteTex: THREE.DataTexture | null;
+    smearVelTex: THREE.DataTexture | null;
+    xpbdChainCount: number;
+    maxSmearSb: number;
   } {
     const bundle = this.activeBundle;
     if (!bundle) {
@@ -1109,16 +1987,24 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
         hullMaterials: [],
         gbufferMaterial: this.sobelController?.gbufferMaterial ?? null,
         dualQuatPaletteTex: null,
+        smearVelTex: null,
+        xpbdChainCount: 0,
+        maxSmearSb: this.maxSmearSb,
       };
     }
     return {
       primitiveCount: bundle.pairs.length,
       sharedGeometryCount: bundle.sharedGeometries.size,
-      activeMeshes: bundle.pairs.flatMap((p) => [p.celMesh, p.hullMesh]),
+      activeMeshes: bundle.pairs.flatMap((p) => (p.hullMesh ? [p.celMesh, p.hullMesh] : [p.celMesh])),
       celMaterials: bundle.pairs.map((p) => p.celMaterial),
-      hullMaterials: bundle.pairs.map((p) => p.hullMaterial),
+      hullMaterials: bundle.pairs
+        .map((p) => p.hullMaterial)
+        .filter((m): m is InvertedHullShaderMaterial => m !== null),
       gbufferMaterial: this.sobelController?.gbufferMaterial ?? null,
       dualQuatPaletteTex: bundle.dualQuatPaletteTex,
+      smearVelTex: bundle.smearVelTex,
+      xpbdChainCount: bundle.xpbdBank.getChainCount(),
+      maxSmearSb: this.maxSmearSb,
     };
   }
 
@@ -1174,6 +2060,21 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       }
     }
 
+    if (
+      isCacheableGlbUrl(url) &&
+      typeof fetch === 'function' &&
+      !this.options.gltfLoaderOverride?.loadAsync &&
+      (typeof loader.parseAsync === 'function' || typeof loader.parse === 'function')
+    ) {
+      const cachedBuf = await fetchGlbArrayBuffer(url);
+      if (typeof loader.parseAsync === 'function') {
+        return await loader.parseAsync(cachedBuf, '');
+      }
+      return await new Promise<GLTF>((resolve, reject) => {
+        loader.parse!(cachedBuf, '', resolve, reject);
+      });
+    }
+
     if (typeof loader.loadAsync === 'function') {
       return await loader.loadAsync(url);
     }
@@ -1181,7 +2082,18 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     throw new Error('GLTFLoader adapter lacks loadAsync/parseAsync');
   }
 
-  private buildAssetBundleFromGltf(gltf: GLTF): CharacterAssetBundle {
+  private buildAssetBundleFromGltf(
+    gltf: GLTF,
+    customTextures: CustomGltfTextures = {
+      albedoTex: null,
+      inkAoTex: null,
+      materialCtrlTex: null,
+      faceAtlasTex: null,
+      materialControlMeta: null,
+      faceAtlasMeta: null,
+      secondaryChains: [],
+    }
+  ): CharacterAssetBundle {
     const sourceRoot = gltf.scene ?? gltf.scenes?.[0];
     if (!sourceRoot) {
       throw new Error('GLTF asset has no scene');
@@ -1196,6 +2108,12 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     const sharedGeometries = new Set<THREE.BufferGeometry>();
     const uniqueTextures = new Set<THREE.Texture>();
     const skeletonSet = new Set<THREE.Skeleton>();
+
+    // Register resolved custom textures before disposeSourceMaterials() runs (`S1-8`)
+    if (customTextures.albedoTex) uniqueTextures.add(customTextures.albedoTex);
+    if (customTextures.inkAoTex) uniqueTextures.add(customTextures.inkAoTex);
+    if (customTextures.materialCtrlTex) uniqueTextures.add(customTextures.materialCtrlTex);
+    if (customTextures.faceAtlasTex) uniqueTextures.add(customTextures.faceAtlasTex);
 
     let totalVertices = 0;
     let maxMorphCount = 0;
@@ -1239,12 +2157,22 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     const worldQuat = new THREE.Quaternion();
     const worldScale = new THREE.Vector3();
 
+    const matMeta = customTextures.materialControlMeta;
+    const faceMeta = customTextures.faceAtlasMeta;
+
     for (const { mesh: srcMesh, matrixWorld } of sourceMeshes) {
       const sharedGeom = srcMesh.geometry;
       sharedGeometries.add(sharedGeom);
 
+      const disableHull =
+        (srcMesh.userData as { disableInvertedHull?: boolean } | undefined)?.disableInvertedHull === true ||
+        (srcMesh.parent?.userData as { disableInvertedHull?: boolean } | undefined)?.disableInvertedHull === true;
+      const isFacialSubmesh = srcMesh.name === 'facial_eyes_mouth' || disableHull;
+
       ensureSmoothNormalAttribute(sharedGeom);
       ensureSkinningAttributes(sharedGeom);
+      ensureInkWeightAttribute(sharedGeom, isFacialSubmesh ? 0.12 : 0.55);
+      ensureHeadFrontAttribute(sharedGeom, isFacialSubmesh ? 0.60 : 0.0);
 
       const posAttr = sharedGeom.getAttribute('position');
       if (posAttr) {
@@ -1256,7 +2184,8 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
         maxMorphCount = Math.max(maxMorphCount, morphPos.length);
       }
 
-      const { paletteTex, baseColor } = extractPaletteAndBaseColor(srcMesh.material);
+      const { paletteTex: extractedPaletteTex, baseColor } = extractPaletteAndBaseColor(srcMesh.material);
+      const paletteTex = extractedPaletteTex ?? customTextures.albedoTex;
       if (paletteTex) {
         uniqueTextures.add(paletteTex);
       }
@@ -1272,61 +2201,178 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       const useDqsTex = skeleton !== null && skeleton.bones.length > 64;
       const boneCount = skeleton ? skeleton.bones.length : 0;
 
+      // Pre-DQS uSquashScale kept neutral [1,1,1] (`S3-06`); post-DQS uPostSquashScale applied around uGroundPivot
       const celMaterial = createCelBodyMaterial({
         paletteTex,
         baseColor: baseColor ?? undefined,
         useDqs,
         useDqsTex,
         dqsBoneCount: boneCount,
-        squashScale: this.squashScale,
+        squashScale: [1, 1, 1],
       });
 
-      const hullMaterial = createInvertedHullMaterial({
-        viewportWidth: this.viewportWidth,
-        viewportHeight: this.viewportHeight,
-        useDqs,
-        useDqsTex,
-        dqsBoneCount: boneCount,
-        squashScale: this.squashScale,
-      });
+      // Bind 3-texture split, eye/teeth UV rects, face atlas & post-DQS squash uniforms if present
+      if (customTextures.inkAoTex) {
+        setUniformScalar(celMaterial, 'uInkAoTex', customTextures.inkAoTex);
+        setUniformScalar(celMaterial, 'uHasInkAoTex', 1.0);
+      }
+      if (customTextures.materialCtrlTex) {
+        setUniformScalar(celMaterial, 'uMaterialCtrlTex', customTextures.materialCtrlTex);
+        setUniformScalar(celMaterial, 'uHasMaterialCtrlTex', 1.0);
+      }
+      const isReal3dFace = customTextures.faceMode === 'real_3d';
+      if (customTextures.faceAtlasTex && !isReal3dFace) {
+        setUniformScalar(celMaterial, 'uFaceAtlasTex', customTextures.faceAtlasTex);
+        setUniformScalar(celMaterial, 'uHasFaceAtlasTex', 1.0);
+      } else {
+        setUniformScalar(celMaterial, 'uHasFaceAtlasTex', 0.0);
+      }
+      if (matMeta) {
+        const setRect = (uName: string, raw: unknown) => {
+          if (Array.isArray(raw) && raw.length >= 4) {
+            setUniformVec(
+              celMaterial,
+              uName,
+              Number(raw[0]) || 0,
+              Number(raw[1]) || 0,
+              Number(raw[2]) || 0,
+              Number(raw[3]) || 0
+            );
+          }
+        };
+        setRect('uEyeUvRectL', matMeta.eyeUvRectL);
+        setRect('uEyeUvRectR', matMeta.eyeUvRectR);
+        setRect('uTeethUpperUvRect', matMeta.teethUpperUvRect ?? matMeta.teethUvRect);
+        setRect('uTeethLowerUvRect', matMeta.teethLowerUvRect ?? matMeta.teethUvRect);
+        if (matMeta.irisSpec && typeof matMeta.irisSpec === 'object') {
+          const parsedIris = parseIrisSpecMetadata(matMeta.irisSpec);
+          setUniformVec(
+            celMaterial,
+            'uIrisRadiusXY',
+            parsedIris.irisRadiusXY[0],
+            parsedIris.irisRadiusXY[1]
+          );
+          setUniformScalar(celMaterial, 'uPupilAspect', parsedIris.pupilAspect);
+          if (parsedIris.irisColor) {
+            setUniformVec(
+              celMaterial,
+              'uIrisColor',
+              parsedIris.irisColor[0],
+              parsedIris.irisColor[1],
+              parsedIris.irisColor[2]
+            );
+          }
+          if (parsedIris.limbusColor) {
+            setUniformVec(
+              celMaterial,
+              'uLimbusColor',
+              parsedIris.limbusColor[0],
+              parsedIris.limbusColor[1],
+              parsedIris.limbusColor[2]
+            );
+          }
+        }
+      }
+      if (faceMeta) {
+        const cols = Number(faceMeta.cols) || 5;
+        const rows = Number(faceMeta.rows) || 2;
+        const activeEyeCol = Number(faceMeta.activeEyeCol ?? 0) || 0;
+        const activeMouthCol = Number(faceMeta.activeMouthCol ?? 0) || 0;
+        const activeCol = Number(faceMeta.activeMouthCol ?? faceMeta.activeEyeCol ?? 0) || 0;
+        // Track B artist_flat_locked: f01 resting neutral+rest sets w=0.0 so raw artist albedo renders untouched!
+        const initWeight =
+          customTextures.faceMode === 'artist_flat_locked' && activeEyeCol === 0 && activeMouthCol === 0
+            ? 0.0
+            : 1.0;
+        setUniformVec(celMaterial, 'uFaceAtlasMeta', cols, rows, activeCol, initWeight);
+        setUniformScalar(celMaterial, 'uFaceAtlasEyeCol', activeEyeCol);
+        setUniformScalar(celMaterial, 'uFaceAtlasMouthCol', activeMouthCol);
+        const setBounds = (uName: string, raw: unknown) => {
+          if (Array.isArray(raw) && raw.length >= 4) {
+            setUniformVec(
+              celMaterial,
+              uName,
+              Number(raw[0]) || 0,
+              Number(raw[1]) || 0,
+              Number(raw[2]) || 0,
+              Number(raw[3]) || 0
+            );
+          }
+        };
+        setBounds('uFaceAtlasUvBounds', faceMeta.uvBounds);
+        setBounds('uFaceAtlasEyeBounds', faceMeta.eyeUvBounds);
+        setBounds('uFaceAtlasMouthBounds', faceMeta.mouthUvBounds);
+        if (Array.isArray(faceMeta.headCenter) && faceMeta.headCenter.length >= 3) {
+          setUniformVec(
+            celMaterial,
+            'uHeadCenter',
+            Number(faceMeta.headCenter[0]) || 0,
+            Number(faceMeta.headCenter[1]) || 1.55,
+            Number(faceMeta.headCenter[2]) || 0.02
+          );
+        }
+        if (Array.isArray(faceMeta.headRadii) && faceMeta.headRadii.length >= 3) {
+          setUniformVec(
+            celMaterial,
+            'uHeadRadii',
+            Number(faceMeta.headRadii[0]) || 0.12,
+            Number(faceMeta.headRadii[1]) || 0.14,
+            Number(faceMeta.headRadii[2]) || 0.12
+          );
+        }
+      }
+
+      const hullMaterial = disableHull
+        ? null
+        : createInvertedHullMaterial({
+            viewportWidth: this.viewportWidth,
+            viewportHeight: this.viewportHeight,
+            useDqs,
+            useDqsTex,
+            dqsBoneCount: boneCount,
+            squashScale: [1, 1, 1],
+          });
 
       let celMesh: THREE.Mesh;
-      let hullMesh: THREE.Mesh;
+      let hullMesh: THREE.Mesh | null = null;
 
       if (skeleton) {
         const celSkinned = new THREE.SkinnedMesh(sharedGeom, celMaterial);
-        const hullSkinned = new THREE.SkinnedMesh(sharedGeom, hullMaterial);
         celSkinned.bind(skeleton, skinnedSrc.bindMatrix);
-        hullSkinned.bind(skeleton, skinnedSrc.bindMatrix);
         celMesh = celSkinned;
-        hullMesh = hullSkinned;
+        if (hullMaterial) {
+          const hullSkinned = new THREE.SkinnedMesh(sharedGeom, hullMaterial);
+          hullSkinned.bind(skeleton, skinnedSrc.bindMatrix);
+          hullMesh = hullSkinned;
+        }
       } else {
         celMesh = new THREE.Mesh(sharedGeom, celMaterial);
-        hullMesh = new THREE.Mesh(sharedGeom, hullMaterial);
+        if (hullMaterial) {
+          hullMesh = new THREE.Mesh(sharedGeom, hullMaterial);
+        }
       }
 
       celMesh.name = `${srcMesh.name || 'Character'}_CelBody`;
-      hullMesh.name = `${srcMesh.name || 'Character'}_InvertedHull`;
-
       celMesh.layers.set(0);
-      hullMesh.layers.set(1);
 
       matrixWorld.decompose(worldPos, worldQuat, worldScale);
       celMesh.position.copy(worldPos);
       celMesh.quaternion.copy(worldQuat);
       celMesh.scale.copy(worldScale);
-      hullMesh.position.copy(worldPos);
-      hullMesh.quaternion.copy(worldQuat);
-      hullMesh.scale.copy(worldScale);
-
       syncMeshMorphTargetsFromSource(celMesh, srcMesh);
-      syncMeshMorphTargetsFromSource(hullMesh, srcMesh);
-
       celMesh.frustumCulled = false;
-      hullMesh.frustumCulled = false;
-
       bundleRoot.add(celMesh);
-      bundleRoot.add(hullMesh);
+
+      if (hullMesh) {
+        hullMesh.name = `${srcMesh.name || 'Character'}_InvertedHull`;
+        hullMesh.layers.set(1);
+        hullMesh.position.copy(worldPos);
+        hullMesh.quaternion.copy(worldQuat);
+        hullMesh.scale.copy(worldScale);
+        syncMeshMorphTargetsFromSource(hullMesh, srcMesh);
+        hullMesh.frustumCulled = false;
+        bundleRoot.add(hullMesh);
+      }
 
       sharedGeom.computeBoundingBox();
       if (sharedGeom.boundingBox) {
@@ -1344,7 +2390,7 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       });
     }
 
-    // Dispose unused source materials (retaining textures extracted into CelBodyMaterial)
+    // Dispose unused source materials (retaining textures extracted into CelBodyMaterial + customTextures)
     disposeSourceMaterials(sourceRoot, uniqueTextures);
 
     const skeletons = Array.from(skeletonSet);
@@ -1359,10 +2405,99 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     const animations = Array.isArray(gltf.animations) ? [...gltf.animations] : [];
     const mixer = animations.length > 0 || skeletons.length > 0 ? new THREE.AnimationMixer(bundleRoot) : null;
 
+    const dualQuatPaletteTexBySkeleton = new Map<THREE.Skeleton, THREE.DataTexture>();
     let dualQuatPaletteTex: THREE.DataTexture | null = null;
-    if (maxBoneCount > 64) {
-      dualQuatPaletteTex = createDualQuatPaletteTexture(maxBoneCount);
+    for (const skel of skeletons) {
+      if (skel.bones.length > 64) {
+        const tex = createDualQuatPaletteTexture(skel.bones.length);
+        dualQuatPaletteTexBySkeleton.set(skel, tex);
+        if (!dualQuatPaletteTex) {
+          dualQuatPaletteTex = tex;
+        }
+      }
     }
+
+    const smearBySkeleton = new Map<THREE.Skeleton, SkeletonSmearState>();
+    let smearVelTex: THREE.DataTexture | null = null;
+    let smearVelBuffer = new Float32Array(Math.max(1, maxBoneCount) * 4);
+    if (skeletons.length > 0) {
+      for (let i = 0; i < skeletons.length; i++) {
+        const skel = skeletons[i];
+        const safeBones = Math.max(1, Math.min(256, skel.bones.length));
+        const buf = new Float32Array(safeBones * 4);
+        const tex = createSmearVelocityTexture(safeBones, buf);
+        smearBySkeleton.set(skel, {
+          smearVelTex: tex,
+          smearVelBuffer: buf,
+          prevBonePositions: new Float32Array(safeBones * 3),
+          currBonePositions: new Float32Array(safeBones * 3),
+        });
+        if (i === 0) {
+          smearVelTex = tex;
+          smearVelBuffer = buf;
+        }
+      }
+    } else {
+      const safeSmearBones = Math.max(1, maxBoneCount);
+      smearVelBuffer = new Float32Array(safeSmearBones * 4);
+      smearVelTex = createSmearVelocityTexture(safeSmearBones, smearVelBuffer);
+    }
+
+    const xpbdBank = new XPBDChainBank();
+    if (skeletons.length > 0) {
+      bundleRoot.updateMatrixWorld(true);
+      if (skeletons.length === 1) {
+        xpbdBank.bindFromSkeleton(skeletons[0], customTextures.secondaryChains);
+      } else {
+        const uniqueBones: THREE.Bone[] = [];
+        const seenBones = new Set<THREE.Bone>();
+        for (const skel of skeletons) {
+          for (const b of skel.bones) {
+            if (!seenBones.has(b)) {
+              seenBones.add(b);
+              uniqueBones.push(b);
+            }
+          }
+        }
+        xpbdBank.bindFromSkeleton(
+          { bones: uniqueBones } as unknown as THREE.Skeleton,
+          customTextures.secondaryChains
+        );
+      }
+    }
+
+    // Layer-2 Dry-Brush Arc Ribbon (16 triangles, visible when max(s_b) > 0.35, excluded from Pass 2 G-Buffer)
+    const arcRibbonGeom = new THREE.BufferGeometry();
+    const ribbonVerts = new Float32Array(18 * 3);
+    const ribbonIdx = new Uint16Array(16 * 3);
+    for (let seg = 0; seg < 8; seg++) {
+      const v0 = seg * 2;
+      const v1 = v0 + 1;
+      const v2 = v0 + 2;
+      const v3 = v0 + 3;
+      const tOff = seg * 6;
+      ribbonIdx[tOff] = v0;
+      ribbonIdx[tOff + 1] = v1;
+      ribbonIdx[tOff + 2] = v2;
+      ribbonIdx[tOff + 3] = v1;
+      ribbonIdx[tOff + 4] = v3;
+      ribbonIdx[tOff + 5] = v2;
+    }
+    arcRibbonGeom.setAttribute('position', new THREE.BufferAttribute(ribbonVerts, 3));
+    arcRibbonGeom.setIndex(new THREE.BufferAttribute(ribbonIdx, 1));
+    const arcRibbonMaterial = new THREE.MeshBasicMaterial({
+      color: 0xfaf6ec,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const arcRibbonMesh = new THREE.Mesh(arcRibbonGeom, arcRibbonMaterial);
+    arcRibbonMesh.name = 'SmearDryBrushArcRibbon';
+    arcRibbonMesh.layers.set(2);
+    arcRibbonMesh.visible = false;
+    arcRibbonMesh.frustumCulled = false;
+    bundleRoot.add(arcRibbonMesh);
 
     const center = new THREE.Vector3();
     if (!bbox.isEmpty()) {
@@ -1381,6 +2516,15 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       mixer,
       activeAction: null,
       dualQuatPaletteTex,
+      dualQuatPaletteTexBySkeleton,
+      smearVelTex,
+      smearVelBuffer,
+      smearBySkeleton,
+      xpbdBank,
+      arcRibbonMesh,
+      arcRibbonGeom,
+      arcRibbonMaterial,
+      customTextures,
       vertexCount: totalVertices,
       boneCount: maxBoneCount,
       morphTargetCount: maxMorphCount,
@@ -1398,9 +2542,11 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       bundle.mixer.uncacheRoot(bundle.root);
     }
 
+    bundle.xpbdBank.clear();
+
     for (const pair of bundle.pairs) {
       pair.celMaterial.dispose();
-      pair.hullMaterial.dispose();
+      pair.hullMaterial?.dispose();
     }
     for (const geom of bundle.sharedGeometries) {
       geom.dispose();
@@ -1411,9 +2557,32 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     for (const skel of bundle.skeletons) {
       skel.dispose();
     }
-    if (bundle.dualQuatPaletteTex) {
-      bundle.dualQuatPaletteTex.dispose();
-      bundle.dualQuatPaletteTex = null;
+    const disposedDynTextures = new Set<THREE.DataTexture>();
+    const disposeOnce = (tex: THREE.DataTexture | null) => {
+      if (tex && !disposedDynTextures.has(tex)) {
+        disposedDynTextures.add(tex);
+        tex.dispose();
+      }
+    };
+    disposeOnce(bundle.dualQuatPaletteTex);
+    bundle.dualQuatPaletteTex = null;
+    for (const tex of bundle.dualQuatPaletteTexBySkeleton.values()) {
+      disposeOnce(tex);
+    }
+    bundle.dualQuatPaletteTexBySkeleton.clear();
+    disposeOnce(bundle.smearVelTex);
+    bundle.smearVelTex = null;
+    for (const smearState of bundle.smearBySkeleton.values()) {
+      disposeOnce(smearState.smearVelTex);
+    }
+    bundle.smearBySkeleton.clear();
+    if (bundle.arcRibbonGeom) {
+      bundle.arcRibbonGeom.dispose();
+      bundle.arcRibbonGeom = null;
+    }
+    if (bundle.arcRibbonMaterial) {
+      bundle.arcRibbonMaterial.dispose();
+      bundle.arcRibbonMaterial = null;
     }
   }
 
@@ -1428,20 +2597,37 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       if (Object.keys(celPatch).length > 0) {
         applyCelUniformsPatch(pair.celMaterial, celPatch);
       }
-      pair.hullMesh.visible = this.passToggles.invertedHull;
-      applyInvertedHullUniformsPatch(pair.hullMaterial, {
-        ...this.hullUniformsState,
-        viewportWidth: this.viewportWidth,
-        viewportHeight: this.viewportHeight,
-      });
+      if (pair.hullMesh && pair.hullMaterial) {
+        pair.hullMesh.visible = this.passToggles.invertedHull;
+        applyInvertedHullUniformsPatch(pair.hullMaterial, {
+          ...this.hullUniformsState,
+          viewportWidth: this.viewportWidth,
+          viewportHeight: this.viewportHeight,
+        });
+      }
+      const pairSkel = pair.skeleton ?? bundle.skeletons[0] ?? null;
+      const pairSmearTex =
+        (pairSkel ? bundle.smearBySkeleton.get(pairSkel)?.smearVelTex : null) ?? bundle.smearVelTex;
+      setUniformScalar(pair.celMaterial, 'uSmearVelTex', pairSmearTex);
+      setUniformScalar(pair.celMaterial, 'uEnableSmear', this.smearEnabled ? 1.0 : 0.0);
+      if (pair.hullMaterial) {
+        setUniformScalar(pair.hullMaterial, 'uSmearVelTex', pairSmearTex);
+        setUniformScalar(pair.hullMaterial, 'uEnableSmear', this.smearEnabled ? 1.0 : 0.0);
+      }
+    }
+    if (this.sobelController) {
+      setUniformScalar(this.sobelController.gbufferMaterial, 'uSmearVelTex', bundle.smearVelTex);
+      setUniformScalar(this.sobelController.gbufferMaterial, 'uEnableSmear', this.smearEnabled ? 1.0 : 0.0);
     }
 
+    this.applyMirrorToActiveBundle();
     this.applyRenderPassTogglesToActiveState();
     this.applySquashScaleToMaterials();
 
     for (const [name, weight] of this.morphWeights.entries()) {
-      this.setMorphTargetWeight(name, weight);
+      this.applySingleMorphToBundle(bundle, name, weight);
     }
+    this.applyFacialCouplingToBundle(bundle);
 
     if (this.activeClipName) {
       this.setAnimation(this.activeClipName, this.activeClipLoop);
@@ -1450,6 +2636,421 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     if (this.ikArmReach !== null) {
       this.applyIkArmPoseOverride(bundle, this.ikArmReach);
       bundle.root.updateMatrixWorld(true);
+    }
+  }
+
+  private applyMirrorToActiveBundle(): void {
+    const bundle = this.activeBundle;
+    const celSide = this.mirrored ? THREE.BackSide : THREE.FrontSide;
+    const hullSide = this.mirrored ? THREE.FrontSide : THREE.BackSide;
+
+    if (this.sobelController) {
+      this.sobelController.gbufferMaterial.side = celSide;
+    }
+    if (!bundle) return;
+
+    bundle.root.scale.x = this.mirrored ? -1 : 1;
+    for (const pair of bundle.pairs) {
+      pair.celMaterial.side = celSide;
+      if (pair.hullMaterial) {
+        pair.hullMaterial.side = hullSide;
+      }
+    }
+  }
+
+  private applySingleMorphToBundle(bundle: CharacterAssetBundle, name: string, weight: number): void {
+    const candidates = buildMorphNameCandidates(name);
+    for (const pair of bundle.pairs) {
+      const meshes: THREE.Mesh[] = pair.hullMesh ? [pair.celMesh, pair.hullMesh] : [pair.celMesh];
+      for (const mesh of meshes) {
+        const dict = mesh.morphTargetDictionary;
+        const influences = mesh.morphTargetInfluences;
+        if (!dict || !influences) continue;
+
+        let idx: number | undefined;
+        for (const cand of candidates) {
+          if (typeof dict[cand] === 'number') {
+            idx = dict[cand];
+            break;
+          }
+        }
+        if (idx === undefined) {
+          for (const key of Object.keys(dict)) {
+            const keyLower = key.toLowerCase();
+            if (candidates.some((c) => c.toLowerCase() === keyLower)) {
+              idx = dict[key];
+              break;
+            }
+          }
+        }
+        if (typeof idx === 'number' && idx >= 0 && idx < influences.length) {
+          influences[idx] = weight;
+        }
+      }
+    }
+  }
+
+  private applyFacialCouplingToBundle(
+    bundle: CharacterAssetBundle,
+    turnBlinkFloor = 0
+  ): void {
+    const getMorph = (names: string[]): number => {
+      for (const n of names) {
+        const val = this.morphWeights.get(n);
+        if (typeof val === 'number' && Number.isFinite(val)) return val;
+      }
+      const lowerSet = new Set(names.map((n) => n.toLowerCase()));
+      for (const [k, val] of this.morphWeights.entries()) {
+        if (lowerSet.has(k.toLowerCase()) && Number.isFinite(val)) {
+          return val;
+        }
+      }
+      return 0;
+    };
+
+    const hasAnyMorph = (patterns: readonly string[]): boolean => {
+      for (const key of this.morphWeights.keys()) {
+        const lk = key.toLowerCase();
+        if (patterns.some((p) => lk.includes(p))) return true;
+      }
+      return false;
+    };
+
+    const downGaze01 = clamp(-this.eyeGaze.pitchNorm, 0, 1);
+
+    for (const side of ['Left', 'Right'] as const) {
+      const short = side === 'Left' ? 'L' : 'R';
+      const rawBlink = Math.max(
+        turnBlinkFloor,
+        getMorph([`eyeBlink${side}`, `EyeBlink${side}`, `eyeBlink${short}`])
+      );
+      const rawWide = getMorph([`eyeWide${side}`, `EyeWide${side}`, `eyeWide${short}`]);
+      const rawCheek = getMorph([`cheekSquint${side}`, `CheekSquint${side}`, `cheekSquint${short}`]);
+
+      const coupled = computeNonOverlappingEyeLidWeights(rawBlink, rawWide, rawCheek, downGaze01);
+
+      this.applySingleMorphToBundle(bundle, `eyeBlink${side}`, coupled.blinkEff);
+      this.applySingleMorphToBundle(bundle, `eyeWide${side}`, coupled.wideEff);
+      this.applySingleMorphToBundle(bundle, `lidUpperDown${short}`, coupled.lidUpperDown);
+      this.applySingleMorphToBundle(bundle, `lidUpperDown${side}`, coupled.lidUpperDown);
+
+      if (rawCheek > 0 || this.morphWeights.has(`eyeSquint${side}`)) {
+        const explicitSquint = getMorph([`eyeSquint${side}`, `EyeSquint${side}`]);
+        this.applySingleMorphToBundle(
+          bundle,
+          `eyeSquint${side}`,
+          Math.max(explicitSquint * (1 - coupled.blinkEff), coupled.cheekLidRaise)
+        );
+      }
+    }
+
+    // Complementary Eye-Pupil Glide (0.35 * c_sphere * min(1, r_z/r_y) bone + (1 - ...) UV)
+    const parsedIris = parseIrisSpecMetadata(bundle.customTextures.materialControlMeta?.irisSpec);
+    const gaze = computeComplementaryEyeGaze(
+      this.eyeGaze.yawNorm,
+      this.eyeGaze.pitchNorm,
+      parsedIris.irisRadiusXY,
+      parsedIris.eyeAspectRatio,
+      parsedIris.eyeDepthRatio
+    );
+
+    for (const side of ['L', 'R'] as const) {
+      const eyeBone = this.findBundleBone(bundle, `Eye_${side}`);
+      if (eyeBone) {
+        const rest = bundle.boneRestQuats.get(eyeBone);
+        if (rest) {
+          eyeBone.quaternion.copy(rest);
+        }
+        const qGaze = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(-gaze.bonePitchRad, gaze.boneYawRad, 0, 'YXZ')
+        );
+        eyeBone.quaternion.multiply(qGaze).normalize();
+      }
+    }
+
+    // 5x2 Face Atlas Row 0 (eyes) & Row 1 (mouth) live column resolution from facial morph weights
+    const faceMeta = bundle.customTextures.faceAtlasMeta;
+    const atlasCols = Math.max(1, Number(faceMeta?.cols ?? 5) || 5);
+    const hasEyeMorph = turnBlinkFloor > 0 || hasAnyMorph(['eyeblink', 'eyewide', 'eyesquint', 'cheeksquint', 'wink']);
+    const hasMouthMorph = hasAnyMorph(['jaw', 'mouth', 'smile', 'frown']);
+
+    let activeEyeCol = clamp(Math.round(Number(faceMeta?.activeEyeCol ?? 0) || 0), 0, atlasCols - 1);
+    if (hasEyeMorph) {
+      const blinkL = Math.max(turnBlinkFloor, getMorph(['eyeBlinkLeft', 'eyeBlinkL']));
+      const blinkR = Math.max(turnBlinkFloor, getMorph(['eyeBlinkRight', 'eyeBlinkR']));
+      const winkVal = Math.max(
+        getMorph(['wink', 'winkLeft', 'winkRight', 'eyeWink', 'eyeWinkLeft', 'eyeWinkRight']),
+        Math.abs(blinkL - blinkR) >= 0.45 && Math.max(blinkL, blinkR) >= 0.55
+          ? Math.max(blinkL, blinkR)
+          : 0
+      );
+      const blinkAvg = (blinkL + blinkR) * 0.5;
+      const eyeWide = Math.max(
+        getMorph(['eyeWideLeft', 'eyeWideL']),
+        getMorph(['eyeWideRight', 'eyeWideR'])
+      );
+      const squintMax = Math.max(
+        getMorph(['eyeSquintLeft', 'eyeSquintL', 'cheekSquintLeft']),
+        getMorph(['eyeSquintRight', 'eyeSquintR', 'cheekSquintRight'])
+      );
+
+      if (winkVal >= 0.45) {
+        activeEyeCol = Math.min(3, atlasCols - 1);
+      } else if (blinkAvg >= 0.65) {
+        activeEyeCol = Math.min(2, atlasCols - 1);
+      } else if (blinkAvg >= 0.15 || squintMax >= 0.35) {
+        activeEyeCol = Math.min(1, atlasCols - 1);
+      } else if (eyeWide >= 0.45) {
+        activeEyeCol = Math.min(4, atlasCols - 1);
+      } else {
+        activeEyeCol = 0;
+      }
+    }
+
+    let activeMouthCol = clamp(Math.round(Number(faceMeta?.activeMouthCol ?? 0) || 0), 0, atlasCols - 1);
+    if (hasMouthMorph) {
+      const jawOpen = getMorph(['jawOpen', 'mouthOpen']);
+      const mouthSmile = Math.max(
+        getMorph(['mouthSmile', 'mouthSmileLeft', 'mouthSmileL']),
+        getMorph(['mouthSmileRight', 'mouthSmileR'])
+      );
+      const mouthRounded = Math.max(
+        getMorph(['mouthO', 'mouthFunnel', 'mouthPucker']),
+        getMorph(['mouthFrownLeft', 'mouthFrownRight'])
+      );
+      const mouthPress = Math.max(
+        getMorph(['mouthPress', 'mouthPressLeft', 'mouthPressRight']),
+        getMorph(['mouthClose'])
+      );
+
+      if (faceMeta?.mouthLayout === 'aeom_cat4') {
+        // PLAN_CAT4 §4.2 Row 1 layout: 0=rest, 1=/A/ open, 2=/E/ smile, 3=/O/ round, 4=/M/ press
+        if (mouthPress >= 0.40 && jawOpen < 0.25) {
+          activeMouthCol = Math.min(4, atlasCols - 1);
+        } else if (mouthRounded >= 0.40) {
+          activeMouthCol = Math.min(3, atlasCols - 1);
+        } else if (mouthSmile >= 0.35 && jawOpen < 0.45) {
+          activeMouthCol = Math.min(2, atlasCols - 1);
+        } else if (jawOpen >= 0.25) {
+          activeMouthCol = Math.min(1, atlasCols - 1);
+        } else {
+          activeMouthCol = 0;
+        }
+      } else {
+        if (mouthRounded >= 0.40) {
+          activeMouthCol = Math.min(4, atlasCols - 1);
+        } else if (jawOpen >= 0.58) {
+          activeMouthCol = Math.min(3, atlasCols - 1);
+        } else if (jawOpen >= 0.18) {
+          activeMouthCol = Math.min(2, atlasCols - 1);
+        } else if (mouthSmile >= 0.35) {
+          activeMouthCol = Math.min(1, atlasCols - 1);
+        } else {
+          activeMouthCol = 0;
+        }
+      }
+    }
+
+    const isFlatLockedMode = bundle.customTextures.faceMode === 'artist_flat_locked';
+    const hasNonZeroGaze = Math.abs(gaze.uvOffset[0]) > 1e-3 || Math.abs(gaze.uvOffset[1]) > 1e-3;
+    const isNeutralRestF01 = activeEyeCol === 0 && activeMouthCol === 0 && !hasNonZeroGaze;
+
+    for (const pair of bundle.pairs) {
+      setUniformVec(pair.celMaterial, 'uEyeUvOffsetL', gaze.uvOffset[0], gaze.uvOffset[1]);
+      setUniformVec(pair.celMaterial, 'uEyeUvOffsetR', gaze.uvOffset[0], gaze.uvOffset[1]);
+      setUniformScalar(pair.celMaterial, 'uPupilScale', this.eyeGaze.pupilScale);
+      setUniformScalar(pair.celMaterial, 'uFaceAtlasEyeCol', activeEyeCol);
+      setUniformScalar(pair.celMaterial, 'uFaceAtlasMouthCol', activeMouthCol);
+      const metaVec = pair.celMaterial.uniforms.uFaceAtlasMeta?.value;
+      if (metaVec instanceof THREE.Vector4) {
+        if (hasMouthMorph || hasEyeMorph) {
+          metaVec.z = hasMouthMorph ? activeMouthCol : activeEyeCol;
+        }
+        if (isFlatLockedMode) {
+          // Track B f01 bit-identical rest: bypass faceAtlasTex completely when neutral+rest+no gaze!
+          metaVec.w = isNeutralRestF01 ? 0.0 : 1.0;
+        }
+      }
+    }
+  }
+
+  private zeroSmearVelocity(bundle: CharacterAssetBundle): void {
+    this.smearEnabled = false;
+    this.maxSmearSb = 0;
+    bundle.smearVelBuffer.fill(0);
+    if (bundle.smearVelTex) {
+      updateSmearVelocityTexture(bundle.smearVelTex, bundle.smearVelBuffer, Math.max(1, bundle.boneCount));
+    }
+    for (const [skel, smearState] of bundle.smearBySkeleton.entries()) {
+      smearState.smearVelBuffer.fill(0);
+      updateSmearVelocityTexture(
+        smearState.smearVelTex,
+        smearState.smearVelBuffer,
+        Math.max(1, Math.min(256, skel.bones.length))
+      );
+    }
+    if (bundle.arcRibbonMesh) {
+      bundle.arcRibbonMesh.visible = false;
+    }
+    for (const pair of bundle.pairs) {
+      setUniformScalar(pair.celMaterial, 'uEnableSmear', 0.0);
+      if (pair.hullMaterial) setUniformScalar(pair.hullMaterial, 'uEnableSmear', 0.0);
+    }
+    if (this.sobelController) {
+      setUniformScalar(this.sobelController.gbufferMaterial, 'uEnableSmear', 0.0);
+    }
+  }
+
+  private computeDeterministicSmearVelocity(
+    bundle: CharacterAssetBundle,
+    tPoseSec: number,
+    isOn1s: boolean
+  ): void {
+    if (bundle.skeletons.length === 0 || bundle.boneCount <= 0) {
+      this.zeroSmearVelocity(bundle);
+      return;
+    }
+    const dtPose = 1 / 24;
+    const tPrev = Math.max(0, tPoseSec - dtPose);
+    const hasMixerClip = Boolean(bundle.mixer && bundle.activeAction);
+
+    // Deterministic [tPoseSec - 1/24, tPoseSec] sampling when mixer is bound across ALL skeletons
+    if (hasMixerClip) {
+      bundle.mixer!.setTime(tPrev);
+      bundle.root.updateMatrixWorld(true);
+      for (const skel of bundle.skeletons) {
+        const smearState = bundle.smearBySkeleton.get(skel);
+        if (!smearState) continue;
+        const boneCount = Math.min(256, skel.bones.length);
+        for (let i = 0; i < boneCount; i++) {
+          skel.bones[i].getWorldPosition(this.tmpWorldPosScratch);
+          smearState.prevBonePositions[i * 3] = this.tmpWorldPosScratch.x;
+          smearState.prevBonePositions[i * 3 + 1] = this.tmpWorldPosScratch.y;
+          smearState.prevBonePositions[i * 3 + 2] = this.tmpWorldPosScratch.z;
+        }
+      }
+
+      bundle.mixer!.setTime(tPoseSec);
+      bundle.root.updateMatrixWorld(true);
+    } else {
+      bundle.root.updateMatrixWorld(true);
+    }
+
+    let maxSb = 0;
+    let fastestSpeed = 0;
+    let fastestCx = 0;
+    let fastestCy = 0;
+    let fastestCz = 0;
+    let fastestVx = 0;
+    let fastestVy = 0;
+    let fastestVz = 0;
+    let hasFastest = false;
+
+    for (const skel of bundle.skeletons) {
+      const smearState = bundle.smearBySkeleton.get(skel);
+      if (!smearState) continue;
+      const boneCount = Math.min(256, skel.bones.length);
+
+      for (let i = 0; i < boneCount; i++) {
+        skel.bones[i].getWorldPosition(this.tmpWorldPosScratch);
+        const cx = this.tmpWorldPosScratch.x;
+        const cy = this.tmpWorldPosScratch.y;
+        const cz = this.tmpWorldPosScratch.z;
+
+        const px = smearState.prevBonePositions[i * 3];
+        const py = smearState.prevBonePositions[i * 3 + 1];
+        const pz = smearState.prevBonePositions[i * 3 + 2];
+
+        smearState.currBonePositions[i * 3] = cx;
+        smearState.currBonePositions[i * 3 + 1] = cy;
+        smearState.currBonePositions[i * 3 + 2] = cz;
+
+        const vx = (cx - px) / dtPose;
+        const vy = (cy - py) / dtPose;
+        const vz = (cz - pz) / dtPose;
+        const speed = Math.hypot(vx, vy, vz);
+        const sb = isOn1s ? clamp((speed - 0.6) / 3.5, 0, 1) : clamp((speed - 1.2) / 4.5, 0, 1);
+
+        smearState.smearVelBuffer[i * 4] = vx;
+        smearState.smearVelBuffer[i * 4 + 1] = vy;
+        smearState.smearVelBuffer[i * 4 + 2] = vz;
+        smearState.smearVelBuffer[i * 4 + 3] = sb;
+
+        if (sb > maxSb) {
+          maxSb = sb;
+        }
+        if (speed > fastestSpeed) {
+          fastestSpeed = speed;
+          fastestCx = cx;
+          fastestCy = cy;
+          fastestCz = cz;
+          fastestVx = vx;
+          fastestVy = vy;
+          fastestVz = vz;
+          hasFastest = true;
+        }
+
+        if (!hasMixerClip) {
+          smearState.prevBonePositions[i * 3] = cx;
+          smearState.prevBonePositions[i * 3 + 1] = cy;
+          smearState.prevBonePositions[i * 3 + 2] = cz;
+        }
+      }
+
+      updateSmearVelocityTexture(smearState.smearVelTex, smearState.smearVelBuffer, Math.max(1, boneCount));
+    }
+
+    this.smearEnabled = maxSb > 0.05;
+    this.maxSmearSb = maxSb;
+
+    const primarySmearTex =
+      bundle.smearBySkeleton.get(bundle.skeletons[0])?.smearVelTex ?? bundle.smearVelTex;
+    const enableFloat = this.smearEnabled ? 1.0 : 0.0;
+    for (const pair of bundle.pairs) {
+      const pairSkel = pair.skeleton ?? bundle.skeletons[0];
+      const pairSmearTex = bundle.smearBySkeleton.get(pairSkel)?.smearVelTex ?? primarySmearTex;
+      setUniformScalar(pair.celMaterial, 'uSmearVelTex', pairSmearTex);
+      setUniformScalar(pair.celMaterial, 'uEnableSmear', enableFloat);
+      if (pair.hullMaterial) {
+        setUniformScalar(pair.hullMaterial, 'uSmearVelTex', pairSmearTex);
+        setUniformScalar(pair.hullMaterial, 'uEnableSmear', enableFloat);
+      }
+    }
+    if (this.sobelController) {
+      setUniformScalar(this.sobelController.gbufferMaterial, 'uSmearVelTex', primarySmearTex);
+      setUniformScalar(this.sobelController.gbufferMaterial, 'uEnableSmear', enableFloat);
+    }
+
+    // Update Layer-2 dry-brush arc ribbon when max(s_b) > 0.35 (`S3-08`)
+    if (bundle.arcRibbonMesh && bundle.arcRibbonGeom) {
+      if (maxSb > 0.35 && hasFastest && fastestSpeed > 1e-4) {
+        const posAttr = bundle.arcRibbonGeom.getAttribute('position') as THREE.BufferAttribute;
+        const arr = posAttr.array as Float32Array;
+        const trailLen = clamp(fastestSpeed * 0.05, 0.08, 0.35);
+        const dirX = -fastestVx / fastestSpeed;
+        const dirY = -fastestVy / fastestSpeed;
+        const dirZ = -fastestVz / fastestSpeed;
+
+        for (let seg = 0; seg <= 8; seg++) {
+          const u = seg / 8;
+          const halfW = 0.018 * (1 - u * 0.85);
+          const bx = fastestCx + dirX * trailLen * u;
+          const by = fastestCy + dirY * trailLen * u + Math.sin(u * Math.PI) * 0.02;
+          const bz = fastestCz + dirZ * trailLen * u;
+          const v0 = seg * 2;
+          const v1 = v0 + 1;
+          arr[v0 * 3] = bx;
+          arr[v0 * 3 + 1] = by + halfW;
+          arr[v0 * 3 + 2] = bz;
+          arr[v1 * 3] = bx;
+          arr[v1 * 3 + 1] = by - halfW;
+          arr[v1 * 3 + 2] = bz;
+        }
+        posAttr.needsUpdate = true;
+        bundle.arcRibbonMesh.visible = true;
+      } else {
+        bundle.arcRibbonMesh.visible = false;
+      }
     }
   }
 
@@ -1468,15 +3069,18 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
 
     for (const pair of bundle.pairs) {
       applyCelUniformsPatch(pair.celMaterial, { uShadowColor: targetShadowColor });
-      pair.hullMesh.visible = this.passToggles.invertedHull;
+      if (pair.hullMesh) {
+        pair.hullMesh.visible = this.passToggles.invertedHull;
+      }
     }
   }
 
   private findBundleBone(bundle: CharacterAssetBundle, name: string): THREE.Bone | null {
-    const targetLower = name.toLowerCase();
+    const candidates = buildBoneNameCandidates(name);
+    const lowerSet = new Set(candidates.map((c) => c.toLowerCase()));
     for (const skel of bundle.skeletons) {
       for (const bone of skel.bones) {
-        if (bone.name === name || bone.name.toLowerCase() === targetLower) {
+        if (candidates.includes(bone.name) || lowerSet.has(bone.name.toLowerCase())) {
           return bone;
         }
       }
@@ -1635,13 +3239,23 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
 
   private applySquashScaleToMaterials(): void {
     const [sx, sy, sz] = this.squashScale;
+    const [px, py, pz] = this.groundPivot;
     if (this.sobelController) {
-      this.sobelController.gbufferMaterial.uniforms.uSquashScale.value.set(sx, sy, sz);
+      // Keep pre-DQS uSquashScale neutral [1,1,1] (`S3-06`); apply post-DQS squash around uGroundPivot
+      setUniformVec(this.sobelController.gbufferMaterial, 'uSquashScale', 1, 1, 1);
+      setUniformVec(this.sobelController.gbufferMaterial, 'uPostSquashScale', sx, sy, sz);
+      setUniformVec(this.sobelController.gbufferMaterial, 'uGroundPivot', px, py, pz);
     }
     if (!this.activeBundle) return;
     for (const pair of this.activeBundle.pairs) {
-      pair.celMaterial.uniforms.uSquashScale.value.set(sx, sy, sz);
-      pair.hullMaterial.uniforms.uSquashScale.value.set(sx, sy, sz);
+      setUniformVec(pair.celMaterial, 'uSquashScale', 1, 1, 1);
+      setUniformVec(pair.celMaterial, 'uPostSquashScale', sx, sy, sz);
+      setUniformVec(pair.celMaterial, 'uGroundPivot', px, py, pz);
+      if (pair.hullMaterial) {
+        setUniformVec(pair.hullMaterial, 'uSquashScale', 1, 1, 1);
+        setUniformVec(pair.hullMaterial, 'uPostSquashScale', sx, sy, sz);
+        setUniformVec(pair.hullMaterial, 'uGroundPivot', px, py, pz);
+      }
     }
   }
 
@@ -1654,28 +3268,96 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
         gu.uUseDqsTex.value = 0.0;
         gu.uDqsBoneCount.value = 0;
         gu.uDualQuatTex.value = null;
+        setUniformScalar(this.sobelController.gbufferMaterial, 'uSmearVelTex', null);
+        setUniformScalar(this.sobelController.gbufferMaterial, 'uEnableSmear', 0.0);
       }
       return;
     }
 
     const primarySkeleton = bundle.skeletons[0];
-    primarySkeleton.update();
+    for (const skel of bundle.skeletons) {
+      skel.update();
 
-    const boneMatrices: Float32Array[] = [];
-    const rawMats = primarySkeleton.boneMatrices;
-    const boneCount = primarySkeleton.bones.length;
+      const boneMatrices: Float32Array[] = [];
+      const rawMats = skel.boneMatrices;
+      const boneCount = skel.bones.length;
 
-    if (rawMats && rawMats.length >= boneCount * 16) {
-      for (let i = 0; i < boneCount; i++) {
-        boneMatrices.push(rawMats.subarray(i * 16, i * 16 + 16));
+      if (rawMats && rawMats.length >= boneCount * 16) {
+        for (let i = 0; i < boneCount; i++) {
+          boneMatrices.push(rawMats.subarray(i * 16, i * 16 + 16));
+        }
+      } else {
+        for (let i = 0; i < boneCount; i++) {
+          boneMatrices.push(new Float32Array(skel.bones[i].matrixWorld.elements));
+        }
       }
-    } else {
-      for (let i = 0; i < boneCount; i++) {
-        boneMatrices.push(new Float32Array(primarySkeleton.bones[i].matrixWorld.elements));
+
+      const packed = packBoneMatricesToDualQuatArrays(
+        boneMatrices,
+        this.dqsRotScratch,
+        this.dqsTransScratch,
+        this.dqsTexelScratch
+      );
+
+      let paletteTex = bundle.dualQuatPaletteTexBySkeleton.get(skel) ?? null;
+      if (packed.useTextureFallback) {
+        if (!paletteTex) {
+          paletteTex = createDualQuatPaletteTexture(packed.boneCount, packed.rgba32fTexels);
+          bundle.dualQuatPaletteTexBySkeleton.set(skel, paletteTex);
+        } else {
+          updateDualQuatPaletteTexture(paletteTex, packed.rgba32fTexels, packed.boneCount);
+        }
+        if (skel === primarySkeleton || !bundle.dualQuatPaletteTex) {
+          bundle.dualQuatPaletteTex = paletteTex;
+        }
+      }
+
+      const useDqsVal = packed.boneCount > 0 ? 1.0 : 0.0;
+      const useTexVal = packed.useTextureFallback ? 1.0 : 0.0;
+      const smearTex = bundle.smearBySkeleton.get(skel)?.smearVelTex ?? bundle.smearVelTex;
+      const enableSmearVal = this.smearEnabled && smearTex ? 1.0 : 0.0;
+
+      if (skel === primarySkeleton && this.sobelController) {
+        const gu = this.sobelController.gbufferMaterial.uniforms;
+        gu.u_dualQuatRot.value.set(packed.rot);
+        gu.u_dualQuatTrans.value.set(packed.trans);
+        gu.uUseDqs.value = useDqsVal;
+        gu.uUseDqsTex.value = useTexVal;
+        gu.uDqsBoneCount.value = packed.boneCount;
+        gu.uDualQuatTex.value = paletteTex;
+        setUniformScalar(this.sobelController.gbufferMaterial, 'uSmearVelTex', smearTex);
+        setUniformScalar(this.sobelController.gbufferMaterial, 'uEnableSmear', enableSmearVal);
+      }
+
+      for (const pair of bundle.pairs) {
+        const pairSkel = pair.skeleton ?? primarySkeleton;
+        if (pairSkel !== skel) continue;
+
+        const isSkinnedPair = pair.skeleton !== null;
+        const mats = pair.hullMaterial
+          ? [pair.celMaterial, pair.hullMaterial]
+          : [pair.celMaterial];
+        for (const mat of mats) {
+          if (isSkinnedPair) {
+            mat.uniforms.u_dualQuatRot.value.set(packed.rot);
+            mat.uniforms.u_dualQuatTrans.value.set(packed.trans);
+            mat.uniforms.uUseDqs.value = useDqsVal;
+            mat.uniforms.uUseDqsTex.value = useTexVal;
+            mat.uniforms.uDqsBoneCount.value = packed.boneCount;
+            mat.uniforms.uDualQuatTex.value = paletteTex;
+            setUniformScalar(mat, 'uSmearVelTex', smearTex);
+            setUniformScalar(mat, 'uEnableSmear', enableSmearVal);
+          } else {
+            mat.uniforms.uUseDqs.value = 0.0;
+            mat.uniforms.uUseDqsTex.value = 0.0;
+            mat.uniforms.uDqsBoneCount.value = 0;
+            mat.uniforms.uDualQuatTex.value = null;
+            setUniformScalar(mat, 'uSmearVelTex', null);
+            setUniformScalar(mat, 'uEnableSmear', 0.0);
+          }
+        }
       }
     }
-
-    this.applyBoneMatricesToMaterials(boneMatrices);
   }
 
   private applyBoneMatricesToMaterials(
@@ -1684,7 +3366,8 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
     const packed = packBoneMatricesToDualQuatArrays(
       matrices,
       this.dqsRotScratch,
-      this.dqsTransScratch
+      this.dqsTransScratch,
+      this.dqsTexelScratch
     );
 
     const bundle = this.activeBundle;
@@ -1701,6 +3384,8 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
 
     const useDqsVal = packed.boneCount > 0 ? 1.0 : 0.0;
     const useTexVal = packed.useTextureFallback ? 1.0 : 0.0;
+    const smearTex = bundle?.smearVelTex ?? null;
+    const enableSmearVal = this.smearEnabled && smearTex ? 1.0 : 0.0;
 
     if (this.sobelController) {
       const gu = this.sobelController.gbufferMaterial.uniforms;
@@ -1710,12 +3395,16 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
       gu.uUseDqsTex.value = useTexVal;
       gu.uDqsBoneCount.value = packed.boneCount;
       gu.uDualQuatTex.value = paletteTex;
+      setUniformScalar(this.sobelController.gbufferMaterial, 'uSmearVelTex', smearTex);
+      setUniformScalar(this.sobelController.gbufferMaterial, 'uEnableSmear', enableSmearVal);
     }
 
     if (!bundle) return;
 
     for (const pair of bundle.pairs) {
-      const mats = [pair.celMaterial, pair.hullMaterial];
+      const mats = pair.hullMaterial
+        ? [pair.celMaterial, pair.hullMaterial]
+        : [pair.celMaterial];
       for (const mat of mats) {
         mat.uniforms.u_dualQuatRot.value.set(packed.rot);
         mat.uniforms.u_dualQuatTrans.value.set(packed.trans);
@@ -1723,6 +3412,8 @@ export class ThreeCharacter3DRuntime implements Character3DRuntimePort {
         mat.uniforms.uUseDqsTex.value = useTexVal;
         mat.uniforms.uDqsBoneCount.value = packed.boneCount;
         mat.uniforms.uDualQuatTex.value = paletteTex;
+        setUniformScalar(mat, 'uSmearVelTex', smearTex);
+        setUniformScalar(mat, 'uEnableSmear', enableSmearVal);
       }
     }
   }

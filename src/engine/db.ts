@@ -1663,7 +1663,7 @@ function isBitmapLeaseLike(val: unknown): val is BitmapLease {
 }
 
 /**
- * Long-lived scene texture bag (`VETO-S1-10`) for `FilmDirectorStudio`, `MeshWarpStage`, and `PuppetStudio`.
+ * Long-lived scene texture bag (`VETO-S1-10`) for `FilmDirectorStudio` and 3D character studio stages.
  * - Holds at most ONE lease per `blobKey` (zero duplicate pin leaks across 60fps renders).
  * - `retainOnlyKeys(activeKeys)` immediately releases and schedules safe `.close()` for off-stage textures.
  * - Automatically purged on account/session transitions via `scopeEpochGuard.registerSessionPurgeHook`.

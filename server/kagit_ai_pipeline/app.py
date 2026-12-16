@@ -78,10 +78,19 @@ from pipeline.headless_blender_remesh import (
     validate_zero_template_flag,
 )
 from modal_app import (
+    CLOUDFLARE_MONTHLY_BASELINE_TL,
+    GPU_MONTHLY_CAP_TL,
+    MODAL_APP_NAME,
     RIG_CONCURRENCY_LIMIT,
+    RIG_MODAL_SOFT_CAP_USD,
     RIG_VRAM_SAFETY_LIMIT_GB,
+    TOTAL_MONTHLY_CAP_TL,
     RigContractError,
     RigInputValidationError,
+    _enforce_rig_modal_soft_cap,
+    _resolve_route_for_pipeline,
+    assert_license_quarantine,
+    evaluate_monthly_cost_budget_tl as evaluate_rig_mode_a_budget_tl,
     run_zero_template_rig_pipeline,
     validate_and_normalize_rig_request,
 )
@@ -445,7 +454,7 @@ async def _rig_l4_slot() -> AsyncIterator[None]:
         if sem.locked() and waiting >= MAX_WAITING_JOBS:
             raise HTTPException(
                 status_code=429,
-                detail="Rig GPU queue is saturated (L4 VRAM concurrency guard: max 2 streams @ 9.8 GB); please retry shortly.",
+                detail="Rig GPU queue is saturated (L4 VRAM concurrency guard: max 1 stream @ 16.5 GB); please retry shortly.",
             )
         _RIG_L4_WAITING[loop] = waiting + 1
     acquired = False
@@ -571,6 +580,7 @@ class RigSubmitRequestModel(BaseModel):
     minCleftSeparationMm: Any = None
     synthesisTier: Any = None
     tier: Any = None
+    route: Any = None
     drawing: Any = None
     imageBase64: Any = None
     sourceImageUrl: str | None = None
@@ -585,6 +595,7 @@ class RigSubmitRequestModel(BaseModel):
     handCount: int | None = None
     buccalDepthMm: float | None = None
     pxPerMm: float | None = None
+    modalSpentUsd: float | None = None
 
 
 class RigValidateRequestModel(BaseModel):
@@ -610,15 +621,30 @@ def health() -> dict[str, Any]:
 
 @app.get("/healthz")
 def healthz() -> dict[str, Any]:
-    """Lightweight health probe for L4 serverless GPU container orchestrator."""
+    """Lightweight health probe for L4 serverless GPU container orchestrator (Mode A economics)."""
+    quarantine = assert_license_quarantine()
     return {
         "status": "ok",
         "service": "kagit_ai_pipeline",
         "gpu": "NVIDIA L4 (24GB VRAM)",
         "concurrency_limit": RIG_L4_MAX_CONCURRENCY,
         "max_vram_gb_per_stream": RIG_L4_VRAM_SAFETY_LIMIT_GB,
+        "rig_soft_cap_usd": RIG_MODAL_SOFT_CAP_USD,
+        "gpu_monthly_cap_tl": GPU_MONTHLY_CAP_TL,
+        "cf_baseline_tl": CLOUDFLARE_MONTHLY_BASELINE_TL,
+        "total_monthly_cap_tl": TOTAL_MONTHLY_CAP_TL,
+        "license_quarantine": quarantine,
         "zero_template_enforced": True,
         "supported_tiers": ["fast_draft", "hero_3d"],
+    }
+
+
+@app.get("/api/v1/rig/budget", dependencies=[Depends(_verify_pipeline_auth)])
+def api_rig_budget(modal_spent_usd: float = 0.0) -> dict[str, Any]:
+    """Mode A pure serverless 3D rig budget status (50.80 USD / 2601 TL GPU + 263.68 TL CF <= 3000 TL)."""
+    return {
+        "status": "ok",
+        **evaluate_rig_mode_a_budget_tl(modal_spent_usd=modal_spent_usd),
     }
 
 
@@ -871,12 +897,14 @@ async def api_rig_process(req: RigSubmitRequestModel) -> dict[str, Any]:
     Enforces:
     - zeroTemplate === True, enforceQuadDeform === True, minCleftSeparationMm >= 3.0, valid tier (HTTP 400 on violation)
     - Path-traversal / image / dimension security bounds (HTTP 422 with zero traceback leakage)
-    - Strict L4 VRAM concurrency guard (max 2 streams @ 9.8 GB/stream)
+    - Strict L4 VRAM concurrency guard (max 1 stream @ 16.5 GB/stream)
+    - Commercial license quarantine (EU/UK/KR safe)
     - Two-tier synthesis ('fast_draft' vs 'hero_3d')
     """
     raw_payload = req.model_dump(exclude_unset=True)
     try:
-        validate_and_normalize_rig_request(raw_payload)
+        cfg = validate_and_normalize_rig_request(raw_payload)
+        route, _ = _resolve_route_for_pipeline(raw_payload, cfg)
     except RigContractError as exc:
         raise HTTPException(
             status_code=400,
@@ -889,8 +917,29 @@ async def api_rig_process(req: RigSubmitRequestModel) -> dict[str, Any]:
         ) from exc
 
     try:
+        _enforce_rig_modal_soft_cap(raw_payload)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=_sanitize_public_message(str(exc), "Monthly rig GPU soft cap reached."),
+        ) from exc
+
+    try:
+        if os.getenv("KAGIT_MODAL_REMOTE", "").strip() == "1":
+            import modal  # type: ignore
+
+            target_fn_name = "process_route_a_cpu" if route == "route_a_stick_line" else "process_rig_job"
+            remote_fn = modal.Function.from_name(MODAL_APP_NAME, target_fn_name)
+            return await asyncio.wait_for(asyncio.to_thread(remote_fn.remote, raw_payload), timeout=150.0)
+        if route == "route_a_stick_line":
+            return await asyncio.wait_for(asyncio.to_thread(run_zero_template_rig_pipeline, raw_payload), timeout=150.0)
         async with _rig_l4_slot():
-            return await asyncio.to_thread(run_zero_template_rig_pipeline, raw_payload)
+            return await asyncio.wait_for(asyncio.to_thread(run_zero_template_rig_pipeline, raw_payload), timeout=150.0)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="Rig pipeline processing exceeded 150s timeout.",
+        ) from exc
     except RigContractError as exc:
         raise HTTPException(
             status_code=400,

@@ -20,7 +20,7 @@ export const CHARACTER_3D_STUDIO_MODULE_KEY = 'workspace:character3d';
 const rawWorkspaceFactories = {
   draw: () => import('../components/studio/DrawWorkspace'),
   paper: () => import('../components/paper/PaperCameraStudio'),
-  puppet: () => import('../components/puppet/PuppetStudio'),
+  puppet: () => import('../components/rig/Character3DStudio'),
   film: () => import('../components/film/FilmDirectorStudio'),
 } as const;
 
@@ -75,7 +75,7 @@ export function preloadStudioModule(target: StudioMode): Promise<boolean> {
   if (target === 'desk') {
     return Promise.resolve(true);
   }
-  if (target === 'puppet' && is3dRigEnabled()) {
+  if (target === 'puppet') {
     void preloadLazyModule(CHARACTER_3D_STUDIO_MODULE_KEY).catch(() => false);
     void import('./cel3d/three3dRigRuntime').catch(() => null);
   }
