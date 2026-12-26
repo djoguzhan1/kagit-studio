@@ -101,15 +101,15 @@ export class StudioErrorBoundary extends Component<Props, State> {
       : translate(locale, 'errBoundaryDesc');
 
     return (
-      <div className="min-h-[100dvh] bg-canvas flex items-center justify-center p-6 text-ink-primary">
+      <div className="studio-ambient-bg flex min-h-[100dvh] items-center justify-center p-6 text-ink-primary">
         <div
           role="alert"
           aria-live="assertive"
-          className="atelier-card w-full max-w-md rounded-3xl p-6 text-center space-y-5 shadow-sm"
+          className="w-full max-w-md space-y-5 rounded-3xl border border-[var(--glass-border)] bg-paper p-6 text-center shadow-2xl"
         >
           <PegbarStrip />
 
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-status-warn/35 bg-status-warn/10 text-status-warn">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-status-warn/40 bg-status-warn/10 text-status-warn">
             {chunkError ? (
               <WifiOff className="h-6 w-6" aria-hidden="true" />
             ) : (

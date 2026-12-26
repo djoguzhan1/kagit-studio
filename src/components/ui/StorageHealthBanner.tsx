@@ -109,7 +109,7 @@ export function StorageHealthBanner({
       <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2.5">
         <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <span
-            className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-status-warn/30 bg-status-warn/15 text-status-warn"
+            className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-status-warn/45 bg-paper text-status-warn"
             aria-hidden="true"
           >
             {hasActiveStorageFallback ? (

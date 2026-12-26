@@ -281,7 +281,7 @@ async function assertViewAssertions(page, label) {
   }
 }
 
-async function assertDropzoneSingleRow(page, label) {
+async function assertDropzoneHeroLayout(page, label) {
   const rowInfo = await page.evaluate(() => {
     const btns = Array.from(document.querySelectorAll('#drawing-dropzone button')).filter((b) => {
       const r = b.getBoundingClientRect();
@@ -290,15 +290,22 @@ async function assertDropzoneSingleRow(page, label) {
     return btns.map((b) => ({
       text: (b.textContent || '').trim(),
       top: Math.round(b.getBoundingClientRect().top),
+      width: Math.round(b.getBoundingClientRect().width),
     }));
   });
   if (rowInfo.length !== 3) {
     throw new Error(`[${label}] Expected 3 dropzone buttons, got ${JSON.stringify(rowInfo)}`);
   }
-  const baseTop = rowInfo[0].top;
-  const wrapped = rowInfo.some((b) => Math.abs(b.top - baseTop) > 2);
-  if (wrapped) {
-    throw new Error(`[${label}] Dropzone buttons wrapped onto multiple rows: ${JSON.stringify(rowInfo)}`);
+  const [primaryBtn, secondaryBtn, sampleBtn] = rowInfo;
+  if (primaryBtn.top >= secondaryBtn.top - 10) {
+    throw new Error(
+      `[${label}] Expected primary button stacked above 2-button row: ${JSON.stringify(rowInfo)}`
+    );
+  }
+  if (Math.abs(secondaryBtn.top - sampleBtn.top) > 2) {
+    throw new Error(
+      `[${label}] Expected secondary & sample buttons on same row: ${JSON.stringify(rowInfo)}`
+    );
   }
 }
 
@@ -306,7 +313,7 @@ async function switchThemeAndLocale(page, theme, locale) {
   await page.evaluate(
     ({ nextTheme, nextLocale }) => {
       localStorage.setItem(
-        'inktrope:ui-prefs:v1',
+        'inktrope:ui-prefs:v2',
         JSON.stringify({ theme: nextTheme, locale: nextLocale })
       );
     },
@@ -374,7 +381,8 @@ async function main() {
     };
 
     // =========================================================================
-    // Main Desktop Context (1440×900) — Flows 1, 2, 4, 6, 8, 9, 10a, 11a, 11c
+    // Main Desktop Context (1440×900) — V2 Obsidian Default (cinema) + Secondary (paper)
+    // Flows 1, 1b (ATF), 2, 4, 6, 8, 9, 10a, 11a, 11c
     // =========================================================================
     const desktopCtx = await browser.newContext({
       viewport: { width: 1440, height: 900 },
@@ -383,21 +391,33 @@ async function main() {
     const dPage = await desktopCtx.newPage();
     attachErrorListeners(dPage, 'desktop');
 
-    // Shot 1: Showcase Desktop Paper TR
+    // Shot 1: Showcase Desktop Cinema TR (V2 default Obsidian X-Ray)
     await dPage.goto(`${BASE_URL}/`, { waitUntil: 'networkidle' });
-    await assertDropzoneSingleRow(dPage, '01 Showcase Desktop Paper TR');
-    await capture(dPage, '01-showcase-desktop-paper-tr.png', '01 Showcase Desktop Paper TR');
+    await assertDropzoneHeroLayout(dPage, '01 Showcase Desktop Cinema TR');
+    await capture(dPage, '01-showcase-desktop-cinema-tr.png', '01 Showcase Desktop Cinema TR');
 
-    // Shot 2: Showcase Desktop Cinema EN
-    await switchThemeAndLocale(dPage, 'cinema', 'en');
-    await assertDropzoneSingleRow(dPage, '02 Showcase Desktop Cinema EN');
-    await capture(dPage, '02-showcase-desktop-cinema-en.png', '02 Showcase Desktop Cinema EN');
+    // Shot 1b: Above-the-fold proof at 1440×900 (hero monitor fits cleanly inside viewport)
+    const heroBottom = await dPage.evaluate(() => {
+      const stage = document.querySelector('[data-hero-pane="right"]');
+      return stage ? Math.round(stage.getBoundingClientRect().bottom) : -1;
+    });
+    if (heroBottom <= 0 || heroBottom > 900) {
+      throw new Error(`[01b] Hero monitor exceeds 1440×900 first viewport: bottom=${heroBottom}px`);
+    }
+    await capture(dPage, '01b-showcase-atf-1440x900.png', `01b Showcase ATF 1440x900 (bottom=${heroBottom}px)`, {
+      fullPage: false,
+    });
 
-    // Switch back to Paper TR for core flow
-    await switchThemeAndLocale(dPage, 'paper', 'tr');
+    // Shot 2: Showcase Desktop Paper EN (secondary Modern Cel Light Table)
+    await switchThemeAndLocale(dPage, 'paper', 'en');
+    await assertDropzoneHeroLayout(dPage, '02 Showcase Desktop Paper EN');
+    await capture(dPage, '02-showcase-desktop-paper-en.png', '02 Showcase Desktop Paper EN');
+
+    // Switch back to Cinema TR for core flow
+    await switchThemeAndLocale(dPage, 'cinema', 'tr');
 
     // Load sample actor via real button + upload a real PNG file so Cast has 2 actors
-    await dPage.getByRole('button', { name: /Örnek Çizimle Dene/i }).click();
+    await dPage.getByRole('button', { name: /Şapkalı Baron'u Aç/i }).click();
     await dPage.waitForURL(`${BASE_URL}/cast`, { timeout: 15_000 });
     await dPage.waitForSelector('h1', { timeout: 10_000 });
 
@@ -408,8 +428,8 @@ async function main() {
     await dPage.waitForTimeout(800);
     await waitForStablePaint(dPage);
 
-    // Shot 4: Cast Desktop Paper TR
-    await capture(dPage, '04-cast-desktop-paper-tr.png', '04 Cast Desktop Paper TR');
+    // Shot 4: Cast Desktop Cinema TR
+    await capture(dPage, '04-cast-desktop-cinema-tr.png', '04 Cast Desktop Cinema TR');
 
     // Navigate to Actor Studio for the first actor
     await dPage.getByRole('button', { name: /Stüdyoda Aç/i }).first().click();
@@ -417,34 +437,68 @@ async function main() {
     await dPage.waitForSelector('#studio-tab-sheet', { timeout: 10_000 });
     const studioUrl = dPage.url();
 
-    // Shot 6: Studio Tab 1 Character Sheet Desktop Paper TR
-    await capture(dPage, '06-studio-sheet-desktop-paper-tr.png', '06 Studio Sheet Desktop Paper TR');
+    // Shot 6: Studio Tab 1 Character Sheet Desktop Cinema TR
+    await capture(dPage, '06-studio-sheet-desktop-cinema-tr.png', '06 Studio Sheet Desktop Cinema TR');
 
-    // Shot 8: Studio Tab 2 Live Actor & X-Ray ON Desktop Paper TR
+    // Shot 8: Studio Tab 2 Live Actor & X-Ray ON Desktop Cinema TR + Honesty Lock Check
     await dPage.locator('#studio-tab-xray').click();
+    await dPage.waitForSelector('#studio-tab-xray[aria-selected="true"]', { timeout: 10_000 });
     await dPage.getByRole('switch', { name: /X-Ray/i }).click();
     await dPage.waitForSelector('[data-xray-active="true"]');
-    await capture(dPage, '08-studio-xray-desktop-paper-tr.png', '08 Studio X-Ray Desktop Paper TR');
+    await dPage.waitForTimeout(260);
+    const xrayHonesty = await dPage.evaluate(() => {
+      const panel = document.querySelector('#studio-panel-xray');
+      if (!panel) return { lines: -1, ranges: -1, layers: 0, eyeSlot: false, h2Truncated: true };
+      const h2 = panel.querySelector('h2');
+      return {
+        lines: panel.querySelectorAll('line').length,
+        ranges: panel.querySelectorAll('input[type="range"]').length,
+        layers: panel.querySelectorAll('[data-xray-layer]').length,
+        eyeSlot: Boolean(panel.querySelector('[data-xray-eye-slot="true"]')),
+        h2Truncated: h2 ? h2.scrollWidth > h2.clientWidth + 1 : true,
+      };
+    });
+    if (
+      xrayHonesty.lines > 0 ||
+      xrayHonesty.ranges > 0 ||
+      xrayHonesty.layers !== 8 ||
+      !xrayHonesty.eyeSlot ||
+      xrayHonesty.h2Truncated
+    ) {
+      throw new Error(`[08] LiveActorXRayTab honesty/layout check failed: ${JSON.stringify(xrayHonesty)}`);
+    }
+    await capture(dPage, '08-studio-xray-desktop-cinema-tr.png', '08 Studio X-Ray Desktop Cinema TR');
 
-    // Shot 9: Studio Tab 2 Live Actor & X-Ray ON Desktop Cinema EN
-    await switchThemeAndLocale(dPage, 'cinema', 'en');
+    // Shot 9: Studio Tab 2 Live Actor & X-Ray ON Desktop Paper EN
+    await switchThemeAndLocale(dPage, 'paper', 'en');
     if (dPage.url() !== studioUrl) {
       throw new Error(`Expected reload on ${studioUrl} to preserve route, got ${dPage.url()}`);
     }
     await dPage.locator('#studio-tab-xray').click();
+    await dPage.waitForSelector('#studio-tab-xray[aria-selected="true"]', { timeout: 10_000 });
     await dPage.getByRole('switch', { name: /X-Ray/i }).click();
     await dPage.waitForSelector('[data-xray-active="true"]');
-    await capture(dPage, '09-studio-xray-desktop-cinema-en.png', '09 Studio X-Ray Desktop Cinema EN');
+    await dPage.waitForTimeout(260);
+    await capture(dPage, '09-studio-xray-desktop-paper-en.png', '09 Studio X-Ray Desktop Paper EN');
 
-    // Shot 10a: Studio Tab 3 Scene Director Desktop Paper TR
-    await switchThemeAndLocale(dPage, 'paper', 'tr');
+    // Shot 10a: Studio Tab 3 Scene Director Desktop Cinema TR
+    await switchThemeAndLocale(dPage, 'cinema', 'tr');
     if (dPage.url() !== studioUrl) {
       throw new Error(`Expected reload #2 on ${studioUrl} to preserve route, got ${dPage.url()}`);
     }
     await dPage.locator('#studio-tab-scene').click({ timeout: 10_000 });
+    await dPage.waitForSelector('#studio-tab-scene[aria-selected="true"]', { timeout: 10_000 });
     await dPage.waitForSelector('#scene-speech-text');
     await dPage.fill('#scene-speech-text', 'Selam! Ben çizimden geldim.');
-    await capture(dPage, '10a-studio-scene-desktop-paper-tr.png', '10a Studio Scene Desktop Paper TR');
+    await dPage.waitForTimeout(260);
+    const sceneProgressCount = await dPage.evaluate(() => {
+      const panel = document.querySelector('#studio-panel-scene');
+      return panel ? panel.querySelectorAll('progress, [role="progressbar"]').length : -1;
+    });
+    if (sceneProgressCount !== 0) {
+      throw new Error(`[10a] SceneDirectorTab must contain 0 progressbars, got ${sceneProgressCount}`);
+    }
+    await capture(dPage, '10a-studio-scene-desktop-cinema-tr.png', '10a Studio Scene Desktop Cinema TR');
 
     // Legacy redirect proof (P6-D3): /?s=${shareId} -> /s/${shareId}
     await dPage.goto(`${BASE_URL}/?s=${shareId}`, { waitUntil: 'networkidle' });
@@ -459,8 +513,8 @@ async function main() {
     }
     console.log(`[PASS] Legacy /?s=${shareId} -> /s/${shareId} redirect verified`);
 
-    // Shot 11a: Share Showcase Desktop Paper TR (real /api/share/:id from local D1)
-    await capture(dPage, '11a-share-desktop-paper-tr.png', '11a Share Desktop Paper TR');
+    // Shot 11a: Share Showcase Desktop Cinema TR (real /api/share/:id from local D1)
+    await capture(dPage, '11a-share-desktop-cinema-tr.png', '11a Share Desktop Cinema TR');
 
     // P6-D8a: Verify slider 0% / 100% leaves zero residual pane width
     const slider = dPage.getByRole('slider');
@@ -493,7 +547,7 @@ async function main() {
     await desktopCtx.close();
 
     // =========================================================================
-    // Mobile Context (390×844) — Shots 3, 5, 7, 10b, 11b
+    // Mobile Context (390×844) — Shots 3, 5, 7, 10b, 11b (Cinema TR)
     // =========================================================================
     const mobileCtx = await browser.newContext({
       viewport: { width: 390, height: 844 },
@@ -504,30 +558,60 @@ async function main() {
     const mPage = await mobileCtx.newPage();
     attachErrorListeners(mPage, 'mobile');
 
-    // Shot 3: Showcase Mobile Paper TR
+    // Shot 3: Showcase Mobile Cinema TR (+ single-line top stamp check)
     await mPage.goto(`${BASE_URL}/`, { waitUntil: 'networkidle' });
-    await capture(mPage, '03-showcase-mobile-paper-tr.png', '03 Showcase Mobile Paper TR');
+    await waitForStablePaint(mPage);
+    const heroMobileStampHeight = await mPage.evaluate(() => {
+      const stamp = Array.from(document.querySelectorAll('span')).find((s) =>
+        (s.textContent || '').includes('Örnek Vitrin · STRATA 2.5D Önizleme')
+      );
+      return stamp ? Math.round(stamp.getBoundingClientRect().height) : -1;
+    });
+    if (heroMobileStampHeight <= 0 || heroMobileStampHeight > 28) {
+      throw new Error(
+        `[03] Mobile HeroXRayStage top stamp must stay single-line (<=28px), got ${heroMobileStampHeight}px`
+      );
+    }
+    await capture(mPage, '03-showcase-mobile-cinema-tr.png', '03 Showcase Mobile Cinema TR');
 
     // Create sample actor in mobile context for Cast & Studio shots
-    await mPage.getByRole('button', { name: /Örnek Çizimle Dene/i }).click();
+    await mPage.getByRole('button', { name: /Şapkalı Baron'u Aç/i }).click();
     await mPage.waitForURL(`${BASE_URL}/cast`, { timeout: 15_000 });
     await waitForStablePaint(mPage);
 
-    // Shot 5: Cast Mobile Paper TR
-    await capture(mPage, '05-cast-mobile-paper-tr.png', '05 Cast Mobile Paper TR');
+    // Shot 5: Cast Mobile Cinema TR
+    await capture(mPage, '05-cast-mobile-cinema-tr.png', '05 Cast Mobile Cinema TR');
 
-    // Shot 7: Studio Tab 1 Sheet Mobile Paper TR
+    // Shot 7: Studio Tab 1 Sheet Mobile Cinema TR (+ header zero-overlap check)
     await mPage.getByRole('button', { name: /Stüdyoda Aç/i }).first().click();
     await mPage.waitForURL(/\/studio\/.+/, { timeout: 15_000 });
     await mPage.waitForSelector('#studio-tab-sheet', { timeout: 10_000 });
-    await capture(mPage, '07-studio-sheet-mobile-paper-tr.png', '07 Studio Sheet Mobile Paper TR');
+    await waitForStablePaint(mPage);
+    const mobileStudioDockOverlap = await mPage.evaluate(() => {
+      const dock = document.querySelector('main > header');
+      if (!dock) return false;
+      const backBtn = dock.querySelector('button');
+      const stamp = Array.from(dock.querySelectorAll('span')).find((s) =>
+        (s.textContent || '').includes('STRATA 2.5D')
+      );
+      if (!backBtn || !stamp) return false;
+      const a = backBtn.getBoundingClientRect();
+      const b = stamp.getBoundingClientRect();
+      return a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+    });
+    if (mobileStudioDockOverlap) {
+      throw new Error('[07] Mobile ActorStudioView header dock back button overlaps status stamp');
+    }
+    await capture(mPage, '07-studio-sheet-mobile-cinema-tr.png', '07 Studio Sheet Mobile Cinema TR');
 
-    // Shot 10b: Studio Tab 3 Scene Mobile Paper TR
+    // Shot 10b: Studio Tab 3 Scene Mobile Cinema TR
     await mPage.locator('#studio-tab-scene').click();
+    await mPage.waitForSelector('#studio-tab-scene[aria-selected="true"]', { timeout: 10_000 });
     await mPage.waitForSelector('#scene-speech-text', { timeout: 10_000 });
-    await capture(mPage, '10b-studio-scene-mobile-paper-tr.png', '10b Studio Scene Mobile Paper TR');
+    await mPage.waitForTimeout(260);
+    await capture(mPage, '10b-studio-scene-mobile-cinema-tr.png', '10b Studio Scene Mobile Cinema TR');
 
-    // Shot 11b: Share Showcase Mobile Paper TR
+    // Shot 11b: Share Showcase Mobile Cinema TR
     await mPage.goto(`${BASE_URL}/s/${shareId}`, { waitUntil: 'networkidle' });
     await mPage.waitForSelector('#share-compare-tab-sheet', { timeout: 10_000 });
     await waitForStablePaint(mPage);
@@ -541,7 +625,7 @@ async function main() {
         `[11b] Mobile right-pane stamp must stay single-line (<=28px), got ${mobileStampHeight}px`
       );
     }
-    await capture(mPage, '11b-share-mobile-paper-tr.png', '11b Share Mobile Paper TR');
+    await capture(mPage, '11b-share-mobile-cinema-tr.png', '11b Share Mobile Cinema TR');
 
     await mobileCtx.close();
 
@@ -649,7 +733,7 @@ async function main() {
       throw new Error(`Banner overlaps action button(s): ${JSON.stringify(overlapCheck.overlaps)}`);
     }
 
-    await capture(bPage, '12a-banners-mobile-paper-tr.png', '12a Banners Mobile Paper TR (0 overlap)', {
+    await capture(bPage, '12a-banners-mobile-cinema-tr.png', '12a Banners Mobile Cinema TR (0 overlap)', {
       fullPage: false,
     });
 
@@ -657,7 +741,7 @@ async function main() {
     await bPage.locator('header button').last().click();
     await bPage.waitForSelector('#account-modal-title', { timeout: 10_000 });
     await bPage.waitForTimeout(260);
-    await capture(bPage, '12b-account-modal-mobile-paper-tr.png', '12b AccountModal Mobile Paper TR', {
+    await capture(bPage, '12b-account-modal-mobile-cinema-tr.png', '12b AccountModal Mobile Cinema TR', {
       fullPage: false,
     });
     await bPage.getByRole('dialog').getByRole('button', { name: /Kapat/i }).click();
@@ -667,7 +751,7 @@ async function main() {
     await bPage.locator('footer button').first().click();
     await bPage.waitForSelector('#legal-modal-title', { timeout: 10_000 });
     await bPage.waitForTimeout(260);
-    await capture(bPage, '12c-legal-modal-mobile-paper-tr.png', '12c LegalPolicyModal Mobile Paper TR', {
+    await capture(bPage, '12c-legal-modal-mobile-cinema-tr.png', '12c LegalPolicyModal Mobile Cinema TR', {
       fullPage: false,
     });
 

@@ -41,11 +41,11 @@ export interface ShareShowcaseViewProps {
 const COMPARE_TAB_ORDER: readonly ShareCompareView[] = ['sheet', 'xray', 'scene'];
 
 /**
- * Surface 4 — Viral Share Showcase (`/s/:id`).
+ * Surface 4 — Cinematic Obsidian Viral Share Showcase (`/s/:id`).
  * Loads real shared packages via `GET /api/share/:id` (with backward compatibility for
  * `'project'` / `'stage-image'` envelopes and `#inktrope=` offline links).
- * Features a touch-friendly Original Drawing ↔ Character Sheet / X-Ray / Live Stage comparison
- * slider powered by `pointerCapture.ts`, ending with a single primary CTA:
+ * Features a glowing purple→green draggable Original Drawing ↔ Character Sheet / X-Ray / Live Stage
+ * comparison slider powered by `pointerCapture.ts`, ending with one primary CTA:
  * "Kendi çizimini canlandır →".
  */
 export default function ShareShowcaseView({
@@ -200,7 +200,7 @@ export default function ShareShowcaseView({
   if (status === 'loading') {
     return (
       <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-5 py-12 text-center">
-        <div className="atelier-card w-full space-y-4 rounded-3xl px-6 py-12 sm:px-10">
+        <div className="studio-glass crop-marks w-full space-y-4 rounded-3xl px-6 py-12 sm:px-10">
           <PegbarStrip />
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-canvas text-accent-sketch">
             <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
@@ -230,7 +230,7 @@ export default function ShareShowcaseView({
 
     return (
       <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-5 py-12 text-center">
-        <div className="atelier-card w-full space-y-5 rounded-3xl px-6 py-10 sm:px-10">
+        <div className="studio-glass crop-marks w-full space-y-5 rounded-3xl px-6 py-10 sm:px-10">
           <PegbarStrip />
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-accent-vermilion/45 bg-accent-vermilion/10 text-ink-primary">
             <AlertCircle className="h-6 w-6" aria-hidden="true" />
@@ -286,8 +286,8 @@ export default function ShareShowcaseView({
     viewTabs.find((v) => v.id === compareView)?.label ?? t('shareCompareSheetTab');
 
   return (
-    <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 py-8 sm:px-6 sm:py-12">
-      <section className="atelier-card space-y-6 rounded-3xl p-5 sm:p-8">
+    <main className="mx-auto flex w-full max-w-[1120px] flex-1 flex-col gap-6 px-4 py-6 sm:px-6 sm:py-10">
+      <section className="studio-glass crop-marks space-y-6 rounded-3xl p-4 sm:p-8">
         <PegbarStrip />
 
         <div className="flex flex-col items-center gap-3 text-center">
@@ -301,7 +301,7 @@ export default function ShareShowcaseView({
           </h1>
 
           <p className="font-mono text-xs font-medium text-ink-muted">
-            {sourceLabel} · {snapshot.width}×{snapshot.height}
+            {sourceLabel} · {snapshot.width} × {snapshot.height}
           </p>
 
           {sourceKind !== 'actor-showcase' && (
@@ -311,11 +311,11 @@ export default function ShareShowcaseView({
           )}
         </div>
 
-        {/* Comparison view switcher */}
+        {/* 3-Tab Glass Selector */}
         <div
           role="tablist"
           aria-label={t('shareCompareTabsAria')}
-          className="mx-auto grid w-full max-w-2xl grid-cols-1 gap-2 rounded-2xl border border-line bg-subtle p-1.5 sm:grid-cols-3"
+          className="mx-auto grid w-full max-w-2xl grid-cols-1 gap-1.5 rounded-2xl border border-line bg-canvas/75 p-1.5 sm:grid-cols-3"
         >
           {viewTabs.map(({ id, label, Icon }) => {
             const selected = compareView === id;
@@ -335,18 +335,21 @@ export default function ShareShowcaseView({
                 onKeyDown={(e) => handleCompareTabKeyDown(e, id)}
                 className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-sketch focus-visible:ring-offset-2 focus-visible:ring-offset-subtle ${
                   selected
-                    ? 'border-line bg-paper text-ink-primary shadow-sm'
-                    : 'border-transparent bg-transparent text-ink-muted hover:text-ink-primary'
+                    ? 'border-accent-sketch/55 bg-accent-sketch/15 text-ink-primary shadow-sm'
+                    : 'border-transparent bg-transparent text-ink-muted hover:bg-subtle/70 hover:text-ink-primary'
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <Icon
+                  className={`h-4 w-4 shrink-0 ${selected ? 'text-ink-primary' : 'text-ink-muted'}`}
+                  aria-hidden="true"
+                />
                 <span>{label}</span>
               </button>
             );
           })}
         </div>
 
-        {/* Touch-friendly side-by-side comparison surface with draggable divider */}
+        {/* Touch-friendly side-by-side comparison viewport with glowing purple->green divider */}
         <div
           id={`share-compare-panel-${compareView}`}
           role="tabpanel"
@@ -354,7 +357,7 @@ export default function ShareShowcaseView({
           className="space-y-2.5"
         >
           <div className="mx-auto flex w-full max-w-4xl items-center justify-between gap-2 px-0.5">
-            <span className="truncate rounded-md border border-line bg-paper px-2 py-1 text-xs font-bold text-ink-primary">
+            <span className="truncate rounded-md border border-line bg-paper px-2.5 py-1 text-xs font-bold leading-none text-ink-primary">
               {t('shareCompareOriginalLabel')}
             </span>
             <AtelierStamp
@@ -371,29 +374,30 @@ export default function ShareShowcaseView({
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
-            className="relative mx-auto flex min-h-[380px] w-full max-w-4xl touch-none select-none overflow-hidden rounded-3xl border border-line bg-canvas sm:aspect-[16/10] sm:min-h-[420px]"
+            className="relative mx-auto flex min-h-[380px] w-full max-w-4xl touch-none select-none overflow-hidden rounded-3xl border border-accent-sketch/40 bg-[#05050A] sm:aspect-[16/10] sm:min-h-[440px]"
           >
-            {/* Left pane: Untouched Original Drawing (outer clip has zero padding/border so 0% closes cleanly) */}
+            {/* Left pane: Untouched Original Drawing on cel lightbox plate (ZERO outer padding/border) */}
             <div
               data-share-pane="left"
               style={{ width: `${splitPercent}%` }}
-              className="min-w-0 shrink-0 overflow-hidden bg-paper"
+              className="min-w-0 shrink-0 overflow-hidden bg-cel-plate"
             >
               <div className="flex h-full w-full flex-col items-center justify-center p-2.5 pr-6 sm:p-5 sm:pr-8">
                 {snapshot.sourceImageDataUrl && !imgFailed ? (
-                  <div className="ink-lightbox-plate flex h-full max-h-[360px] w-full items-center justify-center rounded-2xl border border-line/70 p-2.5 sm:p-4">
+                  <div className="ink-lightbox-plate flex aspect-[4/5] max-h-[340px] w-full flex-col items-center justify-center rounded-2xl border border-[#3B4059] p-2.5 sm:aspect-auto sm:h-full sm:max-h-[370px] sm:p-4">
+                    <PegbarStrip className="mb-1.5 hidden shrink-0 !text-[#0B0D14] sm:flex" />
                     <img
                       src={snapshot.sourceImageDataUrl}
                       alt={snapshot.actorName}
                       draggable={false}
                       onError={() => setImgFailed(true)}
-                      className="pointer-events-none h-full max-h-[320px] w-full object-contain"
+                      className="pointer-events-none min-h-0 max-h-[320px] w-full flex-1 object-contain"
                     />
                   </div>
                 ) : (
                   <div className="flex flex-col items-center gap-2 text-center">
-                    <ImageOff className="h-6 w-6 text-ink-muted" aria-hidden="true" />
-                    <span className="text-xs font-medium text-ink-muted">
+                    <ImageOff className="h-6 w-6 text-[#43495E]" aria-hidden="true" />
+                    <span className="text-xs font-medium text-[#43495E]">
                       {t('castNoPreview')}
                     </span>
                   </div>
@@ -401,17 +405,17 @@ export default function ShareShowcaseView({
               </div>
             </div>
 
-            {/* Right pane: Honest Character Sheet / X-Ray / Live Stage slot (outer clip has zero padding/border so 100% closes cleanly) */}
+            {/* Right pane: Obsidian Blueprint Panel (ZERO outer padding/border) */}
             <div
               data-share-pane="right"
               style={{ width: `${100 - splitPercent}%` }}
               className="min-w-0 shrink-0 overflow-hidden"
             >
-              <div className="sketch-guide-frame flex h-full w-full flex-col items-center justify-center gap-3 border-y-0 border-r-0 p-2.5 pl-6 text-center sm:p-5 sm:pl-8">
+              <div className="xray-stage-surface flex h-full w-full flex-col items-center justify-center gap-3 p-2.5 pl-6 text-center sm:p-5 sm:pl-8">
                 {compareView === 'sheet' && (
                   <div className="flex w-full max-w-md flex-col gap-3">
                     <div className="space-y-1.5">
-                      <p className="text-xs font-extrabold tracking-tight text-ink-primary">
+                      <p className="text-xs font-extrabold tracking-tight text-[#C084FC]">
                         {t('sheetAnglesHeading')}
                       </p>
                       <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 sm:gap-2">
@@ -424,7 +428,7 @@ export default function ShareShowcaseView({
                         ].map((item, idx) => (
                           <div
                             key={item}
-                            className={`rounded-xl border border-line bg-paper px-2 py-1.5 text-xs font-semibold text-ink-primary sm:py-2 ${
+                            className={`rounded-xl border border-[#A855F7]/35 bg-[#0E0F16]/90 px-2.5 py-1.5 text-xs font-semibold text-[#F4F4F8] sm:py-2 ${
                               idx === 4 ? 'sm:col-span-2' : ''
                             }`}
                           >
@@ -434,8 +438,8 @@ export default function ShareShowcaseView({
                       </div>
                     </div>
 
-                    <div className="space-y-1.5 border-t border-line/70 pt-2.5">
-                      <p className="text-xs font-extrabold tracking-tight text-ink-primary">
+                    <div className="space-y-1.5 border-t border-white/10 pt-2.5">
+                      <p className="text-xs font-extrabold tracking-tight text-[#4ADE80]">
                         {t('sheetExpressionsHeading')}
                       </p>
                       <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 sm:gap-2">
@@ -447,7 +451,7 @@ export default function ShareShowcaseView({
                         ].map((item) => (
                           <div
                             key={item}
-                            className="rounded-xl border border-line bg-paper px-2 py-1.5 text-xs font-semibold text-ink-primary sm:py-2"
+                            className="rounded-xl border border-[#4ADE80]/35 bg-[#0E0F16]/90 px-2.5 py-1.5 text-xs font-semibold text-[#F4F4F8] sm:py-2"
                           >
                             {item}
                           </div>
@@ -468,33 +472,45 @@ export default function ShareShowcaseView({
                       t('xrayLayerRightArm'),
                       t('xrayLayerHead'),
                       t('xrayLayerHeldProp'),
-                    ].map((layer) => (
+                    ].map((layer, idx) => (
                       <div
                         key={layer}
-                        className="rounded-xl border border-accent-sketch/40 bg-paper px-2 py-1.5 text-xs font-semibold text-ink-primary"
+                        className="flex items-center justify-between gap-2 rounded-xl border border-[#A855F7]/40 bg-[#0E0F16]/90 px-3 py-1.5 text-xs font-semibold text-[#F4F4F8] sm:py-2"
                       >
-                        {layer}
+                        <span className="truncate">{layer}</span>
+                        <span className="shrink-0 font-mono text-xs font-medium text-[#C084FC]">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
                       </div>
                     ))}
                   </div>
                 )}
 
                 {compareView === 'scene' && (
-                  <div className="w-full max-w-md space-y-3 rounded-2xl border border-line bg-paper p-3.5 sm:p-4">
+                  <div className="w-full max-w-md space-y-3 rounded-2xl border border-[#4ADE80]/40 bg-[#0E0F16]/90 p-3.5 sm:p-5">
+                    <div className="flex items-center justify-center gap-1.5">
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#4ADE80]"
+                        aria-hidden="true"
+                      />
+                      <span className="font-mono text-xs font-medium text-[#4ADE80]">
+                        {t('showcaseStampZeroAi')}
+                      </span>
+                    </div>
                     <div className="space-y-0.5">
-                      <p className="text-xs font-medium text-ink-muted">
+                      <p className="text-xs font-medium text-[#A3A8BD]">
                         {t('shareScenePresetLabel')}
                       </p>
-                      <p className="text-sm font-extrabold text-ink-primary sm:text-base">
+                      <p className="text-sm font-extrabold text-[#F4F4F8] sm:text-base">
                         {presetLabel}
                       </p>
                     </div>
                     {snapshot.speechText && (
-                      <div className="border-t border-line pt-2.5">
-                        <p className="text-xs font-medium text-ink-muted">
+                      <div className="border-t border-white/10 pt-2.5">
+                        <p className="text-xs font-medium text-[#A3A8BD]">
                           {t('shareSpeechDraftLabel')}
                         </p>
-                        <p className="text-xs font-semibold text-ink-primary sm:text-sm">
+                        <p className="text-xs font-semibold text-[#F4F4F8] sm:text-sm">
                           {snapshot.speechText}
                         </p>
                       </div>
@@ -502,13 +518,13 @@ export default function ShareShowcaseView({
                   </div>
                 )}
 
-                <p className="text-xs font-medium leading-snug text-ink-muted">
+                <p className="text-xs font-medium leading-snug text-[#A3A8BD]">
                   {t('studioReadySlotHint')}
                 </p>
               </div>
             </div>
 
-            {/* Draggable divider handle */}
+            {/* Glowing purple->green vertical divider handle */}
             <div
               role="slider"
               tabIndex={0}
@@ -518,10 +534,10 @@ export default function ShareShowcaseView({
               aria-valuenow={splitPercent}
               onKeyDown={handleSliderKeyDown}
               style={{ left: `${splitPercent}%` }}
-              className="absolute inset-y-0 w-0.5 -translate-x-1/2 cursor-ew-resize bg-accent-sketch focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-sketch focus-visible:ring-offset-2 focus-visible:ring-offset-paper"
+              className="absolute inset-y-0 w-0.5 -translate-x-1/2 cursor-ew-resize bg-gradient-to-b from-[#C084FC] via-[#4ADE80] to-[#A855F7] shadow-[0_0_16px_rgba(192,132,252,0.75)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-sketch focus-visible:ring-offset-2 focus-visible:ring-offset-paper"
             >
-              <span className="absolute left-1/2 top-1/2 inline-flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-accent-sketch bg-paper text-ink-primary shadow-sm">
-                <MoveHorizontal className="h-4 w-4" aria-hidden="true" />
+              <span className="absolute left-1/2 top-1/2 inline-flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-[#C084FC] bg-[#0E0F16]/95 text-[#F4F4F8] shadow-lg shadow-[#6D28D9]/45">
+                <MoveHorizontal className="h-4 w-4 text-[#4ADE80]" aria-hidden="true" />
               </span>
             </div>
           </div>
@@ -531,9 +547,14 @@ export default function ShareShowcaseView({
           </p>
         </div>
 
-        {/* Single primary CTA */}
+        {/* Single Primary CTA */}
         <div className="flex justify-center pt-2">
-          <AtelierButton variant="primary" size="lg" onClick={goHome}>
+          <AtelierButton
+            variant="primary"
+            size="lg"
+            className="shadow-lg shadow-[#6D28D9]/30"
+            onClick={goHome}
+          >
             <span>{t('sharePrimaryCta')}</span>
           </AtelierButton>
         </div>

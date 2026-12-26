@@ -12,13 +12,13 @@ export interface AtelierButtonProps extends ButtonHTMLAttributes<HTMLButtonEleme
 
 const VARIANT_CLASSES: Record<AtelierButtonVariant, string> = {
   primary:
-    'bg-[var(--accent-vermilion-btn)] text-[var(--accent-vermilion-fg)] border border-[var(--accent-vermilion-btn)] hover:brightness-105 active:translate-y-[1px]',
+    'bg-btn-primary text-btn-primary-fg border border-btn-primary hover:bg-btn-primary-hover hover:border-btn-primary-hover active:translate-y-[1px]',
   secondary:
-    'bg-paper text-ink-primary border border-line hover:bg-subtle active:translate-y-[1px]',
+    'bg-subtle/90 text-ink-primary border border-line hover:bg-elevated active:translate-y-[1px]',
   ghost:
     'bg-transparent text-ink-muted border border-transparent hover:text-ink-primary hover:bg-subtle/75 active:translate-y-[1px]',
   sketch:
-    'bg-accent-sketch/10 text-ink-primary border border-accent-sketch/50 hover:bg-accent-sketch/15 hover:border-accent-sketch/75 active:translate-y-[1px]',
+    'bg-accent-sketch/10 text-ink-primary border border-accent-sketch/50 hover:bg-accent-sketch/20 hover:border-accent-sketch/75 active:translate-y-[1px]',
   danger:
     'bg-accent-vermilion/10 text-ink-primary border border-accent-vermilion/60 hover:bg-[var(--accent-vermilion-btn)] hover:text-[var(--accent-vermilion-fg)] hover:border-[var(--accent-vermilion-btn)] active:translate-y-[1px]',
 };

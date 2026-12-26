@@ -454,7 +454,7 @@ export default function AccountModal() {
   return (
     <div
       onClick={() => !busy && !backupBusy && closeAccountModal()}
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-ink-primary/45 p-3 backdrop-blur-sm sm:p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-4"
     >
       <div
         ref={dialogRef}
@@ -462,7 +462,7 @@ export default function AccountModal() {
         aria-modal="true"
         aria-labelledby="account-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="atelier-card atelier-pop-in flex max-h-[calc(100dvh-1.5rem)] w-full max-w-md flex-col overflow-hidden rounded-3xl shadow-xl"
+        className="atelier-pop-in flex max-h-[calc(100dvh-1.5rem)] w-full max-w-md flex-col overflow-hidden rounded-3xl border border-[var(--glass-border)] bg-paper shadow-2xl"
       >
         <div className="shrink-0 pt-2.5">
           <PegbarStrip />
@@ -633,7 +633,7 @@ export default function AccountModal() {
                     }}
                     className={`min-h-[44px] rounded-lg text-xs font-bold transition-colors ${
                       tab === 'login'
-                        ? 'border border-line bg-paper text-ink-primary'
+                        ? 'border border-accent-sketch/40 bg-paper text-ink-primary'
                         : 'text-ink-muted hover:text-ink-primary'
                     }`}
                   >
@@ -651,7 +651,7 @@ export default function AccountModal() {
                     }}
                     className={`min-h-[44px] rounded-lg text-xs font-bold transition-colors ${
                       tab === 'register'
-                        ? 'border border-line bg-paper text-ink-primary'
+                        ? 'border border-accent-sketch/40 bg-paper text-ink-primary'
                         : 'text-ink-muted hover:text-ink-primary'
                     }`}
                   >

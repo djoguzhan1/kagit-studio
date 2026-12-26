@@ -19,7 +19,7 @@ export function SwUpdateBanner({ reloading, onReload, onDismiss }: SwUpdateBanne
     <div
       role="status"
       aria-live="polite"
-      className="z-20 shrink-0 w-full border-b border-line bg-subtle px-3 py-2 sm:px-5"
+      className="z-20 shrink-0 w-full border-b border-[var(--glass-border)] bg-subtle px-3 py-2 sm:px-5"
     >
       <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2.5">
         <p className="min-w-0 flex-1 text-xs font-semibold leading-snug text-ink-primary">

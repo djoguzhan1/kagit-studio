@@ -103,7 +103,7 @@ export default function LegalPolicyModal() {
   return (
     <div
       onClick={handleSafeClose}
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-ink-primary/45 p-3 backdrop-blur-sm sm:p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-4"
     >
       <div
         ref={dialogRef}
@@ -111,7 +111,7 @@ export default function LegalPolicyModal() {
         aria-modal="true"
         aria-labelledby="legal-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="atelier-card atelier-pop-in flex max-h-[calc(100dvh-1.5rem)] w-full max-w-2xl flex-col overflow-hidden rounded-3xl shadow-xl"
+        className="atelier-pop-in flex max-h-[calc(100dvh-1.5rem)] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-[var(--glass-border)] bg-paper shadow-2xl"
       >
         <div className="shrink-0 pt-2.5">
           <PegbarStrip />
@@ -174,8 +174,8 @@ export default function LegalPolicyModal() {
                 onKeyDown={(e) => handleTabKeyDown(e, id)}
                 className={`inline-flex min-h-[44px] items-center gap-1.5 whitespace-nowrap rounded-xl border px-3.5 text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-sketch focus-visible:ring-offset-2 focus-visible:ring-offset-paper ${
                   active
-                    ? 'border-line bg-subtle text-ink-primary'
-                    : 'border-transparent text-ink-muted hover:bg-subtle/60 hover:text-ink-primary'
+                    ? 'border-accent-sketch/40 bg-accent-sketch/15 text-ink-primary'
+                    : 'border-transparent text-ink-muted hover:bg-subtle/75 hover:text-ink-primary'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />

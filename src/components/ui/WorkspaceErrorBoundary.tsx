@@ -131,10 +131,10 @@ export class WorkspaceErrorBoundary extends Component<
         aria-live="assertive"
         className="flex flex-1 items-center justify-center p-6 text-ink-primary"
       >
-        <div className="atelier-card w-full max-w-lg space-y-5 rounded-3xl p-6 text-center shadow-sm">
+        <div className="w-full max-w-lg space-y-5 rounded-3xl border border-[var(--glass-border)] bg-paper p-6 text-center shadow-2xl">
           <PegbarStrip />
 
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-status-warn/35 bg-status-warn/10 text-status-warn">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-status-warn/40 bg-status-warn/10 text-status-warn">
             {chunkError ? (
               <WifiOff className="h-6 w-6" aria-hidden="true" />
             ) : (

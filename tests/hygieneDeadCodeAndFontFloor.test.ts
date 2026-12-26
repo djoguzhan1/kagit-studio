@@ -620,11 +620,14 @@ describe('Paket P6 — Gate 4: Static SEO/PWA/HTML Jargon Gate (FORBIDDEN_JARGON
 // Suite 5: sw.js, manifest.webmanifest, vercel.json, sitemap.xml & og-card.png
 // ============================================================================
 describe('Paket P6 — Gate 5: PWA, SEO & Asset Consistency', () => {
-  it('configures index.html with Light Paper Atelier default shell and no dark #151412 flash', () => {
+  it('configures index.html with Obsidian X-Ray cinema default shell and no inline body style', () => {
     const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-    expect(html).toContain('<html lang="tr" data-theme="paper">');
-    expect(html).toContain('<meta name="theme-color" content="#F5F0E6" />');
+    expect(html).toContain('<html lang="tr" data-theme="cinema">');
+    expect(html).toContain('<meta name="theme-color" content="#07070B" />');
     expect(html).toContain('<title>Inktrope — Çizgin Sende Kalsın. Canlanması Bizde.</title>');
+    expect(html).toContain('<body>');
+    expect(html).not.toMatch(/<body\s+[^>]*style=/i);
+    expect(html).not.toContain('#F5F0E6');
     expect(html).not.toContain('#151412');
     expect(html).not.toMatch(/kagit-studio/i);
   });
@@ -651,7 +654,7 @@ describe('Paket P6 — Gate 5: PWA, SEO & Asset Consistency', () => {
     }
   });
 
-  it('configures public/manifest.webmanifest with #F5F0E6 colors and 2 clean shortcuts', () => {
+  it('configures public/manifest.webmanifest with #07070B colors and 2 clean shortcuts', () => {
     const manifest = JSON.parse(
       fs.readFileSync(path.join(ROOT, 'public/manifest.webmanifest'), 'utf8')
     ) as {
@@ -659,8 +662,8 @@ describe('Paket P6 — Gate 5: PWA, SEO & Asset Consistency', () => {
       background_color: string;
       shortcuts: Array<{ name: string; url: string }>;
     };
-    expect(manifest.theme_color).toBe('#F5F0E6');
-    expect(manifest.background_color).toBe('#F5F0E6');
+    expect(manifest.theme_color).toBe('#07070B');
+    expect(manifest.background_color).toBe('#07070B');
     expect(manifest.shortcuts.map((s) => s.url)).toEqual(['/?action=upload', '/cast']);
   });
 

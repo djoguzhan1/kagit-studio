@@ -56,7 +56,7 @@ function ModalErrorDialogCard({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-ink-primary/45 p-4 text-ink-primary backdrop-blur-sm"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4 text-ink-primary backdrop-blur-sm"
       onClick={onClose}
     >
       <div
@@ -66,7 +66,7 @@ function ModalErrorDialogCard({
         aria-labelledby={headingId}
         aria-describedby={descId}
         onClick={(e) => e.stopPropagation()}
-        className="atelier-card atelier-pop-in relative w-full max-w-md space-y-4 rounded-3xl p-6 shadow-xl"
+        className="atelier-pop-in relative w-full max-w-md space-y-4 rounded-3xl border border-[var(--glass-border)] bg-paper p-6 shadow-2xl"
       >
         <PegbarStrip align="start" />
 
@@ -82,7 +82,7 @@ function ModalErrorDialogCard({
           <X className="h-4 w-4 shrink-0" aria-hidden="true" />
         </AtelierButton>
 
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-status-warn/35 bg-status-warn/10 text-status-warn">
+        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-status-warn/40 bg-status-warn/10 text-status-warn">
           {chunkError ? (
             <WifiOff className="h-6 w-6" aria-hidden="true" />
           ) : (

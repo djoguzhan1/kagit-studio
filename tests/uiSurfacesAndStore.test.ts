@@ -23,6 +23,7 @@ vi.mock('zustand', async (importOriginal) => {
 import worker from '../worker/index.js';
 import { buildAppPath, resolveAppRoute, resolveNextHistoryUrl } from '../src/App';
 import { ShowcaseHome } from '../src/components/showcase/ShowcaseHome';
+import { HeroXRayStage } from '../src/components/showcase/HeroXRayStage';
 import CastRosterView from '../src/components/cast/CastRosterView';
 import ActorStudioView from '../src/components/studio/ActorStudioView';
 import { CharacterSheetTab } from '../src/components/studio/CharacterSheetTab';
@@ -301,7 +302,7 @@ describe('Paket P5 — UI Surfaces, Single Source of Truth, Drafts, Routing & Sh
       activeActorId: null,
       activeSurface: 'showcase',
       activeShareId: null,
-      theme: 'paper',
+      theme: 'cinema',
       locale: 'tr',
       cloudUser: null,
       cloudSyncStatus: 'guest',
@@ -1656,5 +1657,177 @@ describe('Paket P5 — UI Surfaces, Single Source of Truth, Drafts, Routing & Sh
     ]);
     expect(linkRun.openAccountModalCalls).toBe(2);
     expect(linkRun.fetchedUrls).toContain('/api/auth/google/link-status');
+  });
+
+  it('V2-2: HeroXRayStage honors honesty lock, exact SVG X-Ray filter/coords, 4 modes, and zero jargon', () => {
+    const locales: readonly StudioLocale[] = ['tr', 'en'];
+    const cageIds = [
+      'cage-horn-l',
+      'cage-horn-r',
+      'cage-head',
+      'cage-torso',
+      'cage-pelvis',
+      'cage-arm-l',
+      'cage-arm-r',
+      'cage-cane',
+    ];
+
+    for (const locale of locales) {
+      useStudioStore.setState({ locale });
+      const expectedStamp =
+        locale === 'tr'
+          ? 'Örnek Vitrin · STRATA 2.5D Önizleme'
+          : 'Sample Showcase · STRATA 2.5D Preview';
+
+      for (const mode of ['drawing', 'sheet', 'xray', 'stage'] as const) {
+        const html = renderToStaticMarkup(
+          React.createElement(HeroXRayStage, { initialMode: mode })
+        );
+        expect(html).toContain(expectedStamp);
+        expect(html).toContain('sample-hero.png?v=3');
+        expect(html).toContain('role="tablist"');
+        expect(html).toContain('role="tabpanel"');
+        expect(html).toContain(locale === 'tr' ? '01 Çizim' : '01 Drawing');
+        expect(html).toContain(locale === 'tr' ? '02 Sayfa' : '02 Sheet');
+        expect(html).toContain('03 X-Ray');
+        expect(html).toContain(locale === 'tr' ? '04 %0 AI' : '04 0% AI');
+        expect(
+          findForbiddenCopyMatches(extractVisibleText(html)),
+          `Forbidden copy in HeroXRayStage ${locale}:${mode}`
+        ).toEqual([]);
+
+        if (mode === 'xray') {
+          expect(html).toContain('id="baron-xray-filter"');
+          expect(html).toContain('<feColorMatrix');
+          expect(html).toContain('role="slider"');
+          expect(html).toContain('aria-valuenow="46"');
+          expect(html).toContain('aria-valuemin="0"');
+          expect(html).toContain('aria-valuemax="100"');
+          expect(html).toContain('bg-xray-stage');
+          expect(html).toContain('bg-xray-green-hi');
+          expect(html).toContain('data-hero-pane="left"');
+          expect(html).toContain('data-hero-pane="right"');
+          expect(html).toContain('data-layer="surface-grid"');
+          expect(html).toContain('data-layer="volume-cages"');
+          expect(html).toContain('data-layer="motion-chain"');
+          expect(html).toContain('data-layer="eye-track"');
+          for (const cageId of cageIds) {
+            expect(html).toContain(`id="${cageId}"`);
+          }
+          // 17 surface triangles inside surface-grid
+          const gridMatch = html.match(/data-layer="surface-grid"[\s\S]*?<\/g><g data-layer="volume-cages"/);
+          expect(gridMatch).not.toBeNull();
+          expect((gridMatch![0].match(/<polygon\b/g) ?? []).length).toBe(17);
+          // 3 opaque left-hand fingers + cane tip y=642
+          expect(html).toContain('x2="109" y2="384"');
+          expect(html).toContain('x2="119" y2="386"');
+          expect(html).toContain('x2="125" y2="390"');
+          expect(html).toContain('x2="496" y2="642"');
+        }
+
+        if (mode === 'stage') {
+          expect(html).toContain('data-stage-eye-dots="true"');
+          expect(html).toContain('data-eye-dot="left" cx="285.5" cy="110"');
+          expect(html).toContain('data-eye-dot="right" cx="322" cy="110"');
+          expect(html).toContain('data-stage-strata-badge="true"');
+          expect(html).toContain(
+            locale === 'tr'
+              ? 'STRATA 2.5D motor bağlantısına hazır'
+              : 'Ready for STRATA 2.5D engine connection'
+          );
+          expect(html).toContain('bg-xray-stage');
+          expect(html).toContain('text-xray-purple-hi');
+          expect(html).toContain('text-xray-green-hi');
+          expect(html).not.toContain('data-layer="eye-track"');
+        }
+      }
+
+      const showcaseHtml = renderToStaticMarkup(React.createElement(ShowcaseHome));
+      expect(showcaseHtml).toContain(expectedStamp);
+      expect(showcaseHtml).toContain('AI Video');
+      expect(showcaseHtml).toContain(locale === 'tr' ? 'Klasik Kurulum' : 'Classic Setup');
+      expect(showcaseHtml).toContain('Inktrope STRATA 2.5D');
+      expect(showcaseHtml).toContain(locale === 'tr' ? "Şapkalı Baron&#x27;u Aç" : 'Open Horned Baron');
+      expect(showcaseHtml).not.toContain(
+        locale === 'tr' ? '4 Adımda Çizimden Sahneye' : 'From Sketch to Stage in 4 Steps'
+      );
+    }
+
+    // Strict honesty lock: HeroXRayStage must NEVER be imported into Studio surfaces
+    const studioSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/studio/ActorStudioView.tsx'),
+      'utf8'
+    );
+    const liveXraySrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/studio/LiveActorXRayTab.tsx'),
+      'utf8'
+    );
+    expect(studioSrc).not.toContain('HeroXRayStage');
+    expect(liveXraySrc).not.toContain('HeroXRayStage');
+
+    // DrawingDropzone camera container uses true bg-black (no white flash in cinema mode)
+    const dropzoneSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/showcase/DrawingDropzone.tsx'),
+      'utf8'
+    );
+    expect(dropzoneSrc).toContain('rounded-2xl border border-line bg-black');
+    expect(dropzoneSrc).not.toContain('rounded-2xl border border-line bg-ink-primary');
+  });
+
+  it('V2-3: enforces pro split studio workbench, obsidian share showcase, and zero HeroXRayStage leakage', () => {
+    const studioSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/studio/ActorStudioView.tsx'),
+      'utf8'
+    );
+    const sheetSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/studio/CharacterSheetTab.tsx'),
+      'utf8'
+    );
+    const xraySrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/studio/LiveActorXRayTab.tsx'),
+      'utf8'
+    );
+    const sceneSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/studio/SceneDirectorTab.tsx'),
+      'utf8'
+    );
+    const shareSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/share/ShareShowcaseView.tsx'),
+      'utf8'
+    );
+
+    // Zero fake engine import in ALL Studio & Share surfaces
+    for (const [name, src] of [
+      ['ActorStudioView', studioSrc],
+      ['CharacterSheetTab', sheetSrc],
+      ['LiveActorXRayTab', xraySrc],
+      ['SceneDirectorTab', sceneSrc],
+      ['ShareShowcaseView', shareSrc],
+    ] as const) {
+      expect(src, `${name} must never import HeroXRayStage`).not.toContain('HeroXRayStage');
+    }
+
+    // Pro Full-Screen Studio Dock & Obsidian Split Viewports
+    expect(studioSrc).toContain('max-w-[1360px]');
+    expect(studioSrc).toContain('studio-glass');
+    expect(studioSrc).toContain('min-h-[56px]');
+    expect(sheetSrc).toContain('xray-stage-surface');
+    expect(sheetSrc).toContain('crop-marks');
+    expect(sheetSrc).toContain('lg:w-[360px]');
+    expect(xraySrc).toContain('xray-stage-surface');
+    expect(xraySrc).toContain('crop-marks');
+    expect(xraySrc).toContain('lg:w-[360px]');
+    expect(sceneSrc).toContain('xray-stage-surface');
+    expect(sceneSrc).toContain('crop-marks');
+    expect(sceneSrc).toContain('lg:w-[360px]');
+
+    // Obsidian Share Showcase with glowing gradient divider and max-w-[1120px]
+    expect(shareSrc).toContain('max-w-[1120px]');
+    expect(shareSrc).toContain('studio-glass');
+    expect(shareSrc).toContain('crop-marks');
+    expect(shareSrc).toContain('xray-stage-surface');
+    expect(shareSrc).toContain('from-[#C084FC] via-[#4ADE80] to-[#A855F7]');
+    expect(shareSrc).toContain('focus-visible:ring-offset-2');
+    expect(shareSrc).toContain('bg-cel-plate');
   });
 });

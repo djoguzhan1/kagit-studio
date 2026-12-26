@@ -505,21 +505,30 @@ describe('Paket P3 — Design System Floor, Clean Shell & Zero Legacy Remnants',
     expect(violations).toEqual([]);
   });
 
-  it('keeps src/index.css <= 250 lines with paper default and cinema tokens', () => {
+  it('keeps src/index.css <= 250 lines with cinema default and high-contrast paper tokens', () => {
     const cssPath = path.join(SRC_DIR, 'index.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     const lineCount = css.split(/\r?\n/).length;
 
     expect(lineCount).toBeLessThanOrEqual(250);
-    expect(css).toContain("[data-theme='paper']");
     expect(css).toContain("[data-theme='cinema']");
-    expect(css).toContain('#f5f0e6');
-    expect(css).toContain('#fffdf9');
-    expect(css).toContain('#171513');
-    expect(css).toContain('#e04628');
-    expect(css).toContain('#2b5ce6');
-    expect(css).toContain('#141311');
+    expect(css).toContain("[data-theme='paper']");
+    expect(css).toContain('#07070b');
+    expect(css).toContain('#0e0f16');
+    expect(css).toContain('#f4f4f8');
+    expect(css).toContain('#a855f7');
+    expect(css).toContain('#c084fc');
+    expect(css).toContain('#22c55e');
+    expect(css).toContain('#4ade80');
+    expect(css).toContain('#f3f4f9');
+    expect(css).toContain('#0b0d14');
+    expect(css).toContain('#6d28d9');
+    expect(css).toContain('.studio-glass');
+    expect(css).toContain('.xray-stage-surface');
+    expect(css).toContain('.studio-ambient-bg');
+    expect(css).toContain('.crop-marks');
     expect(css).toContain('.sketch-guide-frame');
+    expect(css).toContain('.ink-lightbox-plate');
     expect(css).toContain('prefers-reduced-motion');
   });
 

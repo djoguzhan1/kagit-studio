@@ -152,7 +152,7 @@ function loadUiPrefs(): UiPrefs {
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<UiPrefs>;
         return {
-          theme: parsed.theme === 'cinema' ? 'cinema' : 'paper',
+          theme: parsed.theme === 'paper' ? 'paper' : 'cinema',
           locale: parsed.locale === 'en' ? 'en' : 'tr',
         };
       }
@@ -161,7 +161,7 @@ function loadUiPrefs(): UiPrefs {
     // ignore restricted storage
   }
   const fallbackLocale = migration.migratedLocale ?? readLegacyLocaleFallback() ?? 'tr';
-  return { theme: 'paper', locale: fallbackLocale };
+  return { theme: 'cinema', locale: fallbackLocale };
 }
 
 function saveUiPrefs(prefs: UiPrefs): void {

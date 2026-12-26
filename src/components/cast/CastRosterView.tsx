@@ -18,9 +18,9 @@ import { DrawingDropzone } from '../showcase/DrawingDropzone';
 import { ActorCard } from './ActorCard';
 
 /**
- * Surface 2 — My Cast / Actors (`CastRosterView.tsx`).
+ * Surface 2 — My Cast / Cinematic Actor Gallery (`CastRosterView.tsx`).
  * Single-source-of-truth roster backed by guest/user isolated vault storage,
- * honest cloud sync trigger, and portable `.inktrope.zip` backup export/import.
+ * `.studio-glass` top command bar, honest cloud sync trigger, and portable `.inktrope.zip` backup.
  */
 export default function CastRosterView() {
   const {
@@ -107,7 +107,7 @@ export default function CastRosterView() {
   };
 
   return (
-    <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-7 sm:px-6 sm:py-10">
+    <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 sm:px-6 sm:py-8">
       <input
         ref={importInputRef}
         type="file"
@@ -118,15 +118,15 @@ export default function CastRosterView() {
         tabIndex={-1}
       />
 
-      {/* Toolbar */}
-      <header className="flex flex-col gap-4 border-b border-line pb-5 lg:flex-row lg:items-end lg:justify-between">
+      {/* Cinematic .studio-glass command bar */}
+      <header className="studio-glass flex flex-col gap-4 rounded-3xl p-4 sm:p-5 lg:flex-row lg:items-center lg:justify-between">
         <div className="space-y-1.5">
           <PegbarStrip align="start" className="mb-1" />
-          <div className="flex flex-wrap items-baseline gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-2xl font-extrabold tracking-tight text-ink-primary sm:text-3xl">
               {t('castTitle')}
             </h1>
-            <span className="rounded-md border border-line bg-subtle px-2.5 py-1 font-mono text-xs font-medium text-ink-muted">
+            <span className="rounded-md border border-accent-sketch/40 bg-accent-sketch/10 px-2.5 py-1 font-mono text-xs font-medium text-ink-primary">
               {countLabel}
             </span>
           </div>
@@ -222,7 +222,7 @@ export default function CastRosterView() {
       )}
 
       {showDropzone && actors.length > 0 && (
-        <section className="atelier-card atelier-pop-in rounded-3xl p-4 sm:p-5">
+        <section className="studio-glass atelier-pop-in rounded-3xl p-4 sm:p-5">
           <DrawingDropzone
             compact
             showSampleButton
@@ -232,7 +232,7 @@ export default function CastRosterView() {
       )}
 
       {actors.length === 0 ? (
-        <section className="atelier-card mx-auto flex w-full max-w-3xl flex-col items-center gap-6 rounded-3xl px-5 py-9 text-center sm:px-9 sm:py-12">
+        <section className="studio-glass mx-auto flex w-full max-w-3xl flex-col items-center gap-6 rounded-3xl px-5 py-9 text-center sm:px-9 sm:py-12">
           <PegbarStrip />
           <div className="max-w-lg space-y-2">
             <h2 className="text-xl font-extrabold tracking-tight text-ink-primary sm:text-2xl">

@@ -9,11 +9,11 @@ export interface AtelierStampProps {
 }
 
 const TONE_CLASSES: Record<AtelierStampTone, string> = {
-  ink: 'bg-subtle text-ink-primary border-line',
+  ink: 'bg-subtle text-ink-muted border-line',
   vermilion: 'bg-accent-vermilion/10 text-ink-primary border-accent-vermilion/55',
-  sketch: 'bg-accent-sketch/10 text-ink-primary border-accent-sketch/55',
-  ok: 'bg-status-ok/10 text-ink-primary border-status-ok/55',
-  warn: 'bg-status-warn/10 text-ink-primary border-status-warn/55',
+  sketch: 'bg-accent-sketch/15 text-ink-primary border-accent-sketch/55',
+  ok: 'stamp-ok bg-status-ok/10 text-ink-primary border-status-ok/55',
+  warn: 'stamp-warn bg-status-warn/10 text-ink-primary border-status-warn/55',
 };
 
 const DOT_CLASSES: Record<AtelierStampTone, string> = {

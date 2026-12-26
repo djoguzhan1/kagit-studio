@@ -12,7 +12,7 @@ export function PegbarStrip({ align = 'center', className = '' }: PegbarStripPro
     <div
       data-pegbar="true"
       aria-hidden="true"
-      className={`flex items-center pointer-events-none select-none opacity-25 text-ink-primary ${
+      className={`flex items-center pointer-events-none select-none opacity-30 text-ink-primary ${
         align === 'center' ? 'justify-center' : 'justify-start'
       } ${className}`.trim()}
     >

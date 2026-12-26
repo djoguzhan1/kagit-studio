@@ -525,10 +525,10 @@ export default function App() {
 
   const toastToneBorder =
     toast?.tone === 'ok'
-      ? 'border-status-ok/50'
+      ? 'border-status-ok/55'
       : toast?.tone === 'error'
-        ? 'border-accent-vermilion/55'
-        : 'border-line';
+        ? 'border-accent-vermilion/60'
+        : 'border-[var(--glass-border)]';
 
   const activeModuleKey =
     activeSurface === 'cast'
@@ -540,7 +540,7 @@ export default function App() {
           : `surface:${activeSurface}`;
 
   return (
-    <div className="flex min-h-[100dvh] flex-col bg-canvas text-ink-primary">
+    <div className="studio-ambient-bg flex min-h-[100dvh] flex-col text-ink-primary">
       {showStorageBanner && (
         <StorageHealthBanner
           health={storageHealth}
@@ -567,7 +567,7 @@ export default function App() {
       {toast && (
         <div
           data-toast-bar="true"
-          className="w-full shrink-0 border-b border-line bg-canvas/95 px-3 py-2"
+          className="w-full shrink-0 border-b border-[var(--glass-border)] bg-canvas/95 px-3 py-2"
         >
           <div className="mx-auto flex max-w-6xl justify-center">
             <button
@@ -576,7 +576,7 @@ export default function App() {
               role="status"
               aria-live="polite"
               aria-label={t('toastDismissAria')}
-              className={`atelier-pop-in min-h-[44px] max-w-full cursor-pointer break-words rounded-2xl border bg-paper px-4 py-2 text-xs font-semibold text-ink-primary shadow-sm sm:max-w-lg ${toastToneBorder}`}
+              className={`atelier-pop-in min-h-[44px] max-w-full cursor-pointer break-words rounded-2xl border bg-paper px-4 py-2 text-xs font-semibold text-ink-primary shadow-lg sm:max-w-lg ${toastToneBorder}`}
             >
               {toast.message}
             </button>
@@ -626,7 +626,7 @@ export default function App() {
         )}
       </WorkspaceErrorBoundary>
 
-      <footer className="shrink-0 border-t border-line bg-paper/60 px-4 py-2">
+      <footer className="shrink-0 border-t border-line/70 bg-paper/75 px-4 py-2">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
           <span className="font-mono text-xs font-medium text-ink-muted">Inktrope</span>
           <div className="flex flex-wrap items-center gap-1">

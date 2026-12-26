@@ -30,8 +30,8 @@ export interface ActorStudioViewProps {
 const TAB_ORDER: readonly StudioTabId[] = ['sheet', 'xray', 'scene'];
 
 /**
- * Surface 3 — Single Clean 3-Tab Actor Studio (`/studio/:id`).
- * Tabs:
+ * Surface 3 — Pro Full-Screen 3-Tab Actor Studio (`/studio/:id`).
+ * Full-width obsidian workbench (`max-w-[1360px]`) with a 56px `.studio-glass` top command dock:
  *   1. Character Sheet (`Gate-0` & `Gate-1` empty slot + untouched original drawing + Share)
  *   2. Live Actor & X-Ray (`Gate-2` empty slot + single X-Ray toggle)
  *   3. Scene & Director (`Gate-3 · %0 AI` persistent scene draft + honest export gating)
@@ -142,7 +142,7 @@ export default function ActorStudioView({
   if (!actor) {
     return (
       <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-5 py-12 text-center">
-        <div className="atelier-card w-full space-y-5 rounded-3xl px-6 py-10 sm:px-10">
+        <div className="studio-glass crop-marks w-full space-y-5 rounded-3xl px-6 py-10 sm:px-10">
           <PegbarStrip />
           <h1 className="text-xl font-extrabold tracking-tight text-ink-primary sm:text-2xl">
             {t('studioMissingTitle')}
@@ -204,35 +204,38 @@ export default function ActorStudioView({
   };
 
   return (
-    <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 sm:px-6 sm:py-8">
-      {/* Studio Header Bar */}
-      <section className="atelier-card space-y-5 rounded-3xl p-4 sm:p-6">
-        <PegbarStrip />
-
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-wrap items-center gap-3">
+    <main className="mx-auto flex w-full max-w-[1360px] flex-1 flex-col gap-5 px-4 py-4 sm:px-6 sm:py-5">
+      {/* Pro 56px Studio Glass Command Dock */}
+      <header className="studio-glass flex min-h-[56px] flex-col gap-3 rounded-2xl px-3.5 py-2.5 lg:flex-row lg:items-center lg:justify-between lg:gap-4">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2.5 lg:flex-nowrap lg:justify-start">
+          <div className="flex min-w-0 items-center gap-2.5">
             <AtelierButton
               variant="secondary"
               size="sm"
+              className="shrink-0"
               onClick={() => setSurface('cast')}
             >
               <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>{t('studioBackToCastBtn')}</span>
             </AtelierButton>
 
-            <h1 className="min-w-0 truncate text-xl font-extrabold tracking-tight text-ink-primary sm:text-2xl">
+            <span className="hidden h-5 w-px shrink-0 bg-line sm:block" aria-hidden="true" />
+
+            <h1 className="min-w-0 truncate text-base font-extrabold tracking-tight text-ink-primary sm:text-lg">
               {actor.name}
             </h1>
           </div>
 
-          <AtelierStamp tone={engineStampTone}>{engineStampLabel}</AtelierStamp>
+          <AtelierStamp tone={engineStampTone} className="max-w-full shrink-0 whitespace-nowrap lg:hidden">
+            {engineStampLabel}
+          </AtelierStamp>
         </div>
 
-        {/* 3 Clean Studio Tabs */}
+        {/* Center 3-Mode Glass Tab Switcher */}
         <div
           role="tablist"
           aria-label={t('studioTabsAria')}
-          className="grid grid-cols-1 gap-2 rounded-2xl border border-line bg-subtle p-1.5 sm:grid-cols-3"
+          className="grid grid-cols-1 gap-1.5 rounded-xl border border-line bg-canvas/75 p-1 sm:grid-cols-3 lg:min-w-[500px]"
         >
           {tabs.map(({ id, label, Icon }) => {
             const selected = activeTab === id;
@@ -250,26 +253,36 @@ export default function ActorStudioView({
                 tabIndex={selected ? 0 : -1}
                 onClick={() => setActiveTab(id)}
                 onKeyDown={(e) => handleTabKeyDown(e, id)}
-                className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-sketch focus-visible:ring-offset-2 focus-visible:ring-offset-subtle sm:text-sm ${
+                className={`inline-flex min-h-[44px] items-center justify-center gap-2 whitespace-nowrap rounded-lg border px-3 py-2 text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-sketch focus-visible:ring-offset-2 focus-visible:ring-offset-canvas ${
                   selected
-                    ? 'border-line bg-paper text-ink-primary shadow-sm'
-                    : 'border-transparent bg-transparent text-ink-muted hover:text-ink-primary'
+                    ? 'border-accent-sketch/55 bg-accent-sketch/15 text-ink-primary shadow-sm'
+                    : 'border-transparent bg-transparent text-ink-muted hover:bg-subtle/70 hover:text-ink-primary'
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <Icon
+                  className={`h-4 w-4 shrink-0 ${selected ? 'text-ink-primary' : 'text-ink-muted'}`}
+                  aria-hidden="true"
+                />
                 <span>{label}</span>
               </button>
             );
           })}
         </div>
-      </section>
 
-      {/* Active Tab Panel */}
+        {/* Right STRATA 2.5D Status Stamp (Desktop) */}
+        <div className="hidden shrink-0 items-center lg:flex">
+          <AtelierStamp tone={engineStampTone} className="whitespace-nowrap">
+            {engineStampLabel}
+          </AtelierStamp>
+        </div>
+      </header>
+
+      {/* Active Studio Tab Panel */}
       <div
         id={`studio-panel-${activeTab}`}
         role="tabpanel"
         aria-labelledby={`studio-tab-${activeTab}`}
-        className="w-full"
+        className="w-full flex-1"
       >
         {activeTab === 'sheet' && (
           <CharacterSheetTab

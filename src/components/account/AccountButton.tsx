@@ -148,7 +148,7 @@ export function AccountButton({ compact = false }: { compact?: boolean }) {
         className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold transition-colors ${
           linkPending
             ? 'border-status-warn/60 bg-status-warn/10 text-ink-primary hover:bg-status-warn/15'
-            : 'border-line bg-canvas text-ink-muted hover:bg-subtle hover:text-ink-primary'
+            : 'border-line bg-subtle/80 text-ink-primary hover:bg-elevated'
         } ${compact ? 'px-2.5' : 'px-3'}`}
         title={linkPending ? t('cloudOAuthLinkTitle') : t('acctVaultBtnTitle')}
         aria-label={t('acctSignIn')}
@@ -190,7 +190,7 @@ export function AccountButton({ compact = false }: { compact?: boolean }) {
       type="button"
       onClick={openAccountModal}
       data-cloud-status={cloudSyncStatus}
-      className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl border bg-canvas text-xs font-bold text-ink-primary transition-colors hover:bg-subtle ${borderClass} ${
+      className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl border bg-subtle/80 text-xs font-bold text-ink-primary transition-colors hover:bg-elevated ${borderClass} ${
         compact ? 'px-2.5' : 'px-3'
       }`}
       title={`${cloudUser.email} — ${statusText} (${summaryText})`}

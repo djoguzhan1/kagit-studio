@@ -17,6 +17,7 @@ import { StaleScopeEpochError } from '../../platform/scopeEpochGuard';
 import { useT } from '../../i18n/translations';
 import { AtelierButton } from '../ui/AtelierButton';
 import { AtelierStamp } from '../ui/AtelierStamp';
+import { PegbarStrip } from '../ui/PegbarStrip';
 
 export interface CharacterSheetTabProps {
   actor: InktropeActor;
@@ -30,9 +31,9 @@ export interface CharacterSheetTabProps {
 
 /**
  * Studio Tab 1 — Character Sheet (`Gate-0` & `Gate-1` Empty Engine Slot).
- * Displays the artist's untouched original drawing with the "Birebir Senin Çizgin" stamp,
- * honest empty guide slots for the 4 remaining angles & 4 expressions, and a live
- * one-click "Karakter Sayfasını Paylaş" flow backed by `POST /api/share`.
+ * Pro split studio layout: obsidian `.xray-stage-surface` viewport with untouched artist artwork
+ * on `.ink-lightbox-plate`, glass inspector with share action + 4 expression slots,
+ * and full-width 5-angle blueprint strip underneath.
  */
 export function CharacterSheetTab({
   actor,
@@ -151,27 +152,50 @@ export function CharacterSheetTab({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Main Frame: Untouched Original Drawing */}
-      <section className="atelier-card rounded-3xl p-5 sm:p-7">
-        <div className="grid grid-cols-1 items-center gap-6 lg:grid-cols-12">
-          <div className="lg:col-span-7">
+    <div className="space-y-5">
+      {/* Top Split Workspace: Obsidian Viewport + Glass Inspector */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-stretch">
+        {/* Left/Center Obsidian Viewport */}
+        <section className="xray-stage-surface crop-marks flex flex-col overflow-hidden rounded-3xl border border-accent-sketch/35">
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-[#05050A]/85 px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <span className="hidden items-center gap-1.5 sm:inline-flex" aria-hidden="true">
+                <span className="h-2.5 w-2.5 rounded-full bg-[#FF6B4A]/80" />
+                <span className="h-2.5 w-2.5 rounded-full bg-[#FBBF24]/80" />
+                <span className="h-2.5 w-2.5 rounded-full bg-[#4ADE80]/80" />
+              </span>
+              <span className="rounded-md border border-[#C084FC]/45 bg-[#161824] px-2.5 py-1 font-mono text-xs font-medium text-[#C084FC]">
+                {t('showcaseStampOriginal')}
+              </span>
+            </div>
+
+            <span className="font-mono text-xs font-medium text-[#A3A8BD]">
+              {actor.width} × {actor.height}
+            </span>
+          </div>
+
+          <div className="flex flex-1 items-center justify-center p-5 sm:p-8">
             <div
-              className={`flex aspect-[4/3] w-full items-center justify-center overflow-hidden rounded-2xl border border-line p-4 ${
-                showPreview ? 'ink-lightbox-plate' : 'bg-canvas'
+              className={`flex aspect-[4/3] max-h-[460px] w-full max-w-2xl flex-col items-center justify-center overflow-hidden rounded-2xl border p-4 sm:p-5 ${
+                showPreview
+                  ? 'ink-lightbox-plate border-[#3B4059]'
+                  : 'border-dashed border-[#A855F7]/45 bg-[#0E0F16]/85'
               }`}
             >
               {showPreview ? (
-                <img
-                  src={previewUrl!}
-                  alt={actor.name}
-                  onError={handleImgError}
-                  className="h-full w-full object-contain"
-                />
+                <>
+                  <PegbarStrip className="mb-2 shrink-0 !text-[#0B0D14]" />
+                  <img
+                    src={previewUrl!}
+                    alt={actor.name}
+                    onError={handleImgError}
+                    className="min-h-0 w-full flex-1 object-contain"
+                  />
+                </>
               ) : (
-                <div className="sketch-guide-frame flex h-full w-full flex-col items-center justify-center gap-2 rounded-xl px-4 text-center">
-                  <ImageOff className="h-6 w-6 text-ink-muted" aria-hidden="true" />
-                  <span className="text-xs font-medium text-ink-muted">
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center">
+                  <ImageOff className="h-6 w-6 text-[#A3A8BD]" aria-hidden="true" />
+                  <span className="text-xs font-medium text-[#A3A8BD]">
                     {previewMissing || imgFailed ? t('castNoPreview') : t('dropzoneValidating')}
                   </span>
                 </div>
@@ -179,40 +203,45 @@ export function CharacterSheetTab({
             </div>
           </div>
 
-          <div className="flex flex-col gap-4 lg:col-span-5">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-[#05050A]/85 px-4 py-2.5 text-xs">
+            <span className="font-semibold text-[#F4F4F8]">{t('sheetOriginalTitle')}</span>
+            <span className="text-[#A3A8BD]">{t('sheetOriginalSub')}</span>
+          </div>
+        </section>
+
+        {/* Right Glass Inspector: Original Info, Share Action & 4 Expressions */}
+        <aside className="studio-glass flex flex-col justify-between gap-5 rounded-3xl p-5 lg:w-[360px]">
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <AtelierStamp tone="sketch">{t('showcaseStampOriginal')}</AtelierStamp>
+              <span className="rounded-md border border-line bg-subtle px-2 py-1 font-mono text-xs font-medium text-ink-primary">
+                {actor.width}×{actor.height}
+              </span>
             </div>
 
             <div className="space-y-1.5">
-              <h2 className="text-xl font-extrabold tracking-tight text-ink-primary sm:text-2xl">
+              <h2 className="text-lg font-extrabold tracking-tight text-ink-primary sm:text-xl">
                 {t('sheetOriginalTitle')}
               </h2>
-              <p className="text-sm leading-relaxed text-ink-muted">
+              <p className="text-xs leading-relaxed text-ink-muted sm:text-sm">
                 {t('sheetOriginalSub')}
               </p>
             </div>
 
-            <p className="font-mono text-xs font-medium text-ink-muted">
-              {actor.width}×{actor.height}
-            </p>
-
-            <div className="pt-1">
-              <AtelierButton
-                variant="primary"
-                size="lg"
-                fullWidth
-                disabled={sharing}
-                onClick={() => void handleShare()}
-              >
-                {sharing ? (
-                  <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Share2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                )}
-                <span>{sharing ? t('sheetShareCreating') : t('sheetShareBtn')}</span>
-              </AtelierButton>
-            </div>
+            <AtelierButton
+              variant="primary"
+              size="lg"
+              fullWidth
+              disabled={sharing}
+              onClick={() => void handleShare()}
+            >
+              {sharing ? (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+              ) : (
+                <Share2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              )}
+              <span>{sharing ? t('sheetShareCreating') : t('sheetShareBtn')}</span>
+            </AtelierButton>
 
             {shareError && (
               <p
@@ -264,11 +293,32 @@ export function CharacterSheetTab({
               </div>
             )}
           </div>
-        </div>
-      </section>
 
-      {/* 5-Angle Turnaround Grid */}
-      <section className="atelier-card space-y-4 rounded-3xl p-5 sm:p-6">
+          {/* 4 Expression Blueprint Slots */}
+          <div className="space-y-3 border-t border-line pt-4">
+            <h3 className="text-sm font-extrabold tracking-tight text-ink-primary">
+              {t('sheetExpressionsHeading')}
+            </h3>
+            <div className="grid grid-cols-2 gap-2.5">
+              {expressions.map(({ id, label, Icon }) => (
+                <div
+                  key={id}
+                  data-expression-slot={id}
+                  className="sketch-guide-frame flex flex-col items-center gap-2 rounded-2xl px-2.5 py-4 text-center"
+                >
+                  <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-line bg-paper text-accent-sketch">
+                    <Icon className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                  <span className="text-xs font-bold text-ink-primary">{label}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      {/* Bottom Full-Width 5-Angle Blueprint Strip */}
+      <section className="studio-glass space-y-4 rounded-3xl p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-base font-extrabold tracking-tight text-ink-primary sm:text-lg">
             {t('sheetAnglesHeading')}
@@ -283,27 +333,24 @@ export function CharacterSheetTab({
               data-angle-slot={angle.id}
               className={`flex flex-col gap-2.5 rounded-2xl p-3 ${
                 angle.isOriginal
-                  ? 'border border-line bg-canvas'
+                  ? 'border border-accent-sketch/50 bg-canvas'
                   : 'sketch-guide-frame'
               }`}
             >
               <div className="flex items-center justify-between gap-1.5">
                 <span className="text-xs font-bold text-ink-primary">{angle.label}</span>
-                {angle.isOriginal && (
-                  <span
-                    className="h-2 w-2 shrink-0 rounded-full bg-accent-sketch"
-                    aria-hidden="true"
-                  />
-                )}
+                <span className="font-mono text-xs font-medium text-ink-muted">
+                  {String(idx + 1).padStart(2, '0')}
+                </span>
               </div>
 
               <div
                 className={`flex aspect-[3/4] w-full items-center justify-center overflow-hidden rounded-xl border p-2 text-center ${
                   angle.isOriginal && showPreview
-                    ? 'ink-lightbox-plate border-line/70'
+                    ? 'ink-lightbox-plate border-[#3B4059]'
                     : angle.isOriginal
-                      ? 'border-line/70 bg-paper'
-                      : 'border-dashed border-accent-sketch/30 bg-paper/60'
+                      ? 'border-line bg-paper'
+                      : 'border-dashed border-accent-sketch/35 bg-canvas/70'
                 }`}
               >
                 {angle.isOriginal && showPreview ? (
@@ -318,38 +365,17 @@ export function CharacterSheetTab({
                     {previewMissing || imgFailed ? t('castNoPreview') : t('dropzoneValidating')}
                   </p>
                 ) : (
-                  <span
-                    aria-hidden="true"
-                    className="font-mono text-xs font-medium tracking-wide text-ink-muted/75"
-                  >
-                    {String(idx + 1).padStart(2, '0')}
-                  </span>
+                  <div className="flex flex-col items-center gap-1.5">
+                    <span
+                      aria-hidden="true"
+                      className="h-2 w-2 rounded-full border border-accent-sketch/70"
+                    />
+                    <span className="font-mono text-xs font-medium text-ink-muted">
+                      {angle.label}
+                    </span>
+                  </div>
                 )}
               </div>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* 4-Expression Strip */}
-      <section className="atelier-card space-y-4 rounded-3xl p-5 sm:p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-base font-extrabold tracking-tight text-ink-primary sm:text-lg">
-            {t('sheetExpressionsHeading')}
-          </h3>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          {expressions.map(({ id, label, Icon }) => (
-            <div
-              key={id}
-              data-expression-slot={id}
-              className="sketch-guide-frame flex flex-col items-center gap-2.5 rounded-2xl px-3 py-5 text-center"
-            >
-              <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-paper text-accent-sketch">
-                <Icon className="h-5 w-5" aria-hidden="true" />
-              </span>
-              <span className="text-xs font-bold text-ink-primary">{label}</span>
             </div>
           ))}
         </div>

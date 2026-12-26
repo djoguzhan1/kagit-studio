@@ -14,7 +14,8 @@ export const CANONICAL_SHARE_HASH_PREFIX = 'inktrope' as const;
 
 export const LEGACY_UI_PREFS_KEY = 'kagit:ui-prefs:v1' as const;
 export const LEGACY_PREFS_KEY = 'kagit:prefs:v1' as const;
-export const CANONICAL_UI_PREFS_KEY = 'inktrope:ui-prefs:v1' as const;
+export const LEGACY_V1_UI_PREFS_KEY = 'inktrope:ui-prefs:v1' as const;
+export const CANONICAL_UI_PREFS_KEY = 'inktrope:ui-prefs:v2' as const;
 
 export const LEGACY_SESSION_SEAL_KEY = 'kagit:session-seal:v1' as const;
 export const LEGACY_SEAL_MIGRATED_KEY = 'kagit:seal-migrated:v1' as const;
@@ -52,6 +53,7 @@ export const ALL_LEGACY_AND_DEAD_WEB_KEYS: readonly string[] = [
   LEGACY_ALT_LOCALE_KEY,
   LEGACY_UI_PREFS_KEY,
   LEGACY_PREFS_KEY,
+  LEGACY_V1_UI_PREFS_KEY,
   LEGACY_SESSION_SEAL_KEY,
   LEGACY_SEAL_MIGRATED_KEY,
   LEGACY_PENDING_LOGOUT_KEY,
@@ -82,13 +84,16 @@ function parseLocaleFromPrefsJson(raw: string | null | undefined): StudioLocale 
 
 /**
  * Safely resolves saved user locale across canonical and legacy storage keys
- * (`inktrope:ui-prefs:v1`, `kagit:locale:v1`, `inktrope:locale`, `kagit:ui-prefs:v1`, `kagit:prefs:v1`).
+ * (`inktrope:ui-prefs:v2`, `inktrope:ui-prefs:v1`, `kagit:locale:v1`, `inktrope:locale`, `kagit:ui-prefs:v1`, `kagit:prefs:v1`).
  */
 export function readLegacyLocaleFallback(): StudioLocale | null {
   try {
     if (typeof localStorage === 'undefined') return null;
     const canonicalPrefs = parseLocaleFromPrefsJson(localStorage.getItem(CANONICAL_UI_PREFS_KEY));
     if (canonicalPrefs) return canonicalPrefs;
+
+    const v1Prefs = parseLocaleFromPrefsJson(localStorage.getItem(LEGACY_V1_UI_PREFS_KEY));
+    if (v1Prefs) return v1Prefs;
 
     const directLegacy = parseLocaleToken(localStorage.getItem(LEGACY_LOCALE_KEY));
     if (directLegacy) return directLegacy;
@@ -138,9 +143,10 @@ export interface LegacyWebMigrationResult {
 let webStorageMigratedOnce = false;
 
 /**
- * Performs a one-way idempotent migration of `kagit:*` and `inktrope:locale` web storage keys
- * into canonical `inktrope:*` keys, resets theme default to `'paper'`, and deletes dead keys
- * unconditionally from both `localStorage` and `sessionStorage`.
+ * Performs a one-way idempotent migration of `kagit:*`, `inktrope:locale`, and
+ * `inktrope:ui-prefs:v1` web storage keys into canonical `inktrope:*` keys, resets
+ * the initial V2 theme default to `'cinema'` (preserving locale only), and deletes
+ * dead keys unconditionally from both `localStorage` and `sessionStorage`.
  */
 export function migrateLegacyWebStorageOnce(opts?: { force?: boolean }): LegacyWebMigrationResult {
   if (webStorageMigratedOnce && !opts?.force) {
@@ -226,10 +232,11 @@ export function migrateLegacyWebStorageOnce(opts?: { force?: boolean }): LegacyW
     // ignore storage iteration failures
   }
 
-  // 4. Migrate locale only (new theme always defaults to `'paper'`), then remove old pref keys
+  // 4. Migrate locale only (new V2 theme always defaults to `'cinema'`), then remove old pref keys
   try {
     const existingCanonicalRaw = ls.getItem(CANONICAL_UI_PREFS_KEY);
     const legacyLocale =
+      parseLocaleFromPrefsJson(ls.getItem(LEGACY_V1_UI_PREFS_KEY)) ??
       parseLocaleToken(ls.getItem(LEGACY_LOCALE_KEY)) ??
       parseLocaleToken(ls.getItem(LEGACY_ALT_LOCALE_KEY)) ??
       parseLocaleFromPrefsJson(ls.getItem(LEGACY_UI_PREFS_KEY)) ??
@@ -238,7 +245,7 @@ export function migrateLegacyWebStorageOnce(opts?: { force?: boolean }): LegacyW
     if (!existingCanonicalRaw && legacyLocale) {
       ls.setItem(
         CANONICAL_UI_PREFS_KEY,
-        JSON.stringify({ theme: 'paper', locale: legacyLocale })
+        JSON.stringify({ theme: 'cinema', locale: legacyLocale })
       );
       migratedLocale = legacyLocale;
       migratedKeys.push(`locale->${CANONICAL_UI_PREFS_KEY}`);
@@ -247,6 +254,7 @@ export function migrateLegacyWebStorageOnce(opts?: { force?: boolean }): LegacyW
     }
 
     for (const oldKey of [
+      LEGACY_V1_UI_PREFS_KEY,
       LEGACY_LOCALE_KEY,
       LEGACY_ALT_LOCALE_KEY,
       LEGACY_UI_PREFS_KEY,

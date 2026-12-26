@@ -30,6 +30,7 @@ type DropzoneBusyMode = 'none' | 'file' | 'sample' | 'camera-opening' | 'camera-
 export interface DrawingDropzoneProps {
   id?: string;
   compact?: boolean;
+  variant?: 'default' | 'hero';
   showSampleButton?: boolean;
   onActorCreated?: (actor: InktropeActor) => void;
 }
@@ -42,6 +43,7 @@ export interface DrawingDropzoneProps {
 export function DrawingDropzone({
   id,
   compact = false,
+  variant = 'default',
   showSampleButton = true,
   onActorCreated,
 }: DrawingDropzoneProps) {
@@ -65,15 +67,12 @@ export function DrawingDropzone({
 
   const getBusyMode = useCallback((): DropzoneBusyMode => busyModeRef.current, []);
 
-  const setBusyMode = useCallback(
-    (next: DropzoneBusyMode) => {
-      busyModeRef.current = next;
-      if (mountedRef.current) {
-        setBusyModeState(next);
-      }
-    },
-    []
-  );
+  const setBusyMode = useCallback((next: DropzoneBusyMode) => {
+    busyModeRef.current = next;
+    if (mountedRef.current) {
+      setBusyModeState(next);
+    }
+  }, []);
 
   const stopCameraSafely = useCallback(
     (opts?: { invalidateCapture?: boolean }) => {
@@ -346,6 +345,7 @@ export function DrawingDropzone({
   };
 
   const isBusy = busyMode !== 'none';
+  const isHero = variant === 'hero';
 
   return (
     <div id={id} className="w-full space-y-3">
@@ -355,11 +355,13 @@ export function DrawingDropzone({
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         data-drag-active={dragActive ? 'true' : 'false'}
-        className={`sketch-guide-frame w-full rounded-3xl transition-colors ${
-          dragActive
-            ? 'border-accent-sketch bg-accent-sketch/10'
-            : ''
-        } ${compact ? 'px-5 py-6 sm:px-7 sm:py-7' : 'px-6 py-8 sm:px-10 sm:py-10'}`}
+        className={`w-full transition-colors ${
+          isHero
+            ? 'studio-glass sketch-guide-frame rounded-2xl p-4 sm:p-5'
+            : `sketch-guide-frame rounded-3xl ${
+                compact ? 'px-5 py-6 sm:px-7 sm:py-7' : 'px-6 py-8 sm:px-10 sm:py-10'
+              }`
+        } ${dragActive ? '!border-accent-sketch bg-accent-sketch/10' : ''}`}
       >
         <input
           ref={fileInputRef}
@@ -373,7 +375,7 @@ export function DrawingDropzone({
 
         {cameraOpen ? (
           <div className="mx-auto flex max-w-lg flex-col items-center gap-4 text-center">
-            <div className="relative w-full overflow-hidden rounded-2xl border border-line bg-ink-primary">
+            <div className="relative w-full overflow-hidden rounded-2xl border border-line bg-black">
               <video
                 ref={videoRef}
                 playsInline
@@ -398,6 +400,73 @@ export function DrawingDropzone({
                 <X className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>{t('dropzoneCameraCancelBtn')}</span>
               </AtelierButton>
+            </div>
+          </div>
+        ) : isHero ? (
+          <div className="mx-auto flex w-full max-w-2xl flex-col gap-3.5 text-left">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent-sketch/40 bg-paper text-accent-sketch">
+                {isBusy ? (
+                  <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Upload className="h-5 w-5" aria-hidden="true" />
+                )}
+              </div>
+              <div className="min-w-0 space-y-0.5">
+                <h2 className="text-base font-extrabold tracking-tight text-ink-primary">
+                  {dragActive ? t('dropzoneDragActive') : t('dropzoneHeading')}
+                </h2>
+                <p className="text-xs leading-relaxed text-ink-muted">
+                  {busyMode === 'file' || busyMode === 'sample'
+                    ? t('dropzoneValidating')
+                    : busyMode === 'camera-opening'
+                      ? t('dropzoneCameraOpen')
+                      : t('dropzoneSub')}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex w-full flex-col gap-2.5">
+              <AtelierButton
+                variant="primary"
+                size="lg"
+                fullWidth
+                disabled={isBusy}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Upload className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{t('dropzonePickFileBtn')}</span>
+              </AtelierButton>
+
+              <div
+                className={`grid grid-cols-1 gap-2.5 ${
+                  showSampleButton ? 'sm:grid-cols-2' : ''
+                }`}
+              >
+                <AtelierButton
+                  variant="secondary"
+                  size="md"
+                  fullWidth
+                  disabled={isBusy}
+                  onClick={() => void handleOpenCamera()}
+                >
+                  <Camera className="h-4 w-4 shrink-0 text-ink-primary" aria-hidden="true" />
+                  <span>{t('dropzoneTakePhotoBtn')}</span>
+                </AtelierButton>
+
+                {showSampleButton && (
+                  <AtelierButton
+                    variant="sketch"
+                    size="md"
+                    fullWidth
+                    disabled={isBusy}
+                    onClick={() => void handleTrySample()}
+                  >
+                    <Sparkles className="h-4 w-4 shrink-0 text-accent-sketch" aria-hidden="true" />
+                    <span>{t('dropzoneTrySampleBtn')}</span>
+                  </AtelierButton>
+                )}
+              </div>
             </div>
           </div>
         ) : (

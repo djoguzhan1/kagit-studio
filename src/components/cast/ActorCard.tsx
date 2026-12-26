@@ -33,10 +33,10 @@ export interface ActorCardProps {
 }
 
 /**
- * Editorial Studio Actor Card (`ActorCard.tsx`).
- * Displays the artist's genuine stored image blob with clean `revokeObjectURL` cleanup,
- * inline rename (`Enter` save / `Escape` cancel), honest STRATA 2.5D status stamp,
- * and two-step inline delete confirmation.
+ * Cinematic Studio Actor Card (`ActorCard.tsx`).
+ * Displays the artist's genuine stored image blob on a bright `.ink-lightbox-plate`
+ * with subtle electric-purple hover border glow, inline rename (`Enter`/`Escape`),
+ * honest STRATA 2.5D status stamp, and two-step inline delete confirmation.
  */
 export function ActorCard({
   actor,
@@ -237,19 +237,19 @@ export function ActorCard({
     <article
       onKeyDown={handleDeleteKeyDown}
       data-actor-id={actor.id}
-      className={`atelier-card flex flex-col overflow-hidden rounded-3xl transition-colors ${
-        isActive ? 'border-accent-sketch/70' : ''
+      className={`atelier-card group flex flex-col overflow-hidden rounded-3xl transition-all duration-200 hover:border-accent-sketch/65 hover:shadow-xl hover:shadow-[#6D28D9]/15 ${
+        isActive ? 'border-accent-sketch/75 shadow-lg shadow-[#6D28D9]/20' : ''
       }`}
     >
       <div className="shrink-0 pt-3">
         <PegbarStrip />
       </div>
 
-      {/* Real drawing portrait frame */}
+      {/* High-contrast cel lightbox plate for transparent black ink art */}
       <div className="px-4 pt-3">
         <div
-          className={`relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden rounded-2xl border border-line p-3 ${
-            previewUrl ? 'ink-lightbox-plate' : 'bg-canvas'
+          className={`relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden rounded-2xl border p-3 ${
+            previewUrl ? 'ink-lightbox-plate' : 'border-line bg-canvas'
           }`}
         >
           {previewUrl ? (
@@ -260,7 +260,7 @@ export function ActorCard({
                 setPreviewUrl(null);
                 setPreviewMissing(true);
               }}
-              className="h-full w-full object-contain"
+              className="h-full w-full object-contain transition-transform duration-300 group-hover:scale-[1.03]"
             />
           ) : (
             <div className="sketch-guide-frame flex h-full w-full flex-col items-center justify-center gap-2 rounded-xl px-4 text-center">

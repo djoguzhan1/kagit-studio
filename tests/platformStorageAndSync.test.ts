@@ -37,6 +37,7 @@ import {
   LEGACY_TAB_LOCK_PREFIX,
   LEGACY_TAB_SYNC_FALLBACK_KEY,
   LEGACY_UI_PREFS_KEY,
+  LEGACY_V1_UI_PREFS_KEY,
   CANONICAL_GOOGLE_ENABLED_KEY,
   CANONICAL_PENDING_LOGOUT_KEY,
   CANONICAL_SEAL_MIGRATED_KEY,
@@ -366,7 +367,7 @@ describe('legacyStorageMigration', () => {
       '{"holder":"a"}'
     );
     expect(JSON.parse(mockLocalStorage.getItem(CANONICAL_UI_PREFS_KEY)!)).toEqual({
-      theme: 'paper',
+      theme: 'cinema',
       locale: 'en',
     });
 
@@ -433,21 +434,56 @@ describe('legacyStorageMigration', () => {
     const first = migrateLegacyWebStorageOnce({ force: true });
     expect(first.migratedLocale).toBe('en');
     expect(JSON.parse(mockLocalStorage.getItem(CANONICAL_UI_PREFS_KEY)!)).toEqual({
-      theme: 'paper',
+      theme: 'cinema',
       locale: 'en',
     });
     expect(mockLocalStorage.getItem(LEGACY_ALT_LOCALE_KEY)).toBeNull();
 
-    // Second call with { force: false } must NOT overwrite canonical inktrope:* prefs
-    mockLocalStorage.setItem(CANONICAL_UI_PREFS_KEY, JSON.stringify({ theme: 'cinema', locale: 'tr' }));
+    // Second call with { force: false } must NOT overwrite canonical inktrope:ui-prefs:v2
+    mockLocalStorage.setItem(CANONICAL_UI_PREFS_KEY, JSON.stringify({ theme: 'paper', locale: 'tr' }));
     mockLocalStorage.setItem(LEGACY_ALT_LOCALE_KEY, 'en');
     const second = migrateLegacyWebStorageOnce({ force: false });
     expect(second.migratedKeys).toEqual([]);
     expect(second.migratedLocale).toBeNull();
     expect(JSON.parse(mockLocalStorage.getItem(CANONICAL_UI_PREFS_KEY)!)).toEqual({
-      theme: 'cinema',
+      theme: 'paper',
       locale: 'tr',
     });
+  });
+
+  it('performs one-time v1 -> v2 migration preserving locale only, resetting theme to cinema, and deleting v1 key', () => {
+    expect(LEGACY_V1_UI_PREFS_KEY).toBe('inktrope:ui-prefs:v1');
+    expect(CANONICAL_UI_PREFS_KEY).toBe('inktrope:ui-prefs:v2');
+
+    mockLocalStorage.setItem(
+      LEGACY_V1_UI_PREFS_KEY,
+      JSON.stringify({ theme: 'paper', locale: 'en' })
+    );
+    expect(readLegacyLocaleFallback()).toBe('en');
+
+    const migrated = migrateLegacyWebStorageOnce({ force: true });
+    expect(migrated.migratedLocale).toBe('en');
+    expect(JSON.parse(mockLocalStorage.getItem(CANONICAL_UI_PREFS_KEY)!)).toEqual({
+      theme: 'cinema',
+      locale: 'en',
+    });
+    expect(mockLocalStorage.getItem(LEGACY_V1_UI_PREFS_KEY)).toBeNull();
+
+    // Subsequent user preference ('paper') stored in v2 must remain untouched on re-run
+    mockLocalStorage.setItem(
+      CANONICAL_UI_PREFS_KEY,
+      JSON.stringify({ theme: 'paper', locale: 'tr' })
+    );
+    mockLocalStorage.setItem(
+      LEGACY_V1_UI_PREFS_KEY,
+      JSON.stringify({ theme: 'paper', locale: 'en' })
+    );
+    migrateLegacyWebStorageOnce({ force: true });
+    expect(JSON.parse(mockLocalStorage.getItem(CANONICAL_UI_PREFS_KEY)!)).toEqual({
+      theme: 'paper',
+      locale: 'tr',
+    });
+    expect(mockLocalStorage.getItem(LEGACY_V1_UI_PREFS_KEY)).toBeNull();
   });
 
   it('migrates user-scoped kagit:u:<uid>:* IDB keys preserving quarantined items, dirty flags, and corrupt roots without silent deletion', async () => {
