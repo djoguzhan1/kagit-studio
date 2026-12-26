@@ -1,34 +1,32 @@
-# INKTROPE
+# Inktrope
 
-> Free, ad-free, browser-based 2D & 2.5D hand-drawn animation studio (`https://inktrope.com`). Preserve 100% of your original pen, pencil, or digital drawing pixels while animating 7 universal creature types, stitching 360° 2.5D multi-angle turnarounds, scanning A4 flipbook notebooks, performing live talking puppets, and directing 1–6 actor mini films.
+> Çizgin sende kalsın. Canlanması bizde. (`https://inktrope.com`)
+> Keep your line. Leave the life to us.
 
-## Key Capabilities (V4.1)
+Inktrope is a calm, ad-free browser studio designed around a four-step 2.5D character workflow:
 
-- **100% Original Hand-Drawn Pixel Preservation:** Default animation never redraws or alters artwork with generative AI. Drawings are converted into soft-skinned conforming meshes and animated directly in real time at 60 FPS (WebGL2) or GPU-free CPU scanline.
-- **7 Universal Creature Skeletons:** Automatic detection and custom physics for `biped` (humans/heroes), `quadruped` (cats, dogs, horses, dinosaurs), `avian_winged` (birds, dragons, butterflies), `serpentine_tentacle` (snakes, octopuses, fish), `arachnid_multi` (spiders, crabs, insects), `cute_blob` (head-and-legs mascots, slimes), and `amorphous_vehicle` (cars, rockets, objects).
-- **Zero-Tear Touching-Limb Separation:** Automatically detaches arms, legs, wings, and tails drawn close to the torso with connectivity verification so limbs never tear or detach awkwardly.
-- **360° 2.5D Multi-Angle Turnaround & A4 Multi-Pose Slicer:** Combine front, side (left/right), back, and 3/4 hand-drawn views into one unified 2.5D character rig, or scan/upload a single A4 page with multiple angles and slice them automatically.
-- **Frame-by-Frame 2D Lightbox & A4 Paper Camera:** Multi-layer backlit drawing desk with onion skinning, pressure-sensitive brushes, perspective guides, and an A4 paper scanner with automatic corner correction and shadow removal.
-- **1–6 Actor Mini Film Director & Live Talking Puppets:** Stage up to 6 hand-drawn characters together with camera choreography, microphone lip-sync, voice effects, and optional one-command screenplay direction.
-- **Universal Export (100% User Copyright):** Export H.264 MP4 video, animated GIF, transparent PNG ZIP, sprite sheets, printable A4 flipbook PDFs, and portable `.inktrope.zip` project backups.
+1. **Your Drawing (`Çizimin`)**: Drop a digital drawing (PNG, JPEG, WebP), snap a paper photo, or try the included sample character.
+2. **Character Sheet (`Karakter Sayfası`)**: Preserve the original front-view pixels untouched alongside five angle slots and four expression slots. Publish a comparison link at `/s/:id`.
+3. **X-Ray Skeleton (`X-Ray İskelet`)**: One calm X-Ray switch to preview the transparent layer structure and eye-tracking slot with zero clutter.
+4. **0% AI Live Stage (`%0 AI Canlı Sahne`)**: Choose ready motions (wave, walk, 360 turn), save voice or text lip-sync drafts, configure auto-blink and eye tracking, and prepare for MP4, Transparent Video, and Interactive Player Link outputs.
 
-## Türkçe Özet
+## Current Status
 
-INKTROPE (`https://inktrope.com`), tarayıcı üzerinden kurulumsuz, reklamsız ve ücretsiz çalışan ışıklı 2D ve 2.5D el çizimi animasyon stüdyosudur. Kâğıda ya da ekrana çizilen insan, hayvan, ejderha, kuş, yılan, örümcek veya araç çizimlerini yapay zekâyla yeniden çizmeden piksellerini koruyarak saniyeler içinde canlandırır; ön/yan/arka açıları 360° 2.5D olarak birleştirir, A4 defter sayfalarını tarar ve 1–6 oyunculu mini filmler üretir.
+- All four product surfaces (`/`, `/cast`, `/studio/:id`, `/s/:id`), local browser storage, portable `.inktrope.zip` backups, optional isolated cloud vault, and share showcase links are active.
+- Automated conversion and video rendering are prepared as an honest empty slot ready for `STRATA 2.5D` engine connection (zero fake outputs).
 
-## Privacy & Optional Services
+## Privacy & Copyright
 
-- **Guest Mode (Default):** 100% on-device inside browser IndexedDB. Zero ads, zero third-party trackers, zero account required.
-- **Optional Cloud Vault:** Sign in optionally with Google Sign-In or Email/Password for strictly isolated per-user backups on Cloudflare D1.
-- **Optional AI Helpers:** Default animation is 100% local and free. Users may optionally use the AI Film Script Director (text prompt only; 0 drawing pixels uploaded) or the optional AI Side-Profile Tracing Guide, or supply their own session-only Gemini API key (stored only in browser `sessionStorage`, never logged on servers).
+- **Guest Mode**: Stored strictly inside local browser storage with zero ads and zero trackers.
+- **Optional Cloud Vault**: Optional Google or Email/Password sign-in keeps each user's cast strictly isolated with one-click account erasure (KVKK / GDPR).
+- **Artist Ownership**: 100% of drawing, character, and export rights remain with the artist.
 
 ## Links
 
-- Studio: https://inktrope.com/
-- About Inktrope: https://inktrope.com/about
-- Quick Start Guide: https://inktrope.com/guide
-- Official GitHub Showcase & Docs: https://github.com/djoguzhan1/inktrope
-- Source Repository: https://github.com/djoguzhan1/kagit-studio
-- Privacy Policy (TR / EN): https://inktrope.com/privacy
-- Terms of Service (TR / EN): https://inktrope.com/terms
+- Home: https://inktrope.com/
+- My Cast: https://inktrope.com/cast
+- About: https://inktrope.com/about
+- Guide: https://inktrope.com/guide
+- Privacy Policy: https://inktrope.com/privacy
+- Terms of Service: https://inktrope.com/terms
 - Sitemap: https://inktrope.com/sitemap.xml

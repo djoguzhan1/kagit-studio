@@ -40,7 +40,7 @@
     { "source": "/privacy/?", "destination": "/privacy/index.html" },
     { "source": "/terms/?", "destination": "/terms/index.html" },
     {
-      "source": "/((?!api/|assets/|about(?:/|$)|guide(?:/|$)|privacy(?:/|$)|terms(?:/|$)|sw\\.js$|manifest\\.webmanifest$|robots\\.txt$|sitemap\\.xml$|llms\\.txt$|icon.*|og-card\\.png$).*)",
+      "source": "/((?!api/|assets/|about(?:/|$)|guide(?:/|$)|privacy(?:/|$)|terms(?:/|$)|sw\\.js$|manifest\\.webmanifest$|robots\\.txt$|sitemap\\.xml$|llms\\.txt$|icon.*|og-card\\.png$|og-card\\.svg$|7c9e4b2a1f8d3e6c5a0b9d4f2e8a1c7b\\.txt$).*)",
       "destination": "/index.html"
     }
   ]

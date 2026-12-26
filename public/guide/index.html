@@ -3,100 +3,184 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Inktrope Kullanım Rehberi — Kâğıttan 2D &amp; 2.5D Animasyon (Guide)</title>
+    <title>Inktrope Kullanım Rehberi — 4 Adımda 2.5D Karakter Atölyesi</title>
     <meta
       name="description"
-      content="Inktrope (inktrope.com) adım adım kullanım rehberi: 3 saniyede tek çizim canlandırma, A4 kâğıt tarama, 360° 2.5D çoklu açı, konuşan kukla ve MP4/GIF/A4 Flipbook PDF dışa aktarım."
+      content="Inktrope adım adım rehberi: Çizimin, Karakter Sayfası, X-Ray İskelet ve %0 AI Canlı Sahne yüzeylerini nasıl kullanacağını hızlıca öğren."
     />
     <meta name="robots" content="index, follow" />
     <link rel="canonical" href="https://inktrope.com/guide" />
     <meta property="og:type" content="article" />
     <meta property="og:site_name" content="Inktrope" />
     <meta property="og:url" content="https://inktrope.com/guide" />
-    <meta property="og:title" content="Inktrope Kullanım Rehberi — Kâğıttan 2D & 2.5D Animasyon" />
-    <meta property="og:description" content="Inktrope stüdyosunda tek çizimden 2D/2.5D animasyon, A4 defter tarama ve mini film üretme rehberi." />
+    <meta property="og:title" content="Inktrope Kullanım Rehberi — 4 Adımda 2.5D Akış" />
+    <meta
+      property="og:description"
+      content="Çizimini bırak, Kadrom'da sakla, 3 sekmeli Oyuncu Stüdyosu'nda yönet ve tek bağlantıyla paylaş."
+    />
     <meta property="og:image" content="https://inktrope.com/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
         "@type": "HowTo",
-        "name": "Inktrope ile El Çiziminden 2D ve 2.5D Animasyon Nasıl Yapılır?",
-        "description": "Inktrope (inktrope.com) kullanarak tek bir kâğıt veya dijital çizimi saniyeler içinde animasyona dönüştürme adımları.",
+        "name": "Inktrope ile Çiziminden 2.5D Oyuncu Stüdyosuna Nasıl Geçilir?",
+        "description": "Inktrope (inktrope.com) üzerinde 4 yalın adımda çizim ekleme, Karakter Sayfası paylaşma ve sahne taslağı hazırlama rehberi.",
         "step": [
           {
             "@type": "HowToStep",
-            "name": "Çizimini Yükle veya Işıklı Masada Çiz",
-            "text": "Inktrope ana sayfasını (https://inktrope.com/) aç. Doğrudan ışıklı kâğıt üstüne çiz veya telefonla çektiğin A4 çizimini yükle."
+            "name": "Çizimini Bırak",
+            "text": "Ana sayfadaki alana PNG, JPEG veya WebP çizimini bırak, kâğıt fotoğrafı çek ya da örnek çizimle dene."
           },
           {
             "@type": "HowToStep",
-            "name": "Otomatik İskelet ve Canlı Hareket Ver",
-            "text": "Canlı Kukla veya 2D Mesh modunda karakterini kesmeden bük, 6 hazır hareketten birini seç ya da mikrofonla dudak senkronu ekle."
+            "name": "Karakter Sayfasını İncele ve Paylaş",
+            "text": "Orijinal çizimin birebir korunur; 5 açı ve 4 yüz ifadesi yuvaları hazırdır. Tek tıkla paylaşım bağlantısı oluşturabilirsin."
           },
           {
             "@type": "HowToStep",
-            "name": "2.5D Mini Film Yönet ve Dışa Aktar",
-            "text": "1–6 karakterli 2.5D Film stüdyosunda sahneni yönet ve MP4 video, GIF, PNG ZIP ya da yazdırılabilir A4 Cep Flipbook PDF olarak indir."
+            "name": "X-Ray İskelet Görünümü",
+            "text": "Tek zarif X-Ray anahtarıyla katman yuvalarını ve göz takibi alanını sade biçimde açıp kapat."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Canlı Sahne Taslağını Hazırla",
+            "text": "El sallama, yürüme veya 360° dönüş seç; ses veya metin dudak uyumu taslağını ve süreni kaydet. STRATA 2.5D bağlandığında MP4 ve Şeffaf Arka Planlı Video çıktıları açılır."
           }
         ]
       }
     </script>
     <style>
-      :root { color-scheme: dark; }
-      body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #151412; color: #f3eee5; line-height: 1.65; }
-      main { max-width: 780px; margin: 0 auto; padding: 40px 20px 72px; }
-      header { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid #2d2924; padding-bottom: 18px; margin-bottom: 28px; }
-      a { color: #d9a441; text-decoration: none; }
+      :root { color-scheme: light; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        background: #F5F0E6;
+        color: #171513;
+        line-height: 1.65;
+      }
+      main { max-width: 820px; margin: 0 auto; padding: 36px 20px 64px; }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        border-bottom: 1px solid #DDD4C4;
+        padding-bottom: 18px;
+        margin-bottom: 28px;
+      }
+      a { color: #2B5CE6; text-decoration: none; }
       a:hover { text-decoration: underline; }
-      .brand { font-weight: 800; letter-spacing: 0.04em; color: #f3eee5; font-size: 18px; }
-      .cta { display: inline-block; background: #e54d2e; color: #fff; font-weight: 700; padding: 10px 18px; border-radius: 12px; }
-      .cta:hover { text-decoration: none; filter: brightness(1.08); }
-      h1 { font-size: 29px; margin: 12px 0 10px; line-height: 1.25; }
-      h2 { font-size: 18px; margin: 24px 0 8px; color: #f7dfa9; }
-      p, li { color: #d5cfc4; font-size: 15px; }
-      .card { background: #1d1b18; border: 1px solid #2d2924; border-radius: 16px; padding: 18px 22px; margin: 16px 0; }
-      footer { margin-top: 44px; padding-top: 20px; border-top: 1px solid #2d2924; display: flex; flex-wrap: wrap; gap: 16px; font-size: 14px; color: #9c9487; }
+      .brand { font-weight: 800; letter-spacing: -0.02em; color: #171513; font-size: 20px; }
+      .cta {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        background: #C2361B;
+        color: #FFFDF9;
+        font-weight: 700;
+        font-size: 14px;
+        padding: 10px 18px;
+        border-radius: 12px;
+      }
+      .cta:hover { text-decoration: none; filter: brightness(0.95); }
+      .eyebrow {
+        margin: 0 0 8px;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: #2B5CE6;
+      }
+      h1 { font-size: 30px; margin: 0 0 12px; line-height: 1.2; letter-spacing: -0.025em; }
+      h2 { font-size: 19px; margin: 0 0 8px; color: #171513; letter-spacing: -0.015em; }
+      p, li { color: #5C554D; font-size: 15px; }
+      strong { color: #171513; }
+      .card {
+        background: #FFFDF9;
+        border: 1px solid #DDD4C4;
+        border-radius: 20px;
+        padding: 20px 24px;
+        margin: 16px 0;
+      }
+      .step-tag {
+        display: inline-block;
+        font-size: 12px;
+        font-weight: 700;
+        color: #C2361B;
+        margin-bottom: 6px;
+      }
+      .tip {
+        background: #ECE5D8;
+        border: 1px dashed rgba(43, 92, 230, 0.45);
+        border-radius: 14px;
+        padding: 16px 18px;
+        margin: 22px 0;
+        font-size: 14px;
+        color: #171513;
+      }
+      footer {
+        margin-top: 40px;
+        padding-top: 20px;
+        border-top: 1px solid #DDD4C4;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+        font-size: 14px;
+        color: #5C554D;
+      }
     </style>
   </head>
   <body>
     <main>
       <header>
-        <a class="brand" href="/">INKTROPE</a>
-        <a class="cta" href="/">Inktrope Masasını Aç →</a>
+        <a class="brand" href="/">Inktrope</a>
+        <a class="cta" href="/">Atölyeyi Aç →</a>
       </header>
 
-      <h1>Inktrope Kullanım Rehberi (Quick Start Guide)</h1>
+      <p class="eyebrow">HIZLI BAŞLANGIÇ REHBERİ</p>
+      <h1>4 Adımda Inktrope Kullanım Rehberi</h1>
       <p>
-        <a href="https://inktrope.com/"><strong>Inktrope</strong></a> dört temel stüdyo odasından oluşur: <strong>Çizim Masası</strong>, <strong>Kâğıt Kamerası</strong>, <strong>Canlı Kukla</strong> ve <strong>2.5D Film Yönetmeni</strong>.
+        Inktrope dört sade yüzeyden oluşur: <strong>Vitrin</strong> (çizimini bırak), <strong>Kadrom</strong> (oyuncularını yönet), <strong>Oyuncu Stüdyosu</strong> (3 temiz sekme) ve <strong>Paylaşım Vitrini</strong> (tek bağlantı).
       </p>
 
       <div class="card">
-        <h2>1. Çizim Masası (2D Kare-Kare Işıklı Masa)</h2>
-        <p>G-Pen, 2B grafit, mavi eskiz, marker ve kuru fırça ile katmanlı çizim yap; soğan zarı (onion skin) ve hareket kılavuzlarıyla klasik 12 FPS veya 24 FPS animasyon oluştur.</p>
+        <span class="step-tag">01 · ÇİZİMİN</span>
+        <h2>Çizimini Bırak ve Kadrom'a Kaydet</h2>
+        <p>Ana sayfaya PNG, JPEG veya WebP çizimini bırak, telefon veya bilgisayar kamerasıyla kâğıt çiziminin fotoğrafını çek ya da örnek çizimle başla. Dosyan yalnızca tarayıcının yerel deposunda saklanır ve <strong>Kadrom</strong> sayfasında istediğin zaman yeniden adlandırılır veya <code>.inktrope.zip</code> olarak yedeklenir.</p>
       </div>
 
       <div class="card">
-        <h2>2. Kâğıt Kamerası &amp; A4 Defter Tarayıcı</h2>
-        <p>Kâğıda çizdiğin 1 A4 sayfayı kameraya tut veya fotoğraf yükle. Inktrope köşeleri düzeltir, gölgeleri ve mavi eskiz çizgilerini otomatik siler, 2×2'den 3×3'e kadar kareleri ayırıp temiz cel karelerine çevirir.</p>
+        <span class="step-tag">02 · KARAKTER SAYFASI</span>
+        <h2>Orijinal Çizimini Koru ve Paylaş</h2>
+        <p>İlk sekmede kendi çizimin <em>Birebir Senin Çizgin</em> damgasıyla sergilenir. Yanındaki 5 açı (Ön, 3/4 Sol, 3/4 Sağ, 90° Profil, 180° Arka) ve 4 yüz ifadesi (Göz Kırpma, Konuşma, O Harfi, Kapalı Ağız) yuvaları <strong>STRATA 2.5D</strong> motor bağlantısına hazırdır. İstediğin an <strong>Karakter Sayfasını Paylaş</strong> butonuyla kıyaslamalı bir bağlantı üretebilirsin.</p>
       </div>
 
       <div class="card">
-        <h2>3. Canlı Kukla (Tek Çizimden 2D Mesh &amp; Dudak Senkronu)</h2>
-        <p>Tek bir karakter çizimini parçalamadan yumuşak 2D kafesle bük, canlı kayıt (REC) ile elinle oynat veya mikrofonla konuşarak otomatik dudak senkronu ekle.</p>
+        <span class="step-tag">03 · X-RAY İSKELET</span>
+        <h2>Sade Tek Anahtarla X-Ray Görünümü</h2>
+        <p>İkinci sekmede karmaşık ayar yığını yoktur. Tek <strong>X-Ray</strong> anahtarını açarak şeffaf katman yuvalarını ve göz takibi alanını sade bir eskiz görünümünde inceleyebilirsin.</p>
       </div>
 
       <div class="card">
-        <h2>4. 2.5D Film Yönetmeni &amp; Dışa Aktarım</h2>
-        <p>1–6 karakteri çok katmanlı paralaks sahnede yönet; filmini MP4, GIF, şeffaf PNG ZIP, oyun Sprite Sheet veya kesip elinle çevirebileceğin <strong>A4 Cep Flipbook PDF</strong> olarak indir.</p>
+        <span class="step-tag">04 · CANLI SAHNE (%0 AI)</span>
+        <h2>Sahne Taslağını Hazırla ve Çıktı Seçenekleri</h2>
+        <p>Üçüncü sekmede hazır hareket (El Salla, Yürü, 360° Dön), metin veya ses dosyası dudak uyumu taslağı, otomatik göz kırpma, göz takip hedefi ve sahne süreni seçip oyuncuna kaydedersin. <strong>STRATA 2.5D</strong> bağlandığında <strong>MP4 Video</strong> ve <strong>Şeffaf Arka Planlı Video</strong> dışa aktarımları buradan açılır; <strong>İnteraktif Oyuncu Linki</strong> ise hemen çalışır.</p>
       </div>
 
-      <p style="margin-top:26px;">
-        <a class="cta" href="/">Inktrope'ta Ücretsiz Başla →</a>
+      <div class="tip">
+        <strong>Yedekleme İpucu:</strong> Misafir modunda çalışırken önemli oyuncularını <strong>Kadrom</strong> ekranından tek tıkla <code>.inktrope.zip</code> dosyası olarak indirebilir veya isteğe bağlı hesabınla bulut kasada eşitleyebilirsin.
+      </div>
+
+      <p style="margin-top:24px;">
+        <a class="cta" href="/?action=upload">İlk Çizimini Bırak →</a>
       </p>
 
       <footer>
-        <a href="/">Inktrope Ana Sayfa</a>
+        <a href="/">Ana Sayfa</a>
+        <a href="/cast">Kadrom</a>
         <a href="/about">Inktrope Hakkında</a>
         <a href="/privacy">Gizlilik Politikası</a>
         <a href="/terms">Kullanım Koşulları</a>

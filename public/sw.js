@@ -1,4 +1,4 @@
-const CACHE_NAME = /*__INKTROPE_SW_CACHE_NAME__*/ 'inktrope-v4.5-dev';
+const CACHE_NAME = /*__INKTROPE_SW_CACHE_NAME__*/ 'inktrope-v5-dev';
 
 const CORE_SHELL_URLS = /*__INKTROPE_CORE_SHELL_URLS__*/ [
   '/',
@@ -281,11 +281,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. SPA HTML navigations (`/`, `/?mode=draw`, `/?s=...`, `/?auth=ok`) — query string preserved in URL bar
+  // 2. SPA HTML navigations (`/`, `/cast`, `/studio/:id`, `/s/:id`, `/?s=...`, `/?auth=ok`) — query string preserved in URL bar
   const isSpaNavigation =
     canonicalSeo === null &&
     !url.pathname.startsWith('/assets/') &&
-    (req.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html');
+    (req.mode === 'navigate' ||
+      url.pathname === '/' ||
+      url.pathname === '/index.html' ||
+      url.pathname === '/cast' ||
+      url.pathname.startsWith('/studio/') ||
+      url.pathname.startsWith('/s/'));
 
   if (isSpaNavigation) {
     event.respondWith(

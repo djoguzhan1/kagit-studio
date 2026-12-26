@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, Download, FileWarning, RefreshCw, X } from 'lucide-react';
 import type { StorageHealthSnapshot, StudioLocale } from '../../types/studio';
 import { translate, translateFmt } from '../../i18n/translations';
-import { KeycapButton } from './KeycapButton';
+import { AtelierButton } from './AtelierButton';
 
 export interface StorageHealthBannerProps {
   health: StorageHealthSnapshot;
@@ -15,9 +15,9 @@ export interface StorageHealthBannerProps {
 }
 
 /**
- * Pure props-driven hardware alert banner (`studio-ui-kit`, Rank 2 — zero `useStudioStore` imports).
- * Alerts artists in plain, non-technical language whenever local browser storage enters
- * `memory-fallback` / `quota-exceeded` protection or isolates damaged notebook entries.
+ * Pure props-driven top-flow alert strip (`shrink-0`, never fixed to bottom).
+ * Alerts artists in plain language when local browser storage enters temporary
+ * protection mode, reaches capacity, or isolates damaged entries.
  */
 export function StorageHealthBanner({
   health,
@@ -104,12 +104,12 @@ export function StorageHealthBanner({
       aria-live="assertive"
       data-storage-mode={health.mode}
       data-storage-reason={health.reason ?? 'healthy'}
-      className={`w-full border-b border-amber-500/45 bg-amber-950/90 text-amber-50 px-3 py-2 shadow-md backdrop-blur-sm z-[75] ${className}`.trim()}
+      className={`z-20 shrink-0 w-full border-b border-status-warn/40 bg-status-warn/10 px-3 py-2.5 text-ink-primary sm:px-5 ${className}`.trim()}
     >
-      <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2.5">
+      <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2.5">
         <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <span
-            className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-amber-500/20 text-amber-300"
+            className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-status-warn/30 bg-status-warn/15 text-status-warn"
             aria-hidden="true"
           >
             {hasActiveStorageFallback ? (
@@ -119,12 +119,12 @@ export function StorageHealthBanner({
             )}
           </span>
           <div className="min-w-0 flex-1">
-            <p className="text-xs font-bold leading-snug text-amber-100">{primaryTitle}</p>
+            <p className="text-xs font-bold leading-snug text-ink-primary">{primaryTitle}</p>
             {primaryDesc && (
-              <p className="mt-0.5 text-[11px] leading-relaxed text-amber-200/90">{primaryDesc}</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-ink-muted">{primaryDesc}</p>
             )}
             {secondaryQuarantineText && (
-              <p className="mt-0.5 text-[11px] font-medium leading-snug text-amber-300">
+              <p className="mt-0.5 text-xs font-medium leading-snug text-ink-primary">
                 {secondaryQuarantineText}
               </p>
             )}
@@ -132,51 +132,53 @@ export function StorageHealthBanner({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <KeycapButton
+          <AtelierButton
+            variant="primary"
             size="sm"
-            variant="brass"
             disabled={downloading}
             onClick={() => void handleBackupClick()}
           >
-            <Download className="mr-1.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>{translate(locale, 'storageDownloadBackupBtn')}</span>
-          </KeycapButton>
+          </AtelierButton>
 
           {hasActiveStorageFallback && onRetrySave && (
-            <KeycapButton
+            <AtelierButton
+              variant="secondary"
               size="sm"
-              variant="ivory"
               disabled={retrying}
               onClick={() => void handleRetryClick()}
             >
               <RefreshCw
-                className={`mr-1.5 h-3.5 w-3.5 shrink-0 ${retrying ? 'animate-spin' : ''}`.trim()}
+                className={`h-3.5 w-3.5 shrink-0 ${retrying ? 'animate-spin' : ''}`.trim()}
                 aria-hidden="true"
               />
               <span>{translate(locale, 'storageRetrySaveBtn')}</span>
-            </KeycapButton>
+            </AtelierButton>
           )}
 
           {quarantineVisible && onExportQuarantine && (
-            <KeycapButton
+            <AtelierButton
+              variant="secondary"
               size="sm"
-              variant="graphite"
               onClick={() => void onExportQuarantine()}
             >
               <span>{translate(locale, 'storageQuarantineExportBtn')}</span>
-            </KeycapButton>
+            </AtelierButton>
           )}
 
           {canDismiss && !health.unsavedRamMirrorActive && (
-            <button
-              type="button"
+            <AtelierButton
+              variant="ghost"
+              size="sm"
               onClick={handleDismiss}
               aria-label={translate(locale, 'storageDismissBannerBtn')}
-              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
             >
               <X className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span className="hidden sm:inline">{translate(locale, 'storageDismissBannerBtn')}</span>
-            </button>
+              <span className="hidden sm:inline">
+                {translate(locale, 'storageDismissBannerBtn')}
+              </span>
+            </AtelierButton>
           )}
         </div>
       </div>

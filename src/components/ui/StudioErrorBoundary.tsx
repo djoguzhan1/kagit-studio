@@ -3,7 +3,10 @@ import { Download, Home, RefreshCw, ShieldCheck, WifiOff } from 'lucide-react';
 import type { StudioLocale } from '../../types/studio';
 import { useStudioStore } from '../../store/useStudioStore';
 import { translate } from '../../i18n/translations';
-import { isChunkLoadError, resetAllLazyModules } from '../../engine/lazyWithRetry';
+import { isChunkLoadError, resetAllLazyModules } from '../../platform/lazyWithRetry';
+import { readLegacyLocaleFallback } from '../../platform/legacyStorageMigration';
+import { AtelierButton } from './AtelierButton';
+import { PegbarStrip } from './PegbarStrip';
 
 interface Props {
   children: ReactNode;
@@ -24,26 +27,19 @@ function resolveSafeStudioLocale(): StudioLocale {
       return storeLocale as StudioLocale;
     }
   } catch {
-    // store unavailable; try localStorage fallback below
+    // Store unavailable; try saved locale fallback below
   }
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const saved =
-        localStorage.getItem('kagit:locale:v1') ?? localStorage.getItem('inktrope:locale');
-      if (typeof saved === 'string' && SUPPORTED_LOCALES.has(saved)) {
-        return saved as StudioLocale;
-      }
-    }
-  } catch {
-    // SecurityError in restricted storage context
+  const saved = readLegacyLocaleFallback();
+  if (saved && SUPPORTED_LOCALES.has(saved)) {
+    return saved;
   }
   return 'tr';
 }
 
 /**
- * Top-level Studio Error Boundary — prevents white/black screens of death for real users.
- * Preserves SINIF-A first-click modal-flag reset to Desk, strips technical stack/error leaks,
- * resets poisoned lazy chunks, and offers 1-click emergency `.inktrope.zip` backup download.
+ * Top-level Atelier Error Boundary — prevents blank error screens for artists.
+ * Resets open modal flags, clears failed module loads, and offers emergency
+ * `.inktrope.zip` backup download with plain, reassuring copy.
  */
 export class StudioErrorBoundary extends Component<Props, State> {
   state: State = { hasError: false, error: null, backupBusy: false };
@@ -59,21 +55,16 @@ export class StudioErrorBoundary extends Component<Props, State> {
     console.error('[INKTROPE Studio Recovery]', error, info.componentStack);
   }
 
-  private handleReturnToDesk = () => {
+  private handleReturnHome = () => {
     resetAllLazyModules();
     try {
       useStudioStore.setState({
-        activeTourMode: null,
-        exportOpen: false,
-        filmExportOpen: false,
-        puppetExportOpen: false,
         accountModalOpen: false,
-        legalOpen: false,
-        overviewShowOpen: false,
+        legalModalOpen: false,
+        activeSurface: 'showcase',
       });
-      useStudioStore.getState().setMode('desk');
     } catch {
-      // fall through to state reset if store itself threw
+      // Proceed to boundary reset even if store threw
     }
     this.setState({ hasError: false, error: null, backupBusy: false });
   };
@@ -87,7 +78,7 @@ export class StudioErrorBoundary extends Component<Props, State> {
     this.setState({ backupBusy: true });
     try {
       const { exportEmergencyStudioBackupZip } = await import(
-        '../../engine/portableVaultArchive'
+        '../../platform/portableVaultArchive'
       );
       await exportEmergencyStudioBackupZip();
     } catch (err) {
@@ -110,53 +101,47 @@ export class StudioErrorBoundary extends Component<Props, State> {
       : translate(locale, 'errBoundaryDesc');
 
     return (
-      <div className="min-h-screen desk-workbench-mat flex items-center justify-center p-6 text-desk-text">
+      <div className="min-h-[100dvh] bg-canvas flex items-center justify-center p-6 text-ink-primary">
         <div
           role="alert"
           aria-live="assertive"
-          className="w-full max-w-md rounded-3xl bg-desk-surface border-2 border-ink-brass/70 shadow-2xl p-6 text-center space-y-4"
+          className="atelier-card w-full max-w-md rounded-3xl p-6 text-center space-y-5 shadow-sm"
         >
-          <div className="w-12 h-12 rounded-2xl bg-ink-brass/20 border border-ink-brass mx-auto flex items-center justify-center">
+          <PegbarStrip />
+
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-status-warn/35 bg-status-warn/10 text-status-warn">
             {chunkError ? (
-              <WifiOff className="w-6 h-6 text-ink-brass" />
+              <WifiOff className="h-6 w-6" aria-hidden="true" />
             ) : (
-              <ShieldCheck className="w-6 h-6 text-ink-brass" />
+              <ShieldCheck className="h-6 w-6" aria-hidden="true" />
             )}
           </div>
 
-          <div className="space-y-1.5">
-            <h1 className="text-lg font-extrabold text-desk-text">{headingText}</h1>
-            <p className="text-xs text-desk-muted leading-relaxed">{bodyText}</p>
+          <div className="space-y-2">
+            <h1 className="text-lg font-extrabold text-ink-primary">{headingText}</h1>
+            <p className="text-xs leading-relaxed text-ink-muted">{bodyText}</p>
           </div>
 
           <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-            <button
-              type="button"
-              onClick={this.handleReturnToDesk}
-              className="min-h-[44px] min-w-[44px] px-4 py-2 rounded-xl bg-ink-vermilion text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 hover:brightness-110 shadow"
-            >
-              <Home className="w-4 h-4" />
+            <AtelierButton variant="primary" size="md" onClick={this.handleReturnHome}>
+              <Home className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>{translate(locale, 'errBoundaryHome')}</span>
-            </button>
+            </AtelierButton>
 
-            <button
-              type="button"
+            <AtelierButton
+              variant="secondary"
+              size="md"
               disabled={this.state.backupBusy}
               onClick={() => void this.handleEmergencyBackup()}
-              className="min-h-[44px] min-w-[44px] px-4 py-2 rounded-xl console-well border border-desk-border hover:border-ink-brass text-xs font-bold text-desk-text inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
             >
-              <Download className="w-4 h-4 text-ink-brass" />
+              <Download className="h-4 w-4 shrink-0 text-status-warn" aria-hidden="true" />
               <span>{translate(locale, 'storageDownloadBackupBtn')}</span>
-            </button>
+            </AtelierButton>
 
-            <button
-              type="button"
-              onClick={this.handleReload}
-              className="min-h-[44px] min-w-[44px] px-4 py-2 rounded-xl console-well border border-desk-border hover:border-ink-brass text-xs font-bold text-desk-text inline-flex items-center justify-center gap-1.5"
-            >
-              <RefreshCw className="w-4 h-4" />
+            <AtelierButton variant="ghost" size="md" onClick={this.handleReload}>
+              <RefreshCw className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>{translate(locale, 'errBoundaryReload')}</span>
-            </button>
+            </AtelierButton>
           </div>
         </div>
       </div>

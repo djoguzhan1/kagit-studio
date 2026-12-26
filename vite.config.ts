@@ -32,7 +32,6 @@ function extractHtmlAssetUrls(indexHtml: string): string[] {
     if (!found.includes(clean)) found.push(clean);
   };
 
-  // 1. Entry <script type="module" ... src="...">
   const scriptTagRe = /<script\b[^>]*>/gi;
   let tagMatch: RegExpExecArray | null;
   while ((tagMatch = scriptTagRe.exec(indexHtml)) !== null) {
@@ -42,7 +41,6 @@ function extractHtmlAssetUrls(indexHtml: string): string[] {
     addUrl(srcMatch?.[1]);
   }
 
-  // 2. All static ESM <link rel="modulepreload" ... href="..."> & <link rel="stylesheet" ... href="...">
   const linkTagRe = /<link\b[^>]*>/gi;
   while ((tagMatch = linkTagRe.exec(indexHtml)) !== null) {
     const tag = tagMatch[0];
@@ -55,9 +53,7 @@ function extractHtmlAssetUrls(indexHtml: string): string[] {
 }
 
 /**
- * Parses emitted `<outDir>/index.html` to extract the complete static ESM modulepreload closure
- * (`CORE_SHELL_URLS`), canonical static SEO pages (`STATIC_SEO_URLS`), and deferred lazy studio
- * chunks/fonts (`DEFERRED_STUDIO_URLS`), injecting a content-hashed cache manifest into `<outDir>/sw.js`.
+ * Parses emitted `<outDir>/index.html` and injects a content-hashed cache manifest into `<outDir>/sw.js`.
  */
 function inktropePwaManifestPlugin(): Plugin {
   let fallbackOutDir = 'dist';
@@ -116,7 +112,7 @@ function inktropePwaManifestPlugin(): Plugin {
         indexSha: crypto.createHash('sha256').update(indexHtml).digest('hex').slice(0, 12),
       });
       const buildHash = crypto.createHash('sha256').update(hashInput).digest('hex').slice(0, 10);
-      const cacheName = `inktrope-v4.5-${buildHash}`;
+      const cacheName = `inktrope-v5-${buildHash}`;
 
       let swCode = fs.readFileSync(swPath, 'utf8');
       swCode = swCode
@@ -143,116 +139,28 @@ function inktropePwaManifestPlugin(): Plugin {
 }
 
 const CHUNK_GROUPS: Record<string, readonly string[]> = {
-  'studio-types': [
-    '/src/types/studio.ts',
-    '/src/types/film.ts',
-    '/src/types/masterRig.ts',
-    '/src/engine/scopeEpochGuard.ts',
-    '/src/engine/canonicalMediaMime.ts',
-  ],
   'i18n-dict': ['/src/i18n/translations.ts'],
-  'worker-clients': [
-    '/src/engine/rigWorkerClient.ts',
-    '/src/engine/paperWorkerClient.ts',
-  ],
-  'studio-state-core': [
+  'platform-core': [
+    '/src/types/studio.ts',
     '/src/store/useStudioStore.ts',
-    '/src/engine/db.ts',
-    '/src/engine/projectSchemaValidator.ts',
-    '/src/engine/mediaIntakeGate.ts',
-    '/src/engine/tabSyncChannel.ts',
-    '/src/engine/lazyWithRetry.ts',
-    '/src/engine/cloudSync.ts',
-    '/src/engine/soundEngine.ts',
-    '/src/engine/deviceTierEngine.ts',
-    '/src/engine/tourConfig.ts',
-    '/src/engine/timelapseRecorder.ts',
-    '/src/engine/starterFlipbookShell.ts',
-    '/src/engine/starterFlipbook.ts',
-    '/src/engine/videoExportEngine.ts',
-    '/src/engine/sampleHeroAsset.ts',
-  ],
-  'mesh-topology-core': [
-    '/src/engine/autoRigSetupEngine.ts',
-    '/src/engine/conformingMeshEngine.ts',
-    '/src/engine/socketInpaint.ts',
-    '/src/engine/universalCreatureRig.ts',
-    '/src/engine/normalMapEngine.ts',
-    '/src/engine/renderParitySpec.ts',
-  ],
-  'webgl-raster-core': [
-    '/src/engine/webglResourcePool.ts',
-    '/src/engine/cpuRasterizer.ts',
-    '/src/engine/webglSkinnedRenderer.ts',
-    '/src/engine/level1RelightingPass.ts',
-    '/src/engine/level2StylizationPass.ts',
-    '/src/engine/brushTextures.ts',
-    '/src/engine/dualQuatSkinning.ts',
-    '/src/engine/pinLayoutUtils.ts',
-    '/src/engine/arapSolver.ts',
-    '/src/engine/verletPhysics.ts',
-  ],
-  'rig-character-core': [
-    '/src/engine/skeletonSkinEngine.ts',
-    '/src/engine/characterIntakeEngine.ts',
-    '/src/engine/turnaroundSlicer.ts',
-    '/src/engine/viewRigBlender.ts',
-    '/src/engine/cartoonMotionEngine.ts',
-  ],
-  'audio-mocap-core': [
-    '/src/engine/filmMocapLipSync.ts',
-    '/src/engine/audioEngine.ts',
-    '/src/engine/liveAudioStudio.ts',
-    '/src/engine/mediaCaptureGuard.ts',
-    '/src/engine/mediaAudioVideoGate.ts',
-  ],
-  'media-export-core': [
-    '/src/engine/frameComposite.ts',
-    '/src/engine/cameraEngine.ts',
-    '/src/engine/exportEngine.ts',
-    '/src/engine/zipBuilder.ts',
-    '/src/engine/shareCodec.ts',
-    '/src/engine/archiveValidator.ts',
-    '/src/engine/portableVaultArchive.ts',
-  ],
-  'puppet-warp-core': [
-    '/src/engine/meshWarpEngine.ts',
-    '/src/engine/starterPresets.ts',
-  ],
-  'film-25d-core': [
-    '/src/engine/film25dEngine.ts',
-    '/src/engine/filmFoleyEngine.ts',
-    '/src/engine/kagit25dPipeline.ts',
-  ],
-  'storybook-worlds': [
-    '/src/engine/storybookWorlds.ts',
-  ],
-  'rig-3d-character-core': [
-    '/src/engine/cel3d/rig3dApiClient.ts',
-    '/src/engine/cel3d/proceduralTestGlb.ts',
-  ],
-  'three-webgl2-runtime': [
-    '/src/engine/cel3d/threeDqsSolver.ts',
-    '/src/engine/cel3d/shaders/CelBodyMaterial.ts',
-    '/src/engine/cel3d/shaders/InvertedHullMaterial.ts',
-    '/src/engine/cel3d/shaders/SobelEdgePass.ts',
-    '/src/engine/cel3d/three3dRigRuntime.ts',
-    '/src/engine/cel3d/film3dAdapter.ts',
-  ],
-  'studio-ui-kit': [
-    '/src/components/ui/KeycapButton.tsx',
-    '/src/components/ui/Studio3DControls.tsx',
-    '/src/components/ui/AnimatedStudioIcons.tsx',
-    '/src/components/ui/BrandEmblem.tsx',
-    '/src/components/ui/StudioErrorBoundary.tsx',
-    '/src/components/ui/StorageHealthBanner.tsx',
-    '/src/components/ui/ModalErrorBoundary.tsx',
-    '/src/components/ui/WorkspaceErrorBoundary.tsx',
-    '/src/components/desk/DeskLamp3D.tsx',
-    '/src/components/desk/StudioDrawer.tsx',
-    '/src/utils/pointerCapture.ts',
-    '/src/hooks/useModalA11y.ts',
-    '/src/hooks/useManagedRafLoop.ts',
+    '/src/platform/legacyStorageMigration.ts',
+    '/src/platform/canonicalMediaMime.ts',
+    '/src/platform/scopeEpochGuard.ts',
+    '/src/platform/tabSyncChannel.ts',
+    '/src/platform/lazyWithRetry.ts',
+    '/src/platform/mediaIntakeGate.ts',
+    '/src/platform/mediaAudioGate.ts',
+    '/src/platform/mediaCaptureGuard.ts',
+    '/src/platform/archiveValidator.ts',
+    '/src/platform/zipBuilder.ts',
+    '/src/platform/actorSchemaValidator.ts',
+    '/src/platform/db.ts',
+    '/src/platform/cloudSync.ts',
+    '/src/platform/opfsWriterWorker.ts',
+    '/src/platform/portableVaultArchive.ts',
+    '/src/platform/shareCodec.ts',
+    '/src/platform/sampleHeroAsset.ts',
+    '/src/platform/moduleLoaders.ts',
   ],
 };
 
@@ -264,12 +172,6 @@ function resolveManualChunk(rawId: string): string | undefined {
     }
     if (id.includes('/node_modules/lucide-react/')) {
       return 'icons-vendor';
-    }
-    if (id.includes('/node_modules/mp4-muxer/')) {
-      return 'mp4-vendor';
-    }
-    if (id.includes('/node_modules/three/')) {
-      return 'three-webgl2-runtime';
     }
     return undefined;
   }

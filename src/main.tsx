@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-// Self-hosted Latin + Turkish (latin-ext) fonts only — 0 external CDN calls, 100% GDPR/KVKK & offline PWA!
+// Self-hosted Latin + Turkish (latin-ext) fonts only — zero external CDN calls, offline-ready.
 import '@fontsource/plus-jakarta-sans/latin-400.css';
 import '@fontsource/plus-jakarta-sans/latin-500.css';
 import '@fontsource/plus-jakarta-sans/latin-600.css';
@@ -13,10 +13,8 @@ import '@fontsource/plus-jakarta-sans/latin-ext-700.css';
 import '@fontsource/plus-jakarta-sans/latin-ext-800.css';
 import '@fontsource/jetbrains-mono/latin-500.css';
 import '@fontsource/jetbrains-mono/latin-600.css';
-import '@fontsource/jetbrains-mono/latin-700.css';
 import '@fontsource/jetbrains-mono/latin-ext-500.css';
 import '@fontsource/jetbrains-mono/latin-ext-600.css';
-import '@fontsource/jetbrains-mono/latin-ext-700.css';
 import './index.css';
 import App from './App';
 import { StudioErrorBoundary } from './components/ui/StudioErrorBoundary';
@@ -37,7 +35,6 @@ function setupSafeServiceWorkerLifecycle(): void {
     if (!('serviceWorker' in navigator)) return;
     swContainer = navigator.serviceWorker;
   } catch {
-    // Restricted sandboxed iframe or private browsing mode threw SecurityError on getter access
     return;
   }
   if (!swContainer || typeof swContainer.register !== 'function') return;
@@ -58,7 +55,7 @@ function setupSafeServiceWorkerLifecycle(): void {
       const target = reg?.active ?? swContainer?.controller ?? null;
       target?.postMessage({ type: 'WARM_STUDIO_ASSETS' });
     } catch {
-      // Ignore postMessage / SecurityError failures
+      // Ignore restricted messaging environments
     }
   };
 
@@ -89,7 +86,7 @@ function setupSafeServiceWorkerLifecycle(): void {
     try {
       window.location.reload();
     } catch {
-      // ignore restricted reload environments
+      // Ignore restricted reload environments
     }
   };
 
@@ -149,7 +146,7 @@ function setupSafeServiceWorkerLifecycle(): void {
         });
       });
     } catch {
-      // Offline PWA / private browsing / restricted iframe SW registration failed gracefully
+      // Offline / private browsing / restricted iframe registration failed gracefully
     }
   };
 

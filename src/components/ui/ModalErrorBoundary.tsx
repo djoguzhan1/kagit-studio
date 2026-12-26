@@ -3,7 +3,9 @@ import { AlertTriangle, RefreshCw, WifiOff, X } from 'lucide-react';
 import type { StudioLocale } from '../../types/studio';
 import { translate } from '../../i18n/translations';
 import { useModalA11y } from '../../hooks/useModalA11y';
-import { isChunkLoadError, resetLazyModule } from '../../engine/lazyWithRetry';
+import { isChunkLoadError, resetLazyModule } from '../../platform/lazyWithRetry';
+import { AtelierButton } from './AtelierButton';
+import { PegbarStrip } from './PegbarStrip';
 
 export interface ModalErrorBoundaryProps {
   moduleKey: string;
@@ -54,7 +56,7 @@ function ModalErrorDialogCard({
 
   return (
     <div
-      className="fixed inset-0 z-[70] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 text-desk-text"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-ink-primary/45 p-4 text-ink-primary backdrop-blur-sm"
       onClick={onClose}
     >
       <div
@@ -64,54 +66,49 @@ function ModalErrorDialogCard({
         aria-labelledby={headingId}
         aria-describedby={descId}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-3xl bg-desk-surface border-2 border-ink-brass/70 shadow-2xl p-6 space-y-4 relative"
+        className="atelier-card atelier-pop-in relative w-full max-w-md space-y-4 rounded-3xl p-6 shadow-xl"
       >
-        <button
-          type="button"
+        <PegbarStrip align="start" />
+
+        <AtelierButton
+          variant="ghost"
+          size="sm"
+          iconOnly
           onClick={onClose}
           aria-label={closeLabel}
           title={closeLabel}
-          className="absolute top-3.5 right-3.5 min-w-[44px] min-h-[44px] rounded-xl console-well border border-desk-border hover:border-ink-brass text-desk-muted hover:text-desk-text inline-flex items-center justify-center transition-colors"
+          className="absolute right-3.5 top-3.5"
         >
-          <X className="w-4 h-4" />
-        </button>
+          <X className="h-4 w-4 shrink-0" aria-hidden="true" />
+        </AtelierButton>
 
-        <div className="w-12 h-12 rounded-2xl bg-ink-brass/20 border border-ink-brass flex items-center justify-center">
+        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-status-warn/35 bg-status-warn/10 text-status-warn">
           {chunkError ? (
-            <WifiOff className="w-6 h-6 text-ink-brass" />
+            <WifiOff className="h-6 w-6" aria-hidden="true" />
           ) : (
-            <AlertTriangle className="w-6 h-6 text-ink-vermilion" />
+            <AlertTriangle className="h-6 w-6 text-accent-vermilion" aria-hidden="true" />
           )}
         </div>
 
         <div className="space-y-1.5 pr-10">
-          <h2 id={headingId} className="text-base font-extrabold text-desk-text">
+          <h2 id={headingId} className="text-base font-extrabold text-ink-primary">
             {resolvedTitle}
           </h2>
-          <p id={descId} className="text-xs text-desk-muted leading-relaxed">
+          <p id={descId} className="text-xs leading-relaxed text-ink-muted">
             {resolvedDesc}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-[44px] min-w-[44px] px-4 py-2 rounded-xl console-well border border-desk-border hover:border-ink-brass text-xs font-bold text-desk-text inline-flex items-center justify-center gap-1.5 transition-colors"
-          >
-            <X className="w-4 h-4" />
+          <AtelierButton variant="secondary" size="md" onClick={onClose}>
+            <X className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{closeLabel}</span>
-          </button>
+          </AtelierButton>
 
-          <button
-            ref={retryBtnRef}
-            type="button"
-            onClick={onRetry}
-            className="min-h-[44px] min-w-[44px] px-4 py-2 rounded-xl bg-ink-vermilion text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 hover:brightness-110 shadow transition-all"
-          >
-            <RefreshCw className="w-4 h-4" />
+          <AtelierButton ref={retryBtnRef} variant="primary" size="md" onClick={onRetry}>
+            <RefreshCw className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{translate(locale, 'errModalRetryBtn')}</span>
-          </button>
+          </AtelierButton>
         </div>
       </div>
     </div>
@@ -119,8 +116,8 @@ function ModalErrorDialogCard({
 }
 
 /**
- * Granular pure-props error boundary for optional modals & overlays.
- * Prevents a modal crash or offline lazy-chunk failure from unmounting the active studio canvas.
+ * Granular pure-props error boundary for dialogs.
+ * Isolates dialog or offline load failures without unmounting the active view.
  */
 export class ModalErrorBoundary extends Component<
   ModalErrorBoundaryProps,

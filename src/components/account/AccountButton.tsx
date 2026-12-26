@@ -12,12 +12,12 @@ import {
 } from 'lucide-react';
 import type { CloudSyncStatus } from '../../types/studio';
 import { useStudioStore } from '../../store/useStudioStore';
-import { soundEngine } from '../../engine/soundEngine';
 import { toBcp47Locale, useT, type TranslationKey } from '../../i18n/translations';
-import type { KeycapLedTone } from '../ui/KeycapButton';
+
+type AccountDotTone = 'ok' | 'warn' | 'vermilion';
 
 interface CloudBadgeVisual {
-  ledTone: Exclude<KeycapLedTone, 'off'> | undefined;
+  dotTone: AccountDotTone;
   pulse?: boolean;
   labelKey: TranslationKey;
   summaryKey: TranslationKey;
@@ -25,94 +25,100 @@ interface CloudBadgeVisual {
   iconClassName: string;
 }
 
+const DOT_TONE_CLASSES: Record<AccountDotTone, string> = {
+  ok: 'bg-status-ok',
+  warn: 'bg-status-warn',
+  vermilion: 'bg-accent-vermilion',
+};
+
 export function resolveHonestCloudBadge(
   status: CloudSyncStatus | 'session-mismatch',
   errorKey?: TranslationKey | null
 ): CloudBadgeVisual {
   if (status === 'session-mismatch' || errorKey === 'cloudErrSessionMismatch') {
     return {
-      ledTone: 'vermilion',
+      dotTone: 'vermilion',
       labelKey: 'cloudErrSessionMismatch',
       summaryKey: 'cloudStatusError',
       Icon: AlertTriangle,
-      iconClassName: 'text-ink-vermilion',
+      iconClassName: 'text-accent-vermilion',
     };
   }
 
   switch (status) {
     case 'synced':
       return {
-        ledTone: 'emerald',
+        dotTone: 'ok',
         labelKey: 'cloudStatusSynced',
         summaryKey: 'acctStatusSynced',
         Icon: CheckCircle2,
-        iconClassName: 'text-ink-emerald',
+        iconClassName: 'text-status-ok',
       };
     case 'syncing':
       return {
-        ledTone: 'amber',
+        dotTone: 'warn',
         pulse: true,
         labelKey: 'cloudStatusSyncing',
         summaryKey: 'acctStatusSyncing',
         Icon: Loader2,
-        iconClassName: 'text-ink-brass animate-spin',
+        iconClassName: 'text-status-warn animate-spin',
       };
     case 'idle':
       return {
-        ledTone: 'amber',
+        dotTone: 'warn',
         labelKey: 'cloudStatusIdle',
         summaryKey: 'cloudStatusIdle',
         Icon: Cloud,
-        iconClassName: 'text-ink-brass',
+        iconClassName: 'text-status-warn',
       };
     case 'offline':
       return {
-        ledTone: 'amber',
+        dotTone: 'warn',
         labelKey: 'cloudStatusOffline',
         summaryKey: 'acctStatusLocal',
         Icon: CloudOff,
-        iconClassName: 'text-ink-brass',
+        iconClassName: 'text-status-warn',
       };
     case 'offline-pending':
       return {
-        ledTone: 'amber',
+        dotTone: 'warn',
         labelKey: 'cloudStatusOfflinePending',
         summaryKey: 'acctStatusLocal',
         Icon: CloudOff,
-        iconClassName: 'text-ink-brass',
+        iconClassName: 'text-status-warn',
       };
     case 'auth-expired':
       return {
-        ledTone: 'vermilion',
+        dotTone: 'vermilion',
         labelKey: 'cloudStatusAuthExpired',
         summaryKey: 'cloudStatusAuthExpired',
         Icon: Lock,
-        iconClassName: 'text-ink-vermilion',
+        iconClassName: 'text-accent-vermilion',
       };
     case 'quota-exceeded':
       return {
-        ledTone: 'vermilion',
+        dotTone: 'vermilion',
         labelKey: 'cloudStatusQuotaExceeded',
         summaryKey: 'cloudStatusQuotaExceeded',
         Icon: HardDrive,
-        iconClassName: 'text-ink-vermilion',
+        iconClassName: 'text-accent-vermilion',
       };
     case 'conflict-recovered':
       return {
-        ledTone: 'amber',
+        dotTone: 'warn',
         labelKey: 'cloudStatusConflictRecovered',
         summaryKey: 'cloudStatusConflictRecovered',
         Icon: RefreshCw,
-        iconClassName: 'text-ink-brass',
+        iconClassName: 'text-status-warn',
       };
     case 'error':
     default:
       return {
-        ledTone: 'vermilion',
+        dotTone: 'vermilion',
         labelKey: 'cloudStatusError',
         summaryKey: 'cloudStatusError',
         Icon: CloudOff,
-        iconClassName: 'text-ink-vermilion',
+        iconClassName: 'text-accent-vermilion',
       };
   }
 }
@@ -133,29 +139,27 @@ export function AccountButton({ compact = false }: { compact?: boolean }) {
     setImgFailed(false);
   }, [cloudUser?.avatarUrl]);
 
-  const handleOpen = () => {
-    soundEngine.click(1.06);
-    openAccountModal();
-  };
-
   if (!cloudUser) {
     const linkPending = Boolean(oauthLinkPrompt?.pending);
     return (
       <button
         type="button"
-        onClick={handleOpen}
-        className={`min-w-[44px] min-h-[44px] rounded-xl console-well border ${
+        onClick={openAccountModal}
+        className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold transition-colors ${
           linkPending
-            ? 'border-ink-brass text-desk-text'
-            : 'border-desk-border hover:border-ink-brass/75 text-desk-muted hover:text-desk-text'
-        } inline-flex items-center justify-center gap-1.5 font-semibold transition-colors ${
-          compact ? 'px-2.5 text-xs' : 'px-2.5 sm:px-3 text-xs'
-        }`}
+            ? 'border-status-warn/60 bg-status-warn/10 text-ink-primary hover:bg-status-warn/15'
+            : 'border-line bg-canvas text-ink-muted hover:bg-subtle hover:text-ink-primary'
+        } ${compact ? 'px-2.5' : 'px-3'}`}
         title={linkPending ? t('cloudOAuthLinkTitle') : t('acctVaultBtnTitle')}
         aria-label={t('acctSignIn')}
       >
-        {linkPending && <span className="hardware-led" data-on="amber" data-pulse="true" />}
-        <User className="w-4 h-4 text-ink-brass shrink-0" />
+        {linkPending && (
+          <span
+            className="h-2 w-2 shrink-0 rounded-full bg-status-warn motion-safe:animate-pulse"
+            aria-hidden="true"
+          />
+        )}
+        <User className="h-4 w-4 shrink-0 text-ink-primary" aria-hidden="true" />
         <span className={compact ? 'hidden xl:inline' : 'hidden lg:inline'}>
           {t('acctSignIn')}
         </span>
@@ -177,25 +181,26 @@ export function AccountButton({ compact = false }: { compact?: boolean }) {
   const summaryText = t(badge.summaryKey);
   const StatusIcon = badge.Icon;
   const borderClass =
-    badge.ledTone === 'vermilion'
-      ? 'border-ink-vermilion/70 hover:border-ink-vermilion'
-      : 'border-ink-brass/55 hover:border-ink-brass';
+    badge.dotTone === 'vermilion'
+      ? 'border-accent-vermilion/60 hover:border-accent-vermilion'
+      : 'border-line hover:border-ink-muted/60';
 
   return (
     <button
       type="button"
-      onClick={handleOpen}
+      onClick={openAccountModal}
       data-cloud-status={cloudSyncStatus}
-      className={`min-w-[44px] min-h-[44px] rounded-xl bg-desk-panel/90 border ${borderClass} text-desk-text inline-flex items-center justify-center gap-1.5 font-bold transition-colors shadow-sm ${
-        compact ? 'px-2 text-xs' : 'px-2.5 text-xs'
+      className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl border bg-canvas text-xs font-bold text-ink-primary transition-colors hover:bg-subtle ${borderClass} ${
+        compact ? 'px-2.5' : 'px-3'
       }`}
       title={`${cloudUser.email} — ${statusText} (${summaryText})`}
       aria-label={`${firstName} — ${statusText}`}
     >
       <span
-        className="hardware-led"
-        data-on={badge.ledTone}
-        data-pulse={badge.pulse ? 'true' : undefined}
+        aria-hidden="true"
+        className={`h-2 w-2 shrink-0 rounded-full ${DOT_TONE_CLASSES[badge.dotTone]} ${
+          badge.pulse ? 'motion-safe:animate-pulse' : ''
+        }`.trim()}
       />
       {cloudUser.avatarUrl && !imgFailed ? (
         <img
@@ -203,18 +208,21 @@ export function AccountButton({ compact = false }: { compact?: boolean }) {
           alt={firstName}
           referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}
-          className="w-5 h-5 rounded-full object-cover border border-desk-border shrink-0"
+          className="h-5 w-5 shrink-0 rounded-full border border-line object-cover"
         />
       ) : (
-        <span className="w-5 h-5 rounded-full bg-ink-brass/20 border border-ink-brass/60 text-ink-brass font-mono text-[11px] font-bold inline-flex items-center justify-center shrink-0">
+        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-line bg-subtle font-mono text-xs font-bold text-ink-primary">
           {initials}
         </span>
       )}
-      <span className={`${compact ? 'hidden xl:inline' : 'hidden lg:inline'} truncate max-w-[96px]`}>
+      <span
+        className={`${compact ? 'hidden xl:inline' : 'hidden lg:inline'} max-w-[96px] truncate`}
+      >
         {firstName}
       </span>
       <StatusIcon
-        className={`w-3.5 h-3.5 shrink-0 ${badge.iconClassName} ${
+        aria-hidden="true"
+        className={`h-3.5 w-3.5 shrink-0 ${badge.iconClassName} ${
           cloudSyncStatus === 'synced' ? 'hidden sm:inline' : ''
         }`}
       />

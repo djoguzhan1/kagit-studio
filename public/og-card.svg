@@ -1,28 +1,78 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630">
-  <defs>
-    <radialGradient id="lamp" cx="32%" cy="40%" r="58%">
-      <stop offset="0%" stop-color="#F7E0AE" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#151412" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect width="1200" height="630" fill="#151412"/>
-  <rect width="1200" height="630" fill="url(#lamp)"/>
-  <!-- Lightbox Card -->
-  <rect x="76" y="102" width="590" height="426" rx="28" fill="#1B1916" stroke="#3C362E" stroke-width="2"/>
-  <rect x="296" y="128" width="150" height="22" rx="8" fill="#D8D1C2"/>
-  <circle cx="324" cy="139" r="5" fill="#2A2723"/>
-  <rect x="351" y="135" width="40" height="8" rx="4" fill="#2A2723"/>
-  <circle cx="418" cy="139" r="5" fill="#2A2723"/>
-  <rect x="116" y="150" width="510" height="310" rx="12" fill="#F7F3E9"/>
-  <path d="M180 390 Q310 315 440 375 T590 340" fill="none" stroke="#1C1917" stroke-width="4" stroke-linecap="round"/>
-  <path d="M235 335 C315 240, 420 220, 510 235" fill="none" stroke="#2563EB" stroke-width="2.5" stroke-dasharray="8 8" opacity="0.5"/>
-  <path d="M525 228 L452 246 L480 264 L494 294 Z" fill="#E54D2E" stroke="#1C1917" stroke-width="3" stroke-linejoin="round"/>
-  <!-- Brand Typography -->
-  <text x="720" y="218" fill="#D99B26" font-family="monospace" font-size="18" font-weight="700" letter-spacing="4">IŞIKLI ANİMASYON STÜDYOSU</text>
-  <text x="720" y="290" fill="#F3EEE5" font-family="system-ui, sans-serif" font-size="68" font-weight="800" letter-spacing="2">INKTROPE</text>
-  <text x="720" y="344" fill="#FAF6EE" font-family="system-ui, sans-serif" font-size="27" font-weight="700">Işıklı Animasyon Masası</text>
-  <text x="720" y="394" fill="#9E9689" font-family="system-ui, sans-serif" font-size="20">Kâğıda çiz, tek tuşla canlandır,</text>
-  <text x="720" y="424" fill="#9E9689" font-family="system-ui, sans-serif" font-size="20">A4 tara ya da mini film yönet.</text>
-  <rect x="720" y="464" width="380" height="44" rx="12" fill="#E54D2E"/>
-  <text x="910" y="492" text-anchor="middle" fill="#FFFDF8" font-family="monospace" font-size="17" font-weight="700">MP4 · GIF · A4 FLIPBOOK PDF</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <!-- Light Paper Atelier background -->
+  <rect width="1200" height="630" fill="#F5F0E6"/>
+
+  <!-- Subtle outer atelier paper sheet -->
+  <rect x="44" y="40" width="1112" height="550" rx="32" fill="#FFFDF9" stroke="#DDD4C4" stroke-width="2"/>
+
+  <!-- Subtle ACME pegbar registration marks along top edge -->
+  <g opacity="0.32" fill="none" stroke="#171513" stroke-width="2">
+    <circle cx="520" cy="74" r="7"/>
+    <rect x="572" y="67" width="56" height="14" rx="7"/>
+    <circle cx="680" cy="74" r="7"/>
+  </g>
+  <line x1="88" y1="98" x2="1112" y2="98" stroke="#DDD4C4" stroke-width="1"/>
+
+  <!-- Brand emblem + Eyebrow -->
+  <g transform="translate(88, 134)">
+    <rect width="56" height="56" rx="14" fill="#171513"/>
+    <rect x="8" y="8" width="40" height="40" rx="6" fill="#F5F0E6"/>
+    <line x1="17" y1="8" x2="17" y2="48" stroke="#DDD4C4" stroke-width="1.5" stroke-dasharray="2.5 2.5"/>
+    <circle cx="12.5" cy="18" r="2" fill="#171513"/>
+    <rect x="11" y="25" width="3" height="6" rx="1.5" fill="#171513"/>
+    <circle cx="12.5" cy="38" r="2" fill="#171513"/>
+    <path d="M21 38 C26 36, 30 32, 34 26" stroke="#E04628" stroke-width="3.2" stroke-linecap="round" fill="none"/>
+    <path d="M41 20 L29 24 L34 27 L37 32 Z" fill="#E04628" stroke="#171513" stroke-width="1.4" stroke-linejoin="round"/>
+  </g>
+  <text x="162" y="158" fill="#C2361B" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="16" font-weight="800" letter-spacing="2.2">INKTROPE · INKTROPE.COM</text>
+  <text x="162" y="182" fill="#5C554D" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="16" font-weight="600">2.5D Karakter Atölyesi</text>
+
+  <!-- Right-side stamps -->
+  <rect x="760" y="138" width="196" height="38" rx="10" fill="#F5F0E6" stroke="#2B5CE6" stroke-width="1.5"/>
+  <text x="858" y="162" text-anchor="middle" fill="#2B5CE6" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="700">Birebir Senin Çizgin</text>
+  <rect x="970" y="138" width="142" height="38" rx="10" fill="#F5F0E6" stroke="#116A32" stroke-width="1.5"/>
+  <text x="1041" y="162" text-anchor="middle" fill="#116A32" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="700">%0 AI Sahne</text>
+
+  <!-- Primary Editorial Headline -->
+  <text x="88" y="276" fill="#171513" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="60" font-weight="800" letter-spacing="-1.6">Çizgin sende kalsın.</text>
+  <text x="88" y="346" fill="#C2361B" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="60" font-weight="800" letter-spacing="-1.6">Canlanması bizde.</text>
+
+  <!-- Concise Value Line -->
+  <text x="88" y="392" fill="#5C554D" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="22" font-weight="500">Keep your line. Leave the life to us. — MP4 · Şeffaf Video · İnteraktif Link</text>
+
+  <!-- 4-Step Editorial Strip -->
+  <g transform="translate(88, 428)">
+    <!-- Step 1 -->
+    <rect x="0" y="0" width="234" height="106" rx="18" fill="#F5F0E6" stroke="#2B5CE6" stroke-width="1.5" stroke-dasharray="6 5" stroke-opacity="0.55"/>
+    <text x="20" y="30" fill="#2B5CE6" font-family="'Consolas', monospace" font-size="15" font-weight="700">01</text>
+    <text x="20" y="62" fill="#171513" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="22" font-weight="800">Çizimin</text>
+    <text x="20" y="88" fill="#5C554D" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="500">Tek tık dosya veya kâğıt</text>
+
+    <!-- Arrow 1 -->
+    <text x="249" y="62" text-anchor="middle" fill="#5C554D" font-family="'Segoe UI', system-ui, sans-serif" font-size="22" font-weight="700">→</text>
+
+    <!-- Step 2 -->
+    <rect x="264" y="0" width="234" height="106" rx="18" fill="#F5F0E6" stroke="#2B5CE6" stroke-width="1.5" stroke-dasharray="6 5" stroke-opacity="0.55"/>
+    <text x="284" y="30" fill="#2B5CE6" font-family="'Consolas', monospace" font-size="15" font-weight="700">02</text>
+    <text x="284" y="62" fill="#171513" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="22" font-weight="800">Karakter Sayfası</text>
+    <text x="284" y="88" fill="#5C554D" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="500">5 açı · 4 yüz ifadesi</text>
+
+    <!-- Arrow 2 -->
+    <text x="513" y="62" text-anchor="middle" fill="#5C554D" font-family="'Segoe UI', system-ui, sans-serif" font-size="22" font-weight="700">→</text>
+
+    <!-- Step 3 -->
+    <rect x="528" y="0" width="234" height="106" rx="18" fill="#F5F0E6" stroke="#2B5CE6" stroke-width="1.5" stroke-dasharray="6 5" stroke-opacity="0.55"/>
+    <text x="548" y="30" fill="#2B5CE6" font-family="'Consolas', monospace" font-size="15" font-weight="700">03</text>
+    <text x="548" y="62" fill="#171513" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="22" font-weight="800">X-Ray İskelet</text>
+    <text x="548" y="88" fill="#5C554D" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="500">Tek düğmeyle yalın görünüm</text>
+
+    <!-- Arrow 3 -->
+    <text x="777" y="62" text-anchor="middle" fill="#5C554D" font-family="'Segoe UI', system-ui, sans-serif" font-size="22" font-weight="700">→</text>
+
+    <!-- Step 4 -->
+    <rect x="792" y="0" width="232" height="106" rx="18" fill="#ECE5D8" stroke="#E04628" stroke-width="1.8"/>
+    <text x="812" y="30" fill="#A92B14" font-family="'Consolas', monospace" font-size="15" font-weight="700">04</text>
+    <text x="812" y="62" fill="#171513" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="22" font-weight="800">Canlı Sahne</text>
+    <text x="812" y="88" fill="#5C554D" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="500">%0 AI · Sınırsız sahne</text>
+  </g>
 </svg>

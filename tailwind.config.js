@@ -8,22 +8,28 @@ export default {
         mono: ['"JetBrains Mono"', 'ui-monospace', 'SFMono-Regular', 'monospace'],
       },
       colors: {
-        desk: {
-          bg: 'rgb(var(--desk-bg-rgb) / <alpha-value>)',
-          surface: 'rgb(var(--desk-surface-rgb) / <alpha-value>)',
-          panel: 'rgb(var(--desk-panel-rgb) / <alpha-value>)',
-          well: 'rgb(var(--desk-well-rgb) / <alpha-value>)',
-          border: 'rgb(var(--desk-border-rgb) / <alpha-value>)',
-          text: 'rgb(var(--desk-text-rgb) / <alpha-value>)',
-          muted: 'rgb(var(--desk-muted-rgb) / <alpha-value>)',
-        },
+        canvas: 'rgb(var(--bg-canvas-rgb) / <alpha-value>)',
+        paper: 'rgb(var(--bg-paper-rgb) / <alpha-value>)',
+        subtle: 'rgb(var(--bg-subtle-rgb) / <alpha-value>)',
+        line: 'rgb(var(--border-ink-rgb) / <alpha-value>)',
         ink: {
-          vermilion: 'rgb(var(--ink-vermilion-rgb) / <alpha-value>)',
-          blue: '#2563EB',
-          rose: '#E11D48',
-          brass: 'rgb(var(--ink-brass-rgb) / <alpha-value>)',
-          brassBright: '#D99B26',
-          emerald: '#16A34A',
+          primary: 'rgb(var(--ink-primary-rgb) / <alpha-value>)',
+          muted: 'rgb(var(--ink-muted-rgb) / <alpha-value>)',
+        },
+        accent: {
+          vermilion: 'rgb(var(--accent-vermilion-rgb) / <alpha-value>)',
+          sketch: 'rgb(var(--accent-sketch-rgb) / <alpha-value>)',
+        },
+        status: {
+          ok: 'rgb(var(--status-ok-rgb) / <alpha-value>)',
+          warn: 'rgb(var(--status-warn-rgb) / <alpha-value>)',
+        },
+      },
+      borderColor: {
+        ink: {
+          DEFAULT: 'rgb(var(--border-ink-rgb) / <alpha-value>)',
+          primary: 'rgb(var(--ink-primary-rgb) / <alpha-value>)',
+          muted: 'rgb(var(--ink-muted-rgb) / <alpha-value>)',
         },
       },
     },

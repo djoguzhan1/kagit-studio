@@ -1,67 +1,37 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw, X } from 'lucide-react';
+import { ShieldCheck } from 'lucide-react';
 import {
-  flushActiveCanvasNow,
   flushScheduledPersistNow,
   useStudioStore,
+  type AppSurface,
 } from './store/useStudioStore';
-import StudioDeskHub from './components/desk/StudioDeskHub';
-import { StudioTransitionOverlay } from './components/ui/StudioTransitionOverlay';
+import { AppHeader } from './components/layout/AppHeader';
+import { SwUpdateBanner } from './components/layout/SwUpdateBanner';
 import { StorageHealthBanner } from './components/ui/StorageHealthBanner';
-import {
-  ConsoleBarErrorBoundary,
-  WorkspaceErrorBoundary,
-} from './components/ui/WorkspaceErrorBoundary';
+import { WorkspaceErrorBoundary } from './components/ui/WorkspaceErrorBoundary';
 import { ModalErrorBoundary } from './components/ui/ModalErrorBoundary';
-import { lazyWithRetry } from './engine/lazyWithRetry';
+import { ShowcaseHome } from './components/showcase/ShowcaseHome';
 import {
-  CHARACTER_3D_STUDIO_MODULE_KEY,
-  STUDIO_WORKSPACE_MODULE_KEYS,
-  lazyCharacter3DStudio,
-  lazyStudioWorkspaces,
-  preloadStudioModule,
-} from './engine/studioModuleLoaders';
-import { fetchGoogleOAuthLinkStatus } from './engine/cloudSync';
+  ACCOUNT_MODAL_MODULE_KEY,
+  ACTOR_STUDIO_MODULE_KEY,
+  CAST_ROSTER_MODULE_KEY,
+  LEGAL_MODAL_MODULE_KEY,
+  SHARE_SHOWCASE_MODULE_KEY,
+  lazyAccountModal,
+  lazyActorStudioView,
+  lazyCastRosterView,
+  lazyLegalPolicyModal,
+  lazyShareShowcaseView,
+} from './platform/moduleLoaders';
+import { fetchGoogleOAuthLinkStatus } from './platform/cloudSync';
+import { stripShareHashPrefix } from './platform/legacyStorageMigration';
 import { useT } from './i18n/translations';
 
-export { preloadStudioModule };
-
-const TOP_CONSOLE_MODULE_KEY = 'shell:top-console';
-const EXPORT_MODAL_MODULE_KEY = 'modal:export';
-const GUIDE_OVERLAY_MODULE_KEY = 'modal:guide-overlay';
-const OVERVIEW_SHOW_MODULE_KEY = 'modal:overview-show';
-const LEGAL_MODAL_MODULE_KEY = 'modal:legal';
-const ACCOUNT_MODAL_MODULE_KEY = 'modal:account';
-
-const TopConsoleBar = lazyWithRetry(
-  TOP_CONSOLE_MODULE_KEY,
-  () => import('./components/studio/TopConsoleBar')
-);
-const DrawWorkspace = lazyStudioWorkspaces.draw;
-const PaperCameraStudio = lazyStudioWorkspaces.paper;
-const Character3DStudio = lazyCharacter3DStudio;
-const FilmDirectorStudio = lazyStudioWorkspaces.film;
-
-const ExportModal = lazyWithRetry(
-  EXPORT_MODAL_MODULE_KEY,
-  () => import('./components/export/ExportModal')
-);
-const StudioGuideOverlay = lazyWithRetry(
-  GUIDE_OVERLAY_MODULE_KEY,
-  () => import('./components/guide/StudioGuideOverlay')
-);
-const StudioOverviewShow = lazyWithRetry(
-  OVERVIEW_SHOW_MODULE_KEY,
-  () => import('./components/guide/StudioOverviewShow')
-);
-const LegalPolicyModal = lazyWithRetry(
-  LEGAL_MODAL_MODULE_KEY,
-  () => import('./components/legal/LegalPolicyModal')
-);
-const AccountModal = lazyWithRetry(
-  ACCOUNT_MODAL_MODULE_KEY,
-  () => import('./components/account/AccountModal')
-);
+const AccountModal = lazyAccountModal;
+const LegalPolicyModal = lazyLegalPolicyModal;
+const CastRosterView = lazyCastRosterView;
+const ActorStudioView = lazyActorStudioView;
+const ShareShowcaseView = lazyShareShowcaseView;
 
 interface SwUpdateWindow extends Window {
   __inktropeSwUpdateReady?: boolean;
@@ -70,7 +40,6 @@ interface SwUpdateWindow extends Window {
 }
 
 export interface GentleSwReloadDeps {
-  flushCanvas: (opts?: { timeoutMs?: number }) => Promise<unknown>;
   flushPersist: () => Promise<unknown>;
   applySwUpdate?: () => void | Promise<void>;
   reloadPage: () => void;
@@ -85,10 +54,7 @@ export async function performGentleSwReload(deps: GentleSwReloadDeps): Promise<v
 
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   try {
-    const flushWork = (async () => {
-      await deps.flushCanvas({ timeoutMs: Math.min(1_200, flushCeilingMs) });
-      await deps.flushPersist();
-    })();
+    const flushWork = Promise.resolve(deps.flushPersist());
     flushWork.catch(() => undefined);
 
     await Promise.race([
@@ -98,7 +64,7 @@ export async function performGentleSwReload(deps: GentleSwReloadDeps): Promise<v
       }),
     ]);
   } catch {
-    // ignore flush error before user-requested refresh
+    // Ignore flush errors before user-requested refresh
   } finally {
     if (flushTimer !== null) {
       clearTimeout(flushTimer);
@@ -135,7 +101,7 @@ export async function performGentleSwReload(deps: GentleSwReloadDeps): Promise<v
         detachControllerListener = deps.addControllerChangeListener(triggerReloadOnce);
       }
     } catch {
-      // ignore restricted SW container
+      // Ignore restricted environments
     }
 
     fallbackTimer = setTimeout(triggerReloadOnce, fallbackMs);
@@ -143,20 +109,9 @@ export async function performGentleSwReload(deps: GentleSwReloadDeps): Promise<v
     try {
       void Promise.resolve(deps.applySwUpdate?.()).catch(() => undefined);
     } catch {
-      // ignore SW postMessage failure; fallback timer still completes reload
+      // Fallback timer still completes reload
     }
   });
-}
-
-function StudioModuleLoader({ label }: { label: string }) {
-  return (
-    <div className="flex-1 flex flex-col items-center justify-center gap-3 desk-surface-mat">
-      <div className="w-9 h-9 rounded-xl bg-[#F7F3E9] border border-desk-border shadow-md flex items-center justify-center">
-        <span className="w-2.5 h-2.5 rounded-full bg-ink-vermilion animate-pulse" />
-      </div>
-      <p className="font-mono text-xs text-desk-muted">{label}</p>
-    </div>
-  );
 }
 
 function stripAuthQueryParamsSafely(): void {
@@ -170,24 +125,134 @@ function stripAuthQueryParamsSafely(): void {
     const nextUrl = `${window.location.pathname}${clean ? `?${clean}` : ''}${window.location.hash}`;
     window.history.replaceState({}, '', nextUrl);
   } catch {
-    // ignore restricted History API environments
+    // Ignore restricted history environments
   }
+}
+
+export interface ParsedRoute {
+  surface: AppSurface;
+  actorId: string | null;
+  shareId: string | null;
+  redirectPath: string | null;
+}
+
+export function resolveAppRoute(
+  pathname: string,
+  search = '',
+  hash = ''
+): ParsedRoute {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+
+  // Legacy `/?s=<id>` -> clean `/s/<id>` canonical redirect
+  if (search) {
+    try {
+      const sp = new URLSearchParams(search);
+      const legacyShare = sp.get('s')?.trim();
+      if (legacyShare && (clean === '/' || clean === '')) {
+        const nextPath = `/s/${encodeURIComponent(legacyShare)}`;
+        return {
+          surface: 'share',
+          actorId: null,
+          shareId: legacyShare,
+          redirectPath: `${nextPath}${hash || ''}`,
+        };
+      }
+    } catch {
+      // ignore malformed query strings
+    }
+  }
+
+  if (clean === '/cast') {
+    return { surface: 'cast', actorId: null, shareId: null, redirectPath: null };
+  }
+
+  if (clean.startsWith('/studio/')) {
+    const rawId = clean.slice('/studio/'.length);
+    if (rawId) {
+      let decoded = rawId;
+      try {
+        decoded = decodeURIComponent(rawId);
+      } catch {
+        decoded = rawId;
+      }
+      return { surface: 'studio', actorId: decoded, shareId: null, redirectPath: null };
+    }
+  }
+
+  if (clean.startsWith('/s/')) {
+    const rawShareId = clean.slice('/s/'.length);
+    if (rawShareId) {
+      let decoded = rawShareId;
+      try {
+        decoded = decodeURIComponent(rawShareId);
+      } catch {
+        decoded = rawShareId;
+      }
+      return { surface: 'share', actorId: null, shareId: decoded, redirectPath: null };
+    }
+  }
+
+  // Offline `#inktrope=<token>` (or legacy migrated hash prefix) showcase link on `/`
+  if (clean === '/' && hash) {
+    const stripped = stripShareHashPrefix(hash);
+    if (stripped.prefix && stripped.token.trim().length > 0) {
+      return { surface: 'share', actorId: null, shareId: null, redirectPath: null };
+    }
+  }
+
+  return { surface: 'showcase', actorId: null, shareId: null, redirectPath: null };
+}
+
+export function buildAppPath(
+  surface: AppSurface,
+  activeActorId: string | null,
+  activeShareId: string | null = null
+): string {
+  if (surface === 'cast') return '/cast';
+  if (surface === 'studio' && activeActorId) {
+    return `/studio/${encodeURIComponent(activeActorId)}`;
+  }
+  if (surface === 'share' && activeShareId) {
+    return `/s/${encodeURIComponent(activeShareId)}`;
+  }
+  return '/';
+}
+
+export function resolveNextHistoryUrl(params: {
+  surface: AppSurface;
+  activeActorId: string | null;
+  activeShareId: string | null;
+  currentPathname: string;
+  currentSearch: string;
+  currentHash: string;
+}): string | null {
+  const nextPath = buildAppPath(params.surface, params.activeActorId, params.activeShareId);
+  const keepSearch = params.surface === 'showcase' ? params.currentSearch : '';
+  const hasShareHash = Boolean(stripShareHashPrefix(params.currentHash).prefix);
+  const nextHash = hasShareHash ? '' : params.currentHash;
+  if (
+    params.currentPathname === nextPath &&
+    params.currentSearch === keepSearch &&
+    params.currentHash === nextHash
+  ) {
+    return null;
+  }
+  return `${nextPath}${keepSearch}${nextHash}`;
 }
 
 export default function App() {
   const {
     ready,
-    mode,
+    actors,
+    activeActorId,
+    activeSurface,
+    activeShareId,
     locale,
     bootstrap,
-    setMode,
-    exportOpen,
-    setExportOpen,
-    activeTourMode,
-    stopTour,
-    overviewShowOpen,
-    setOverviewShowOpen,
-    legalOpen,
+    setSurface,
+    setActiveActor,
+    legalModalOpen,
+    openLegal,
     closeLegal,
     accountModalOpen,
     openAccountModal,
@@ -208,19 +273,48 @@ export default function App() {
   });
   const [swReloading, setSwReloading] = useState(false);
   const swReloadingRef = useRef(false);
+  const [routeInitialized, setRouteInitialized] = useState(false);
+  const handlingPopStateRef = useRef(false);
+  const pendingRouteActorIdRef = useRef<string | null>(null);
+  const initialAuthParamRef = useRef<string | null | undefined>(undefined);
+  const [missingStudioActorId, setMissingStudioActorId] = useState<string | null>(null);
 
   useEffect(() => {
-    let initialAuthParam: string | null = null;
-    if (typeof window !== 'undefined' && window.location.search) {
-      try {
-        initialAuthParam = new URLSearchParams(window.location.search).get('auth');
-      } catch {
-        initialAuthParam = null;
+    if (typeof window !== 'undefined') {
+      if (initialAuthParamRef.current === undefined) {
+        if (window.location.search) {
+          try {
+            initialAuthParamRef.current = new URLSearchParams(window.location.search).get('auth');
+          } catch {
+            initialAuthParamRef.current = null;
+          }
+        } else {
+          initialAuthParamRef.current = null;
+        }
       }
+
+      const initialRoute = resolveAppRoute(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash
+      );
+      if (initialRoute.redirectPath) {
+        try {
+          window.history.replaceState({}, '', initialRoute.redirectPath);
+        } catch {
+          // ignore restricted history environments
+        }
+      }
+      pendingRouteActorIdRef.current = initialRoute.actorId;
+      setSurface(initialRoute.surface, initialRoute.shareId);
+      if (initialRoute.actorId) {
+        setActiveActor(initialRoute.actorId);
+      }
+      setRouteInitialized(true);
     }
 
-    // Start bootstrap first so `/?auth=ok` is observed synchronously before query cleanup
-    void bootstrap();
+    const initialAuthParam = initialAuthParamRef.current ?? null;
+    void bootstrap({ initialAuthParam });
     stripAuthQueryParamsSafely();
 
     if (initialAuthParam === 'link_prompt') {
@@ -247,33 +341,128 @@ export default function App() {
         })
         .catch(() => {});
     }
-  }, [bootstrap, openAccountModal]);
+  }, [bootstrap, openAccountModal, setActiveActor, setSurface]);
+
+  // Honor initial hard-reloaded `/studio/:id` once bootstrap finishes loading actors
+  useEffect(() => {
+    if (!ready) return;
+    const targetId = pendingRouteActorIdRef.current;
+    if (!targetId) return;
+    pendingRouteActorIdRef.current = null;
+    if (actors.some((a) => a.id === targetId)) {
+      setMissingStudioActorId(null);
+      setActiveActor(targetId);
+    } else {
+      setMissingStudioActorId(targetId);
+    }
+  }, [ready, actors, setActiveActor]);
+
+  // Browser Back / Forward sync
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onPopState = () => {
+      handlingPopStateRef.current = true;
+      const parsed = resolveAppRoute(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash
+      );
+      if (parsed.redirectPath) {
+        try {
+          window.history.replaceState({}, '', parsed.redirectPath);
+        } catch {
+          // ignore restricted history environments
+        }
+      }
+      if (parsed.actorId) {
+        const liveState = useStudioStore.getState();
+        if (!liveState.ready) {
+          pendingRouteActorIdRef.current = parsed.actorId;
+          setMissingStudioActorId(null);
+          setActiveActor(parsed.actorId);
+        } else {
+          pendingRouteActorIdRef.current = null;
+          const exists = liveState.actors.some((a) => a.id === parsed.actorId);
+          if (exists) {
+            setMissingStudioActorId(null);
+            setActiveActor(parsed.actorId);
+          } else {
+            setMissingStudioActorId(parsed.actorId);
+          }
+        }
+      } else {
+        pendingRouteActorIdRef.current = null;
+        setMissingStudioActorId(null);
+      }
+      setSurface(parsed.surface, parsed.shareId);
+      requestAnimationFrame(() => {
+        handlingPopStateRef.current = false;
+      });
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [setActiveActor, setSurface]);
+
+  // Clear missing-route state when navigating away or choosing a valid actor
+  useEffect(() => {
+    if (activeSurface !== 'studio' && missingStudioActorId !== null) {
+      setMissingStudioActorId(null);
+    } else if (
+      activeSurface === 'studio' &&
+      missingStudioActorId !== null &&
+      activeActorId !== null &&
+      actors.some((a) => a.id === activeActorId && a.id === missingStudioActorId)
+    ) {
+      setMissingStudioActorId(null);
+    }
+  }, [activeSurface, activeActorId, actors, missingStudioActorId]);
+
+  // Sync History API URL when activeSurface / activeActorId / activeShareId changes
+  useEffect(() => {
+    if (typeof window === 'undefined' || !routeInitialized) return;
+    if (handlingPopStateRef.current) return;
+    if (activeSurface === 'studio' && pendingRouteActorIdRef.current) return;
+    if (activeSurface === 'studio' && missingStudioActorId) return;
+    if (activeSurface === 'share' && !activeShareId) return;
+    const nextUrl = resolveNextHistoryUrl({
+      surface: activeSurface,
+      activeActorId,
+      activeShareId,
+      currentPathname: window.location.pathname,
+      currentSearch: window.location.search,
+      currentHash: window.location.hash,
+    });
+    if (!nextUrl) return;
+    try {
+      window.history.pushState({}, '', nextUrl);
+    } catch {
+      // ignore restricted history environments
+    }
+  }, [routeInitialized, activeSurface, activeActorId, activeShareId, missingStudioActorId]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
-    const onSwReady = () => {
-      setSwUpdateReady(true);
-    };
+    const onSwReady = () => setSwUpdateReady(true);
     window.addEventListener('inktrope:sw-update-ready', onSwReady);
     if ((window as SwUpdateWindow).__inktropeSwUpdateReady) {
       setSwUpdateReady(true);
     }
-    return () => {
-      window.removeEventListener('inktrope:sw-update-ready', onSwReady);
-    };
+    return () => window.removeEventListener('inktrope:sw-update-ready', onSwReady);
   }, []);
 
-  const handleReturnToDesk = useCallback(() => {
-    setMode('desk');
-  }, [setMode]);
-
-  const handleCloseExport = useCallback(() => {
-    setExportOpen(false);
-  }, [setExportOpen]);
-
-  const handleCloseOverviewShow = useCallback(() => {
-    setOverviewShowOpen(false);
-  }, [setOverviewShowOpen]);
+  const handleReturnToShowcase = useCallback(() => {
+    if (typeof window !== 'undefined' && window.location.hash) {
+      try {
+        const stripped = stripShareHashPrefix(window.location.hash);
+        if (stripped.prefix) {
+          window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
+        }
+      } catch {
+        // ignore restricted history environments
+      }
+    }
+    setSurface('showcase');
+  }, [setSurface]);
 
   const handleDownloadEmergencyBackup = useCallback(async (): Promise<void> => {
     await downloadEmergencyBackupZip();
@@ -282,6 +471,13 @@ export default function App() {
   const handleRetryStoragePersist = useCallback(async (): Promise<void> => {
     await retryStoragePersistNow();
   }, [retryStoragePersistNow]);
+
+  const handleDismissSwBanner = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      (window as SwUpdateWindow).__inktropeSwUpdateReady = false;
+    }
+    setSwUpdateReady(false);
+  }, []);
 
   const handleGentleSwReload = useCallback(async () => {
     if (swReloadingRef.current) return;
@@ -292,7 +488,6 @@ export default function App() {
       | undefined;
 
     await performGentleSwReload({
-      flushCanvas: flushActiveCanvasNow,
       flushPersist: flushScheduledPersistNow,
       applySwUpdate: () => swWin?.__inktropeApplySwUpdate?.(),
       reloadPage: () => {
@@ -328,19 +523,24 @@ export default function App() {
     Boolean(storageHealth.unsavedRamMirrorActive) ||
     storageHealth.reason === 'quota-exceeded';
 
-  if (!ready && mode !== 'desk') {
-    return (
-      <div className="min-h-screen desk-workbench-mat flex flex-col items-center justify-center gap-3">
-        <div className="w-10 h-10 rounded-xl bg-[#F7F3E9] border border-desk-border shadow-lg flex items-center justify-center">
-          <span className="w-3 h-3 rounded-full bg-ink-vermilion animate-pulse" />
-        </div>
-        <p className="font-mono text-xs text-desk-muted">{t('loadingDesk')}</p>
-      </div>
-    );
-  }
+  const toastToneBorder =
+    toast?.tone === 'ok'
+      ? 'border-status-ok/50'
+      : toast?.tone === 'error'
+        ? 'border-accent-vermilion/55'
+        : 'border-line';
+
+  const activeModuleKey =
+    activeSurface === 'cast'
+      ? CAST_ROSTER_MODULE_KEY
+      : activeSurface === 'studio'
+        ? ACTOR_STUDIO_MODULE_KEY
+        : activeSurface === 'share'
+          ? SHARE_SHOWCASE_MODULE_KEY
+          : `surface:${activeSurface}`;
 
   return (
-    <div className="h-[100dvh] flex flex-col overflow-hidden bg-desk-bg text-desk-text">
+    <div className="flex min-h-[100dvh] flex-col bg-canvas text-ink-primary">
       {showStorageBanner && (
         <StorageHealthBanner
           health={storageHealth}
@@ -354,113 +554,109 @@ export default function App() {
         />
       )}
 
-      {mode === 'desk' ? (
-        <WorkspaceErrorBoundary
-          mode="desk"
-          moduleKey="workspace:desk"
-          locale={locale}
-          onReturnToDesk={handleReturnToDesk}
-          onDownloadBackup={handleDownloadEmergencyBackup}
+      {swUpdateReady && (
+        <SwUpdateBanner
+          reloading={swReloading}
+          onReload={() => void handleGentleSwReload()}
+          onDismiss={handleDismissSwBanner}
+        />
+      )}
+
+      <AppHeader />
+
+      {toast && (
+        <div
+          data-toast-bar="true"
+          className="w-full shrink-0 border-b border-line bg-canvas/95 px-3 py-2"
         >
-          <div className="flex-1 overflow-y-auto lg:overflow-hidden">
-            <StudioDeskHub />
-          </div>
-        </WorkspaceErrorBoundary>
-      ) : (
-        <>
-          <ConsoleBarErrorBoundary
-            locale={locale}
-            moduleKey={TOP_CONSOLE_MODULE_KEY}
-            onReturnToDesk={handleReturnToDesk}
-          >
-            <Suspense
-              fallback={
-                <div className="h-14 shrink-0 border-b border-desk-border/85 bg-desk-surface/95" />
-              }
+          <div className="mx-auto flex max-w-6xl justify-center">
+            <button
+              type="button"
+              onClick={clearToast}
+              role="status"
+              aria-live="polite"
+              aria-label={t('toastDismissAria')}
+              className={`atelier-pop-in min-h-[44px] max-w-full cursor-pointer break-words rounded-2xl border bg-paper px-4 py-2 text-xs font-semibold text-ink-primary shadow-sm sm:max-w-lg ${toastToneBorder}`}
             >
-              <TopConsoleBar />
-            </Suspense>
-          </ConsoleBarErrorBoundary>
+              {toast.message}
+            </button>
+          </div>
+        </div>
+      )}
 
-          <WorkspaceErrorBoundary
-            mode={mode}
-            moduleKey={
-              mode === 'puppet'
-                ? CHARACTER_3D_STUDIO_MODULE_KEY
-                : STUDIO_WORKSPACE_MODULE_KEYS[mode]
+      <WorkspaceErrorBoundary
+        surface={activeSurface}
+        moduleKey={activeModuleKey}
+        locale={locale}
+        onReturnToDesk={handleReturnToShowcase}
+        onDownloadBackup={handleDownloadEmergencyBackup}
+      >
+        {activeSurface === 'cast' ? (
+          <Suspense
+            fallback={
+              <main className="mx-auto flex w-full max-w-6xl flex-1 items-center justify-center px-4 py-16" />
             }
-            locale={locale}
-            onReturnToDesk={handleReturnToDesk}
-            onDownloadBackup={handleDownloadEmergencyBackup}
           >
-            {mode === 'draw' && (
-              <Suspense fallback={<StudioModuleLoader label={t('loadingDraw')} />}>
-                <DrawWorkspace />
-              </Suspense>
-            )}
-
-            {mode === 'paper' && (
-              <Suspense fallback={<StudioModuleLoader label={t('loadingPaper')} />}>
-                <PaperCameraStudio />
-              </Suspense>
-            )}
-
-            {mode === 'puppet' && (
-              <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
-                <Suspense fallback={<StudioModuleLoader label={t('loadingPuppet')} />}>
-                  <Character3DStudio />
-                </Suspense>
-              </div>
-            )}
-
-            {mode === 'film' && (
-              <Suspense fallback={<StudioModuleLoader label={t('loadingFilm')} />}>
-                <FilmDirectorStudio />
-              </Suspense>
-            )}
-          </WorkspaceErrorBoundary>
-        </>
-      )}
-
-      {exportOpen && (
-        <ModalErrorBoundary
-          moduleKey={EXPORT_MODAL_MODULE_KEY}
-          locale={locale}
-          onClose={handleCloseExport}
-        >
-          <Suspense fallback={null}>
-            <ExportModal />
+            <CastRosterView />
           </Suspense>
-        </ModalErrorBoundary>
-      )}
-
-      <StudioTransitionOverlay mode={mode} />
-
-      {activeTourMode && (
-        <ModalErrorBoundary
-          moduleKey={GUIDE_OVERLAY_MODULE_KEY}
-          locale={locale}
-          onClose={stopTour}
-        >
-          <Suspense fallback={null}>
-            <StudioGuideOverlay />
+        ) : activeSurface === 'studio' ? (
+          <Suspense
+            fallback={
+              <main className="mx-auto flex w-full max-w-6xl flex-1 items-center justify-center px-4 py-16" />
+            }
+          >
+            <ActorStudioView
+              actorId={activeActorId}
+              missingActorId={missingStudioActorId}
+            />
           </Suspense>
-        </ModalErrorBoundary>
-      )}
-
-      {overviewShowOpen && (
-        <ModalErrorBoundary
-          moduleKey={OVERVIEW_SHOW_MODULE_KEY}
-          locale={locale}
-          onClose={handleCloseOverviewShow}
-        >
-          <Suspense fallback={null}>
-            <StudioOverviewShow />
+        ) : activeSurface === 'share' ? (
+          <Suspense
+            fallback={
+              <main className="mx-auto flex w-full max-w-5xl flex-1 items-center justify-center px-4 py-16" />
+            }
+          >
+            <ShareShowcaseView
+              shareId={activeShareId}
+              onStartOwn={handleReturnToShowcase}
+            />
           </Suspense>
-        </ModalErrorBoundary>
-      )}
+        ) : (
+          <ShowcaseHome />
+        )}
+      </WorkspaceErrorBoundary>
 
-      {legalOpen && (
+      <footer className="shrink-0 border-t border-line bg-paper/60 px-4 py-2">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
+          <span className="font-mono text-xs font-medium text-ink-muted">Inktrope</span>
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => openLegal('privacy')}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-ink-muted transition-colors hover:bg-subtle hover:text-ink-primary"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-status-ok" aria-hidden="true" />
+              <span>{t('footerPrivacyBtn')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openLegal('terms')}
+              className="inline-flex min-h-[44px] items-center rounded-xl px-3 text-xs font-semibold text-ink-muted transition-colors hover:bg-subtle hover:text-ink-primary"
+            >
+              {t('footerTermsBtn')}
+            </button>
+            <button
+              type="button"
+              onClick={() => openLegal('storage')}
+              className="inline-flex min-h-[44px] items-center rounded-xl px-3 text-xs font-semibold text-ink-muted transition-colors hover:bg-subtle hover:text-ink-primary"
+            >
+              {t('footerStorageBtn')}
+            </button>
+          </div>
+        </div>
+      </footer>
+
+      {legalModalOpen && (
         <ModalErrorBoundary
           moduleKey={LEGAL_MODAL_MODULE_KEY}
           locale={locale}
@@ -482,62 +678,6 @@ export default function App() {
             <AccountModal />
           </Suspense>
         </ModalErrorBoundary>
-      )}
-
-      {/* Gentle non-disruptive Service Worker update notice — NEVER auto-reloads active canvas! */}
-      {swUpdateReady && !toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="toast-pop-in fixed bottom-28 lg:bottom-4 right-3 sm:right-4 z-[58] max-w-[calc(100vw-1.5rem)] sm:max-w-md px-3.5 py-2 rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-ink-brass/70 shadow-2xl flex items-center gap-2.5"
-        >
-          <span className="hardware-led" data-on="emerald" />
-          <span className="text-xs font-semibold text-desk-text flex-1 min-w-0">
-            {t('swUpdateReadyToast')}
-          </span>
-          <button
-            type="button"
-            disabled={swReloading}
-            onClick={() => void handleGentleSwReload()}
-            className="min-h-[36px] px-2.5 py-1 rounded-xl bg-ink-brass text-neutral-950 text-[11px] font-extrabold inline-flex items-center gap-1 hover:brightness-105 shrink-0 disabled:opacity-60"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${swReloading ? 'animate-spin' : ''}`} />
-            <span>{t('swUpdateReloadBtn')}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              (window as SwUpdateWindow).__inktropeSwUpdateReady = false;
-              setSwUpdateReady(false);
-            }}
-            aria-label={t('storageDismissBannerBtn')}
-            className="min-w-[32px] min-h-[32px] p-1 rounded-lg text-desk-muted hover:text-desk-text inline-flex items-center justify-center shrink-0"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* Tactile Studio Toast — docked safely above bottom timeline on mobile (<1024px) so top ToolDeck is NEVER occluded! */}
-      {toast && (
-        <div
-          onClick={clearToast}
-          role="status"
-          aria-live="polite"
-          className="toast-pop-in fixed bottom-28 lg:bottom-auto lg:top-16 left-1/2 -translate-x-1/2 z-[60] max-w-[calc(100vw-1.5rem)] sm:max-w-md px-4 py-2 rounded-2xl bg-desk-panel/95 backdrop-blur-md border border-desk-border shadow-2xl flex items-center gap-2.5 cursor-pointer"
-        >
-          <span
-            className="hardware-led"
-            data-on={
-              toast.tone === 'error'
-                ? 'vermilion'
-                : toast.tone === 'info'
-                  ? 'amber'
-                  : 'emerald'
-            }
-          />
-          <span className="text-xs font-semibold text-desk-text">{toast.message}</span>
-        </div>
       )}
     </div>
   );

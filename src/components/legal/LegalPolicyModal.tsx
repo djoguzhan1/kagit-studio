@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import {
   CheckCircle2,
-  Cpu,
   ExternalLink,
   FileText,
   HardDrive,
@@ -9,29 +8,27 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useStudioStore } from '../../store/useStudioStore';
-import { useT } from '../../i18n/translations';
+import { useStudioStore, type LegalTab } from '../../store/useStudioStore';
+import { useT, useTFmt } from '../../i18n/translations';
 import { useModalA11y } from '../../hooks/useModalA11y';
 import {
   clearAllLocalStudioData,
   getStorageUsageEstimate,
-} from '../../engine/db';
-import {
-  getLiveDeviceProfile,
-  type PerformancePref,
-} from '../../engine/deviceTierEngine';
-import { soundEngine } from '../../engine/soundEngine';
+} from '../../platform/db';
+import { AtelierButton } from '../ui/AtelierButton';
+import { PegbarStrip } from '../ui/PegbarStrip';
+
+const LEGAL_TAB_ORDER: readonly LegalTab[] = ['privacy', 'terms', 'storage'];
 
 export default function LegalPolicyModal() {
   const t = useT();
+  const tf = useTFmt();
   const {
-    legalOpen,
+    legalModalOpen,
     legalTab,
     openLegal,
     closeLegal,
-    performancePref,
-    setPerformancePref,
-    projects,
+    actors,
   } = useStudioStore();
 
   const [storage, setStorage] = useState<{
@@ -41,6 +38,26 @@ export default function LegalPolicyModal() {
   }>({ usedMb: 0, quotaMb: null, persisted: false });
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const tabRefs = useRef<Partial<Record<LegalTab, HTMLButtonElement | null>>>({});
+
+  const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, currentId: LegalTab) => {
+    if (clearing) return;
+    const idx = LEGAL_TAB_ORDER.indexOf(currentId);
+    let nextId: LegalTab | null = null;
+    if (e.key === 'ArrowRight') {
+      nextId = LEGAL_TAB_ORDER[(idx + 1) % LEGAL_TAB_ORDER.length];
+    } else if (e.key === 'ArrowLeft') {
+      nextId = LEGAL_TAB_ORDER[(idx - 1 + LEGAL_TAB_ORDER.length) % LEGAL_TAB_ORDER.length];
+    } else if (e.key === 'Home') {
+      nextId = LEGAL_TAB_ORDER[0];
+    } else if (e.key === 'End') {
+      nextId = LEGAL_TAB_ORDER[LEGAL_TAB_ORDER.length - 1];
+    }
+    if (!nextId) return;
+    e.preventDefault();
+    openLegal(nextId);
+    tabRefs.current[nextId]?.focus();
+  };
 
   const handleSafeClose = useCallback(() => {
     if (clearing) return;
@@ -48,14 +65,14 @@ export default function LegalPolicyModal() {
   }, [clearing, closeLegal]);
 
   const dialogRef = useModalA11y<HTMLDivElement>({
-    open: legalOpen,
+    open: legalModalOpen,
     onClose: handleSafeClose,
     closeDisabled: clearing,
     modal: true,
   });
 
   useEffect(() => {
-    if (!legalOpen) return undefined;
+    if (!legalModalOpen) return undefined;
     let active = true;
     setConfirmClear(false);
     void getStorageUsageEstimate()
@@ -63,22 +80,14 @@ export default function LegalPolicyModal() {
         if (active) setStorage(est);
       })
       .catch(() => {
-        // Ignore restricted StorageManager errors
+        // Ignore restricted browser storage estimate environments
       });
     return () => {
       active = false;
     };
-  }, [legalOpen]);
+  }, [legalModalOpen]);
 
-  if (!legalOpen) return null;
-
-  const liveProfile = getLiveDeviceProfile(performancePref);
-  const activeTierLabel =
-    liveProfile.tier === 2
-      ? t('perfTier2Name')
-      : liveProfile.tier === 1
-        ? t('perfTier1Name')
-        : t('perfTier0Name');
+  if (!legalModalOpen) return null;
 
   const handleClearAllData = async () => {
     if (clearing) return;
@@ -94,7 +103,7 @@ export default function LegalPolicyModal() {
   return (
     <div
       onClick={handleSafeClose}
-      className="fixed inset-0 z-[80] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 select-none"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-ink-primary/45 p-3 backdrop-blur-sm sm:p-4"
     >
       <div
         ref={dialogRef}
@@ -102,71 +111,90 @@ export default function LegalPolicyModal() {
         aria-modal="true"
         aria-labelledby="legal-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="toast-pop-in w-full max-w-2xl max-h-[calc(100dvh-1.5rem)] flex flex-col rounded-3xl bg-desk-surface border border-desk-border shadow-2xl overflow-hidden"
+        className="atelier-card atelier-pop-in flex max-h-[calc(100dvh-1.5rem)] w-full max-w-2xl flex-col overflow-hidden rounded-3xl shadow-xl"
       >
+        <div className="shrink-0 pt-2.5">
+          <PegbarStrip />
+        </div>
+
         {/* Header */}
-        <div className="px-5 py-4 border-b border-desk-border flex items-center justify-between gap-2 shrink-0">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-5 py-3">
           <div className="min-w-0">
             <h2
               id="legal-modal-title"
-              className="text-base font-extrabold text-desk-text flex items-center gap-2"
+              className="flex items-center gap-2 text-base font-extrabold text-ink-primary"
             >
-              <ShieldCheck className="w-4 h-4 text-ink-emerald shrink-0" />
+              <ShieldCheck className="h-4 w-4 shrink-0 text-status-ok" aria-hidden="true" />
               <span className="truncate">{t('legalModalTitle')}</span>
             </h2>
-            <p className="font-mono text-[11px] text-ink-emerald mt-0.5">
+            <p className="mt-0.5 text-xs font-medium text-status-ok">
               ● {t('legalZeroCloudBadge')}
             </p>
           </div>
-          <button
-            type="button"
+          <AtelierButton
+            variant="ghost"
+            size="sm"
+            iconOnly
             disabled={clearing}
             onClick={handleSafeClose}
-            className="min-w-[44px] min-h-[44px] p-2 rounded-xl inline-flex items-center justify-center console-well border border-desk-border text-desk-muted hover:text-desk-text disabled:opacity-50"
-            aria-label={t('exportCloseAria')}
+            aria-label={t('legalCloseAria')}
           >
-            <X className="w-4 h-4" />
-          </button>
+            <X className="h-4 w-4 shrink-0" aria-hidden="true" />
+          </AtelierButton>
         </div>
 
-        {/* 4 Clean Tabs */}
-        <div className="px-5 pt-3 pb-2 border-b border-desk-border flex items-center gap-1.5 overflow-x-auto shrink-0">
+        {/* 3 Clean Tabs: Privacy, Terms, Local Storage & Clear */}
+        <div
+          role="tablist"
+          aria-label={t('legalModalTitle')}
+          className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-4 py-2.5 sm:px-5"
+        >
           {(
             [
               { id: 'privacy', label: t('legalTabPrivacy'), Icon: ShieldCheck },
               { id: 'terms', label: t('legalTabTerms'), Icon: FileText },
               { id: 'storage', label: t('legalTabStorage'), Icon: HardDrive },
-              { id: 'perf', label: t('legalTabPerf'), Icon: Cpu },
             ] as const
           ).map(({ id, label, Icon }) => {
             const active = legalTab === id;
             return (
               <button
                 key={id}
-                type="button"
-                disabled={clearing}
-                onClick={() => {
-                  soundEngine.click(1.04);
-                  openLegal(id);
+                ref={(el) => {
+                  tabRefs.current[id] = el;
                 }}
-                className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 border whitespace-nowrap transition-colors ${
+                id={`legal-tab-${id}`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-controls={`legal-tabpanel-${id}`}
+                tabIndex={active ? 0 : -1}
+                disabled={clearing}
+                onClick={() => openLegal(id)}
+                onKeyDown={(e) => handleTabKeyDown(e, id)}
+                className={`inline-flex min-h-[44px] items-center gap-1.5 whitespace-nowrap rounded-xl border px-3.5 text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-sketch focus-visible:ring-offset-2 focus-visible:ring-offset-paper ${
                   active
-                    ? 'bg-desk-panel border-ink-brass text-desk-text shadow-sm'
-                    : 'console-well border-desk-border text-desk-muted hover:text-desk-text'
+                    ? 'border-line bg-subtle text-ink-primary'
+                    : 'border-transparent text-ink-muted hover:bg-subtle/60 hover:text-ink-primary'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
-                {label}
+                <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{label}</span>
               </button>
             );
           })}
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 min-h-0 p-5 overflow-y-auto space-y-3.5 text-xs text-desk-muted leading-relaxed select-text">
+        <div
+          role="tabpanel"
+          id={`legal-tabpanel-${legalTab}`}
+          aria-labelledby={`legal-tab-${legalTab}`}
+          className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-5 text-xs leading-relaxed text-ink-muted"
+        >
           {legalTab === 'privacy' && (
             <>
-              <p className="text-desk-text font-medium">{t('legalPrivacyIntro')}</p>
+              <p className="font-medium text-ink-primary">{t('legalPrivacyIntro')}</p>
               <div className="space-y-2.5">
                 {[
                   [t('legalPrivacyPoint1Title'), t('legalPrivacyPoint1Body')],
@@ -176,9 +204,9 @@ export default function LegalPolicyModal() {
                 ].map(([heading, body]) => (
                   <div
                     key={heading}
-                    className="rounded-2xl console-well border border-desk-border p-3.5 space-y-1"
+                    className="space-y-1 rounded-2xl border border-line bg-canvas p-4"
                   >
-                    <div className="font-bold text-desk-text">{heading}</div>
+                    <div className="font-bold text-ink-primary">{heading}</div>
                     <p>{body}</p>
                   </div>
                 ))}
@@ -196,9 +224,9 @@ export default function LegalPolicyModal() {
               ].map(([heading, body]) => (
                 <div
                   key={heading}
-                  className="rounded-2xl console-well border border-desk-border p-3.5 space-y-1"
+                  className="space-y-1 rounded-2xl border border-line bg-canvas p-4"
                 >
-                  <div className="font-bold text-desk-text">{heading}</div>
+                  <div className="font-bold text-ink-primary">{heading}</div>
                   <p>{body}</p>
                 </div>
               ))}
@@ -207,142 +235,96 @@ export default function LegalPolicyModal() {
 
           {legalTab === 'storage' && (
             <>
-              <div className="rounded-2xl console-well border border-desk-border p-4 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-desk-text">{t('legalStorageUsageLabel')}</span>
-                  <span className="font-mono text-xs font-bold text-ink-brass">
+              <div className="space-y-2 rounded-2xl border border-line bg-canvas p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-ink-primary">
+                    {t('legalStorageUsageLabel')}
+                  </span>
+                  <span className="font-mono text-xs font-semibold text-ink-primary">
                     {storage.usedMb} MB {storage.quotaMb ? `/ ${storage.quotaMb} MB` : ''} ·{' '}
-                    {projects.length} {t('notebookTag').toLowerCase()}
+                    {tf('legalStorageActorsCount', { count: actors.length })}
                   </span>
                 </div>
-                <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-ink-emerald">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  {storage.persisted ? t('legalStoragePersisted') : t('legalStorageStandard')}
+                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-primary">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-status-ok" aria-hidden="true" />
+                  <span>
+                    {storage.persisted
+                      ? t('legalStoragePersisted')
+                      : t('legalStorageStandard')}
+                  </span>
                 </div>
-                <p className="text-[11px] text-desk-muted">{t('legalStorageSafariTip')}</p>
+                <p className="text-xs text-ink-muted">{t('legalStorageSafariTip')}</p>
               </div>
 
-              <div className="rounded-2xl bg-ink-vermilion/10 border border-ink-vermilion/40 p-4 space-y-2.5">
-                <div className="font-bold text-desk-text flex items-center gap-1.5">
-                  <Trash2 className="w-4 h-4 text-ink-vermilion" />
-                  {t('legalClearAllTitle')}
+              <div className="space-y-3 rounded-2xl border border-accent-vermilion/40 bg-accent-vermilion/10 p-4">
+                <div className="flex items-center gap-2 font-bold text-ink-primary">
+                  <Trash2 className="h-4 w-4 shrink-0 text-accent-vermilion" aria-hidden="true" />
+                  <span>{t('legalClearAllTitle')}</span>
                 </div>
-                <p className="text-[11.5px]">{t('legalClearAllDesc')}</p>
+                <p className="text-xs text-ink-muted">{t('legalClearAllDesc')}</p>
 
                 {!confirmClear ? (
-                  <button
-                    type="button"
+                  <AtelierButton
+                    variant="danger"
+                    size="sm"
                     disabled={clearing}
                     onClick={() => setConfirmClear(true)}
-                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-desk-surface border border-ink-vermilion/60 text-ink-vermilion hover:bg-ink-vermilion hover:text-white text-xs font-bold transition-colors"
                   >
                     {t('legalClearAllBtn')}
-                  </button>
+                  </AtelierButton>
                 ) : (
                   <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
+                    <AtelierButton
+                      variant="primary"
+                      size="sm"
                       disabled={clearing}
                       onClick={() => void handleClearAllData()}
-                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-ink-vermilion text-white text-xs font-extrabold hover:brightness-110 disabled:opacity-50"
                     >
                       {t('legalClearAllConfirm')}
-                    </button>
-                    <button
-                      type="button"
+                    </AtelierButton>
+                    <AtelierButton
+                      variant="secondary"
+                      size="sm"
                       disabled={clearing}
                       onClick={() => setConfirmClear(false)}
-                      className="min-h-[40px] px-3 py-2 rounded-xl console-well border border-desk-border text-xs font-bold text-desk-text disabled:opacity-50"
                     >
                       {t('legalClearAllCancel')}
-                    </button>
+                    </AtelierButton>
                   </div>
                 )}
               </div>
             </>
           )}
-
-          {legalTab === 'perf' && (
-            <>
-              <div>
-                <h3 className="text-sm font-extrabold text-desk-text">{t('perfTitle')}</h3>
-                <p className="mt-1">{t('perfSubtitle')}</p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {(
-                  [
-                    { id: 'auto', title: t('perfAutoLabel'), desc: t('perfAutoDesc') },
-                    { id: 'high', title: t('perfHighLabel'), desc: t('perfHighDesc') },
-                    { id: 'eco', title: t('perfEcoLabel'), desc: t('perfEcoDesc') },
-                  ] as { id: PerformancePref; title: string; desc: string }[]
-                ).map((item) => {
-                  const active = performancePref === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        soundEngine.click(1.06);
-                        setPerformancePref(item.id);
-                      }}
-                      className={`p-3 rounded-2xl border text-left transition-all space-y-1 ${
-                        active
-                          ? 'bg-desk-panel border-ink-brass shadow-sm'
-                          : 'console-well border-desk-border hover:border-ink-brass/50'
-                      }`}
-                    >
-                      <div className="text-xs font-extrabold text-desk-text flex items-center justify-between">
-                        <span>{item.title}</span>
-                        {active && <span className="hardware-led" data-on="emerald" />}
-                      </div>
-                      <p className="text-[11px] text-desk-muted leading-snug">{item.desc}</p>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="rounded-2xl console-well border border-ink-emerald/40 p-3.5 space-y-1">
-                <div className="flex items-center justify-between font-mono text-[11px]">
-                  <span className="text-desk-muted">{t('perfActiveStatusLabel')}:</span>
-                  <span className="font-bold text-ink-emerald">{activeTierLabel}</span>
-                </div>
-                <p className="text-[11px] text-desk-text font-medium pt-1">
-                  {t('perfExportGuarantee')}
-                </p>
-              </div>
-            </>
-          )}
         </div>
 
-        {/* Safe Static Standalone Document Links (`noopener noreferrer` — never unmounts studio canvas) */}
-        <div className="px-5 py-2.5 border-t border-desk-border flex flex-wrap items-center justify-end gap-3 text-[11px] font-semibold text-desk-muted shrink-0">
+        {/* Standalone Policy Links */}
+        <div className="flex shrink-0 flex-wrap items-center justify-start gap-2 border-t border-line px-4 py-2 text-xs font-semibold text-ink-muted sm:justify-end sm:px-5">
           <a
             href="/privacy/"
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 hover:text-desk-text transition-colors"
+            className="inline-flex min-h-[44px] items-center gap-1 rounded-xl px-2.5 transition-colors hover:bg-subtle hover:text-ink-primary"
           >
             <span>{t('legalTabPrivacy')}</span>
-            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+            <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           </a>
           <a
             href="/terms/"
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 hover:text-desk-text transition-colors"
+            className="inline-flex min-h-[44px] items-center gap-1 rounded-xl px-2.5 transition-colors hover:bg-subtle hover:text-ink-primary"
           >
             <span>{t('legalTabTerms')}</span>
-            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+            <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           </a>
           <a
             href="/guide/"
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 hover:text-desk-text transition-colors"
+            className="inline-flex min-h-[44px] items-center gap-1 rounded-xl px-2.5 transition-colors hover:bg-subtle hover:text-ink-primary"
           >
-            <span>{t('guideBtnLabel')}</span>
-            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+            <span>{t('legalGuideLinkLabel')}</span>
+            <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           </a>
         </div>
       </div>

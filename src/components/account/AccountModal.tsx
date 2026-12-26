@@ -21,8 +21,7 @@ import {
 } from 'lucide-react';
 import type { CloudSyncStatus } from '../../types/studio';
 import { useStudioStore } from '../../store/useStudioStore';
-import { getGoogleLoginUrl, loginWithEmail, registerWithEmail } from '../../engine/cloudSync';
-import { soundEngine } from '../../engine/soundEngine';
+import { getGoogleLoginUrl, loginWithEmail, registerWithEmail } from '../../platform/cloudSync';
 import {
   toBcp47Locale,
   useT,
@@ -30,10 +29,12 @@ import {
   type TranslationKey,
 } from '../../i18n/translations';
 import { useModalA11y } from '../../hooks/useModalA11y';
+import { AtelierButton } from '../ui/AtelierButton';
+import { PegbarStrip } from '../ui/PegbarStrip';
 
 function GoogleGLogo() {
   return (
-    <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
+    <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" aria-hidden="true">
       <path
         fill="#EA4335"
         d="M12 10.2v3.9h5.5c-.24 1.26-.97 2.33-2.06 3.05l3.33 2.58c1.94-1.79 3.06-4.43 3.06-7.55 0-.73-.07-1.43-.19-2.1H12z"
@@ -58,7 +59,7 @@ const NETWORK_ERROR_RE =
   /failed to fetch|load failed|networkerror|network request failed|fetch error|err_internet_disconnected|offline|timed? ?out|aborted/i;
 const LINK_EXPIRED_RE = /link_ticket_expired|410/i;
 const QUOTA_ERROR_RE = /quotaexceeded|quota_exceeded|413|507/i;
-const SESSION_MISMATCH_RE = /session_user_mismatch|account_mismatch|409/i;
+const SESSION_MISMATCH_RE = /session_user_mismatch|account_mismatch/i;
 const AUTH_EXPIRED_RE = /auth_expired|unauthorized|401/i;
 const RAW_TECHNICAL_JARGON_RE =
   /domexception|abortcontroller|indexeddb|serviceworker|broadcastchannel|sqlite|d1_error|stack trace|typeerror|syntaxerror|referenceerror|chunkloaderror/i;
@@ -92,6 +93,9 @@ function resolveLocalizedModalError(
   return raw;
 }
 
+const INPUT_CLASS =
+  'w-full min-h-[44px] rounded-xl border border-line bg-canvas px-3 py-2 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent-sketch focus:outline-none';
+
 export default function AccountModal() {
   const {
     cloudUser,
@@ -105,7 +109,7 @@ export default function AccountModal() {
     signOutGuardOpen,
     oauthLinkPrompt,
     storageHealth,
-    projects,
+    actors,
     locale,
     accountModalOpen,
     closeAccountModal,
@@ -173,7 +177,6 @@ export default function AccountModal() {
           : await loginWithEmail({ email: cleanEmail, password });
 
       await completeCloudSignIn(res.user, res.googleEnabled);
-      soundEngine.clapperSnap();
       notify(
         tab === 'register'
           ? tf('acctWelcomeToast', { name: res.user.name })
@@ -189,7 +192,6 @@ export default function AccountModal() {
   };
 
   const handleGoogleSignIn = () => {
-    soundEngine.click(1.08);
     setError(null);
     if (!googleAuthEnabled) {
       setError(t('acctErrGoogleUnconfigured'));
@@ -209,7 +211,6 @@ export default function AccountModal() {
     try {
       await submitOAuthLinkExistingPassword(oauthLinkPassword);
       setOauthLinkPassword('');
-      soundEngine.clapperSnap();
       const linkedUser = useStudioStore.getState().cloudUser;
       if (linkedUser) {
         notify(tf('acctSignedInToast', { name: linkedUser.name }), 'ok');
@@ -227,7 +228,6 @@ export default function AccountModal() {
     try {
       await submitOAuthClaimCleanVault();
       setOauthLinkPassword('');
-      soundEngine.clapperSnap();
       const freshUser = useStudioStore.getState().cloudUser;
       if (freshUser) {
         notify(tf('acctWelcomeToast', { name: freshUser.name }), 'ok');
@@ -353,79 +353,85 @@ export default function AccountModal() {
   const effectiveStatus: CloudSyncStatus | 'session-mismatch' =
     cloudSyncErrorKey === 'cloudErrSessionMismatch' ? 'session-mismatch' : cloudSyncStatus;
 
+  const isVermilionStatus =
+    effectiveStatus === 'auth-expired' ||
+    effectiveStatus === 'quota-exceeded' ||
+    effectiveStatus === 'session-mismatch' ||
+    effectiveStatus === 'error';
+
   const renderHonestSyncStatusLine = () => {
     switch (effectiveStatus) {
       case 'synced':
         return (
-          <span className="text-ink-emerald inline-flex items-center gap-1 flex-wrap">
-            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+          <span className="inline-flex flex-wrap items-center gap-1 text-ink-primary">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-status-ok" aria-hidden="true" />
             <span>{t('cloudStatusSynced')}</span>
-            <span className="text-desk-muted">· {tf('acctSyncedAt', { time: lastSyncLabel })}</span>
+            <span className="text-ink-muted">· {tf('acctSyncedAt', { time: lastSyncLabel })}</span>
           </span>
         );
       case 'syncing':
         return (
-          <span className="text-ink-brass inline-flex items-center gap-1">
-            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span className="inline-flex items-center gap-1 text-ink-primary">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-status-warn" aria-hidden="true" />
             <span>{t('cloudStatusSyncing')}</span>
             <span className="sr-only">{t('acctStatusSyncing')}</span>
           </span>
         );
       case 'idle':
         return (
-          <span className="text-ink-brass inline-flex items-center gap-1">
-            <Cloud className="w-3.5 h-3.5 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-ink-primary">
+            <Cloud className="h-3.5 w-3.5 shrink-0 text-status-warn" aria-hidden="true" />
             <span>{t('cloudStatusIdle')}</span>
           </span>
         );
       case 'offline':
         return (
-          <span className="text-ink-brass inline-flex items-center gap-1">
-            <CloudOff className="w-3.5 h-3.5 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-ink-primary">
+            <CloudOff className="h-3.5 w-3.5 shrink-0 text-status-warn" aria-hidden="true" />
             <span>{t('cloudStatusOffline')}</span>
-            <span className="text-desk-muted">· {t('acctOfflineLocal')}</span>
+            <span className="text-ink-muted">· {t('acctOfflineLocal')}</span>
           </span>
         );
       case 'offline-pending':
         return (
-          <span className="text-ink-brass inline-flex items-center gap-1">
-            <CloudOff className="w-3.5 h-3.5 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-ink-primary">
+            <CloudOff className="h-3.5 w-3.5 shrink-0 text-status-warn" aria-hidden="true" />
             <span>{t('cloudStatusOfflinePending')}</span>
           </span>
         );
       case 'auth-expired':
         return (
-          <span className="text-ink-vermilion inline-flex items-center gap-1">
-            <Lock className="w-3.5 h-3.5 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-ink-primary">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-accent-vermilion" aria-hidden="true" />
             <span>{t('cloudStatusAuthExpired')}</span>
           </span>
         );
       case 'quota-exceeded':
         return (
-          <span className="text-ink-vermilion inline-flex items-center gap-1">
-            <HardDrive className="w-3.5 h-3.5 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-ink-primary">
+            <HardDrive className="h-3.5 w-3.5 shrink-0 text-accent-vermilion" aria-hidden="true" />
             <span>{t('cloudStatusQuotaExceeded')}</span>
           </span>
         );
       case 'conflict-recovered':
         return (
-          <span className="text-ink-brass inline-flex items-center gap-1">
-            <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-ink-primary">
+            <RefreshCw className="h-3.5 w-3.5 shrink-0 text-status-warn" aria-hidden="true" />
             <span>{t('cloudStatusConflictRecovered')}</span>
           </span>
         );
       case 'session-mismatch':
         return (
-          <span className="text-ink-vermilion inline-flex items-center gap-1">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-ink-primary">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-accent-vermilion" aria-hidden="true" />
             <span>{t('cloudErrSessionMismatch')}</span>
           </span>
         );
       case 'error':
       default:
         return (
-          <span className="text-ink-vermilion inline-flex items-center gap-1">
-            <CloudOff className="w-3.5 h-3.5 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-ink-primary">
+            <CloudOff className="h-3.5 w-3.5 shrink-0 text-accent-vermilion" aria-hidden="true" />
             <span>{t('cloudStatusError')}</span>
           </span>
         );
@@ -448,65 +454,71 @@ export default function AccountModal() {
   return (
     <div
       onClick={() => !busy && !backupBusy && closeAccountModal()}
-      className="fixed inset-0 z-[85] bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 select-none"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-ink-primary/45 p-3 backdrop-blur-sm sm:p-4"
     >
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="account-modal-title"
-        aria-label={t('acctModalAria')}
         onClick={(e) => e.stopPropagation()}
-        className="toast-pop-in w-full max-w-md max-h-[calc(100dvh-1.5rem)] flex flex-col rounded-3xl bg-desk-surface border border-desk-border shadow-2xl overflow-hidden"
+        className="atelier-card atelier-pop-in flex max-h-[calc(100dvh-1.5rem)] w-full max-w-md flex-col overflow-hidden rounded-3xl shadow-xl"
       >
+        <div className="shrink-0 pt-2.5">
+          <PegbarStrip />
+        </div>
+
         {/* Fixed Header */}
-        <div className="px-5 py-3.5 border-b border-desk-border flex items-center justify-between gap-2 shrink-0">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-5 py-3">
           <div className="min-w-0">
             <h2
               id="account-modal-title"
-              className="text-base font-extrabold text-desk-text flex items-center gap-2"
+              className="flex items-center gap-2 text-base font-extrabold text-ink-primary"
             >
-              <Cloud className="w-4 h-4 text-ink-brass shrink-0" />
+              <Cloud className="h-4 w-4 shrink-0 text-accent-vermilion" aria-hidden="true" />
               <span className="truncate">
                 {cloudUser ? t('acctTitlePrivate') : t('acctTitleOptional')}
               </span>
             </h2>
-            <p className="font-mono text-[11px] text-ink-emerald mt-0.5">
+            <p className="mt-0.5 text-xs font-medium text-status-ok">
               ● {t('acctZeroAdsBadge')}
             </p>
           </div>
-          <button
-            type="button"
+          <AtelierButton
+            variant="ghost"
+            size="sm"
+            iconOnly
             disabled={busy || backupBusy}
             onClick={closeAccountModal}
-            className="min-w-[44px] min-h-[44px] p-2 rounded-xl console-well border border-desk-border text-desk-muted hover:text-desk-text inline-flex items-center justify-center"
             aria-label={t('acctCloseAria')}
           >
-            <X className="w-4 h-4" />
-          </button>
+            <X className="h-4 w-4 shrink-0" aria-hidden="true" />
+          </AtelierButton>
         </div>
 
-        {/* Scrollable Body — 100% keyboard & 360x500 virtual-keyboard safe! */}
-        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 space-y-4">
+        {/* Scrollable Body */}
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-5">
           {!cloudUser ? (
             activeOAuthPrompt ? (
-              /* Google OAuth Branch-C Safe Account Linking / Clean Vault Choice (`VETO-S2-01/02`) */
               <div
                 data-oauth-branch-c="true"
-                className="rounded-2xl bg-ink-brass/10 border-2 border-ink-brass/70 p-4 space-y-3.5"
+                className="space-y-3.5 rounded-2xl border border-status-warn/50 bg-status-warn/10 p-4"
               >
                 <div className="flex items-start gap-2.5">
-                  <ShieldAlert className="w-5 h-5 text-ink-brass shrink-0 mt-0.5" />
-                  <div className="space-y-1 min-w-0">
-                    <h3 className="text-sm font-extrabold text-desk-text leading-snug">
+                  <ShieldAlert
+                    className="mt-0.5 h-5 w-5 shrink-0 text-status-warn"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0 space-y-1">
+                    <h3 className="text-sm font-extrabold leading-snug text-ink-primary">
                       {t('cloudOAuthLinkTitle')}
                     </h3>
                     {oauthLinkPrompt?.emailHint && (
-                      <div className="font-mono text-[11px] text-ink-brass truncate">
+                      <div className="truncate font-mono text-xs text-ink-primary">
                         {oauthLinkPrompt.emailHint}
                       </div>
                     )}
-                    <p className="text-xs text-desk-muted leading-relaxed">
+                    <p className="text-xs leading-relaxed text-ink-muted">
                       {t('cloudOAuthLinkDesc')}
                     </p>
                   </div>
@@ -514,8 +526,8 @@ export default function AccountModal() {
 
                 <form onSubmit={handleOAuthLinkExisting} className="space-y-2.5">
                   <label className="block space-y-1">
-                    <span className="text-[11px] font-bold text-desk-muted flex items-center gap-1.5">
-                      <Lock className="w-3.5 h-3.5" />
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-ink-muted">
+                      <Lock className="h-3.5 w-3.5" aria-hidden="true" />
                       {t('acctPasswordLabel')}
                     </span>
                     <input
@@ -525,59 +537,61 @@ export default function AccountModal() {
                       value={oauthLinkPassword}
                       onChange={(e) => setOauthLinkPassword(e.target.value)}
                       placeholder={t('cloudOAuthLinkPasswordPlaceholder')}
-                      className="w-full min-h-[44px] px-3 py-2 rounded-xl console-well border border-desk-border text-xs text-desk-text placeholder:text-desk-muted/60 focus:outline-none focus:border-ink-brass"
+                      className={INPUT_CLASS}
                     />
                   </label>
 
                   {error && (
                     <div
                       role="alert"
-                      className="rounded-xl bg-ink-vermilion/15 border border-ink-vermilion/50 px-3 py-2 text-xs text-ink-vermilion flex items-start gap-2"
+                      className="flex items-start gap-2 rounded-xl border border-accent-vermilion/45 bg-accent-vermilion/10 px-3 py-2 text-xs text-ink-primary"
                     >
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <AlertCircle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-accent-vermilion"
+                        aria-hidden="true"
+                      />
                       <span>{error}</span>
                     </div>
                   )}
 
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="w-full min-h-[44px] py-2.5 px-4 rounded-2xl bg-ink-vermilion hover:brightness-110 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-md transition-all disabled:opacity-50"
-                  >
-                    {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <AtelierButton type="submit" variant="primary" fullWidth disabled={busy}>
+                    {busy && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
                     <span>{t('cloudOAuthLinkConfirmBtn')}</span>
-                  </button>
+                  </AtelierButton>
                 </form>
 
-                <div className="pt-2 border-t border-desk-border space-y-2">
-                  <button
-                    type="button"
+                <div className="space-y-2 border-t border-line pt-2.5">
+                  <AtelierButton
+                    variant="secondary"
+                    fullWidth
                     disabled={busy}
                     onClick={() => void handleOAuthClaimClean()}
-                    className="w-full min-h-[44px] py-2 px-3 rounded-xl console-well border border-ink-brass/65 hover:border-ink-brass text-xs font-bold text-desk-text flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
                   >
                     <GoogleGLogo />
                     <span>{t('cloudOAuthClaimCleanBtn')}</span>
-                  </button>
+                  </AtelierButton>
 
-                  <button
-                    type="button"
+                  <AtelierButton
+                    variant="ghost"
+                    fullWidth
                     disabled={busy}
                     onClick={() => {
                       setError(null);
                       setOauthLinkPassword('');
                       dismissOAuthLinkPrompt();
                     }}
-                    className="w-full min-h-[40px] py-1.5 rounded-xl text-xs font-semibold text-desk-muted hover:text-desk-text transition-colors"
                   >
                     {t('acctDeleteCancel')}
-                  </button>
+                  </AtelierButton>
                 </div>
               </div>
             ) : (
               <>
-                <div className="rounded-2xl console-well border border-desk-border p-3 flex items-start gap-2.5 text-xs text-desk-muted leading-relaxed">
-                  <ShieldCheck className="w-4 h-4 text-ink-emerald shrink-0 mt-0.5" />
+                <div className="flex items-start gap-2.5 rounded-2xl border border-line bg-subtle/60 p-3.5 text-xs leading-relaxed text-ink-muted">
+                  <ShieldCheck
+                    className="mt-0.5 h-4 w-4 shrink-0 text-status-ok"
+                    aria-hidden="true"
+                  />
                   <span>{t('acctGuestGuarantee')}</span>
                 </div>
 
@@ -585,59 +599,77 @@ export default function AccountModal() {
                   type="button"
                   disabled={busy}
                   onClick={handleGoogleSignIn}
-                  className="w-full min-h-[44px] py-2.5 px-4 rounded-2xl bg-white hover:bg-stone-100 text-stone-900 border border-stone-300 text-xs font-extrabold flex items-center justify-center gap-2.5 shadow-sm transition-colors disabled:opacity-50"
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2.5 rounded-2xl border border-line bg-white px-4 py-2.5 text-xs font-bold text-stone-900 transition-colors hover:bg-stone-100 disabled:opacity-55"
                 >
                   <GoogleGLogo />
                   <span>{t('acctGoogleBtn')}</span>
                   {!googleAuthEnabled && (
-                    <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-stone-200 text-stone-700 border border-stone-300">
+                    <span className="rounded-md border border-stone-300 bg-stone-100 px-2 py-0.5 font-mono text-xs text-stone-700">
                       {t('acctGooglePending')}
                     </span>
                   )}
                 </button>
 
-                <div className="flex items-center gap-3 text-[11px] font-mono uppercase tracking-wider text-desk-muted">
-                  <span className="flex-1 h-px bg-desk-border" />
+                <div className="flex items-center gap-3 text-xs font-medium text-ink-muted">
+                  <span className="h-px flex-1 bg-line" />
                   <span>{t('acctOrEmail')}</span>
-                  <span className="flex-1 h-px bg-desk-border" />
+                  <span className="h-px flex-1 bg-line" />
                 </div>
 
-                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl console-well border border-desk-border">
+                <div
+                  role="tablist"
+                  aria-label={t('acctTitleOptional')}
+                  className="grid grid-cols-2 gap-1.5 rounded-xl border border-line bg-subtle p-1"
+                >
                   <button
+                    id="account-tab-login"
                     type="button"
+                    role="tab"
+                    aria-selected={tab === 'login'}
+                    aria-controls="account-tabpanel-auth"
                     onClick={() => {
                       setTab('login');
                       setError(null);
                     }}
-                    className={`min-h-[40px] py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                    className={`min-h-[44px] rounded-lg text-xs font-bold transition-colors ${
                       tab === 'login'
-                        ? 'bg-desk-panel text-desk-text border border-desk-border shadow-sm'
-                        : 'text-desk-muted hover:text-desk-text'
+                        ? 'border border-line bg-paper text-ink-primary'
+                        : 'text-ink-muted hover:text-ink-primary'
                     }`}
                   >
                     {t('acctSignIn')}
                   </button>
                   <button
+                    id="account-tab-register"
                     type="button"
+                    role="tab"
+                    aria-selected={tab === 'register'}
+                    aria-controls="account-tabpanel-auth"
                     onClick={() => {
                       setTab('register');
                       setError(null);
                     }}
-                    className={`min-h-[40px] py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                    className={`min-h-[44px] rounded-lg text-xs font-bold transition-colors ${
                       tab === 'register'
-                        ? 'bg-desk-panel text-desk-text border border-desk-border shadow-sm'
-                        : 'text-desk-muted hover:text-desk-text'
+                        ? 'border border-line bg-paper text-ink-primary'
+                        : 'text-ink-muted hover:text-ink-primary'
                     }`}
                   >
                     {t('acctCreateFreeTab')}
                   </button>
                 </div>
 
-                <form onSubmit={handleSubmit} className="space-y-3">
+                <form
+                  role="tabpanel"
+                  id="account-tabpanel-auth"
+                  aria-labelledby={tab === 'login' ? 'account-tab-login' : 'account-tab-register'}
+                  onSubmit={handleSubmit}
+                  className="space-y-3"
+                >
                   {tab === 'register' && (
                     <label className="block space-y-1">
-                      <span className="text-[11px] font-bold text-desk-muted flex items-center gap-1.5">
-                        <User className="w-3.5 h-3.5" />
+                      <span className="flex items-center gap-1.5 text-xs font-semibold text-ink-muted">
+                        <User className="h-3.5 w-3.5" aria-hidden="true" />
                         {t('acctDisplayName')}
                       </span>
                       <input
@@ -647,14 +679,14 @@ export default function AccountModal() {
                         onChange={(e) => setName(e.target.value)}
                         placeholder={t('acctNamePlaceholder')}
                         maxLength={60}
-                        className="w-full min-h-[44px] px-3 py-2 rounded-xl console-well border border-desk-border text-xs text-desk-text placeholder:text-desk-muted/60 focus:outline-none focus:border-ink-brass"
+                        className={INPUT_CLASS}
                       />
                     </label>
                   )}
 
                   <label className="block space-y-1">
-                    <span className="text-[11px] font-bold text-desk-muted flex items-center gap-1.5">
-                      <Mail className="w-3.5 h-3.5" />
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-ink-muted">
+                      <Mail className="h-3.5 w-3.5" aria-hidden="true" />
                       {t('acctEmailLabel')}
                     </span>
                     <input
@@ -664,13 +696,13 @@ export default function AccountModal() {
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       placeholder={t('acctEmailPlaceholder')}
-                      className="w-full min-h-[44px] px-3 py-2 rounded-xl console-well border border-desk-border text-xs text-desk-text placeholder:text-desk-muted/60 focus:outline-none focus:border-ink-brass"
+                      className={INPUT_CLASS}
                     />
                   </label>
 
                   <label className="block space-y-1">
-                    <span className="text-[11px] font-bold text-desk-muted flex items-center gap-1.5">
-                      <Lock className="w-3.5 h-3.5" />
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-ink-muted">
+                      <Lock className="h-3.5 w-3.5" aria-hidden="true" />
                       {t('acctPasswordLabel')}
                     </span>
                     <input
@@ -681,30 +713,29 @@ export default function AccountModal() {
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="••••••••"
-                      className="w-full min-h-[44px] px-3 py-2 rounded-xl console-well border border-desk-border text-xs text-desk-text placeholder:text-desk-muted/60 focus:outline-none focus:border-ink-brass"
+                      className={INPUT_CLASS}
                     />
                   </label>
 
                   {error && (
                     <div
                       role="alert"
-                      className="rounded-xl bg-ink-vermilion/15 border border-ink-vermilion/50 px-3 py-2 text-xs text-ink-vermilion flex items-start gap-2"
+                      className="flex items-start gap-2 rounded-xl border border-accent-vermilion/45 bg-accent-vermilion/10 px-3 py-2 text-xs text-ink-primary"
                     >
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <AlertCircle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-accent-vermilion"
+                        aria-hidden="true"
+                      />
                       <span>{error}</span>
                     </div>
                   )}
 
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="w-full min-h-[44px] py-2.5 px-4 rounded-2xl bg-ink-vermilion hover:brightness-110 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-md transition-all disabled:opacity-50"
-                  >
-                    {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <AtelierButton type="submit" variant="primary" fullWidth disabled={busy}>
+                    {busy && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
                     <span>
                       {tab === 'register' ? t('acctCreateSubmit') : t('acctSignInSubmit')}
                     </span>
-                  </button>
+                  </AtelierButton>
                 </form>
               </>
             )
@@ -712,28 +743,28 @@ export default function AccountModal() {
             <>
               <div
                 data-cloud-status={effectiveStatus}
-                className="rounded-2xl console-well border border-desk-border p-3.5 flex items-center gap-3"
+                className="flex items-center gap-3 rounded-2xl border border-line bg-subtle/60 p-3.5"
               >
                 {cloudUser.avatarUrl ? (
                   <img
                     src={cloudUser.avatarUrl}
                     alt={cloudUser.name}
                     referrerPolicy="no-referrer"
-                    className="w-11 h-11 rounded-full object-cover border border-ink-brass/60 shrink-0"
+                    className="h-11 w-11 shrink-0 rounded-full border border-line object-cover"
                   />
                 ) : (
-                  <div className="w-11 h-11 rounded-full bg-ink-brass/20 border border-ink-brass/60 text-ink-brass font-mono text-sm font-extrabold flex items-center justify-center shrink-0">
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-line bg-paper font-mono text-sm font-extrabold text-ink-primary">
                     {(cloudUser.name || cloudUser.email).slice(0, 2).toUpperCase()}
                   </div>
                 )}
                 <div className="min-w-0 flex-1">
-                  <div className="text-sm font-extrabold text-desk-text truncate">
+                  <div className="truncate text-sm font-extrabold text-ink-primary">
                     {cloudUser.name}
                   </div>
-                  <div className="font-mono text-[11px] text-desk-muted truncate">
+                  <div className="truncate font-mono text-xs text-ink-muted">
                     {cloudUser.email}
                   </div>
-                  <div className="mt-1 flex items-center gap-1.5 font-mono text-[11px]">
+                  <div className="mt-1 flex items-center gap-1.5 text-xs font-medium">
                     {renderHonestSyncStatusLine()}
                   </div>
                 </div>
@@ -742,95 +773,100 @@ export default function AccountModal() {
               {syncAdvisoryText && !activeSignOutGuard && (
                 <div
                   role="status"
-                  className={`rounded-2xl border p-3 space-y-2 text-xs leading-relaxed ${
-                    effectiveStatus === 'auth-expired' ||
-                    effectiveStatus === 'quota-exceeded' ||
-                    effectiveStatus === 'session-mismatch' ||
-                    effectiveStatus === 'error'
-                      ? 'bg-ink-vermilion/10 border-ink-vermilion/50 text-desk-text'
-                      : 'bg-ink-brass/10 border-ink-brass/50 text-desk-text'
+                  className={`space-y-2 rounded-2xl border p-3 text-xs leading-relaxed text-ink-primary ${
+                    isVermilionStatus
+                      ? 'border-accent-vermilion/45 bg-accent-vermilion/10'
+                      : 'border-status-warn/45 bg-status-warn/10'
                   }`}
                 >
                   <div className="flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 text-ink-brass shrink-0 mt-0.5" />
+                    <AlertTriangle
+                      className={`mt-0.5 h-4 w-4 shrink-0 ${
+                        isVermilionStatus ? 'text-accent-vermilion' : 'text-status-warn'
+                      }`}
+                      aria-hidden="true"
+                    />
                     <span>{syncAdvisoryText}</span>
                   </div>
                   {effectiveStatus === 'quota-exceeded' && (
-                    <button
-                      type="button"
+                    <AtelierButton
+                      variant="secondary"
+                      fullWidth
                       disabled={backupBusy || busy}
                       onClick={() => void handleDownloadBackup()}
-                      className="w-full min-h-[40px] py-1.5 px-3 rounded-xl bg-ink-brass text-neutral-950 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 hover:brightness-105 disabled:opacity-50"
                     >
-                      <Download className="w-3.5 h-3.5" />
+                      <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
                       <span>{t('storageDownloadBackupBtn')}</span>
-                    </button>
+                    </AtelierButton>
                   )}
                 </div>
               )}
 
               <div className="grid grid-cols-2 gap-2.5">
-                <div className="rounded-2xl console-well border border-desk-border p-3">
-                  <div className="font-mono text-[11px] uppercase text-desk-muted">
-                    {t('acctNotebooksLabel')}
-                  </div>
-                  <div className="text-lg font-extrabold text-desk-text mt-0.5">
-                    {projects.length}
+                <div className="rounded-2xl border border-line bg-canvas p-3">
+                  <div className="text-xs font-medium text-ink-muted">{t('acctActorsLabel')}</div>
+                  <div className="mt-0.5 font-mono text-lg font-extrabold text-ink-primary">
+                    {actors.length}
                   </div>
                 </div>
-                <div className="rounded-2xl console-well border border-desk-border p-3">
-                  <div className="font-mono text-[11px] uppercase text-desk-muted">
-                    {t('acctStorageLabel')}
+                <div className="rounded-2xl border border-line bg-canvas p-3">
+                  <div className="text-xs font-medium text-ink-muted">{t('acctStorageLabel')}</div>
+                  <div className="mt-0.5 font-mono text-lg font-extrabold text-ink-primary">
+                    {usedMb} MB
                   </div>
-                  <div className="text-lg font-extrabold text-desk-text mt-0.5">{usedMb} MB</div>
                 </div>
               </div>
 
               {guestImportableCount > 0 && (
-                <div className="rounded-2xl bg-ink-brass/15 border border-ink-brass/55 p-3 space-y-2">
-                  <p className="text-xs text-desk-text font-semibold leading-snug">
+                <div className="space-y-2.5 rounded-2xl border border-accent-sketch/40 bg-accent-sketch/10 p-3.5">
+                  <p className="text-xs font-semibold leading-snug text-ink-primary">
                     {tf('acctGuestFound', { count: guestImportableCount })}
                   </p>
-                  <button
-                    type="button"
+                  <AtelierButton
+                    variant="sketch"
+                    fullWidth
                     disabled={busy}
-                    onClick={handleImportGuest}
-                    className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-ink-brass text-neutral-950 text-xs font-extrabold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-50"
+                    onClick={() => void handleImportGuest()}
                   >
-                    <FolderUp className="w-3.5 h-3.5" />
+                    <FolderUp className="h-4 w-4 shrink-0" aria-hidden="true" />
                     <span>{tf('acctImportGuestBtn', { count: guestImportableCount })}</span>
-                  </button>
+                  </AtelierButton>
                 </div>
               )}
 
               {error && (
                 <div
                   role="alert"
-                  className="rounded-xl bg-ink-vermilion/15 border border-ink-vermilion/50 px-3 py-2 text-xs text-ink-vermilion flex items-start gap-2"
+                  className="flex items-start gap-2 rounded-xl border border-accent-vermilion/45 bg-accent-vermilion/10 px-3 py-2 text-xs text-ink-primary"
                 >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <AlertCircle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-accent-vermilion"
+                    aria-hidden="true"
+                  />
                   <span>{error}</span>
                 </div>
               )}
 
-              {/* Safe Sign-Out Guard when unsynced local work exists (`VETO-S1-02`) */}
               {activeSignOutGuard ? (
                 <div
                   role="alert"
                   data-signout-guard="true"
-                  className="rounded-2xl bg-ink-vermilion/10 border-2 border-ink-vermilion/65 p-3.5 space-y-2.5"
+                  className="space-y-3 rounded-2xl border border-accent-vermilion/55 bg-accent-vermilion/10 p-3.5"
                 >
                   <div className="flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 text-ink-vermilion shrink-0 mt-0.5" />
+                    <AlertTriangle
+                      className="mt-0.5 h-4 w-4 shrink-0 text-accent-vermilion"
+                      aria-hidden="true"
+                    />
                     <div className="space-y-1">
-                      <div className="text-xs font-extrabold text-desk-text">
+                      <div className="text-xs font-extrabold text-ink-primary">
                         {t('cloudSignOutGuardTitle')}
                       </div>
-                      <p className="text-[11px] text-desk-muted leading-relaxed">
+                      <p className="text-xs leading-relaxed text-ink-muted">
                         {t('cloudSignOutGuardDesc')}
                       </p>
                       {syncAdvisoryText && (
-                        <p className="text-[11px] font-semibold text-ink-brass">
+                        <p className="text-xs font-semibold text-ink-primary">
                           {syncAdvisoryText}
                         </p>
                       )}
@@ -838,107 +874,115 @@ export default function AccountModal() {
                   </div>
 
                   <div className="space-y-2 pt-1">
-                    <button
-                      type="button"
+                    <AtelierButton
+                      variant="primary"
+                      fullWidth
                       disabled={backupBusy || busy}
                       onClick={() => void handleDownloadBackup()}
-                      className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-ink-brass text-neutral-950 text-xs font-extrabold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-50"
                     >
                       {backupBusy ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                       ) : (
-                        <Download className="w-3.5 h-3.5" />
+                        <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
                       )}
                       <span>{t('cloudSignOutDownloadAndStayBtn')}</span>
-                    </button>
+                    </AtelierButton>
 
-                    <button
-                      type="button"
+                    <AtelierButton
+                      variant="secondary"
+                      fullWidth
                       disabled={busy || backupBusy}
                       onClick={() => void handleManualSync()}
-                      className="w-full min-h-[44px] py-2 px-3 rounded-xl console-well border border-desk-border hover:border-ink-brass text-xs font-bold text-desk-text inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
                     >
-                      <RefreshCw className={`w-3.5 h-3.5 text-ink-brass ${busy ? 'animate-spin' : ''}`} />
+                      <RefreshCw
+                        className={`h-4 w-4 shrink-0 ${busy ? 'animate-spin' : ''}`.trim()}
+                        aria-hidden="true"
+                      />
                       <span>{t('cloudSignOutRetrySyncBtn')}</span>
-                    </button>
+                    </AtelierButton>
 
-                    <button
-                      type="button"
+                    <AtelierButton
+                      variant="danger"
+                      fullWidth
                       disabled={busy || backupBusy}
                       onClick={() => void handleForceDiscardSignOut()}
-                      className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-ink-vermilion hover:brightness-110 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 transition-all disabled:opacity-50"
                     >
-                      <LogOut className="w-3.5 h-3.5" />
+                      <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
                       <span>{t('cloudSignOutForceDiscardBtn')}</span>
-                    </button>
+                    </AtelierButton>
 
-                    <button
-                      type="button"
+                    <AtelierButton
+                      variant="ghost"
+                      fullWidth
                       disabled={busy || backupBusy}
                       onClick={handleCancelSignOutGuard}
-                      className="w-full min-h-[40px] py-1.5 px-3 rounded-xl console-well border border-desk-border text-xs font-semibold text-desk-muted hover:text-desk-text transition-colors"
                     >
                       {t('cloudSignOutCancelBtn')}
-                    </button>
+                    </AtelierButton>
                   </div>
                 </div>
               ) : (
                 <div className="space-y-2 pt-1">
-                  <button
-                    type="button"
+                  <AtelierButton
+                    variant="secondary"
+                    fullWidth
                     disabled={busy}
-                    onClick={handleManualSync}
-                    className="w-full min-h-[44px] py-2 px-3 rounded-xl console-well border border-desk-border hover:border-ink-brass text-xs font-bold text-desk-text flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                    onClick={() => void handleManualSync()}
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 text-ink-brass ${busy ? 'animate-spin' : ''}`} />
+                    <RefreshCw
+                      className={`h-4 w-4 shrink-0 ${busy ? 'animate-spin' : ''}`.trim()}
+                      aria-hidden="true"
+                    />
                     <span>{t('acctSyncNowBtn')}</span>
-                  </button>
+                  </AtelierButton>
 
-                  <button
-                    type="button"
+                  <AtelierButton
+                    variant="ghost"
+                    fullWidth
                     disabled={busy}
-                    onClick={handleSignOutRequest}
-                    className="w-full min-h-[44px] py-2 px-3 rounded-xl console-well border border-desk-border hover:border-desk-muted text-xs font-semibold text-desk-muted hover:text-desk-text flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                    onClick={() => void handleSignOutRequest()}
                   >
-                    <LogOut className="w-3.5 h-3.5" />
+                    <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
                     <span>{t('acctSignOutBtn')}</span>
-                  </button>
+                  </AtelierButton>
                 </div>
               )}
 
-              <div className="pt-2 border-t border-desk-border">
+              <div className="border-t border-line pt-2.5">
                 {!confirmDelete ? (
-                  <button
-                    type="button"
+                  <AtelierButton
+                    variant="ghost"
+                    fullWidth
                     disabled={busy || backupBusy}
                     onClick={() => setConfirmDelete(true)}
-                    className="w-full min-h-[40px] py-1.5 text-[11px] font-mono text-desk-muted hover:text-ink-vermilion inline-flex items-center justify-center gap-1.5 transition-colors"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                     <span>{t('acctDeleteBtn')}</span>
-                  </button>
+                  </AtelierButton>
                 ) : (
-                  <div className="rounded-xl bg-ink-vermilion/10 border border-ink-vermilion/50 p-3 space-y-2">
-                    <p className="text-[11px] text-desk-text font-semibold">
+                  <div className="space-y-2.5 rounded-2xl border border-accent-vermilion/45 bg-accent-vermilion/10 p-3.5">
+                    <p className="text-xs font-semibold leading-relaxed text-ink-primary">
                       {t('acctDeleteWarn')}
                     </p>
                     <div className="flex gap-2">
-                      <button
-                        type="button"
+                      <AtelierButton
+                        variant="primary"
+                        size="sm"
                         disabled={busy}
-                        onClick={handleDeleteAccount}
-                        className="flex-1 min-h-[44px] py-1.5 rounded-lg bg-ink-vermilion text-white text-xs font-extrabold hover:brightness-110"
+                        onClick={() => void handleDeleteAccount()}
+                        className="flex-1"
                       >
                         {t('acctDeleteConfirm')}
-                      </button>
-                      <button
-                        type="button"
+                      </AtelierButton>
+                      <AtelierButton
+                        variant="secondary"
+                        size="sm"
                         disabled={busy}
                         onClick={() => setConfirmDelete(false)}
-                        className="flex-1 min-h-[44px] py-1.5 rounded-lg console-well border border-desk-border text-xs font-semibold text-desk-muted"
+                        className="flex-1"
                       >
                         {t('acctDeleteCancel')}
-                      </button>
+                      </AtelierButton>
                     </div>
                   </div>
                 )}

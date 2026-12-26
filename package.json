@@ -1,5 +1,5 @@
 {
-  "name": "kagit-studio",
+  "name": "inktrope",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -15,16 +15,13 @@
     "@fontsource/plus-jakarta-sans": "^5.3.0",
     "idb-keyval": "^6.2.1",
     "lucide-react": "^0.475.0",
-    "mp4-muxer": "^5.2.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "three": "^0.174.0",
     "zustand": "^5.0.3"
   },
   "devDependencies": {
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
-    "@types/three": "^0.174.0",
     "@vitejs/plugin-react": "^4.7.0",
     "autoprefixer": "^10.4.20",
     "playwright": "^1.66.0",
